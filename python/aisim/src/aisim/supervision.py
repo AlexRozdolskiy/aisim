@@ -563,6 +563,16 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
             parser.error(str(exc))
         except KeyboardInterrupt:
             return 130
+    if args.command == "colocate":
+        # Sizing and packing take milliseconds and need no execution supervision.
+        from .colocate_cli import run_colocate_command
+
+        try:
+            return run_colocate_command(args)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        except KeyboardInterrupt:
+            return 130
     raw = file_raw = None
     try:
         raw = _load_mapping(args.config)

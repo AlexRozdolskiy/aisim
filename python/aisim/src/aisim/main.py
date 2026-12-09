@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from .afd_artifacts import write_afd_qualification_artifacts
 from .cli_args import _apply_overrides, _CliConfigError, _extract_output_configs, _load_mapping, build_parser
+from .colocate_cli import run_colocate_command
 from .config.ais_perf_model import anchor_paths
 from .config.cli import (
     CorePredictionConfig,
@@ -431,6 +432,13 @@ def _main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any]
     if args.command == "perf-model":
         try:
             return run_perf_model_command(args)
+        except (ValidationError, ValueError, OSError) as exc:
+            parser.error(str(exc))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "colocate":
+        try:
+            return run_colocate_command(args)
         except (ValidationError, ValueError, OSError) as exc:
             parser.error(str(exc))
         except KeyboardInterrupt:

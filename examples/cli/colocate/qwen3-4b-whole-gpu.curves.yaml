@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Share curves for the whole-GPU example (whole-gpu.yaml): Qwen3-4B on one
+# aggregated vLLM engine, 2048 input tokens and 256 output tokens, at SM
+# shares 0.50 and 1.00 (the whole GPU), measured at decode batches 1 to 32.
+#
+# The values are rounded figures for this example. They are illustrative
+# and are not an AISim measurement. AISim does not measure share curves: a
+# curve file for a real deployment holds your own measurements, taken at
+# constant power with the neighbor engines under load. See
+# docs/perf-model/methods/gpu-colocation.md.
+schema: aisim-share-curves/v1
+identity:
+  model: Qwen/Qwen3-4B
+  hardware: rtx_pro_6000_blackwell_workstation
+  backend: vllm
+  partitioning: kai_scheduler_sm_sharing
+workload:
+  isl: 2048
+  osl: 256
+  chunk_tokens: 2048
+kv_bytes_per_token: 147456 # 144 KiB per token
+shares:
+  - phi: 0.50
+    fixed_overhead_bytes: 8589934592 # about 8 GiB at every share
+    prefill_chunk_s: 0.110
+    batch: [1, 8, 16, 32]
+    mixed_s: [0.110, 0.135, 0.160, 0.210]
+    decode_gpu_s: [0.0070, 0.0100, 0.0130, 0.0190]
+    decode_real_s: [0.0070, 0.0103, 0.0135, 0.0198]
+  - phi: 1.00
+    fixed_overhead_bytes: 8589934592
+    prefill_chunk_s: 0.060
+    batch: [1, 8, 16, 32]
+    mixed_s: [0.060, 0.072, 0.085, 0.110]
+    decode_gpu_s: [0.0045, 0.0060, 0.0075, 0.0105]
+    decode_real_s: [0.0045, 0.0062, 0.0078, 0.0110]

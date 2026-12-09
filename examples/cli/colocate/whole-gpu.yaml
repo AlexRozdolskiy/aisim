@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# A whole GPU: one Qwen3-4B engine whose SLA no fraction of the GPU meets, so
+# it gets the whole GPU (share 1.00). The engine is aggregated (prefill and
+# decode together) and serves a synthetic Poisson stream of 0.3 requests/s
+# with a 10 s TTFT ceiling, a 50 ms ITL ceiling and a probability of at least
+# 0.99 of meeting the TTFT ceiling throughout an hour.
+#
+# Run from the repository root:
+#
+#   aisim colocate plan -c examples/cli/colocate/whole-gpu.yaml --output-dir ./colocate-whole-gpu
+#
+# Expected outcome (exit code 0): share 0.50 is rejected on the reliability
+# target (P_SLA about 0.47 over the hour against 0.99, with a queue ceiling of
+# 5 requests); share 1.00 is chosen, with P_SLA about 0.9999 over the hour, a
+# queue ceiling of 8 requests, a predicted TTFT of 0.06 s for a request that
+# does not wait and 8.63 GiB of memory; the engine takes one GPU (1 GPU, lower
+# bound 1). The curve values are illustrative and are not an AISim
+# measurement.
+gpu:
+  hbm_bytes: 103079215104 # 96 GiB
+  sm_count: 188
+models:
+  - name: qwen3-4b
+    deployment: aggregated
+    curves: qwen3-4b-whole-gpu.curves.yaml # relative to this file's folder
+    sla:
+      rate_rps: 0.3
+      ttft_max_s: 10
+      itl_max_s: 0.05
+    arrivals: poisson
+    reliability:
+      p_tol: 0.99 # meet the TTFT ceiling throughout ...
+      window_s: 3600 # ... any one hour, starting from an empty queue

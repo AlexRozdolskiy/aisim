@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fractional GPUs: five Qwen3-4B engines share one GPU, each on its own SM
+# share. Every engine is aggregated (prefill and decode on one slice) and has
+# its own synthetic Poisson stream of 0.1 requests/s, a 20 s TTFT ceiling, a
+# 100 ms ITL ceiling and at least one hour, on average, to the first TTFT
+# violation.
+#
+# Run from the repository root:
+#
+#   aisim colocate plan -c examples/cli/colocate/fractional.yaml --output-dir ./colocate-output
+#
+# Expected outcome (exit code 0): share 0.20 is chosen; share 0.15 is
+# rejected on the reliability target (mean time to violation about 34 min
+# against 1 h); share 0.20 holds a mean of about 10.8 h, a predicted TTFT of
+# 0.269 s for a request that does not wait, and 8.63 GiB of memory; the five
+# engines fill one GPU (1 GPU, lower bound 1). The curve values are
+# illustrative and are not an AISim measurement.
+gpu:
+  hbm_bytes: 103079215104 # 96 GiB
+  sm_count: 188
+models:
+  - name: qwen3-4b
+    deployment: aggregated
+    replicas: 5 # each engine has its own request stream at sla.rate_rps
+    curves: qwen3-4b.curves.yaml # relative to this file's folder
+    sla:
+      rate_rps: 0.1
+      ttft_max_s: 20
+      itl_max_s: 0.1
+    arrivals: poisson
+    reliability:
+      tau_min_s: 3600 # at least one hour, on average, to the first TTFT violation

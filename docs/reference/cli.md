@@ -10,6 +10,8 @@ for a bounded search. Start with the [quickstart](../getting-started/quickstart.
 for a complete input, or consult [configuration](configuration.md) for the YAML
 shape. `aisim onboard` has its own [FPM self-service guide](../perf-model/fpm-self-service/implementation.md).
 `aisim perf-model` checks and converts perf-model inputs; see [perf-model tools](#perf-model).
+`aisim colocate` sizes engines on shares of a GPU, or on whole GPUs; see
+[co-location planning](#colocate).
 AISim 0.15.0 is the last release that ships the `aiconfigurator` command. The
 [AIC migration guide](../aic-backward-compatibility/migration.md#command-mapping)
 maps its commands to `predict` and `recommend` and lists the workflows that
@@ -24,6 +26,7 @@ have no replacement.
 | `predict` | Evaluate one concrete deployment under a workload. | `aisim predict -c prediction.yaml --output-dir ./prediction-output` | A metrics summary and `prediction-output/prediction.json`. |
 | `recommend` | Search deployment and load choices for an optimization goal. | `aisim recommend -c recommendation.yaml --output-dir ./recommendation-output` | Ranked configurations, `recommendation.json`, and concrete YAML files under `recommendations/`. |
 | `perf-model` | Check a perf-model input, convert old estimator fields to it, or fetch FPM data. | `aisim perf-model check ./perf-model.yaml` | One line per worker type with `ok` or `failed` and the error. See [perf-model tools](#perf-model). |
+| `colocate` | Size LLM engines on shares of a GPU, or on whole GPUs, from share curves you measured, and pack them onto GPUs. | `aisim colocate plan -c colocate.yaml --output-dir ./colocate-output` | The share each model needs, the placement on GPUs and `colocate-output/colocation.json`. See [co-location planning](#colocate). |
 
 `recommend` also accepts repeatable `--output NAME` options. Each selected output adapter requires
 a same-named top-level configuration section, may observe live candidate and round notifications,
@@ -560,7 +563,7 @@ CLI replaces only the known output files listed below and preserves unrelated fi
 
 Specifically, overwrite may replace `prediction.json`, `report.html`, `recommendation.json`,
 `recommendation.csv`, `requests.jsonl`, `telemetry-requests.jsonl`, `telemetry-samples.jsonl`,
-`telemetry-lifecycle.jsonl`, `fpm-coverage.json`, `resource-plan.json`, `resource-runtime.json`,
+`telemetry-lifecycle.jsonl`, `colocation.json`, `fpm-coverage.json`, `resource-plan.json`, `resource-runtime.json`,
 `execution-events.jsonl`, `afd-replay-spec.json`, `afd-qualification.json`, and numbered
 `recommendations/NNNN.yaml` files.
 Other files, including non-numbered files inside `recommendations/`, are preserved. Invalid
@@ -951,6 +954,62 @@ could not fetch profile 'gb300-vllm-mxfp4-tp8-dcp8-primary-v0.29.0': FPM profile
 Pass --allow-unqualified to fetch the profile anyway.
 ```
 
+<a id="colocate"></a>
+
+## Co-location planning
+
+`aisim colocate` decides which SM share each model needs to meet its SLA next
+to other models on one GPU, or whether it needs the whole GPU (share 1.0),
+and how many GPUs a fleet takes. Its inputs are an
+SLA per model and share curves: forward-pass times and fixed memory that you
+measured at each SM share. AISim does not measure the curves and does not
+interpolate between measured shares. The
+[co-location method page](../perf-model/methods/gpu-colocation.md) explains
+the config file and the curve file field by field, the output, the decisions
+and the limits.
+
+```bash
+aisim colocate plan -c examples/cli/colocate/fractional.yaml --output-dir ./colocate-output
+aisim colocate plan -c examples/cli/colocate/whole-gpu.yaml --output-dir ./colocate-whole-gpu
+aisim colocate admit -c admit.yaml
+aisim colocate evaluate -c evaluate.yaml --format json
+```
+
+| Action | Purpose | Result |
+|---|---|---|
+| `plan` | Size every model of the config at every measured share and pack the workers onto GPUs. | A summary and `colocation.json` in `--output-dir`. |
+| `admit` | Test one candidate worker against the residents of one GPU. | The smallest admissible share that fits, or the test that turns the candidate away. |
+| `evaluate` | Size one aggregated engine, prefill worker or decode worker at every measured share. Nothing is packed. | Every measured share with its checks, batches and memory. |
+
+| Option | Actions | Meaning |
+|---|---|---|
+| `-c`, `--config FILE` | All | The config file, YAML or JSON (`.json`). A relative curve path in it starts at the file's folder. Required. |
+| `--format table\|json` | All | `table` (default) prints the summary. `json` prints the report (`aisim-colocation-report/v1`): the inputs, the request sent to the core and its response. |
+| `--output-dir DIR` | `plan` | Folder for `colocation.json`. Default: `./aisim-output`. The rules for [existing output directories](#existing-output-directories) apply. |
+| `--overwrite` | `plan` | Replace the AISim outputs already in `--output-dir`. |
+
+These actions run no simulation and do not take the common options above.
+`plan` checks the config and computes the answer before it touches
+`--output-dir`, so a rejected config leaves an existing `colocation.json` as it
+is, with or without `--overwrite`.
+
+The summary of `plan` has one row per model, worker and measured share, with
+the verdict (`chosen`, `admissible` or `blocked by` the name of what first
+blocks the share), then every GPU with what is placed on it and every model
+that was not placed. The
+[method page](../perf-model/methods/gpu-colocation.md#what-blocks-a-share)
+lists the names and describes the summary and the JSON response.
+
+| Exit Code | Meaning |
+|---:|---|
+| `0` | `plan`: every model is placed. `admit`: the candidate is admitted. `evaluate`: at least one measured share is admissible. |
+| `1` | `plan`: a model has no admissible share or is not placed; the result is still written and names what blocks each measured share. `admit`: the candidate is not admitted. `evaluate`: no measured share is admissible. Also a quantity the core could not compute from a valid input: nothing is printed on standard output, nothing is written, and standard error names the failure. |
+| `2` | Wrong usage; a config or curve file that cannot be read, has an unknown key, a key written twice or a value of the wrong type; a value the core rejects, such as a share that is not a multiple of 0.001, an unknown curve schema or an SLA ceiling that the worker reads and the config leaves out (`sla.ttft_max_s is required for a prefill worker`); an output directory that cannot be used. Nothing is written. |
+| `130` | Interrupted by the user. |
+
+With `deployment: compare`, `plan` packs the fleet twice, and the exit code is
+`0` only when both packings place every model.
+
 <a id="errors-and-exit-codes"></a>
 
 ## Errors and Exit Codes
@@ -965,7 +1024,8 @@ Pass --allow-unqualified to fetch the profile anyway.
 | `130` | Interrupted by the user. |
 
 `perf-model` uses only `0`, `1`, `2` and `130`, with the meanings listed under
-[perf-model tools](#perf-model).
+[perf-model tools](#perf-model). `colocate` uses the same four, with the
+meanings listed under [co-location planning](#colocate).
 
 Configuration errors identify the input file and validation details. These shortened examples
 illustrate the invalid field and cause; exact formatting can vary:

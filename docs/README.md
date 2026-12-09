@@ -46,6 +46,7 @@ implementation, while the product layers above describe user capabilities.
 | Collect FPM data for a model and target | [FPM self-service](perf-model/fpm-self-service/README.md), [implementation/reference](perf-model/fpm-self-service/implementation.md), [examples](perf-model/fpm-self-service/examples.md) |
 | Replay traffic or AgentX sessions | [Workloads](replay/workloads.md), [AgentX quickstart](replay/agentic/quickstart.md), [engine](replay/engine/README.md), [Dynamo integration](replay/dynamo.md) |
 | Search and materialize a deployment | [Search space](sweeper/search-space.md), [goals](sweeper/optimization-goals.md), [results](sweeper/results.md), [deployment generation](sweeper/deployment-generation.md) |
+| Size engines on shares of a GPU, or on whole GPUs, and pack them onto GPUs | [GPU co-location planning](perf-model/methods/gpu-colocation.md), [`aisim colocate`](reference/cli.md#colocate) |
 | Implement an integration boundary | [Adapter ABI reference](adapters/README.md) |
 | Extend a component | [Performance modeling](perf-model/extending.md), [Collector](perf-model/collector/README.md), [Replay](replay/extending.md), [Sweeper SDK](sweeper/sdk.md) |
 | Look up shared syntax | [CLI](reference/cli.md), [top-level configuration](reference/configuration.md), [local resources](reference/local-resources.md), [e2e data schema](reference/e2e-schema.md) |

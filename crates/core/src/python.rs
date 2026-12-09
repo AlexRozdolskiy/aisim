@@ -5133,6 +5133,53 @@ fn _needs_state_cache_prefill_checkpoint(
     .is_some()
 }
 
+/// Map a co-location failure to the Python exception a caller handles.
+///
+/// A request the caller can correct (a field, a curve file or a share that
+/// fails validation) is a `ValueError`. Anything else is a quantity that
+/// could not be computed from a valid request, a `RuntimeError`.
+fn colocation_python_error(error: crate::colocation::AdmissionError) -> PyErr {
+    use crate::colocation::{AdmissionError, ReliabilityError};
+    match error {
+        AdmissionError::InvalidInput(_)
+        | AdmissionError::Curves(_)
+        | AdmissionError::Reliability(ReliabilityError::InvalidInput(_)) => {
+            pyo3::exceptions::PyValueError::new_err(error.to_string())
+        }
+        AdmissionError::Numerical(_)
+        | AdmissionError::Reliability(
+            ReliabilityError::InvalidQueue(_) | ReliabilityError::Numerical(_),
+        ) => PyRuntimeError::new_err(error.to_string()),
+    }
+}
+
+/// Size every model of a fleet on shares of a GPU and pack the workers onto
+/// GPUs: a serialized `aisim-colocation-plan-request/v1` in, a serialized
+/// `aisim-colocation-plan/v1` out.
+#[pyfunction]
+fn colocation_plan_json(py: Python<'_>, request: &str) -> PyResult<String> {
+    py.detach(|| crate::colocation::plan_json(request))
+        .map_err(colocation_python_error)
+}
+
+/// Test one candidate worker against the residents of one GPU: a serialized
+/// `aisim-colocation-admit-request/v1` in, a serialized
+/// `aisim-colocation-admit/v1` out.
+#[pyfunction]
+fn colocation_admit_json(py: Python<'_>, request: &str) -> PyResult<String> {
+    py.detach(|| crate::colocation::admit_json(request))
+        .map_err(colocation_python_error)
+}
+
+/// Size one worker at every measured share: a serialized
+/// `aisim-colocation-evaluate-request/v1` in, a serialized
+/// `aisim-colocation-evaluate/v1` out.
+#[pyfunction]
+fn colocation_evaluate_json(py: Python<'_>, request: &str) -> PyResult<String> {
+    py.detach(|| crate::colocation::evaluate_json(request))
+        .map_err(colocation_python_error)
+}
+
 /// Check the cache group's rules before planning a prefix-cached pilot.
 #[pyfunction]
 fn validate_grouped_prefix_geometry(
@@ -5489,6 +5536,9 @@ fn _runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(run_replay_json, module)?)?;
     module.add_function(wrap_pyfunction!(run_replay_with_artifacts_json, module)?)?;
     module.add_function(wrap_pyfunction!(scan_weka_requests, module)?)?;
+    module.add_function(wrap_pyfunction!(colocation_plan_json, module)?)?;
+    module.add_function(wrap_pyfunction!(colocation_admit_json, module)?)?;
+    module.add_function(wrap_pyfunction!(colocation_evaluate_json, module)?)?;
     crate::perfmodel::register_python(module)?;
     Ok(())
 }
@@ -5797,6 +5847,61 @@ mod tests {
             let mapped = replay_python_error(error);
             assert!(mapped.is_instance_of::<PyMemoryError>(py));
             assert_eq!(mapped.value(py).to_string(), expected_message);
+        });
+    }
+
+    #[test]
+    fn colocation_python_error_separates_rejected_requests_from_failed_calculations() {
+        use crate::colocation::{AdmissionError, ColocationError, ReliabilityError};
+        use pyo3::exceptions::PyValueError;
+
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            for error in [
+                AdmissionError::InvalidInput("sla.rate_rps must be positive".into()),
+                ColocationError::InvalidCurves("share 0.2: batch is empty".into()).into(),
+                ColocationError::InvalidShare("0.1234 is not a multiple of 0.001".into()).into(),
+                ReliabilityError::InvalidInput("reliability.p_tol must be below 1".into()).into(),
+            ] {
+                let expected_message = error.to_string();
+                let mapped = colocation_python_error(error);
+                assert!(mapped.is_instance_of::<PyValueError>(py));
+                assert_eq!(mapped.value(py).to_string(), expected_message);
+            }
+            for error in [
+                AdmissionError::Numerical("share 0.200: utilization is not finite".into()),
+                ReliabilityError::InvalidQueue("utilization must be below 1".into()).into(),
+                ReliabilityError::Numerical("the Perron vector did not converge".into()).into(),
+            ] {
+                let expected_message = error.to_string();
+                let mapped = colocation_python_error(error);
+                assert!(mapped.is_instance_of::<PyRuntimeError>(py));
+                assert!(!mapped.is_instance_of::<PyValueError>(py));
+                assert_eq!(mapped.value(py).to_string(), expected_message);
+            }
+        });
+    }
+
+    #[test]
+    fn colocation_bindings_refuse_a_request_of_another_schema_as_a_value_error() {
+        use pyo3::exceptions::PyValueError;
+
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            type Binding = fn(Python<'_>, &str) -> PyResult<String>;
+            let bindings: [(&str, Binding); 3] = [
+                ("plan", colocation_plan_json),
+                ("admit", colocation_admit_json),
+                ("evaluate", colocation_evaluate_json),
+            ];
+            for (what, binding) in bindings {
+                let error = binding(py, r#"{"schema": "not-a-colocation-schema/v9"}"#)
+                    .expect_err("a request of another schema must be refused");
+                assert!(error.is_instance_of::<PyValueError>(py), "{what}");
+                let message = error.value(py).to_string();
+                assert!(message.contains(&format!("{what} request")), "{message}");
+                assert!(message.contains("not-a-colocation-schema/v9"), "{message}");
+            }
         });
     }
 

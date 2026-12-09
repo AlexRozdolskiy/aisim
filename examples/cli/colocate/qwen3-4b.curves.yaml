@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Share curves for the fractional example (fractional.yaml): Qwen3-4B on one
+# aggregated vLLM engine, 2048 input tokens and 256 output tokens, at SM
+# shares 0.15 and 0.20.
+#
+# The values are rounded figures for this example. They are illustrative
+# and are not an AISim measurement. AISim does not measure share curves: a
+# curve file for a real deployment holds your own measurements, taken at
+# constant power with the neighbor engines under load. See
+# docs/perf-model/methods/gpu-colocation.md.
+#
+# Each share has one prefill time and one decode-step time. The prefill time
+# of the 2048-token prompt is used for prefill_chunk_s and for mixed_s, and
+# the decode-step time for decode_gpu_s and decode_real_s, all at a batch of
+# one.
+schema: aisim-share-curves/v1
+identity:
+  model: Qwen/Qwen3-4B
+  hardware: rtx_pro_6000_blackwell_workstation
+  backend: vllm
+  partitioning: kai_scheduler_sm_sharing
+workload:
+  isl: 2048
+  osl: 256
+  chunk_tokens: 2048
+kv_bytes_per_token: 147456 # 144 KiB per token
+shares:
+  - phi: 0.15
+    fixed_overhead_bytes: 8589934592 # about 8 GiB at every share
+    prefill_chunk_s: 0.415
+    batch: [1]
+    mixed_s: [0.415]
+    decode_gpu_s: [0.0198]
+    decode_real_s: [0.0198]
+  - phi: 0.20
+    fixed_overhead_bytes: 8589934592
+    prefill_chunk_s: 0.269
+    batch: [1]
+    mixed_s: [0.269]
+    decode_gpu_s: [0.0150]
+    decode_real_s: [0.0150]

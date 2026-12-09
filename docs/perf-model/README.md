@@ -54,3 +54,7 @@ A cold regression is not usable for offline prediction.
 
 Operation-specific mechanisms include [DSA context parallelism](methods/context-parallel-dsa.md)
 and [DeepEP-LL communication](methods/deepep-ll.md).
+
+[GPU co-location planning](methods/gpu-colocation.md) sizes engines on
+shares of a GPU, or on whole GPUs. It is not an estimator: it reads forward-pass times that you
+measured at each SM share and uses none of the methods above.

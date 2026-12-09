@@ -43,6 +43,7 @@ _RESULT_FILES = frozenset(
         "telemetry-requests.jsonl",
         "telemetry-samples.jsonl",
         "telemetry-lifecycle.jsonl",
+        "colocation.json",
     }
 )
 # Diagnostics that runs write whether or not they succeed.
@@ -438,6 +439,21 @@ def write_prediction_report(
     except BaseException:
         for created_path, identity in created:
             _unlink_if_same(created_path, identity)
+        raise
+    return path
+
+
+def write_colocation_report(root: Path, text: str, *, exclusive: bool = False) -> Path:
+    """Write the already encoded report of ``aisim colocate plan`` as ``colocation.json``."""
+    path = root / "colocation.json"
+    output = _open_result(path, exclusive=exclusive)
+    identity = _file_identity(output)
+    try:
+        with output:
+            output.write(text)
+            output.write("\n")
+    except BaseException:
+        _unlink_if_same(path, identity)
         raise
     return path
 

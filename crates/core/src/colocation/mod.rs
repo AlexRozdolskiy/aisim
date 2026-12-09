@@ -27,6 +27,9 @@
 //! - `types` holds the SLA, arrival, reliability-target and policy inputs
 //!   and the checks, verdict and per-share report an evaluation produces;
 //!   `error` holds the errors every module shares.
+//!
+//! Python (`aisim._runtime`) and `aisim colocate` call the three entry
+//! points; every decision is made here.
 
 mod aggregated;
 mod api;
