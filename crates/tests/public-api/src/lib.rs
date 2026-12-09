@@ -1804,3 +1804,37 @@ pub fn shared_g2_factories(
     let _: Option<(usize, usize, usize)> = pool.occupancy();
     Ok((pool, factories))
 }
+
+/// The co-location entry points are pure functions from a JSON request to a
+/// JSON response: the shape a binding in another language wraps.
+pub fn colocation_entry_points() -> [(
+    &'static str,
+    fn(&str) -> Result<String, aisim_core::colocation::AdmissionError>,
+); 3] {
+    use aisim_core::colocation::{admit_json, evaluate_json, plan_json};
+    [
+        ("plan", plan_json),
+        ("admit", admit_json),
+        ("evaluate", evaluate_json),
+    ]
+}
+
+#[cfg(test)]
+mod colocation_tests {
+    use aisim_core::colocation::AdmissionError;
+
+    /// A request without its schema is refused by every entry point, with an
+    /// error an external caller can match on.
+    #[test]
+    fn colocation_entry_points_refuse_a_request_without_a_schema() {
+        for (name, entry_point) in super::colocation_entry_points() {
+            let error = entry_point("{}").unwrap_err();
+            assert!(matches!(error, AdmissionError::InvalidInput(_)), "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{name} request")) && message.contains("schema"),
+                "{message}"
+            );
+        }
+    }
+}

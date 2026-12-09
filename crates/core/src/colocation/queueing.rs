@@ -25,8 +25,9 @@
 //!   counts up to a fixed `amax`: every entry is one Poisson term or an
 //!   exact partial sum, so there is no truncation parameter.
 //! - `Q^N` uses binary exponentiation, because a wall-clock window can be
-//!   millions of ticks. A single state (`l_max = 0`) uses the closed form
-//!   `(1 − d_0)^N` instead.
+//!   millions of ticks. A short window is stepped tick by tick instead, over
+//!   the non-zero entries of `Q`, when that is the cheaper of the two. A
+//!   single state (`l_max = 0`) uses the closed form `(1 − d_0)^N`.
 //! - The mass dropped above the ceiling is kept in an absorbing "violated"
 //!   state instead of being discarded, so `1 − P_SLA(N)` is a sum of
 //!   non-negative terms rather than a difference from one. After every
@@ -42,6 +43,13 @@
 //!   cancellation. Subtracting an eigenvalue from one loses every digit once
 //!   `θ_1` is within 1e-16 of one, which is the regime of a well-provisioned
 //!   worker.
+//! - The left Perron vector is solved directly rather than by iterating `Q`.
+//!   From state `j` the queue drops by at most one per tick, so `Q` is upper
+//!   Hessenberg, and balancing the probability that crosses each level gives
+//!   the vector by a forward recursion in the queue length
+//!   ([`SurvivalChain::quasi_stationary`]). The cost is a few passes over the
+//!   kernel instead of tens of matrix squarings. Power iteration remains as
+//!   the fallback.
 
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
@@ -53,11 +61,26 @@ use super::types::{
 
 /// The largest supported queue ceiling `l_max`.
 ///
-/// The chain holds dense `(l_max + 1)²` matrices and multiplies them, so its
-/// cost grows as `(l_max + 1)³`, and an evaluation takes a few tens of
-/// squarings at most. Typical ceilings are of order tens to hundreds. A
-/// larger ceiling is refused rather than truncated.
+/// The chain holds a dense `(l_max + 1)²` kernel. The horizon-free measure
+/// costs a few passes over it. A windowed measure steps a short window tick
+/// by tick and otherwise multiplies `(l_max + 2)²` matrices, about 0.2 s per
+/// squaring at this maximum in an optimized build and up to `log2 N`
+/// squarings. Typical ceilings are of order tens to hundreds. A larger
+/// ceiling is refused rather than truncated.
 pub const MAX_QUEUE_CEILING: u32 = 1023;
+
+/// Newton steps after which the direct Perron solve gives up and power
+/// iteration takes over. The steps observed are at most six.
+const MAX_NEWTON_STEPS: u32 = 64;
+
+/// Relative size of a Newton step at which the escape rate is taken as
+/// converged.
+const NEWTON_TOLERANCE: f64 = 1e-15;
+
+/// Largest componentwise relative difference between `v Q` and `θ_1 v` at
+/// which the directly solved Perron vector is accepted. A correct solve is
+/// within 1e-13; anything else falls back to power iteration.
+const DIRECT_SOLVE_TOLERANCE: f64 = 1e-9;
 
 /// Doublings after which the Perron iteration gives up: `2^64` plain
 /// power-iteration steps.
@@ -167,6 +190,10 @@ pub struct SurvivalChain {
     kernel: Vec<f64>,
     /// `escape[j] = d_j`.
     escape: Vec<f64>,
+    /// How many arrival counts `0, 1, 2, …` have a non-zero probability in
+    /// double precision. A row of `Q` is zero beyond this many entries from
+    /// its first non-zero one, because `p_λ(a)` underflows for large `a`.
+    band: usize,
 }
 
 impl SurvivalChain {
@@ -215,12 +242,17 @@ impl SurvivalChain {
             escape.push(poisson_upper_tail(largest_surviving_arrivals, utilization));
         }
 
+        // The pmf decreases in the arrival count for λ < 1, so its non-zero
+        // terms are a prefix.
+        let band = pmf.iter().take_while(|&&term| term > 0.0).count();
+
         Ok(Self {
             utilization,
             l_max,
             size,
             kernel,
             escape,
+            band,
         })
     }
 
@@ -283,10 +315,65 @@ impl SurvivalChain {
     /// way. The last entry is the probability that it has.
     ///
     /// The chain is extended with an absorbing "violated" state that
-    /// receives the escape probabilities `d_j`, and the extended matrix is
-    /// applied by binary exponentiation: `⌊log2 N⌋` matrix squarings and at
-    /// most as many vector products, instead of `N` vector products. Every
-    /// term is non-negative, so no product cancels.
+    /// receives the escape probabilities `d_j`. Every term is non-negative,
+    /// so no product cancels. The extended matrix is applied `N` times by
+    /// whichever of [`Self::distribution_by_stepping`] and
+    /// [`Self::distribution_by_squaring`] needs fewer multiplications.
+    fn distribution_after(&self, ticks: u64) -> Vec<f64> {
+        let states = self.size as f64 + 1.0;
+        // One tick touches at most `band` entries of each row of `Q`.
+        let stepping = ticks as f64 * self.size as f64 * self.band.min(self.size) as f64;
+        let squarings = f64::from(ticks.max(1).ilog2());
+        let squaring = squarings * states.powi(3) + f64::from(ticks.count_ones()) * states.powi(2);
+        if stepping <= squaring {
+            self.distribution_by_stepping(ticks)
+        } else {
+            self.distribution_by_squaring(ticks)
+        }
+    }
+
+    /// `π_N` by the recursion `π_{t+1} = π_t Q`, one tick at a time, on the
+    /// chain extended with the violated state.
+    ///
+    /// A tick reads only the non-zero entries of `Q`: from state `j` the
+    /// queue reaches `j − 1` at the lowest, and the arrival counts with a
+    /// non-zero probability are the first `band`. The entries skipped are
+    /// exact zeros, so the result is the one a dense product with
+    /// [`Self::transition_with_violated_state`] gives. Each new distribution
+    /// is passed through [`conserve_mass`], as in
+    /// [`Self::distribution_by_squaring`].
+    fn distribution_by_stepping(&self, ticks: u64) -> Vec<f64> {
+        let size = self.size;
+        let transition = self.transition_with_violated_state();
+        let stride = size + 1;
+        let mut distribution = vec![0.0; stride];
+        distribution[0] = 1.0;
+        let mut next = vec![0.0; stride];
+        for _ in 0..ticks {
+            next.fill(0.0);
+            for (from, &weight) in distribution[..size].iter().enumerate() {
+                if weight == 0.0 {
+                    continue;
+                }
+                let row = &transition[from * stride..(from + 1) * stride];
+                let first = from.saturating_sub(1);
+                let end = (first + self.band).min(size);
+                for (sum, &entry) in next[first..end].iter_mut().zip(&row[first..end]) {
+                    *sum += weight * entry;
+                }
+                next[size] += weight * row[size];
+            }
+            // The violated state is absorbing.
+            next[size] += distribution[size];
+            conserve_mass(&mut next);
+            std::mem::swap(&mut distribution, &mut next);
+        }
+        distribution
+    }
+
+    /// `π_N` by binary exponentiation of the chain extended with the
+    /// violated state: `⌊log2 N⌋` matrix squarings and at most as many
+    /// vector products, instead of `N` vector products.
     ///
     /// Each squared matrix row and each new distribution is passed through
     /// [`conserve_mass`], so its surviving and violated mass sum to exactly
@@ -294,7 +381,7 @@ impl SurvivalChain {
     /// of a row rounds to one but its escape probability is stored
     /// accurately, the row sums to more than one, and every squaring would
     /// double the violated mass while the survivor stayed at one.
-    fn distribution_after(&self, ticks: u64) -> Vec<f64> {
+    fn distribution_by_squaring(&self, ticks: u64) -> Vec<f64> {
         let size = self.size + 1;
         let mut distribution = vec![0.0; size];
         distribution[0] = 1.0;
@@ -442,7 +529,173 @@ impl SurvivalChain {
         )))
     }
 
-    /// The left Perron vector of `Q`, non-negative and summing to one.
+    /// The left Perron vector of `Q`, non-negative and summing to one: the
+    /// quasi-stationary distribution of the queue.
+    ///
+    /// It is solved directly ([`Self::quasi_stationary_by_level_crossing`]).
+    /// Power iteration ([`Self::quasi_stationary_by_power_iteration`]) takes
+    /// over if the direct solve does not converge or its result is not a
+    /// fixed point of one step of `Q`.
+    fn quasi_stationary(&self) -> ReliabilityResult<Vec<f64>> {
+        match self.quasi_stationary_by_level_crossing() {
+            Some(vector) => Ok(vector),
+            None => self.quasi_stationary_by_power_iteration(),
+        }
+    }
+
+    /// The left Perron vector by balancing the probability that crosses each
+    /// queue length, or `None` when the solve cannot be trusted.
+    ///
+    /// The queue drops by at most one per tick, so `Q` is upper Hessenberg.
+    /// Summing the eigenvector equation `v Q = θ v` over the columns `0..=l`
+    /// leaves, for each `l < l_max`,
+    ///
+    /// ```text
+    /// v_{l+1} p_λ(0) = Σ_{j≤l} v_j Pr(a > l − j + 1) − (1 − θ) Σ_{j≤l} v_j
+    /// ```
+    ///
+    /// The mass that steps down from `l + 1` to `l` balances the mass that
+    /// jumps from `0..=l` to above `l`, less what the levels `0..=l` lose to
+    /// the decay. With `v_0 = 1` this gives every component from the lower
+    /// ones for a trial `ε = 1 − θ`. The equation for `l = l_max` is the one
+    /// left over, `g(ε) = Σ_j v_j (d_j − ε) = 0`, and its smallest root is
+    /// `1 − θ_1`.
+    ///
+    /// The root is found by Newton's method from `ε = 0`. `g` is the
+    /// characteristic polynomial of `Q` in `ε`, and every other root has a
+    /// larger real part than the Perron one, so from below the Newton step is
+    /// positive and never passes the root: the iterates increase to it. For
+    /// `ε` below the root the recursion's vector is a positive multiple of a
+    /// row of the resolvent `(θ − Q)^{-1}`, which is positive, so no
+    /// component changes sign on the way.
+    ///
+    /// The sums are of non-negative terms except for the decay term, which
+    /// is small wherever the worker is far from saturation, so each
+    /// component keeps its relative accuracy however small it is. That is
+    /// what the escape rate needs: it is decided by the components at the
+    /// top of the queue.
+    fn quasi_stationary_by_level_crossing(&self) -> Option<Vec<f64>> {
+        let mut escape_rate = 0.0;
+        let mut solve = self.level_crossing(escape_rate)?;
+        let mut converged = false;
+        for _ in 0..MAX_NEWTON_STEPS {
+            // g' = Σ_j v_j' (d_j − ε) − Σ_j v_j is negative below the root.
+            if solve.residual_slope.is_nan() || solve.residual_slope >= 0.0 {
+                return None;
+            }
+            let step = -solve.residual / solve.residual_slope;
+            let next = escape_rate + step;
+            if !next.is_finite() {
+                return None;
+            }
+            // Rounding ends the monotone approach with a step that is
+            // negligible or negative.
+            if step <= NEWTON_TOLERANCE * next {
+                converged = true;
+                break;
+            }
+            escape_rate = next;
+            solve = self.level_crossing(escape_rate)?;
+        }
+        if !converged {
+            return None;
+        }
+        let mut vector = solve.vector;
+        vector
+            .iter_mut()
+            .for_each(|component| *component /= solve.mass);
+        self.is_fixed_by_one_step(&vector).then_some(vector)
+    }
+
+    /// The vector the level-crossing recursion gives for a trial escape rate
+    /// `ε`, with `v_0 = 1`, and the residual of the last level's equation
+    /// with its derivative in `ε`. `None` when a component is negative or
+    /// not finite.
+    fn level_crossing(&self, escape_rate: f64) -> Option<LevelCrossing> {
+        let size = self.size;
+        let no_arrivals = (-self.utilization).exp();
+        // Pr(a > k) = escape[size − k] for k in 1..=size, and it is zero in
+        // double precision beyond the first `reach` of them.
+        let reach = self
+            .escape
+            .iter()
+            .rev()
+            .take_while(|&&tail| tail > 0.0)
+            .count();
+        let dot = |values: &[f64], tails: &[f64]| -> f64 {
+            values
+                .iter()
+                .zip(tails)
+                .map(|(value, tail)| value * tail)
+                .sum()
+        };
+
+        let mut vector = Vec::with_capacity(size);
+        // d v_j / d ε, by differentiating the recursion.
+        let mut slope = Vec::with_capacity(size);
+        vector.push(1.0);
+        slope.push(0.0);
+        let mut mass = 1.0;
+        let mut mass_slope = 0.0;
+        for level in 0..size - 1 {
+            // Σ_{j≤level} v_j Pr(a > level − j + 1), smallest tails first.
+            let first = (level + 1).saturating_sub(reach);
+            let tails = &self.escape[first + size - level - 1..];
+            let crossing = dot(&vector[first..], tails);
+            let crossing_slope = dot(&slope[first..], tails);
+
+            let mut next = (crossing - escape_rate * mass) / no_arrivals;
+            let mut next_slope = (crossing_slope - mass - escape_rate * mass_slope) / no_arrivals;
+            if next < 0.0 {
+                // Below the root the component is positive. In the
+                // subnormal range rounding can take it below zero, and it is
+                // then zero to every figure that matters.
+                if crossing >= PERRON_NEGLIGIBLE {
+                    return None;
+                }
+                next = 0.0;
+                next_slope = 0.0;
+            }
+            if !(next.is_finite() && next_slope.is_finite()) {
+                return None;
+            }
+            vector.push(next);
+            slope.push(next_slope);
+            mass += next;
+            mass_slope += next_slope;
+        }
+
+        let escaping = dot(&vector, &self.escape);
+        let escaping_slope = dot(&slope, &self.escape);
+        let residual = escaping - escape_rate * mass;
+        let residual_slope = escaping_slope - escape_rate * mass_slope - mass;
+        (residual.is_finite() && residual_slope.is_finite() && mass.is_finite()).then_some(
+            LevelCrossing {
+                vector,
+                mass,
+                residual,
+                residual_slope,
+            },
+        )
+    }
+
+    /// Whether `vector`, summing to one, satisfies `v Q = θ v` componentwise
+    /// to [`DIRECT_SOLVE_TOLERANCE`], with `θ` the mass one step keeps. This
+    /// reads the kernel, not the level-crossing sums that produced the
+    /// vector.
+    fn is_fixed_by_one_step(&self, vector: &[f64]) -> bool {
+        let stepped = row_times_matrix(vector, &self.kernel, self.size);
+        let kept: f64 = stepped.iter().sum();
+        kept > 0.0
+            && kept.is_finite()
+            && vector.iter().zip(&stepped).all(|(&before, &after)| {
+                let expected = kept * before;
+                after.max(expected) < PERRON_NEGLIGIBLE
+                    || (after - expected).abs() <= DIRECT_SOLVE_TOLERANCE * expected
+            })
+    }
+
+    /// The left Perron vector of `Q` by power iteration.
     ///
     /// `Q` is irreducible and aperiodic on `0..=l_max` for `0 < λ < 1` (every
     /// state reaches its neighbors and itself in one tick), so power
@@ -460,7 +713,7 @@ impl SurvivalChain {
     /// component keeps its relative accuracy however small it is; the small
     /// components at the top of the queue are the ones that decide the
     /// escape rate.
-    fn quasi_stationary(&self) -> ReliabilityResult<Vec<f64>> {
+    fn quasi_stationary_by_power_iteration(&self) -> ReliabilityResult<Vec<f64>> {
         let size = self.size;
         let mut vector = vec![1.0 / size as f64; size];
         let mut stride = self.kernel.clone();
@@ -530,6 +783,18 @@ fn require_tick(tick_s: f64) -> ReliabilityResult<()> {
             "tick_s must be a finite normal number greater than 0, found {tick_s:e}"
         )))
     }
+}
+
+/// One pass of the level-crossing recursion at a trial escape rate.
+struct LevelCrossing {
+    /// The vector, with `v_0 = 1`.
+    vector: Vec<f64>,
+    /// `Σ_j v_j`.
+    mass: f64,
+    /// `g(ε) = Σ_j v_j (d_j − ε)`: zero at an eigenvalue `θ = 1 − ε`.
+    residual: f64,
+    /// `g'(ε)`.
+    residual_slope: f64,
 }
 
 fn perron_failure(chain: &SurvivalChain, what: &str) -> ReliabilityError {
@@ -1293,7 +1558,9 @@ mod tests {
     }
 
     /// Binary exponentiation against the plain recursion `π ← π Q` repeated `N`
-    /// times, for windows that exercise every bit pattern branch.
+    /// times, for windows that exercise every bit pattern branch. The
+    /// public path, which may step a short window instead, is checked the
+    /// same way.
     #[test]
     fn binary_exponentiation_equals_the_plain_loop() {
         for (lambda, l_max) in [(0.7, 6), (0.3, 0), (0.95, 17), (0.05, 30)] {
@@ -1312,8 +1579,19 @@ mod tests {
                     plain_extended = row_times_matrix(&plain_extended, &transition, chain.size + 1);
                     done += 1;
                 }
-                let fast = chain.distribution_after(ticks);
+                let fast = chain.distribution_by_squaring(ticks);
                 assert_eq!(fast.len(), chain.size + 1);
+                for (state, (&chosen, &plain)) in chain
+                    .distribution_after(ticks)
+                    .iter()
+                    .zip(&plain_extended)
+                    .enumerate()
+                {
+                    assert!(
+                        (chosen - plain).abs() <= 1e-12 * plain,
+                        "λ={lambda} l_max={l_max} N={ticks} state {state}: {chosen} vs {plain}"
+                    );
+                }
                 for (state, (&fast, &plain)) in fast.iter().zip(&plain_extended).enumerate() {
                     assert!(
                         (fast - plain).abs() <= 1e-12 * plain,
@@ -2470,5 +2748,147 @@ mod tests {
             ..evaluation
         };
         assert!(serde_json::to_string(&invalid_measure).is_err());
+    }
+
+    /// The direct Perron solve near saturation and with long queue
+    /// allowances, where the decay term of the recursion is largest. The
+    /// expected escape rates come from the kernel in 60-digit arithmetic
+    /// (mpmath): power iteration with matrix squaring on the left
+    /// eigenvector until it is stationary to 1e-40, then `Σ_j v_j d_j` with
+    /// the tails summed term by term. That is a different algorithm in a
+    /// different arithmetic from the level-crossing recursion.
+    #[test]
+    fn level_crossing_solve_matches_high_precision_reference() {
+        for (lambda, l_max, escape_rate) in [
+            (0.97, 100, 3.878_407_709_899_733_9e-6),
+            (0.99, 60, 1.871_340_001_740_045e-4),
+            (0.999, 40, 6.756_815_382_071_152e-4),
+            (0.9, 100, 1.431_771_203_138_981_8e-11),
+            (0.6, 80, 8.415_371_307_082_235e-35),
+            (0.95, 30, 2.506_289_699_034_594_6e-4),
+        ] {
+            let chain = chain(lambda, l_max);
+            let vector = chain
+                .quasi_stationary_by_level_crossing()
+                .expect("the direct solve converges");
+            let computed: f64 = vector
+                .iter()
+                .zip(&chain.escape)
+                .map(|(mass, escape)| mass * escape)
+                .sum();
+            assert_close(computed, escape_rate, 1e-12);
+            // The public path takes the direct solve, not the fallback.
+            assert_eq!(chain.escape_rate().unwrap(), computed);
+        }
+    }
+
+    /// The two Perron solves are independent algorithms: one balances the
+    /// probability crossing each level, the other iterates `Q`. They must
+    /// agree on the vector and on the escape rate across load and queue
+    /// allowance, including one state and a nearly critical queue.
+    #[test]
+    fn level_crossing_solve_agrees_with_power_iteration() {
+        for (lambda, l_max) in [
+            (0.3, 0),
+            (0.99, 0),
+            (0.5, 1),
+            (0.9, 2),
+            (0.7, 6),
+            (0.999_999, 3),
+            (0.2, 40),
+            (0.9, 12),
+            (0.99, 20),
+            (0.999, 10),
+            (0.95, 50),
+            (0.6, 80),
+        ] {
+            let chain = chain(lambda, l_max);
+            let direct = chain
+                .quasi_stationary_by_level_crossing()
+                .unwrap_or_else(|| panic!("λ={lambda} l_max={l_max}: no direct solve"));
+            let iterated = chain.quasi_stationary_by_power_iteration().unwrap();
+            assert_close(direct.iter().sum::<f64>(), 1.0, 1e-14);
+            for (state, (&direct, &iterated)) in direct.iter().zip(&iterated).enumerate() {
+                assert!(
+                    (direct - iterated).abs() <= 1e-9 * iterated,
+                    "λ={lambda} l_max={l_max} state {state}: {direct} vs {iterated}"
+                );
+            }
+            let escape_rate = |vector: &[f64]| -> f64 {
+                vector
+                    .iter()
+                    .zip(&chain.escape)
+                    .map(|(mass, escape)| mass * escape)
+                    .sum()
+            };
+            assert_close(escape_rate(&direct), escape_rate(&iterated), 1e-9);
+        }
+    }
+
+    /// Stepping tick by tick and binary exponentiation are the same
+    /// `π_0 Q^N`. Stepping is also checked against a dense product with the
+    /// extended matrix, conserving mass after each tick as stepping does,
+    /// which it must equal exactly because the entries it skips are zeros.
+    #[test]
+    fn stepping_and_squaring_give_the_same_distribution() {
+        for (lambda, l_max) in [(0.7, 6), (0.3, 0), (0.95, 17), (0.05, 30), (0.9, 200)] {
+            let chain = chain(lambda, l_max);
+            let transition = chain.transition_with_violated_state();
+            let mut dense = vec![0.0; chain.size + 1];
+            dense[0] = 1.0;
+            let mut done = 0u64;
+            for ticks in [0, 1, 2, 3, 7, 8, 40, 255, 300] {
+                while done < ticks {
+                    dense = row_times_matrix(&dense, &transition, chain.size + 1);
+                    conserve_mass(&mut dense);
+                    done += 1;
+                }
+                let stepped = chain.distribution_by_stepping(ticks);
+                assert_eq!(stepped, dense, "λ={lambda} l_max={l_max} N={ticks}");
+                let squared = chain.distribution_by_squaring(ticks);
+                for (state, (&squared, &stepped)) in squared.iter().zip(&stepped).enumerate() {
+                    assert!(
+                        (squared - stepped).abs() <= 1e-12 * stepped,
+                        "λ={lambda} l_max={l_max} N={ticks} state {state}: \
+                         {squared} vs {stepped}"
+                    );
+                }
+            }
+        }
+        // A long queue allowance and a short window: the regime stepping is
+        // for. The arrival counts with a non-zero probability are far fewer
+        // than the states.
+        let long = chain(0.5, 400);
+        assert!(long.band < 200, "{}", long.band);
+        let stepped = long.distribution_by_stepping(50);
+        let squared = long.distribution_by_squaring(50);
+        assert_close(stepped[..long.size].iter().sum(), 1.0, 1e-13);
+        for (state, (&squared, &stepped)) in squared.iter().zip(&stepped).enumerate() {
+            // Entries near the subnormal range carry rounding noise in both.
+            assert!(
+                squared.max(stepped) < PERRON_NEGLIGIBLE
+                    || (squared - stepped).abs() <= 1e-12 * stepped,
+                "state {state}: {squared} vs {stepped}"
+            );
+        }
+    }
+
+    /// A horizon-free target at the largest supported queue ceiling is a few
+    /// passes over the kernel, also where the worker is nearly saturated.
+    /// Monotonicity is the independent check: a longer allowance can only
+    /// delay the first violation.
+    #[test]
+    fn horizon_free_target_is_solved_directly_at_the_largest_ceiling() {
+        let mut previous = 0.0;
+        for l_max in [255, 511, MAX_QUEUE_CEILING] {
+            let chain = chain(0.999, l_max);
+            assert!(chain.quasi_stationary_by_level_crossing().is_some());
+            let mean_ticks = chain.mean_time_to_violation_s(1.0).unwrap();
+            assert!(
+                mean_ticks.is_finite() && mean_ticks > previous,
+                "l_max={l_max}"
+            );
+            previous = mean_ticks;
+        }
     }
 }

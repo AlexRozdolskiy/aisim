@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! SM shares of fractional GPUs, the measured curves at each share, the SLA
-//! survival chain of a queueing worker, and the admission of aggregated
-//! engines and disaggregated workers.
+//! Sizing LLM inference engines on shares of a GPU and packing them onto
+//! GPUs: SM shares, the measured curves at each share, the SLA survival
+//! chain of a queueing worker, the admission of aggregated engines and
+//! disaggregated workers, and the planning that places them.
 //!
 //! The curves are user measurements, never derived from an AISim performance
 //! model.
@@ -18,25 +19,31 @@
 //!   `fixed_point`.
 //! - `disaggregated` evaluates a prefill worker and a decode worker at
 //!   every measured share, for deterministic or Poisson arrivals.
+//! - `sizing` turns those evaluations into the options a packer may place a
+//!   worker with, and `packing` holds the per-GPU compute and memory tests
+//!   and first fit.
+//! - `api` and `plan` read and answer the JSON requests of
+//!   [`evaluate_json`], [`admit_json`] and [`plan_json`].
 //! - `types` holds the SLA, arrival, reliability-target and policy inputs
 //!   and the checks, verdict and per-share report an evaluation produces;
 //!   `error` holds the errors every module shares.
 
-// The sizing layer, the first caller of the evaluators outside the tests,
-// follows in a later change.
-#[allow(dead_code)]
 mod aggregated;
+mod api;
 mod curves;
-#[allow(dead_code)]
 mod disaggregated;
 mod error;
 mod fixed_point;
+mod packing;
+mod plan;
 mod queueing;
 mod share;
+mod sizing;
 #[cfg(test)]
 mod test_support;
 mod types;
 
+pub use api::{admit_json, evaluate_json, plan_json};
 pub use curves::{
     BatchLookup, BatchSeries, CurveIdentity, SHARE_CURVES_SCHEMA, ShareCurve, ShareCurveEntry,
     ShareCurves, ShareCurvesFile, Workload,

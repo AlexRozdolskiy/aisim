@@ -51,6 +51,8 @@ pub type AdmissionResult<T> = Result<T, AdmissionError>;
 
 /// A rejected admission input, a numerical failure of an admission
 /// evaluation, or an error of the curves or the reliability model it reads.
+/// It is the error of the JSON entry points, which size and place workers by
+/// admission, and of the sizing and packing behind them.
 ///
 /// These are errors of the request, not admission outcomes: a share that
 /// fails an SLA check is reported through `Verdict`, and a share whose curve
