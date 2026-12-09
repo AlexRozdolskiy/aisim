@@ -38,7 +38,7 @@ from aisim_core.fpm_profile import FpmDeploymentProfile, FpmResourceProfile
 
 LIBRARY_SCHEMA_NAME = "aic_fpm_forward_perf"
 LIBRARY_SCHEMA_ID = "aic_fpm_forward_perf/v6"
-SUPPORTED_LIBRARY_VERSIONS = (6, 7)
+SUPPORTED_LIBRARY_VERSIONS = (6, 7, 8)
 LIBRARY_SCHEMA_IDS = tuple(f"{LIBRARY_SCHEMA_NAME}/v{version}" for version in SUPPORTED_LIBRARY_VERSIONS)
 LIBRARY_FILE = "fpm_forward_perf.parquet"
 METADATA_FILE = "fpm_forward_perf.metadata.json"
@@ -58,6 +58,8 @@ NATIVE_MEDIAN_POLICIES = {
     ),
 }
 NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+# Schema 8 pairs only with this policy (vLLM): rows add the measured per-GPU power window.
+POWER_WINDOW_POLICY = "dynamo_native_single_sample_power_window_v1"
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -214,6 +216,21 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         return self
 
 
+class FpmLibraryMetadataV8(FpmLibraryMetadata):
+    """Schema 8 adds measured GPU power to a schema-7 pair; the sidecar gains no field of its own.
+
+    It pairs only with the power-window policy and backend ``vllm``. The table must carry a nullable float64
+    ``power_w`` column (see ``FpmLibraryRowV8``).
+    """
+
+    schema_version: Literal[8] = Field(description="Library schema version with measured GPU power.")
+    coordinate_system: Literal["iteration_totals_balanced_v1"]
+    measurement_policy: Literal["dynamo_native_single_sample_power_window_v1"]
+    system: str
+    backend: Literal["vllm"]
+    backend_version: str
+
+
 class FpmLibraryRow(BaseModel):
     """Notes for one row of ``fpm_forward_perf.parquet`` (``aic_fpm_forward_perf/v6``).
 
@@ -272,6 +289,23 @@ class FpmLibraryRowV7(FpmLibraryRow):
 
 NATIVE_REQUIRED_COLUMNS_V7 = tuple(
     name for name, field_info in FpmLibraryRowV7.model_fields.items() if field_info.is_required()
+)
+
+
+class FpmLibraryRowV8(FpmLibraryRowV7):
+    """Schema-8 columns: every row names the power-window policy and carries ``power_w``.
+
+    ``power_w`` is the mean power of one GPU over the row's power window, averaged across the topology's GPUs,
+    in watts. The column is always present (Parquet DOUBLE); ``null`` means the point has no power, and every
+    non-null value is finite and greater than zero. Power is never derived from latency, TDP or power limits.
+    """
+
+    measurement_policy: Literal["dynamo_native_single_sample_power_window_v1"]
+    power_w: float | None = Field(description="Mean per-GPU power over the power window in watts; null when absent.")
+
+
+NATIVE_REQUIRED_COLUMNS_V8 = tuple(
+    name for name, field_info in FpmLibraryRowV8.model_fields.items() if field_info.is_required()
 )
 
 
@@ -353,15 +387,11 @@ def read_library_metadata(path: Path) -> dict[str, Any]:
     version = raw.get("schema_version")
     if raw.get("schema_name") != LIBRARY_SCHEMA_NAME:
         raise FpmContractError(f"FPM sidecar {path} is not an {LIBRARY_SCHEMA_NAME} sidecar")
-    if type(version) is int and version >= 8:
-        raise FpmContractError(
-            f"FPM library schema v{version} is not supported yet (supported: v6, v7); "
-            "v8 library support is a planned follow-up"
-        )
     if type(version) is not int or version not in SUPPORTED_LIBRARY_VERSIONS:
-        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7")
+        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7, v8")
+    model = {7: FpmLibraryMetadataV7, 8: FpmLibraryMetadataV8}.get(version, FpmLibraryMetadata)
     try:
-        (FpmLibraryMetadataV7 if version == 7 else FpmLibraryMetadata).model_validate(raw)
+        model.model_validate(raw)
     except ValidationError as exc:
         raise FpmContractError(f"invalid FPM sidecar {path}: {_first_error(exc)}") from exc
     return raw

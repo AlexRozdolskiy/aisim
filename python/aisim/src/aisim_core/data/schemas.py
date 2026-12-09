@@ -35,8 +35,10 @@ from aisim_core.data.eval import EvalRecord
 from aisim_core.data.fpm_library import (
     FpmLibraryMetadata,
     FpmLibraryMetadataV7,
+    FpmLibraryMetadataV8,
     FpmLibraryRow,
     FpmLibraryRowV7,
+    FpmLibraryRowV8,
     FpmMeasurementManifest,
 )
 from aisim_core.data.gpu_time import GpuTime
@@ -75,6 +77,8 @@ SCHEMA_MODELS: dict[str, type[BaseModel]] = {
     "aic_fpm_forward_perf.metadata/v6": FpmLibraryMetadata,
     "aic_fpm_forward_perf/v7": FpmLibraryRowV7,
     "aic_fpm_forward_perf.metadata/v7": FpmLibraryMetadataV7,
+    "aic_fpm_forward_perf/v8": FpmLibraryRowV8,
+    "aic_fpm_forward_perf.metadata/v8": FpmLibraryMetadataV8,
     "measurement-manifest/v5": FpmMeasurementManifest,
     "aisim-host-cost/v1": HostCostRow,
     "aisim-host-cost-unqueued/v1": UnqueuedRunRow,
