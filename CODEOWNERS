@@ -74,6 +74,7 @@
 /crates/core/examples/                                 @ai-dynamo/aisim-replay-codeowners
 /tests/test_epd_cli.py                                 @ai-dynamo/aisim-replay-codeowners
 /tests/test_traffic.py                                 @ai-dynamo/aisim-replay-codeowners
+/crates/core/src/fleet/                                @ai-dynamo/aisim-replay-codeowners
 /crates/core/src/replay/                               @ai-dynamo/aisim-replay-codeowners
 /tests/test_agentx_g2.py                               @ai-dynamo/aisim-replay-codeowners
 /tests/test_ngram_cli.py                               @ai-dynamo/aisim-replay-codeowners

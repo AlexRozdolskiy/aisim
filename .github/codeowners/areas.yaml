@@ -55,6 +55,7 @@ areas:
     github_team: "@ai-dynamo/aisim-replay-codeowners"
     path_globs:
       - crates/core/examples/
+      - crates/core/src/fleet/
       - crates/core/src/replay/
       - python/aisim/src/aisim/replay/
       - python/aisim/src/aisim/runner.py
