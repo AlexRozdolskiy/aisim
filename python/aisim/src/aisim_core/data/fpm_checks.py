@@ -35,6 +35,8 @@ from aisim_core.data.fpm_library import (
     NATIVE_MEDIAN_POLICIES,
     NATIVE_REQUIRED_COLUMNS,
     NATIVE_REQUIRED_COLUMNS_V7,
+    NATIVE_REQUIRED_COLUMNS_V8,
+    POWER_WINDOW_POLICY,
     ROLE_LIBRARY,
     ROLE_METADATA,
     FpmContractError,
@@ -156,7 +158,9 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     except (OSError, ValueError) as exc:
         add("library-columns", f"cannot read the library columns: {exc}")
         columns = None
-    required = NATIVE_REQUIRED_COLUMNS_V7 if library.artifact_schema.endswith("/v7") else NATIVE_REQUIRED_COLUMNS
+    required = {"/v7": NATIVE_REQUIRED_COLUMNS_V7, "/v8": NATIVE_REQUIRED_COLUMNS_V8}.get(
+        library.artifact_schema[-3:], NATIVE_REQUIRED_COLUMNS
+    )
     if columns is not None and (absent := [c for c in required if c not in columns]):
         add("library-columns", f"library lacks columns the native loader requires: {', '.join(absent)}")
     coordinate_minima = {"batch_size": 1, "total_prefill_tokens": 0, "total_kv_read_tokens": 0}
@@ -183,6 +187,19 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
                     raise ValueError("total_prefill_tokens must be positive for prefill and zero for decode")
         except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-coordinates", str(exc))
+    if columns is not None and library.artifact_schema.endswith("/v8") and {"power_w", "measurement_policy"} <= columns:
+        try:
+            parquet = pq.ParquetFile(_file(root, library.path))
+            if not pa.types.is_float64(parquet.schema_arrow.field("power_w").type):
+                raise ValueError("power_w must be a nullable Parquet DOUBLE column")
+            for batch in parquet.iter_batches(batch_size=4096, columns=["power_w", "measurement_policy"]):
+                values = pc.drop_null(batch.column("power_w"))
+                if pc.any(pc.invert(pc.and_(pc.is_finite(values), pc.greater(values, 0)))).as_py():
+                    raise ValueError("power_w must be null or finite and greater than 0")
+                if set(batch.column("measurement_policy").unique().to_pylist()) != {POWER_WINDOW_POLICY}:
+                    raise ValueError(f"every schema-8 row must declare measurement_policy {POWER_WINDOW_POLICY!r}")
+        except (OSError, ValueError, pa.ArrowException) as exc:
+            add("library-power", str(exc))
     if columns is not None and "latency_ms" in columns:
         try:
             parquet = pq.ParquetFile(_file(root, library.path))
@@ -229,7 +246,7 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
         try:
             for code, message in _check_row_declarations(_file(root, library.path), effective, manifest, columns):
                 add(code, message)
-            if effective["schema_version"] == 7:
+            if effective["schema_version"] in (7, 8):
                 finding = _check_execution_rows(_file(root, library.path), columns, effective["measurement_policy"])
                 if finding is not None:
                     add(*finding)

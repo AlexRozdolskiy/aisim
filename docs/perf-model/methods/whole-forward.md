@@ -660,6 +660,10 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   it as NaN rather than inventing a zero-watt measurement.
 - Units are ms, W and W-ms. Power is never derived from latency, TDP or power
   limits.
+- `aisim data validate` enforces this contract for dataset entries declaring
+  `aic_fpm_forward_perf/v8`: the sidecar policy and backend, the row policy, and the
+  `power_w` column type and values. The schema snapshots are
+  `aic_fpm_forward_perf.v8.json` and `aic_fpm_forward_perf.metadata.v8.json`.
 
 Schema 6 and 7 pairs load as before, do not read `power_w`, and their latency
 is unchanged. A loader that predates schema 8 rejects a schema-8 pair instead

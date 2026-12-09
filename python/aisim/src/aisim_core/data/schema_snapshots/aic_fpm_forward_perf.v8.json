@@ -1,0 +1,215 @@
+{
+  "$id": "aic_fpm_forward_perf/v8",
+  "additionalProperties": true,
+  "description": "Schema-8 columns: every row names the power-window policy and carries ``power_w``.\n\n``power_w`` is the mean power of one GPU over the row's power window, averaged across the topology's GPUs,\nin watts. The column is always present (Parquet DOUBLE); ``null`` means the point has no power, and every\nnon-null value is finite and greater than zero. Power is never derived from latency, TDP or power limits.",
+  "properties": {
+    "attention_backend": {
+      "title": "Attention Backend",
+      "type": "string"
+    },
+    "backend": {
+      "title": "Backend",
+      "type": "string"
+    },
+    "backend_version": {
+      "title": "Backend Version",
+      "type": "string"
+    },
+    "batch_size": {
+      "maximum": 4294967295,
+      "minimum": 1,
+      "title": "Batch Size",
+      "type": "integer"
+    },
+    "cell_id": {
+      "title": "Cell Id",
+      "type": "string"
+    },
+    "comm_quant_mode": {
+      "title": "Comm Quant Mode",
+      "type": "string"
+    },
+    "cp": {
+      "title": "Cp",
+      "type": "integer"
+    },
+    "dp": {
+      "title": "Dp",
+      "type": "integer"
+    },
+    "enable_eplb": {
+      "title": "Enable Eplb",
+      "type": "boolean"
+    },
+    "enable_wideep": {
+      "title": "Enable Wideep",
+      "type": "boolean"
+    },
+    "engram_residency": {
+      "title": "Engram Residency",
+      "type": "string"
+    },
+    "execution_profile": {
+      "title": "Execution Profile",
+      "type": "string"
+    },
+    "fmha_quant_mode": {
+      "title": "Fmha Quant Mode",
+      "type": "string"
+    },
+    "gemm_quant_mode": {
+      "title": "Gemm Quant Mode",
+      "type": "string"
+    },
+    "input_modality": {
+      "title": "Input Modality",
+      "type": "string"
+    },
+    "kv_cache_dtype": {
+      "title": "Kv Cache Dtype",
+      "type": "string"
+    },
+    "latency_ms": {
+      "title": "Latency Ms",
+      "type": "number"
+    },
+    "measurement_policy": {
+      "const": "dynamo_native_single_sample_power_window_v1",
+      "title": "Measurement Policy",
+      "type": "string"
+    },
+    "measurement_repeats": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Measurement Repeats"
+    },
+    "model_config_sha256": {
+      "title": "Model Config Sha256",
+      "type": "string"
+    },
+    "model_path": {
+      "title": "Model Path",
+      "type": "string"
+    },
+    "moe_backend": {
+      "title": "Moe Backend",
+      "type": "string"
+    },
+    "moe_ep": {
+      "title": "Moe Ep",
+      "type": "integer"
+    },
+    "moe_quant_mode": {
+      "title": "Moe Quant Mode",
+      "type": "string"
+    },
+    "moe_tp": {
+      "title": "Moe Tp",
+      "type": "integer"
+    },
+    "partition_policy": {
+      "title": "Partition Policy",
+      "type": "string"
+    },
+    "power_w": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Mean per-GPU power over the power window in watts; null when absent.",
+      "title": "Power W"
+    },
+    "pp": {
+      "title": "Pp",
+      "type": "integer"
+    },
+    "system": {
+      "title": "System",
+      "type": "string"
+    },
+    "total_kv_read_tokens": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "title": "Total Kv Read Tokens",
+      "type": "integer"
+    },
+    "total_prefill_tokens": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "title": "Total Prefill Tokens",
+      "type": "integer"
+    },
+    "tp": {
+      "title": "Tp",
+      "type": "integer"
+    },
+    "warmup_repeats": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Warmup Repeats"
+    },
+    "weight_quantization": {
+      "title": "Weight Quantization",
+      "type": "string"
+    },
+    "workload_kind": {
+      "title": "Workload Kind",
+      "type": "string"
+    }
+  },
+  "required": [
+    "cell_id",
+    "model_path",
+    "system",
+    "backend",
+    "backend_version",
+    "weight_quantization",
+    "tp",
+    "pp",
+    "dp",
+    "moe_tp",
+    "moe_ep",
+    "cp",
+    "workload_kind",
+    "batch_size",
+    "total_prefill_tokens",
+    "total_kv_read_tokens",
+    "partition_policy",
+    "latency_ms",
+    "gemm_quant_mode",
+    "moe_quant_mode",
+    "fmha_quant_mode",
+    "comm_quant_mode",
+    "kv_cache_dtype",
+    "moe_backend",
+    "attention_backend",
+    "enable_wideep",
+    "enable_eplb",
+    "measurement_policy",
+    "model_config_sha256",
+    "execution_profile",
+    "engram_residency",
+    "input_modality",
+    "power_w"
+  ],
+  "title": "FpmLibraryRowV8",
+  "type": "object"
+}
