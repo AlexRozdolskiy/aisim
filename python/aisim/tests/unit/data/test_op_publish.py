@@ -277,3 +277,54 @@ def test_a_publication_with_count_free_reuse_groups_succeeds(tree, tmp_path):
     out = tmp_path / "published"
     _build(tree, out)
     assert (out / "data/op-latency/perf_data_reuse_manifest.parquet").is_file()
+
+
+def _op_artifact(path, data):
+    from aisim_core.data import Artifact
+
+    return Artifact(
+        artifact_id="gemm",
+        path=path.name,
+        role="operation-table",
+        format="parquet",
+        schema=OP_TABLE_SCHEMA_ID,
+        sha256=hashlib.sha256(data).hexdigest(),
+        bytes=len(data),
+        rows=2,
+        runtime_path=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "columns,message",
+    [
+        ({}, None),
+        ({"power": [0.0, 612.5], "power_limit": [0.0, 1000.0]}, None),
+        ({"power": [100.0, None]}, "no nulls"),
+        ({"power": [100.0, -1.0]}, "finite values >= 0"),
+        ({"power": [100.0, float("nan")]}, "finite values >= 0"),
+        ({"power_limit": [1000.0, float("inf")]}, "finite values >= 0"),
+        ({"power": pa.array([100, 200], type=pa.int64())}, "DOUBLE"),
+    ],
+)
+def test_op_table_power_columns_follow_the_contract(tmp_path, columns, message):
+    from aisim_core.data import _verify
+
+    path = tmp_path / "gemm_perf.parquet"
+    table = pa.table({"kernel_source": ["a", "b"], "latency": [0.1, 0.2], **columns})
+    pq.write_table(table, path)
+    artifact = _op_artifact(path, path.read_bytes())
+    if message is None:
+        assert _verify(tmp_path, artifact) == path
+    else:
+        with pytest.raises(ValueError, match=message):
+            _verify(tmp_path, artifact)
+
+
+def test_op_row_model_documents_the_power_columns():
+    from aisim_core.data.op_schema import OpLatencyRow
+
+    row = OpLatencyRow.model_validate({"kernel_source": "x", "power": 0.0, "power_limit": 1000.0, "m": 3})
+    assert (row.power, row.power_limit, row.model_extra) == (0.0, 1000.0, {"m": 3})
+    with pytest.raises(ValueError):
+        OpLatencyRow.model_validate({"kernel_source": "x", "power": -1.0})

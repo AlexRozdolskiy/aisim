@@ -2159,6 +2159,9 @@ When power monitoring is enabled, performance CSV files will include additional 
 - `power`: Average power consumption during kernel execution (Watts)
 - `power_limit`: GPU power management limit (Watts)
 
+Published tables store both as Parquet DOUBLE with no nulls; `0.0` marks an unavailable measurement. `aisim data validate` rejects
+a published `aisim-op-latency/v1` table whose `power` or `power_limit` is another type, null, negative or non-finite.
+
 **Example output:**
 ```csv
 framework,version,device,op_name,kernel_source,gemm_dtype,m,n,k,latency,power,power_limit

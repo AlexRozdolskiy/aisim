@@ -15,7 +15,9 @@ import hashlib
 from pathlib import Path
 
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from pydantic import BaseModel, ConfigDict, Field
 
 OP_TABLE_SCHEMA_ID = "aisim-op-latency/v1"
 OP_REUSE_MANIFEST_SCHEMA_ID = "aisim-op-reuse-manifest/v1"
@@ -41,6 +43,15 @@ class OpLatencyRow(BaseModel):
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
     kernel_source: str
+    # Optional power columns written by the collector when the GPU reports power. Both are Parquet DOUBLE with no
+    # nulls. ``0.0`` is the sentinel for an unavailable measurement (a running GPU has no valid zero-watt reading),
+    # and the SDK reads it as uncovered power data; the energy of a row is ``power x latency``.
+    power: float | None = Field(
+        default=None, ge=0, description="Mean GPU power over the timing window in watts; 0.0 when unavailable."
+    )
+    power_limit: float | None = Field(
+        default=None, ge=0, description="GPU power management limit in watts; 0.0 when unavailable."
+    )
 
 
 class OpReuseManifestRow(_OpRow):
@@ -149,3 +160,23 @@ def table_content_sha256(table: pa.Table) -> str:
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
     return hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+
+
+OP_POWER_COLUMNS = ("power", "power_limit")
+
+
+def check_power_columns(parquet: pq.ParquetFile) -> None:
+    """Raise ``ValueError`` when an op table's optional power columns break the ``aisim-op-latency/v1`` contract.
+
+    Absent columns are fine. A present one must be Parquet DOUBLE with no nulls and only finite values >= 0
+    (``0.0`` marks an unavailable measurement).
+    """
+    names = set(parquet.schema_arrow.names)
+    for name in OP_POWER_COLUMNS:
+        if name not in names:
+            continue
+        if not pa.types.is_float64(parquet.schema_arrow.field(name).type):
+            raise ValueError(f"op table column {name} must be a Parquet DOUBLE")
+        column = parquet.read(columns=[name]).column(name)
+        if column.null_count or not pc.all(pc.and_(pc.is_finite(column), pc.greater_equal(column, 0))).as_py():
+            raise ValueError(f"op table column {name} must hold finite values >= 0 and no nulls (0.0 = unavailable)")

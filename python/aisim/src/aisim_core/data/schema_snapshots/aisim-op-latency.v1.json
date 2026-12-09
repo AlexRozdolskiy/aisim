@@ -6,6 +6,34 @@
     "kernel_source": {
       "title": "Kernel Source",
       "type": "string"
+    },
+    "power": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Mean GPU power over the timing window in watts; 0.0 when unavailable.",
+      "title": "Power"
+    },
+    "power_limit": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "GPU power management limit in watts; 0.0 when unavailable.",
+      "title": "Power Limit"
     }
   },
   "required": [
