@@ -2825,7 +2825,9 @@ def test_full_ci_aggregate_requires_the_data_job_exactly_when_a_reader_is_select
 
 def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     """Parallel jobs that each download the dataset get rate limited by Hugging Face and time out."""
-    jobs = _workflow("ci.yml")["jobs"]
+    workflow = _workflow("ci.yml")
+    assert workflow["env"]["_AISIM_USE_SHIPPED_OP_LATENCY_PIN"] == "1"
+    jobs = workflow["jobs"]
     readers = {
         name
         for name, job in jobs.items()
@@ -3974,6 +3976,7 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert set(workflow["on"]) == {"workflow_call"}
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"] == {
+        "_AISIM_USE_SHIPPED_OP_LATENCY_PIN": "1",
         "FPE_BRANCH": "release/${{ inputs.release }}",
         "FPE_SOURCE_SHA": "${{ inputs.source_sha }}",
         "FPE_TOOLING_SHA": "${{ github.sha }}",

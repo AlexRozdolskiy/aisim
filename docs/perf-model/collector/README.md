@@ -31,12 +31,13 @@ reads the downloaded files and stops when one is missing. See
 
 Run collector commands from `python/aisim/` unless a command explicitly uses
 a repository-root path. Keep campaign checkpoints and raw logs in a run-specific
-output directory, separate from published data. The wheel and the repository no longer carry operation tables: runtime reads them from the pinned
-`ai-dynamo/aisim-data` revision in `aisim_core/data/op_latency_pin.json` (see
-[Default operation data](../../reference/cli.md#default-operation-data)). Collector commands still stage new
+output directory, separate from published data. Online runs read operation tables from the current
+`ai-dynamo/aisim-data` default branch. Offline runs and repository CI use the shipped revision unless
+an explicit source is selected. See [Default operation data](../../reference/cli.md#default-operation-data).
+Collector commands still stage new
 output in this layout under `python/aisim/src/aisim_core/systems/data/` (created on demand, not tracked
-by the cutover); publish it with `tools/perf_database/publish_op_latency_tree.py` and raise the pin to the
-new dataset commit.
+by the cutover). Publish it with `tools/perf_database/publish_op_latency_tree.py`. Once the data change is
+merged, new online runs can use it. The shipped revision selects the data qualified by CI.
 
 ## Benchmark guidelines
 

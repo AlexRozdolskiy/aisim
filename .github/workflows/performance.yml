@@ -24,6 +24,9 @@ concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('pull-request/{0}', inputs.pr_number) || github.ref_name }}
   cancel-in-progress: true
 
+env:
+  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
+
 jobs:
   select:
     name: Select Forward Performance

@@ -36,6 +36,9 @@ concurrency:
       && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
+
 jobs:
   verify-target:
     name: Verify Exact Target

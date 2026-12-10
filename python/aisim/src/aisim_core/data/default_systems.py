@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The default ``systems/`` root: packaged specs plus op-latency data from the pinned dataset.
+"""The default ``systems/`` root: packaged specs plus op-latency data.
 
-Operation tables are no longer packaged. The default systems root is composed on first use from the
-``ai-dynamo/aisim-data`` revision named in ``op_latency_pin.json`` (a full commit SHA that ships in the wheel):
+Operation tables are no longer packaged. On first use, an online process resolves
+``ai-dynamo/aisim-data@main`` to one commit. Offline and repository CI default to the full SHA shipped in
+``op_latency_pin.json``. The selected commit stays fixed for the process:
 
 1. fetch every ``op-latency`` entry of that revision into the data cache (``AISIM_DATA_CACHE``; a warm cache
-   makes no network call, a cold one downloads and hash-verifies),
+   reuses those files, a cold one downloads and hash-verifies),
 2. write one ``systems/`` root next to it with :func:`~aisim_core.data.op_tree.load_op_latency_tree`, which
    also copies the packaged specs, profiles and version tables,
-3. return that root; later processes reuse it without reading the dataset cache again.
+3. return that root; later processes resolving the same commit reuse the composed root.
 
 Overrides, all explicit and never silently replaced by other data:
 
@@ -37,12 +38,24 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from threading import Lock
 
+from aisim_core.data.config import (
+    DEFAULT_REPO,
+    FALLBACK_REVISION,
+    OP_LATENCY_DATASET_ENV,
+    OP_LATENCY_LOCAL_ENV,
+    SHIPPED_OP_LATENCY_ENV,
+    config_path,
+    load_config,
+    uses_shipped_op_latency_pin,
+)
 from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
 from aisim_core.data.fetch import (
     BudgetExceededError,
     Cache,
     DataFetchError,
+    HfTransport,
     OfflineMissingError,
     PlannedFile,
     RevisionError,
@@ -59,8 +72,8 @@ from aisim_core.data.op_tree import load_op_latency_tree
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
-DATASET_ENV = "AISIM_OP_LATENCY_DATASET"
-LOCAL_ENV = "AISIM_OP_LATENCY_LOCAL"
+DATASET_ENV = OP_LATENCY_DATASET_ENV
+LOCAL_ENV = OP_LATENCY_LOCAL_ENV
 # A supervising process names a file here; it exists for as long as a first-use download runs.
 DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
 MARKER = ".aisim-default-systems.json"
@@ -68,6 +81,7 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _LOOKUP_FILES = tuple(f"{DATA_PREFIX}/{name}.parquet" for name in (REUSE_MANIFEST_NAME, QUERY_VERSIONS_NAME))
 _WORKERS = 16
 _resolved: dict[tuple, str] = {}
+_resolution_lock = Lock()
 
 
 def op_latency_pin() -> tuple[str, str]:
@@ -81,17 +95,24 @@ def op_latency_pin() -> tuple[str, str]:
 
 def _settings(env: Mapping[str, str]) -> tuple:
     local = env.get(LOCAL_ENV)
-    repo, revision = op_latency_pin()
+    offline = env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"}
+    repo, revision = DEFAULT_REPO, FALLBACK_REVISION
     spec = env.get(DATASET_ENV)
     if spec:
         repo, sep, revision = spec.partition("@")
         if not sep or not repo or not revision:
             raise ValueError(f"{DATASET_ENV} must be <owner>/<name>@<revision>")
+    elif not local and uses_shipped_op_latency_pin(env, offline=offline):
+        repo, revision = op_latency_pin()
+        if offline and env.get(SHIPPED_OP_LATENCY_ENV) != "1":
+            saved = load_config(config_path(env))
+            if saved and saved.prefetched_op_latency_revision and not (saved.repo or saved.revision):
+                revision = saved.prefetched_op_latency_revision
     return (
         repo,
         revision,
         str(Path(local).absolute()) if local else None,
-        env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"},
+        offline,
         env.get("AISIM_DATA_CACHE") or None,
         int(env.get("AISIM_DATA_MAX_BYTES") or DEFAULT_MAX_BYTES),
     )
@@ -101,9 +122,10 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     """The composed default ``systems/`` root (built on first use, then reused). Raises, never falls back."""
     settings = _settings(os.environ)
     key = (*settings, id(transport) if transport is not None else None)
-    if key not in _resolved:
-        _resolved[key] = str(_compose(*settings, transport=transport))
-    return _resolved[key]
+    with _resolution_lock:
+        if key not in _resolved:
+            _resolved[key] = str(_compose(*settings, transport=transport))
+        return _resolved[key]
 
 
 def resolved_default_systems_path() -> str | None:
@@ -114,9 +136,24 @@ def resolved_default_systems_path() -> str | None:
         return None
 
 
+def composed_op_latency_revision(roots: list[str]) -> str | None:
+    """The commit recorded by a single composed Hugging Face root, when available."""
+    if len(roots) != 1:
+        return None
+    try:
+        marker = json.loads((Path(roots[0]) / MARKER).read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    if not isinstance(marker, dict) or marker.get("source") != "hf":
+        return None
+    revision = marker.get("revision")
+    return revision if isinstance(revision, str) and _FULL_SHA.fullmatch(revision) else None
+
+
 def clear_default_systems_cache() -> None:
     """Forget composed roots held by this process (tests); the on-disk cache is untouched."""
-    _resolved.clear()
+    with _resolution_lock:
+        _resolved.clear()
 
 
 def _specs_fingerprint() -> str:
@@ -150,15 +187,21 @@ def _compose(
         source = {"source": "local", "root": local}
     else:
         sha = revision
-        if not _FULL_SHA.fullmatch(revision):  # a branch or tag: only the dataset knows its commit
-            tree, sha = _ensure_tree(repo, revision, cache, offline, max_bytes, transport)
+        if not _FULL_SHA.fullmatch(revision):
+            if not offline and transport is None:
+                transport = HfTransport()
+            try:
+                sha = resolve_revision(transport, repo, revision, offline=offline)
+            except (DataFetchError, OSError) as exc:
+                where = f"{repo}@{revision}"
+                raise MissingDataError(f"cannot resolve op-latency data {where}: {exc}", source=where) from exc
         name = f"{repo.replace('/', '__')}-{sha}"
         source = {"source": "hf", "repo": repo, "revision": sha}
     destination = cache.root / "systems" / f"{name}-{_specs_fingerprint()}"
     if (destination / MARKER).is_file():
         return destination
-    if tree is None:  # a full commit SHA names its root, so the dataset is fetched and verified only to build it
-        tree, _ = _ensure_tree(repo, revision, cache, offline, max_bytes, transport)
+    if tree is None:
+        tree, _ = _ensure_tree(repo, sha, cache, offline, max_bytes, transport)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=".compose-")) / "systems"
     try:
@@ -192,8 +235,6 @@ def _ensure_tree(
                 f"data. Unset AISIM_DATA_OFFLINE once to download it, or set {LOCAL_ENV}."
             ) from exc
     if transport is None:
-        from aisim_core.data.fetch import HfTransport
-
         transport = HfTransport()
     print(f"aisim: fetching op-latency data {where} into {cache.root}; a first use can take minutes", file=sys.stderr)
     try:

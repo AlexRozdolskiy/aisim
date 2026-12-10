@@ -63,7 +63,14 @@ import yaml
 from pydantic import ValidationError
 
 from aisim_core.data import CategoryIndex, DatasetIndex, Entry, _file, _verify
-from aisim_core.data.config import config_path, load_config, resolve_source
+from aisim_core.data.config import (
+    OP_LATENCY_DATASET_ENV,
+    OP_LATENCY_LOCAL_ENV,
+    SHIPPED_OP_LATENCY_ENV,
+    config_path,
+    load_config,
+    resolve_source,
+)
 from aisim_core.data.fetch import (
     DATASET_INDEX_PATH,
     BudgetExceededError,
@@ -204,16 +211,22 @@ class EnsuredData:
 def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None:
     """Build a pin from ``AISIM_DATA*`` variables, else the source saved by ``aisim init``.
 
-    ``None`` when neither names a source (the shipped default applies).
+    ``None`` lets the ordinary operation-data source resolve.
     """
     env = os.environ if env is None else env
     spec, local = env.get("AISIM_DATASET"), env.get("AISIM_DATA_LOCAL")
+    categories = tuple(c.strip() for c in (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",") if c.strip())
+    offline = env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"}
     from_saved = False
     if not spec and not local:
+        if categories == ("op-latency",) and (env.get(OP_LATENCY_DATASET_ENV) or env.get(OP_LATENCY_LOCAL_ENV)):
+            return None  # the default loader applies the explicit operation-data override
         saved = load_config(config_path(env))  # a corrupt saved config raises ConfigError
-        if not saved or not (saved.repo or saved.revision):
+        category = "op-latency" if categories == ("op-latency",) else None
+        use_prefetch = offline and category == "op-latency" and env.get(SHIPPED_OP_LATENCY_ENV) != "1"
+        if not saved or not (saved.repo or saved.revision or (use_prefetch and saved.prefetched_op_latency_revision)):
             return None
-        spec = "{}@{}".format(*resolve_source(env=env, config=saved))  # same rules as ``data fetch``
+        spec = "{}@{}".format(*resolve_source(env=env, config=saved, category=category, offline=offline))
         from_saved = True
     repo = revision = None
     if spec:
@@ -222,8 +235,6 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
             raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
         # Keep the requested name until transport setup: the successor's path mapping must survive resolution.
     kwargs: dict[str, Any] = {}
-    if env.get("AISIM_DATA_CATEGORIES"):
-        kwargs["categories"] = tuple(c.strip() for c in env["AISIM_DATA_CATEGORIES"].split(",") if c.strip())
     if env.get("AISIM_DATA_MAX_BYTES"):
         kwargs["max_bytes"] = int(env["AISIM_DATA_MAX_BYTES"])
     if env.get("AISIM_DATA_CACHE"):
@@ -233,7 +244,8 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
         revision=revision,
         local_root=Path(local) if local else None,
         configuration_id=env.get("AISIM_DATA_CONFIGURATION") or None,
-        offline=env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"},
+        categories=categories,
+        offline=offline,
         saved_source=from_saved,
         **kwargs,
     )

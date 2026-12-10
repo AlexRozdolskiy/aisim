@@ -167,7 +167,14 @@ def build_unchecked(root, category, *, catalog_hardware=None):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     cache = tmp_path / "cache"
-    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "XDG_CACHE_HOME"):
+    for name in (
+        "AISIM_DATASET",
+        "AISIM_DATA_MAX_BYTES",
+        "AISIM_OP_LATENCY_DATASET",
+        "AISIM_DATA_OFFLINE",
+        "_AISIM_USE_SHIPPED_OP_LATENCY_PIN",
+        "XDG_CACHE_HOME",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
     monkeypatch.setattr("aisim_core.data.config.PIN_FILE", tmp_path / "absent-pin.json")
@@ -440,13 +447,36 @@ def test_init_all_downloads_everything_then_saves(run):
     assert load_config().mode == "all"
 
 
-def test_init_download_saves_the_source_it_used(run):
-    status, _, _ = run("init", "--all")  # no flag, no saved source: the shipped default (a branch here) is downloaded
+def test_init_prefetches_default_for_offline_use_without_pinning_later_online_runs(run, monkeypatch):
+    status, out, _ = run("init", "--all")
     assert status == 0
-    # The branch resolved to a commit; the saved source names that commit, not the moving branch.
-    assert load_config() == InitConfig(mode="all", repo=shipped_pin()[0], revision=SHA)
-    pin = pin_from_environment({"AISIM_DATA_CACHE": str(run.cache)})
-    assert (pin.repo, pin.revision) == (shipped_pin()[0], SHA)  # the downloaded data is what predictors select
+    assert json.loads(out)["fetch"]["plan"]["revision"] == SHA
+    assert load_config() == InitConfig(mode="all", prefetched_op_latency_revision=SHA)
+    assert pin_from_environment({"AISIM_DATA_CACHE": str(run.cache)}) is None
+    second_sha = "b" * 40
+    run.transport.refs["main"] = second_sha
+    status, out, _ = run("data", "fetch")
+    assert status == 0
+    assert json.loads(out)["plan"]["revision"] == second_sha
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr(data_cli, "make_transport", lambda: NoNetwork())
+    status, out, _ = run("data", "fetch")
+    assert status == 0 and json.loads(out)["plan"]["revision"] == SHA
+    assert pin_from_environment().revision == SHA
+
+
+def test_op_latency_override_wins_over_saved_source_and_uses_the_cache(run, monkeypatch):
+    from aisim_core.data.config import OP_LATENCY_DATASET_ENV
+
+    assert run("init", "--all", "--revision", SHA)[0] == 0
+    save_config(InitConfig(mode="all", repo=shipped_pin()[0], revision="c" * 40))
+    monkeypatch.setenv(OP_LATENCY_DATASET_ENV, f"{shipped_pin()[0]}@{SHA}")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr(data_cli, "make_transport", lambda: NoNetwork())
+    status, out, _ = run("data", "fetch")
+    payload = json.loads(out)
+    assert status == 0 and payload["downloaded_bytes"] == 0 and payload["plan"]["revision"] == SHA
+    assert pin_from_environment() is None  # bypass the saved source in normal prediction as well
 
 
 def test_init_from_a_branch_saves_its_commit_and_fetches_offline(run, monkeypatch):

@@ -29,11 +29,16 @@ class DirTransport:
 
     def __init__(self, root: Path):
         self.root, self.opened = root, []
+        self.revision = SHA
+        self.resolved = []
+        self.read_revisions = set()
 
     def resolve_revision(self, repo, revision):
-        return SHA
+        self.resolved.append((repo, revision))
+        return self.revision
 
     def open_file(self, repo, sha, path):
+        self.read_revisions.add(sha)
         self.opened.append(path)
         yield (self.root / path).read_bytes()
 
@@ -47,8 +52,11 @@ def published(tree, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
-    for name in (ds.DATASET_ENV, ds.LOCAL_ENV, "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
+    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
+
+    for name in (ds.LOCAL_ENV, SHIPPED_OP_LATENCY_ENV, "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(ds, "op_latency_pin", lambda: ("o/n", SHA))
     ds.clear_default_systems_cache()
@@ -71,6 +79,7 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert (first / "query_versions.yaml").is_file() and (first / "perf_data_reuse_manifest.yaml").is_file()
     assert (first / "h200_sxm.yaml").is_file()  # packaged specs travel with the data
     assert transport.opened
+    assert transport.resolved == []
 
     shutil.rmtree(first)  # only the root is gone: the downloaded dataset rebuilds it
     ds.clear_default_systems_cache()
@@ -81,6 +90,48 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     ds.clear_default_systems_cache()  # as in a new process
     monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("planned and re-hashed the cached dataset"))
     assert ds.default_systems_path() == str(first)
+
+
+def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published, monkeypatch):
+    monkeypatch.delenv(ds.DATASET_ENV)
+    transport = DirTransport(published)
+    first = ds.default_systems_path(transport=transport)
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
+    assert ds.composed_op_latency_revision([first]) == SHA
+    assert transport.read_revisions == {SHA}
+
+    second_sha = "c" * 40
+    transport.revision = second_sha
+    assert ds.default_systems_path(transport=transport) == first
+    assert len(transport.resolved) == 1
+
+    ds.clear_default_systems_cache()  # a fresh process
+    second = ds.default_systems_path(transport=transport)
+    assert second != first and ds.composed_op_latency_revision([second]) == second_sha
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 2
+    assert transport.read_revisions == {SHA, second_sha}
+
+    ds.clear_default_systems_cache()
+    monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("replanned a composed revision"))
+    assert ds.default_systems_path(transport=transport) == second
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 3
+
+    ds.clear_default_systems_cache()
+    monkeypatch.setenv(ds.DATASET_ENV, f"{ds.DEFAULT_REPO}@{SHA}")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    assert ds.default_systems_path() == first
+    assert len(transport.resolved) == 3
+
+
+def test_repository_ci_uses_the_shipped_commit(published, monkeypatch):
+    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
+
+    monkeypatch.delenv(ds.DATASET_ENV)
+    monkeypatch.setenv(SHIPPED_OP_LATENCY_ENV, "1")
+    transport = DirTransport(published)
+    root = ds.default_systems_path(transport=transport)
+    assert transport.resolved == []
+    assert ds.composed_op_latency_revision([root]) == SHA
 
 
 def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):

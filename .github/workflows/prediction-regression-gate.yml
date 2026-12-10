@@ -49,6 +49,9 @@ concurrency:
       && startsWith(github.ref, 'refs/heads/pull-request/') && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
+
 jobs:
   refs:
     name: Resolve comparison revisions

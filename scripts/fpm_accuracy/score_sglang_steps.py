@@ -1054,8 +1054,11 @@ def score(args):
         raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
     width = speculation_depth(timing_config) + 1
     estimator = build_estimator(bound_to_roots(timing_config, systems_roots))
-    if getattr(estimator, "dataset_revisions", None):
+    dataset_revisions = dict(getattr(estimator, "dataset_revisions", None) or {})
+    if dataset_revisions:
         spec_sha256 = None  # a data pin replaced the requested roots: the spec that was read is not the one named
+    if op_revision := getattr(estimator, "op_latency_revision", None):
+        dataset_revisions["op-latency"] = op_revision
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))
     if unproducible:
@@ -1165,7 +1168,7 @@ def score(args):
         },
         "runtime": {
             "estimator": type(estimator).__name__,
-            "dataset_revisions": getattr(estimator, "dataset_revisions", None),
+            "dataset_revisions": dataset_revisions or None,
             "distribution": runtime_distribution(),
             "scorer": scorer_start,
         },

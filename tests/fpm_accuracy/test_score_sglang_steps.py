@@ -1686,21 +1686,24 @@ def test_a_link_that_cannot_be_removed_keeps_the_staging_marker_and_a_foreign_fi
     assert any("rollback could not remove" in note for note in raised.value.__notes__)
 
 
-def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
+def test_the_result_records_the_system_spec_digest_and_composed_revision(tmp_path, monkeypatch):
     systems = pytest.importorskip("aisim_core.data.systems")
     root = tmp_path / "roots"
     root.mkdir()
     (root / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\ngpu: {}\n")
+    estimator = Ratio()
+    estimator.op_latency_revision = "c" * 40
     out = score_cell(
         tmp_path,
         monkeypatch,
         "spec",
         [fpm(decode=1, decode_kv=3)],
         {"nextn": 0, "system": "h200_sxm", "systems_paths": [str(root)]},
+        estimator=estimator,
     )
-    assert json.loads(out.read_text())["inputs"]["system_spec_sha256"] == systems.spec_file_sha256(
-        root / "h200_sxm.yaml"
-    )
+    result = json.loads(out.read_text())
+    assert result["inputs"]["system_spec_sha256"] == systems.spec_file_sha256(root / "h200_sxm.yaml")
+    assert result["runtime"]["dataset_revisions"] == {"op-latency": "c" * 40}
 
 
 def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measurement(tmp_path, monkeypatch):

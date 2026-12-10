@@ -27,8 +27,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--github-env", action="store_true", help="append AICONFIGURATOR_SYSTEMS_PATH to $GITHUB_ENV")
     args = parser.parse_args(argv)
+    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
     from aisim_core.data.default_systems import default_systems_path
 
+    os.environ.setdefault(SHIPPED_OP_LATENCY_ENV, "1")
     root = default_systems_path()
     if args.github_env:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
