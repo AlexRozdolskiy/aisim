@@ -140,7 +140,8 @@ def resolve_source(
             raise ValueError(f"{env_name} must be <owner>/<name>@<revision>")
     repo = repo or env_repo or (config.repo if config else None) or shipped_repo
     # A revision only means something for its repository: keep the pair together unless overridden.
-    use_latest = op_latency and not uses_shipped_op_latency_pin(env, offline=offline)
+    saved_repository = config is not None and config.repo == repo
+    use_latest = op_latency and not saved_repository and not uses_shipped_op_latency_pin(env, offline=offline)
     default_revision = shipped_revision if repo == shipped_repo and not use_latest else FALLBACK_REVISION
     if (
         op_latency

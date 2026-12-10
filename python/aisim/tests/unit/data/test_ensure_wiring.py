@@ -14,6 +14,7 @@ import pytest
 from aisim.main import main
 from aisim_core.data import default_systems
 from aisim_core.data import ensure as ensure_mod
+from aisim_core.data.config import DEFAULT_REPO, SHIPPED_OP_LATENCY_ENV, InitConfig, save_config
 from aisim_core.sdk import perf_database
 from aisim_core.sdk import rust_engine_step as res
 from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
@@ -21,6 +22,7 @@ from tests.unit.data.test_fetch import REPO, SHA, SHA2, FakeTransport
 from tests.unit.data.test_loaders import _tree
 
 pytestmark = pytest.mark.unit
+_compose_default = default_systems._compose
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +31,7 @@ def isolated_dataset_environment(monkeypatch, tmp_path):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv(SHIPPED_OP_LATENCY_ENV, raising=False)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no override held; restored afterwards
 
@@ -616,20 +619,38 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     assert branch.parallel_configs == (DisaggParallelConfig(prefill=tp1, decode=tp1),)
 
 
-@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
-def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, mode):
-    """Native replay of a role that skips capacity materialization (an explicit state cache) builds from the
-    compiled timing roots, so compilation must select the pinned dataset itself."""
+@pytest.mark.parametrize(
+    ("mode", "source"),
+    [("aggregated", "local"), ("disaggregated", "local"), ("disaggregated", "saved-repo"), ("disaggregated", "online")],
+)
+def test_compiled_timing_carries_one_revision_into_replay(replay_dataset, monkeypatch, mode, source):
+    """Native replay consumes the roots in the compiled timing for each role."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
 
     published, systems, config = replay_dataset
-    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
 
     def no_default(*args, **kwargs):
-        pytest.fail("the pinned dataset must be selected before composing the release default dataset")
+        pytest.fail("the pinned dataset must be selected before composing the default dataset")
 
-    monkeypatch.setattr(default_systems, "_compose", no_default)
+    class MovingMain(FakeTransport):
+        def resolve_revision(self, repo, revision):
+            sha = super().resolve_revision(repo, revision)
+            self.refs["main"] = SHA2
+            return sha
+
+    transport = MovingMain(_tree(published))
+    if source == "online":
+        monkeypatch.setattr(default_systems, "_compose", _compose_default)
+        monkeypatch.setattr(default_systems, "HfTransport", lambda: transport)
+    else:
+        monkeypatch.setattr(default_systems, "_compose", no_default)
+        if source == "local":
+            monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+        else:
+            save_config(InitConfig(mode="on-demand", repo=DEFAULT_REPO))
+            monkeypatch.setattr("aisim_core.data.config.shipped_pin", lambda: (DEFAULT_REPO, SHA))
+            monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     shutil.rmtree(systems / "data")  # the compiled roots must name the published data
     roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
     prediction = CorePredictionConfig.model_validate(
@@ -660,11 +681,17 @@ def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, m
 
     deployment = prediction_to_replay_spec(prediction).backend_deployment
     fields = ("agg_engine_args",) if mode == "aggregated" else ("prefill_engine_args", "decode_engine_args")
-    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
+    directory = "systems" if source == "online" else "materialized"
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / directory
     for field in fields:
         roots = getattr(deployment, field)["timing_model"]["config"]["systems_paths"]
         assert roots and all(Path(root).is_relative_to(materialized) for root in roots), (field, roots)
         assert all((Path(root) / "data/h200_sxm").is_dir() for root in roots)
+        if source == "online":
+            assert default_systems.composed_op_latency_revision(roots) == SHA
+        elif source == "saved-repo":
+            assert all(SHA in root for root in roots)
+    assert transport.resolves == (1 if source == "online" else 0)
 
 
 @pytest.mark.parametrize(
