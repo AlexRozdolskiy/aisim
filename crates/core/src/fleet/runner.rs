@@ -4,7 +4,7 @@
 //! Fleet simulation runner driven on a single virtual clock.
 //!
 //! [`FleetReplayer`] orchestrates one AISim [`PoolReplay`] per active pool
-//! generation in lockstep, routes traffic across regions via a pluggable
+//! generation in timestamp order, routes traffic across regions via a pluggable
 //! [`FleetRouter`] and optional [`FleetRoutingPolicy`], tracks inter-region
 //! network latency/bandwidth/egress, executes scheduled perturbations and
 //! agent plan changes, and harvests AISim-equivalent telemetry & events.
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::fleet::config::{
-    EventCaptureConfig, FleetSimConfig, PoolConfig, ScheduledEvent, SessionConfig, SlaTierConfig,
-    TraceRequestConfig,
+    EventCaptureConfig, FleetSimConfig, LocalRouter, PoolConfig, ScheduledEvent, SessionConfig,
+    SlaTierConfig, TraceRequestConfig,
 };
 use crate::fleet::engine::PoolEngineConfig;
 use crate::fleet::network::{GIB, Network, Rng};
@@ -137,7 +137,7 @@ struct SimEvent {
 impl Eq for SimEvent {}
 impl PartialEq for SimEvent {
     fn eq(&self, other: &Self) -> bool {
-        self.at_ms == other.at_ms && self.seq == other.seq
+        self.at_ms.to_bits() == other.at_ms.to_bits() && self.seq == other.seq
     }
 }
 impl Ord for SimEvent {
@@ -165,6 +165,7 @@ enum EventKind {
     },
     RelayTick {
         pool_id: String,
+        generation: u64,
     },
     RelayDeliver {
         target_region: String,
@@ -180,6 +181,7 @@ enum EventKind {
     },
     ScheduledEnd {
         idx: usize,
+        outage_generation: Option<u64>,
     },
 }
 
@@ -187,12 +189,10 @@ enum EventKind {
 enum PoolStatus {
     Healthy,
     Down,
-    Retired,
 }
 
 struct PoolMetaSnapshot {
     pool_id: String,
-    virtual_pool_id: String,
     generation: u64,
     region: String,
     hardware: String,
@@ -203,17 +203,16 @@ struct DrainingGeneration {
     meta: PoolMetaSnapshot,
     replay: PoolReplay,
     in_flight: u64,
-    has_arrivals: bool,
-    /// Requests dispatched in the current window before the pool was retired.
+    /// Network arrivals waiting to be forwarded to this replay.
     pending_arrivals: Vec<Arrival>,
 }
 
 struct PoolState {
     id: String,
-    virtual_pool_id: String,
     region: String,
     model: String,
     engine: PoolEngineConfig,
+    local_router: LocalRouter,
     max_concurrency_override: Option<u64>,
     relay_window_ms: u64,
     status: PoolStatus,
@@ -227,7 +226,6 @@ struct PoolState {
     kv_active_blocks: u64,
     kv_total_blocks: u64,
     pending_arrivals: Vec<Arrival>,
-    has_arrivals: bool,
 }
 
 impl PoolState {
@@ -243,7 +241,6 @@ impl PoolState {
     fn meta_snapshot(&self) -> PoolMetaSnapshot {
         PoolMetaSnapshot {
             pool_id: self.id.clone(),
-            virtual_pool_id: self.virtual_pool_id.clone(),
             generation: self.generation,
             region: self.region.clone(),
             hardware: self.engine.hardware.clone(),
@@ -276,7 +273,6 @@ struct ActiveRequest {
     net_req_ms: f64,
     pool_arrival_ms: f64,
     pool_id: String,
-    virtual_pool_id: String,
     matched_rule_id: Option<String>,
     spilled_over: bool,
     pool_region: String,
@@ -317,8 +313,8 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     now_ms: f64,
     explicit_horizon_ms: Option<f64>,
     horizon_ms: f64,
+    hard_stop_ms: f64,
     arrivals_done: bool,
-    last_trace_arrival_ms: Option<f64>,
     in_flight: HashMap<Uuid, ActiveRequest>,
     returning: HashMap<u64, ActiveRequest>,
     records: Vec<RequestRecord>,
@@ -345,11 +341,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         mut routing_policy: P,
         pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     ) -> Result<Self> {
-        if !(cfg.sync_interval_ms.is_finite() && cfg.sync_interval_ms > 0.0) {
-            bail!(
-                "sync_interval_ms must be positive, got {}",
-                cfg.sync_interval_ms
-            );
+        if !cfg.duration_ms.is_finite() || cfg.duration_ms < 0.0 {
+            bail!("duration_ms must be finite and non-negative");
+        }
+        if !cfg.drain_limit_ms.is_finite() || cfg.drain_limit_ms < 0.0 {
+            bail!("drain_limit_ms must be finite and non-negative");
         }
         if cfg.capture.enabled
             && !(cfg.capture.sample_interval_ms.is_finite() && cfg.capture.sample_interval_ms > 0.0)
@@ -464,6 +460,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .then(|| FleetTelemetryCapture::new(capture_cfg.sample_interval_ms));
         let explicit_horizon_ms = (cfg.duration_ms > 0.0).then_some(cfg.duration_ms);
         let horizon_ms = explicit_horizon_ms.or(derived_horizon).unwrap_or(1.0);
+        let hard_stop_ms = horizon_ms + cfg.drain_limit_ms;
+        anyhow::ensure!(hard_stop_ms.is_finite(), "fleet cutoff must be finite");
 
         let pool_configs = cfg.pools.clone();
         let sessions = cfg.sessions.clone();
@@ -493,8 +491,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             now_ms: 0.0,
             explicit_horizon_ms,
             horizon_ms,
+            hard_stop_ms,
             arrivals_done: false,
-            last_trace_arrival_ms: None,
             in_flight: HashMap::new(),
             returning: HashMap::new(),
             records: Vec::new(),
@@ -523,7 +521,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         .values()
                         .map(|p| json!({
                             "id": p.id,
-                            "virtual_pool_id": p.virtual_pool_id,
                             "region": p.region,
                             "model": p.model,
                             "hardware": p.engine.hardware,
@@ -593,22 +590,37 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     }
 
     fn spawn_pool(&mut self, cfg: &PoolConfig, now_ms: f64, apply_startup: bool) -> Result<()> {
+        anyhow::ensure!(
+            cfg.relay_report_window_ms > 0,
+            "pool {}: relay_report_window_ms must be positive",
+            cfg.id
+        );
+        anyhow::ensure!(
+            !self.pools.contains_key(&cfg.id),
+            "duplicate pool ID {}",
+            cfg.id
+        );
         let runtime_id = self.next_runtime_id;
         self.next_runtime_id += 1;
-        let virtual_pool_id = cfg.effective_virtual_pool_id().to_owned();
         let desc = FleetPoolDescriptor {
             pool_id: cfg.id.clone(),
-            virtual_pool_id: virtual_pool_id.clone(),
             region: cfg.region.clone(),
             model: cfg.model.clone(),
         };
         self.router.register_pool(&desc)?;
 
-        let generation = 1u64;
+        let generation = self
+            .pool_records
+            .iter()
+            .rev()
+            .find(|record| record.pool_id == cfg.id)
+            .map_or(1, |record| record.generation + 1);
         let capture = self.pool_capture_config(cfg.relay_report_window_ms);
         let replay = PoolReplay::spawn(
             cfg.id.clone(),
             generation,
+            now_ms,
+            cfg.local_router,
             &cfg.engine,
             capture,
             self.pool_runner.clone(),
@@ -622,10 +634,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let kv_total_blocks = cfg.engine.total_kv_blocks();
         let state = PoolState {
             id: cfg.id.clone(),
-            virtual_pool_id: virtual_pool_id.clone(),
             region: cfg.region.clone(),
             model: cfg.model.clone(),
             engine: cfg.engine.clone(),
+            local_router: cfg.local_router,
             max_concurrency_override: cfg.max_concurrency,
             relay_window_ms: cfg.relay_report_window_ms,
             status: PoolStatus::Healthy,
@@ -639,12 +651,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             kv_active_blocks: 0,
             kv_total_blocks,
             pending_arrivals: Vec::new(),
-            has_arrivals: false,
         };
         self.pool_peaks.entry(cfg.id.clone()).or_insert(0);
         self.pool_records.push(PoolGenerationRecord {
             pool_id: cfg.id.clone(),
-            virtual_pool_id: Some(virtual_pool_id),
             region: Some(cfg.region.clone()),
             hardware: Some(cfg.engine.hardware.clone()),
             mode: Some(cfg.engine.mode_name().to_owned()),
@@ -670,6 +680,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             now_ms,
             EventKind::RelayTick {
                 pool_id: cfg.id.clone(),
+                generation,
             },
         );
         Ok(())
@@ -730,7 +741,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 sample_interval_ms: interval_ms,
                 profile_start_ms: Some(0.0),
                 pool_id: meta.pool_id.clone(),
-                virtual_pool_id: meta.virtual_pool_id.clone(),
                 region: meta.region.clone(),
                 hardware: meta.hardware.clone(),
                 mode: meta.mode.clone(),
@@ -761,7 +771,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         request_id: String,
         session_id: Option<String>,
         pool_id: Option<String>,
-        virtual_pool_id: Option<String>,
         generation: Option<u64>,
         status: Option<ReplayTerminalStatus>,
     ) -> Result<()> {
@@ -782,7 +791,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             request_id: Some(request_id),
             session_id,
             pool_id,
-            virtual_pool_id,
             generation,
             status,
         });
@@ -807,10 +815,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             return;
         }
         self.timeline_seq += 1;
-        let virtual_pool_id = pool_id
-            .as_deref()
-            .and_then(|id| self.pools.get(id))
-            .map(|p| p.virtual_pool_id.clone());
         let generation = pool_id
             .as_deref()
             .and_then(|id| self.pools.get(id))
@@ -827,7 +831,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             event_type: event_type.to_owned(),
             actor: Some(actor.to_owned()),
             pool_id,
-            virtual_pool_id,
             generation,
             plan_id,
             summary,
@@ -840,95 +843,112 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
     }
 
+    fn next_trace_arrival(&self) -> Option<f64> {
+        self.trace_requests
+            .front()
+            .map(|request| request.arrival_ms)
+            .filter(|&at_ms| {
+                self.explicit_horizon_ms
+                    .is_none_or(|horizon| at_ms <= horizon)
+            })
+    }
+
     fn execute_loop(&mut self) -> Result<f64> {
         let wall_start = Instant::now();
-        let quantum = self.cfg.sync_interval_ms.max(0.1);
-        let mut window_end = quantum;
 
         loop {
-            loop {
-                let next_q = self.queue.peek().map(|ev| ev.at_ms);
-                let next_t = self
-                    .trace_requests
-                    .front()
-                    .map(|r| r.arrival_ms)
-                    .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
-                match (next_q, next_t) {
-                    (Some(qt), Some(tt)) if qt < window_end && qt <= tt => {
-                        let ev = self.queue.pop().unwrap();
-                        self.now_ms = ev.at_ms;
-                        self.handle(ev.kind)?;
-                    }
-                    (_, Some(tt)) if tt < window_end => {
-                        let req = self.trace_requests.pop_front().unwrap();
-                        self.now_ms = req.arrival_ms;
-                        self.last_trace_arrival_ms = Some(req.arrival_ms);
-                        self.on_trace_request(req)?;
-                    }
-                    (Some(qt), _) if qt < window_end => {
-                        let ev = self.queue.pop().unwrap();
-                        self.now_ms = ev.at_ms;
-                        self.handle(ev.kind)?;
-                    }
-                    _ => break,
-                }
-            }
+            let next_trace = self.next_trace_arrival();
+            self.arrivals_done = next_trace.is_none();
+            let next_replay = self
+                .pools
+                .values()
+                .filter_map(|pool| pool.replay.next_ms())
+                .chain(
+                    self.draining
+                        .iter()
+                        .filter_map(|pool| pool.replay.next_ms()),
+                )
+                .min_by(f64::total_cmp);
+            let next_event = [
+                self.queue.peek().map(|event| event.at_ms),
+                next_trace,
+                next_replay,
+            ]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
 
-            if !self.arrivals_done {
-                let more_trace = self
-                    .trace_requests
-                    .front()
-                    .map(|r| r.arrival_ms)
-                    .is_some_and(|t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
-                if !more_trace {
-                    self.arrivals_done = true;
-                    if !self.horizon_ms.is_finite() {
-                        self.horizon_ms = self
-                            .explicit_horizon_ms
-                            .unwrap_or_else(|| self.last_trace_arrival_ms.map_or(1.0, |t| t + 1.0));
-                    }
-                }
-            }
-
-            self.advance_pools(window_end)?;
-            self.now_ms = window_end;
-
-            let hard_stop = if self.horizon_ms.is_finite() {
-                self.horizon_ms + self.cfg.drain_limit_ms
+            let any_requests = !self.in_flight.is_empty() || !self.returning.is_empty();
+            let replays_quiescent = self
+                .pools
+                .values()
+                .all(|pool| pool.status == PoolStatus::Down || pool.replay.is_quiescent())
+                && self.draining.iter().all(|pool| pool.replay.is_quiescent());
+            let stop_ms = if self.arrivals_done && !any_requests && replays_quiescent {
+                self.horizon_ms
             } else {
-                f64::INFINITY
+                self.hard_stop_ms
             };
-            let draining = self.arrivals_done && self.now_ms >= self.horizon_ms;
-            if draining && self.in_flight.is_empty() && self.returning.is_empty() {
+            if self.now_ms >= stop_ms && next_event.is_none_or(|next| next > self.now_ms) {
                 break;
             }
-            if self.now_ms >= hard_stop {
-                break;
-            }
+            let at_ms = next_event.map_or(stop_ms, |next| next.min(stop_ms.max(self.now_ms)));
+            anyhow::ensure!(
+                at_ms.is_finite() && at_ms >= self.now_ms,
+                "invalid fleet event timestamp {at_ms} at {}",
+                self.now_ms
+            );
+            self.now_ms = at_ms;
 
-            window_end = self.next_window_end(window_end, quantum, hard_stop)?;
+            // At a tie handle fleet control and deliveries, then ingress, then pool work.
+            while self.queue.peek().is_some_and(|event| event.at_ms <= at_ms) {
+                let event = self.queue.pop().unwrap();
+                self.handle(event.kind)?;
+            }
+            while self
+                .next_trace_arrival()
+                .is_some_and(|arrival_ms| arrival_ms <= at_ms)
+            {
+                let request = self.trace_requests.pop_front().unwrap();
+                self.on_trace_request(request)?;
+            }
+            self.advance_pools(at_ms)?;
         }
 
-        // Snapshot peak concurrency for every pool before draining/finishing.
-        for (id, pool) in &self.pools {
-            let entry = self.pool_peaks.entry(id.clone()).or_insert(0);
+        let mut incomplete: Vec<_> = self
+            .in_flight
+            .drain()
+            .map(|(_, request)| request)
+            .chain(self.returning.drain().map(|(_, request)| request))
+            .collect();
+        incomplete.sort_by_key(|request| request.uuid);
+        let truncated = !incomplete.is_empty();
+        for request in incomplete {
+            self.record_interrupted(request, None, "fleet drain cutoff reached")?;
+        }
+
+        let mut harvested = Vec::new();
+        for (id, mut pool) in mem::take(&mut self.pools) {
+            let entry = self.pool_peaks.entry(id).or_insert(0);
             *entry = (*entry).max(pool.peak_in_flight);
+            if pool.status != PoolStatus::Down {
+                let meta = pool.meta_snapshot();
+                let incomplete = pool.in_flight > 0 || !pool.replay.is_quiescent();
+                let (tail, artifacts) = pool.replay.finish(self.now_ms)?;
+                self.emit_samples(&meta, tail.samples)?;
+                harvested.push((meta, artifacts, incomplete));
+            }
         }
-
-        let mut harvested: Vec<(PoolMetaSnapshot, PoolReplayArtifacts)> = Vec::new();
-        for (_, pool) in mem::take(&mut self.pools) {
-            let meta = pool.meta_snapshot();
-            let (tail, artifacts) = pool.replay.finish()?;
-            self.emit_samples(&meta, tail.samples)?;
-            harvested.push((meta, artifacts));
-        }
-        for drain in mem::take(&mut self.draining) {
-            let (tail, artifacts) = drain.replay.finish()?;
+        for mut drain in mem::take(&mut self.draining) {
+            let incomplete = drain.in_flight > 0 || !drain.replay.is_quiescent();
+            let (tail, artifacts) = drain.replay.finish(self.now_ms)?;
             self.emit_samples(&drain.meta, tail.samples)?;
-            harvested.push((drain.meta, artifacts));
+            harvested.push((drain.meta, artifacts, incomplete));
         }
         self.merge_pool_artifacts(harvested);
-
+        if truncated && let Some(telemetry) = &mut self.telemetry {
+            telemetry.phase_boundaries[0].completion_status = "time_limited";
+        }
         Ok(wall_start.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -960,12 +980,15 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         })
     }
 
-    fn merge_pool_artifacts(&mut self, harvested: Vec<(PoolMetaSnapshot, PoolReplayArtifacts)>) {
+    fn merge_pool_artifacts(
+        &mut self,
+        harvested: Vec<(PoolMetaSnapshot, PoolReplayArtifacts, bool)>,
+    ) {
         let interval_ms = self.capture_cfg.sample_interval_ms.max(10.0);
         let sim_end_ms = self.now_ms;
 
         let mut per_req_lookup: HashMap<String, (usize, Option<usize>)> = HashMap::new();
-        for (_, artifacts) in &harvested {
+        for (_, artifacts, _) in &harvested {
             for pr in &artifacts.per_request {
                 if let Some(req_id) = &pr.request_id {
                     let worker = pr.decode_worker_idx.or(pr.prefill_worker_idx);
@@ -987,7 +1010,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let Some(tel) = &mut self.telemetry else {
             return;
         };
-        for (meta, artifacts) in harvested {
+        for (meta, artifacts, incomplete) in harvested {
             for op in artifacts.runtime_evidence.lifecycle_operations {
                 tel.worker_transitions.push(PoolWorkerLifecycleRecord {
                     pool_id: meta.pool_id.clone(),
@@ -1023,7 +1046,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         sample_interval_ms: interval_ms,
                         profile_start_ms: Some(0.0),
                         pool_id: meta.pool_id.clone(),
-                        virtual_pool_id: meta.virtual_pool_id.clone(),
                         region: meta.region.clone(),
                         hardware: meta.hardware.clone(),
                         mode: meta.mode.clone(),
@@ -1033,6 +1055,12 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     });
                 if let Some(boundary) = entry.phase_boundaries.first_mut() {
                     boundary.end_ms = boundary.end_ms.max(sim_end_ms);
+                }
+                if incomplete {
+                    entry.completion_status = "time_limited";
+                    if let Some(boundary) = entry.phase_boundaries.first_mut() {
+                        boundary.completion_status = "time_limited";
+                    }
                 }
                 if self.capture_cfg.include_per_request_details {
                     for request in artifacts.per_request {
@@ -1074,53 +1102,29 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .sort_by(|a, b| a.record.at_ms.total_cmp(&b.record.at_ms));
     }
 
-    fn next_window_end(&mut self, now_ms: f64, quantum: f64, hard_stop: f64) -> Result<f64> {
-        let any_active = self.pools.values().any(|p| p.in_flight > 0)
-            || self.draining.iter().any(|d| d.in_flight > 0);
-        if any_active {
-            return Ok((now_ms + quantum).min(hard_stop));
-        }
-        let next_q = self.queue.peek().map(|ev| ev.at_ms);
-        let next_t = self
-            .trace_requests
-            .front()
-            .map(|r| r.arrival_ms)
-            .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
-        let earliest = match (next_q, next_t) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        Ok(match earliest {
-            Some(at_ms) if at_ms > now_ms + quantum => (at_ms + quantum).min(hard_stop),
-            _ => (now_ms + quantum).min(hard_stop),
-        })
-    }
-
-    fn advance_pools(&mut self, until_ms: f64) -> Result<()> {
+    fn advance_pools(&mut self, at_ms: f64) -> Result<()> {
         let mut active_ids = Vec::new();
         for (id, pool) in &mut self.pools {
-            // A down pool's replay has been told to finish; it is collected on
-            // restore or at the end of the run and must not be advanced.
-            if pool.status == PoolStatus::Down {
-                continue;
-            }
-            let arrivals = mem::take(&mut pool.pending_arrivals);
-            if !arrivals.is_empty() {
-                pool.has_arrivals = true;
-            }
-            if pool.has_arrivals {
-                pool.replay.advance(until_ms, arrivals)?;
+            if pool.status != PoolStatus::Down
+                && (pool.replay.next_ms() == Some(at_ms)
+                    || !pool.pending_arrivals.is_empty()
+                    || pool.replay.has_scale_target())
+            {
+                pool.replay
+                    .advance(at_ms, mem::take(&mut pool.pending_arrivals))?;
                 active_ids.push(id.clone());
             }
         }
 
         let mut active_draining = Vec::new();
         for (idx, drain) in self.draining.iter_mut().enumerate() {
-            if drain.has_arrivals && drain.in_flight > 0 {
-                let arrivals = mem::take(&mut drain.pending_arrivals);
-                drain.replay.advance(until_ms, arrivals)?;
+            if drain.replay.next_ms() == Some(at_ms)
+                || !drain.pending_arrivals.is_empty()
+                || drain.replay.has_scale_target()
+            {
+                drain
+                    .replay
+                    .advance(at_ms, mem::take(&mut drain.pending_arrivals))?;
                 active_draining.push(idx);
             }
         }
@@ -1158,7 +1162,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         for (idx, progress) in draining_progresses {
             let meta = PoolMetaSnapshot {
                 pool_id: self.draining[idx].meta.pool_id.clone(),
-                virtual_pool_id: self.draining[idx].meta.virtual_pool_id.clone(),
                 generation: self.draining[idx].meta.generation,
                 region: self.draining[idx].meta.region.clone(),
                 hardware: self.draining[idx].meta.hardware.clone(),
@@ -1174,8 +1177,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
         let mut still_draining = Vec::with_capacity(self.draining.len());
         let mut finished_artifacts = Vec::new();
-        for drain in mem::take(&mut self.draining) {
-            if drain.in_flight == 0 {
+        for mut drain in mem::take(&mut self.draining) {
+            if drain.in_flight == 0 && drain.replay.is_quiescent() {
                 let pool_id = drain.meta.pool_id.clone();
                 let generation = drain.meta.generation;
                 if let Some(rec) = self
@@ -1183,11 +1186,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     .iter_mut()
                     .find(|r| r.pool_id == pool_id && r.generation == generation)
                 {
-                    rec.retired_ms = Some(until_ms);
+                    rec.retired_ms = Some(at_ms);
                 }
-                let (tail, artifacts) = drain.replay.finish()?;
+                let (tail, artifacts) = drain.replay.finish(at_ms)?;
                 self.emit_samples(&drain.meta, tail.samples)?;
-                finished_artifacts.push((drain.meta, artifacts));
+                finished_artifacts.push((drain.meta, artifacts, false));
             } else {
                 still_draining.push(drain);
             }
@@ -1214,7 +1217,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     req.first_token_at_ms = Some(event.at_ms);
                     let req_id = req.request_id.clone();
                     let sess_id = req.session_id.clone();
-                    let vpool = req.virtual_pool_id.clone();
                     let pool_gen = req.pool_generation;
                     if draining_idx.is_none()
                         && let Some(pool) = self.pools.get_mut(pool_id)
@@ -1229,7 +1231,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         req_id,
                         sess_id,
                         Some(pool_id.to_owned()),
-                        Some(vpool),
                         Some(pool_gen),
                         None,
                     )?;
@@ -1273,7 +1274,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     req.request_id.clone(),
                     req.session_id.clone(),
                     Some(req.pool_id.clone()),
-                    Some(req.virtual_pool_id.clone()),
                     Some(req.pool_generation),
                     Some(status),
                 )?;
@@ -1312,14 +1312,23 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 turn_idx,
             } => self.on_session_turn(session_idx, turn_idx)?,
             EventKind::ResponseArrives { client_id } => self.on_response_arrives(client_id)?,
-            EventKind::RelayTick { pool_id } => self.on_relay_tick(&pool_id),
+            EventKind::RelayTick {
+                pool_id,
+                generation,
+            } => self.on_relay_tick(&pool_id, generation),
             EventKind::RelayDeliver {
                 target_region,
                 pool_id,
                 load,
             } => {
-                self.router
-                    .on_load_report(&target_region, &pool_id, load, self.now_ms);
+                if self
+                    .pools
+                    .get(&pool_id)
+                    .is_some_and(|pool| pool.generation == load.incarnation && pool.is_routable())
+                {
+                    self.router
+                        .on_load_report(&target_region, &pool_id, load, self.now_ms);
+                }
             }
             EventKind::PoolReady {
                 pool_id,
@@ -1345,7 +1354,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 }
             }
             EventKind::Scheduled { idx } => self.on_scheduled(idx)?,
-            EventKind::ScheduledEnd { idx } => self.on_scheduled_end(idx)?,
+            EventKind::ScheduledEnd {
+                idx,
+                outage_generation,
+            } => self.on_scheduled_end(idx, outage_generation)?,
         }
         Ok(())
     }
@@ -1478,7 +1490,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .filter_map(|id| self.pools.get(id))
             .map(|p| FleetPoolCandidate {
                 pool_id: &p.id,
-                virtual_pool_id: &p.virtual_pool_id,
                 region: &p.region,
                 model: &p.model,
                 in_flight: p.in_flight,
@@ -1515,7 +1526,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 ok: false,
                 status_code: Some(503),
                 pool_id: None,
-                virtual_pool_id: None,
                 pool_region: None,
                 matched_rule_id,
                 spilled_over: spilled_over.then_some(true),
@@ -1542,7 +1552,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 session_id,
                 None,
                 None,
-                None,
                 Some(ReplayTerminalStatus::Rejected),
             )?;
             return Ok(());
@@ -1553,7 +1562,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             return Ok(());
         };
         let pool_region = pool_snapshot.region.clone();
-        let virtual_pool_id = pool_snapshot.virtual_pool_id.clone();
         let pool_generation = pool_snapshot.generation;
         let dispatched_ms = sent_at_ms + decision.affinity_overhead_ms;
 
@@ -1587,7 +1595,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 ok: false,
                 status_code: Some(504),
                 pool_id: Some(pool_id.clone()),
-                virtual_pool_id: Some(virtual_pool_id.clone()),
                 pool_region: Some(pool_region),
                 matched_rule_id,
                 spilled_over: spilled_over.then_some(true),
@@ -1613,7 +1620,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 request_id,
                 session_id,
                 Some(pool_id),
-                Some(virtual_pool_id),
                 Some(pool_generation),
                 Some(ReplayTerminalStatus::Failed),
             )?;
@@ -1661,7 +1667,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             request_id.clone(),
             session_id.clone(),
             Some(pool_id.clone()),
-            Some(virtual_pool_id.clone()),
             Some(pool_generation),
             None,
         )?;
@@ -1686,7 +1691,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 net_req_ms: tx.delay_ms,
                 pool_arrival_ms,
                 pool_id,
-                virtual_pool_id,
                 matched_rule_id,
                 spilled_over,
                 pool_region,
@@ -1732,57 +1736,24 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             );
         };
 
-        let matching_vpool = |vpool: &str| -> Vec<&PoolState> {
-            all_routable
-                .iter()
-                .copied()
-                .filter(|p| p.virtual_pool_id == vpool || p.id == vpool)
-                .collect()
-        };
-
-        let primary = matching_vpool(&matched.target_virtual_pool);
-        let primary_has_headroom = primary.iter().any(|p| p.in_flight < p.max_concurrency());
-
-        if !primary.is_empty()
-            && (primary_has_headroom || matched.spillover_virtual_pools.is_empty())
-        {
-            return (
-                primary.into_iter().map(|p| p.id.clone()).collect(),
-                matched.matched_rule_id,
-                false,
-            );
+        let targets = std::iter::once(&matched.target_pool_id).chain(&matched.spillover_pool_ids);
+        let candidates: Vec<_> = targets
+            .enumerate()
+            .filter_map(|(index, id)| {
+                all_routable
+                    .iter()
+                    .find(|pool| &pool.id == id)
+                    .map(|&pool| (index, pool))
+            })
+            .collect();
+        let selected = candidates
+            .iter()
+            .find(|(_, pool)| pool.in_flight < pool.max_concurrency())
+            .or_else(|| candidates.first());
+        match selected {
+            Some((index, pool)) => (vec![pool.id.clone()], matched.matched_rule_id, *index > 0),
+            None => (Vec::new(), matched.matched_rule_id, false),
         }
-
-        for spill_vp in &matched.spillover_virtual_pools {
-            let spill = matching_vpool(spill_vp);
-            if spill.iter().any(|p| p.in_flight < p.max_concurrency()) {
-                return (
-                    spill.into_iter().map(|p| p.id.clone()).collect(),
-                    matched.matched_rule_id,
-                    true,
-                );
-            }
-        }
-
-        if !primary.is_empty() {
-            return (
-                primary.into_iter().map(|p| p.id.clone()).collect(),
-                matched.matched_rule_id,
-                false,
-            );
-        }
-        for spill_vp in &matched.spillover_virtual_pools {
-            let spill = matching_vpool(spill_vp);
-            if !spill.is_empty() {
-                return (
-                    spill.into_iter().map(|p| p.id.clone()).collect(),
-                    matched.matched_rule_id,
-                    true,
-                );
-            }
-        }
-
-        (Vec::new(), matched.matched_rule_id, false)
     }
 
     fn on_response_arrives(&mut self, client_id: u64) -> Result<()> {
@@ -1821,7 +1792,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             req.request_id.clone(),
             req.session_id.clone(),
             Some(req.pool_id.clone()),
-            Some(req.virtual_pool_id.clone()),
             Some(req.pool_generation),
             Some(if ok {
                 ReplayTerminalStatus::Completed
@@ -1844,7 +1814,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             ok,
             status_code: Some(status),
             pool_id: Some(req.pool_id),
-            virtual_pool_id: Some(req.virtual_pool_id),
             pool_region: Some(req.pool_region),
             matched_rule_id: req.matched_rule_id,
             spilled_over: req.spilled_over.then_some(true),
@@ -1888,11 +1857,12 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         Ok(())
     }
 
-    fn on_relay_tick(&mut self, pool_id: &str) {
-        if self.horizon_ms.is_finite() && self.now_ms > self.horizon_ms + self.cfg.drain_limit_ms {
-            return;
-        }
-        let Some(p) = self.pools.get(pool_id) else {
+    fn on_relay_tick(&mut self, pool_id: &str, generation: u64) {
+        let Some(p) = self
+            .pools
+            .get(pool_id)
+            .filter(|pool| pool.generation == generation && pool.status != PoolStatus::Down)
+        else {
             return;
         };
         let window_ms = p.relay_window_ms;
@@ -1926,6 +1896,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 self.now_ms + (window_ms as f64),
                 EventKind::RelayTick {
                     pool_id: pool_id.to_owned(),
+                    generation,
                 },
             );
         }
@@ -1951,24 +1922,27 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 _ => "scenario".to_owned(),
             });
 
+        let mut outage_generation = None;
         match ev.event_type.as_str() {
             "pool_down" | "pool_outage" => {
                 if let Some(id) = ev.pool_id.as_deref() {
-                    let old_gen = self.pools.get(id).map(|p| p.generation);
-                    if let Some(p) = self.pools.get_mut(id) {
-                        p.status = PoolStatus::Down;
-                        p.replay.retire();
-                    }
-                    self.router.on_pool_retired(id);
-                    if let Some(g) = old_gen
-                        && let Some(rec) = self
-                            .pool_records
-                            .iter_mut()
-                            .find(|r| r.pool_id == id && r.generation == g)
+                    if let Some(pool) = self.pools.get_mut(id)
+                        && pool.status != PoolStatus::Down
                     {
-                        rec.retired_ms = Some(self.now_ms);
+                        pool.status = PoolStatus::Down;
+                        let meta = pool.meta_snapshot();
+                        outage_generation = Some(meta.generation);
+                        let (tail, artifacts) = pool.replay.finish(self.now_ms)?;
+                        self.router.on_pool_retired(id);
+                        self.mark_retired(id, meta.generation);
+                        self.fail_pool_in_flight(
+                            id,
+                            meta.generation,
+                            "pool outage during in-flight generation",
+                        )?;
+                        self.emit_samples(&meta, tail.samples)?;
+                        self.merge_pool_artifacts(vec![(meta, artifacts, true)]);
                     }
-                    self.fail_pool_in_flight(id, "pool outage during in-flight generation")?;
                     self.record_executed(&ev.event_type, format!("pool {id} down"));
                     self.push_timeline_event(
                         self.now_ms,
@@ -2013,7 +1987,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     p.engine.scale_to(replicas);
                     let after_gpus = p.engine.total_gpus();
                     p.kv_total_blocks = p.engine.total_kv_blocks();
-                    p.replay.set_workers(&p.engine);
+                    if p.status != PoolStatus::Down {
+                        p.replay.set_workers(&p.engine);
+                    }
                     self.record_executed(
                         "pool_scale",
                         format!("pool {id} scaled to {replicas} replicas"),
@@ -2048,8 +2024,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     self.record_executed(
                         "pool_add",
                         format!(
-                            "pool {pool_id} added (virtual={}, hw={}, gpus={})",
-                            pool_cfg.effective_virtual_pool_id(),
+                            "pool {pool_id} added (hw={}, gpus={})",
                             pool_cfg.engine.hardware,
                             pool_cfg.engine.total_gpus()
                         ),
@@ -2191,7 +2166,13 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         if let Some(dur) = ev.duration_ms
             && dur > 0.0
         {
-            self.schedule(self.now_ms + dur, EventKind::ScheduledEnd { idx });
+            self.schedule(
+                self.now_ms + dur,
+                EventKind::ScheduledEnd {
+                    idx,
+                    outage_generation,
+                },
+            );
         }
         Ok(())
     }
@@ -2205,7 +2186,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .map(|p| {
                 json!({
                     "id": p.id,
-                    "virtual_pool_id": p.virtual_pool_id,
                     "region": p.region,
                     "model": p.model,
                     "hardware": p.engine.hardware,
@@ -2245,23 +2225,26 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     let same_topology = existing.status == PoolStatus::Healthy
                         && existing.region == target.region
                         && existing.model == target.model
-                        && existing.virtual_pool_id == target.effective_virtual_pool_id()
+                        && existing.local_router == target.local_router
+                        && existing.relay_window_ms == target.relay_report_window_ms
                         && existing.engine.hardware == target.engine.hardware
                         && existing.engine.mode == target.engine.mode
-                        && existing.engine.backend == target.engine.backend
-                        && existing.engine.max_sequences == target.engine.max_sequences
-                        && existing.engine.max_batched_tokens == target.engine.max_batched_tokens
-                        && existing.engine.kv_cache.num_gpu_blocks
-                            == target.engine.kv_cache.num_gpu_blocks;
+                        && existing.engine.parallelism == target.engine.parallelism
+                        && existing.engine.startup_delay_ms == target.engine.startup_delay_ms
+                        && existing.engine.handoff_latency_ms == target.engine.handoff_latency_ms
+                        && existing.engine.rank_config() == target.engine.rank_config();
                     if same_topology {
-                        if existing.engine.decode_workers() != target.engine.decode_workers()
-                            || existing.engine.prefill_workers() != target.engine.prefill_workers()
-                        {
+                        let resized = existing.engine.decode_workers()
+                            != target.engine.decode_workers()
+                            || existing.engine.prefill_workers() != target.engine.prefill_workers();
+                        if resized || existing.max_concurrency_override != target.max_concurrency {
                             let p = self.pools.get_mut(&target.id).unwrap();
                             p.engine = target.engine.clone();
                             p.max_concurrency_override = target.max_concurrency;
                             p.kv_total_blocks = p.engine.total_kv_blocks();
-                            p.replay.set_workers(&p.engine);
+                            if resized {
+                                p.replay.set_workers(&p.engine);
+                            }
                             updated.push(target.id.clone());
                         }
                     } else {
@@ -2289,7 +2272,6 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .map(|p| {
                 json!({
                     "id": p.id,
-                    "virtual_pool_id": p.virtual_pool_id,
                     "region": p.region,
                     "model": p.model,
                     "hardware": p.engine.hardware,
@@ -2350,61 +2332,58 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         };
         let entry = self.pool_peaks.entry(pool_id.to_owned()).or_insert(0);
         *entry = (*entry).max(pool.peak_in_flight);
-        pool.status = PoolStatus::Retired;
+        if pool.status == PoolStatus::Down {
+            return Ok(());
+        }
         self.router.on_pool_retired(pool_id);
 
-        if graceful {
-            let meta = pool.meta_snapshot();
+        let meta = pool.meta_snapshot();
+        if graceful && (pool.in_flight > 0 || !pool.replay.is_quiescent()) {
             if let Some(rec) = self
                 .pool_records
                 .iter_mut()
-                .find(|r| r.pool_id == pool.id && r.generation == pool.generation)
+                .find(|rec| rec.pool_id == pool.id && rec.generation == pool.generation)
             {
                 rec.draining_ms = Some(self.now_ms);
             }
-            if pool.in_flight > 0 {
-                self.draining.push(DrainingGeneration {
-                    meta,
-                    replay: pool.replay,
-                    in_flight: pool.in_flight,
-                    has_arrivals: pool.has_arrivals || !pool.pending_arrivals.is_empty(),
-                    pending_arrivals: pool.pending_arrivals,
-                });
-            } else {
-                if let Some(rec) = self
-                    .pool_records
-                    .iter_mut()
-                    .find(|r| r.pool_id == pool.id && r.generation == pool.generation)
-                {
-                    rec.retired_ms = Some(self.now_ms);
-                }
-                let (tail, artifacts) = pool.replay.finish()?;
-                self.emit_samples(&meta, tail.samples)?;
-                self.merge_pool_artifacts(vec![(meta, artifacts)]);
-            }
+            self.draining.push(DrainingGeneration {
+                meta,
+                replay: pool.replay,
+                in_flight: pool.in_flight,
+                pending_arrivals: pool.pending_arrivals,
+            });
         } else {
-            let meta = pool.meta_snapshot();
-            pool.replay.retire();
-            if let Some(rec) = self
-                .pool_records
-                .iter_mut()
-                .find(|r| r.pool_id == pool.id && r.generation == pool.generation)
-            {
-                rec.retired_ms = Some(self.now_ms);
+            self.mark_retired(pool_id, pool.generation);
+            if !graceful {
+                self.fail_pool_in_flight(pool_id, pool.generation, "pool retired ungracefully")?;
             }
-            self.fail_pool_in_flight(pool_id, "pool retired ungracefully")?;
-            let (tail, artifacts) = pool.replay.finish()?;
+            let (tail, artifacts) = pool.replay.finish(self.now_ms)?;
             self.emit_samples(&meta, tail.samples)?;
-            self.merge_pool_artifacts(vec![(meta, artifacts)]);
+            self.merge_pool_artifacts(vec![(meta, artifacts, pool.in_flight > 0)]);
         }
         Ok(())
     }
 
-    fn on_scheduled_end(&mut self, idx: usize) -> Result<()> {
+    fn mark_retired(&mut self, pool_id: &str, generation: u64) {
+        if let Some(rec) = self
+            .pool_records
+            .iter_mut()
+            .find(|rec| rec.pool_id == pool_id && rec.generation == generation)
+        {
+            rec.retired_ms.get_or_insert(self.now_ms);
+        }
+    }
+
+    fn on_scheduled_end(&mut self, idx: usize, outage_generation: Option<u64>) -> Result<()> {
         let ev = self.events[idx].clone();
         match ev.event_type.as_str() {
             "pool_down" | "pool_outage" => {
-                if let Some(id) = ev.pool_id.as_deref() {
+                if let Some(id) = ev.pool_id.as_deref()
+                    && self
+                        .pools
+                        .get(id)
+                        .is_some_and(|pool| Some(pool.generation) == outage_generation)
+                {
                     self.restart_pool(id, true)?;
                 }
             }
@@ -2450,149 +2429,111 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     }
 
     fn restart_pool(&mut self, pool_id: &str, from_outage: bool) -> Result<()> {
-        let Some(p) = self.pools.get(pool_id) else {
+        let Some(pool) = self.pools.get(pool_id) else {
             return Ok(());
         };
-        let old_gen = p.generation;
-        let new_gen = old_gen + 1;
-        let engine = p.engine.clone();
-        let relay_window_ms = p.relay_window_ms;
-        let region = p.region.clone();
-        let virtual_pool_id = p.virtual_pool_id.clone();
-        let old_meta = p.meta_snapshot();
-        let startup = engine.startup_delay_ms.max(0.0);
-        let capture = self.pool_capture_config(relay_window_ms);
-        let fresh = PoolReplay::spawn(
-            pool_id.to_owned(),
-            new_gen,
-            &engine,
-            capture,
-            self.pool_runner.clone(),
-        )?;
-
-        let old_replay = {
-            let p = self.pools.get_mut(pool_id).unwrap();
-            p.status = PoolStatus::Healthy;
-            p.ready_at_ms = (startup > 0.0).then_some(self.now_ms + startup);
-            p.generation = new_gen;
-            p.in_flight = 0;
-            p.generating = 0;
-            p.kv_active_blocks = 0;
-            p.kv_total_blocks = engine.total_kv_blocks();
-            p.pending_arrivals.clear();
-            p.has_arrivals = false;
-            mem::replace(&mut p.replay, fresh)
+        if from_outage && pool.status != PoolStatus::Down {
+            return Ok(());
+        }
+        let config = PoolConfig {
+            id: pool.id.clone(),
+            region: pool.region.clone(),
+            model: pool.model.clone(),
+            engine: pool.engine.clone(),
+            local_router: pool.local_router,
+            max_concurrency: pool.max_concurrency_override,
+            relay_report_window_ms: pool.relay_window_ms,
         };
-        let (tail, artifacts) = old_replay.finish()?;
-        self.emit_samples(&old_meta, tail.samples)?;
-        self.merge_pool_artifacts(vec![(old_meta, artifacts)]);
-        self.fail_pool_in_flight(pool_id, "pool restarted during in-flight generation")?;
-
-        if let Some(rec) = self
-            .pool_records
-            .iter_mut()
-            .find(|r| r.pool_id == pool_id && r.generation == old_gen)
-            && rec.retired_ms.is_none()
-        {
-            rec.retired_ms = Some(self.now_ms);
-        }
-        self.pool_records.push(PoolGenerationRecord {
-            pool_id: pool_id.to_owned(),
-            virtual_pool_id: Some(virtual_pool_id),
-            region: Some(region),
-            hardware: Some(engine.hardware.clone()),
-            mode: Some(engine.mode_name().to_owned()),
-            total_gpus: Some(engine.total_gpus()),
-            generation: new_gen,
-            started_ms: self.now_ms,
-            joined_ms: self.now_ms + startup,
-            draining_ms: None,
-            retired_ms: None,
-            requests: 0,
-        });
-        if startup > 0.0 {
-            self.schedule(
-                self.now_ms + startup,
-                EventKind::PoolReady {
-                    pool_id: pool_id.to_owned(),
-                    generation: new_gen,
-                },
-            );
-        }
+        self.retire_pool(pool_id, false)?;
+        self.spawn_pool(&config, self.now_ms, true)?;
+        let generation = self.pools[pool_id].generation;
         self.record_executed(
             if from_outage {
                 "pool_up"
             } else {
                 "pool_restart"
             },
-            format!("pool {pool_id} now generation {new_gen}"),
+            format!("pool {pool_id} now generation {generation}"),
         );
         Ok(())
     }
 
-    fn fail_pool_in_flight(&mut self, pool_id: &str, reason: &str) -> Result<()> {
-        let victims: Vec<Uuid> = self
+    fn fail_pool_in_flight(&mut self, pool_id: &str, generation: u64, reason: &str) -> Result<()> {
+        let mut victims: Vec<_> = self
             .in_flight
             .iter()
-            .filter(|(_, r)| r.pool_id == pool_id)
+            .filter(|(_, r)| r.pool_id == pool_id && r.pool_generation == generation)
             .map(|(&uuid, _)| uuid)
             .collect();
+        victims.sort_unstable();
         for uuid in victims {
-            if let Some(req) = self.in_flight.remove(&uuid) {
-                let meets_sla = req
-                    .sla_tier
-                    .as_deref()
-                    .and_then(|t| self.sla_by_tier.contains_key(t).then_some(false));
-                self.push_lifecycle_event(
-                    self.now_ms,
-                    "causal_terminal",
-                    req.uuid,
-                    req.request_id.clone(),
-                    req.session_id.clone(),
-                    Some(req.pool_id.clone()),
-                    Some(req.virtual_pool_id.clone()),
-                    Some(req.pool_generation),
-                    Some(ReplayTerminalStatus::Failed),
-                )?;
-                self.emit_record(RequestRecord {
-                    request_id: Some(req.request_id),
-                    stream_id: req.stream_id,
-                    tenant_id: req.tenant_id,
-                    app_id: req.app_id,
-                    client_region: req.client_region,
-                    model: req.model,
-                    session_id: req.session_id,
-                    sla_tier: req.sla_tier,
-                    ok: false,
-                    status_code: Some(503),
-                    pool_id: Some(req.pool_id),
-                    virtual_pool_id: Some(req.virtual_pool_id),
-                    pool_region: Some(req.pool_region),
-                    matched_rule_id: req.matched_rule_id,
-                    spilled_over: req.spilled_over.then_some(true),
-                    sent_at_ms: req.sent_at_ms,
-                    first_token_at_ms: req.first_token_at_ms,
-                    completed_at_ms: Some(self.now_ms),
-                    ttft_ms: None,
-                    itl_ms: None,
-                    tpot_ms: None,
-                    e2e_ms: None,
-                    meets_sla,
-                    input_tokens: req.input_tokens,
-                    output_tokens: req.output_tokens,
-                    reused_input_tokens: req.reused_input_tokens,
-                    worker_id: req.worker_id,
-                    egress_bytes: req.egress_bytes,
-                    error: Some(reason.to_owned()),
-                })?;
-            }
+            let request = self.in_flight.remove(&uuid).unwrap();
+            self.record_interrupted(request, Some(503), reason)?;
         }
-        if let Some(p) = self.pools.get_mut(pool_id) {
-            p.in_flight = 0;
-            p.generating = 0;
-            p.pending_arrivals.clear();
+        if let Some(pool) = self.pools.get_mut(pool_id)
+            && pool.generation == generation
+        {
+            pool.in_flight = 0;
+            pool.generating = 0;
+            pool.pending_arrivals.clear();
         }
         Ok(())
+    }
+
+    fn record_interrupted(
+        &mut self,
+        req: ActiveRequest,
+        status_code: Option<u16>,
+        reason: &str,
+    ) -> Result<()> {
+        let meets_sla = req
+            .sla_tier
+            .as_deref()
+            .and_then(|tier| self.sla_by_tier.contains_key(tier).then_some(false));
+        self.push_lifecycle_event(
+            self.now_ms,
+            if status_code.is_some() {
+                "causal_terminal"
+            } else {
+                "incomplete"
+            },
+            req.uuid,
+            req.request_id.clone(),
+            req.session_id.clone(),
+            Some(req.pool_id.clone()),
+            Some(req.pool_generation),
+            status_code.map(|_| ReplayTerminalStatus::Failed),
+        )?;
+        self.emit_record(RequestRecord {
+            request_id: Some(req.request_id),
+            stream_id: req.stream_id,
+            tenant_id: req.tenant_id,
+            app_id: req.app_id,
+            client_region: req.client_region,
+            model: req.model,
+            session_id: req.session_id,
+            sla_tier: req.sla_tier,
+            ok: false,
+            status_code,
+            pool_id: Some(req.pool_id),
+            pool_region: Some(req.pool_region),
+            matched_rule_id: req.matched_rule_id,
+            spilled_over: req.spilled_over.then_some(true),
+            sent_at_ms: req.sent_at_ms,
+            first_token_at_ms: req.first_token_at_ms,
+            completed_at_ms: status_code.map(|_| self.now_ms),
+            ttft_ms: None,
+            itl_ms: None,
+            tpot_ms: None,
+            e2e_ms: None,
+            meets_sla,
+            input_tokens: req.input_tokens,
+            output_tokens: req.output_tokens,
+            reused_input_tokens: req.reused_input_tokens,
+            worker_id: req.worker_id,
+            egress_bytes: req.egress_bytes,
+            error: Some(reason.to_owned()),
+        })
     }
 
     fn sync_router_rtts(&mut self) {

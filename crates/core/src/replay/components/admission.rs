@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::ReplayMode;
 use crate::replay::ReplayTerminalStatus;
 use crate::replay::core::{
-    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayWorkloadSource,
+    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayClockCommand, ReplayWorkloadSource,
 };
 use crate::replay::error::{ReplayError, workload_source_boundary};
 use crate::replay::loadgen::{
@@ -373,6 +373,13 @@ impl PendingAgenticRuntimeFeedback {
     }
 }
 
+pub(crate) enum ControlledStep {
+    Stop(f64),
+    Idle(f64),
+    Sample(f64),
+    Settle { at_ms: f64, scaling_ticks: usize },
+}
+
 pub(crate) struct AdmissionQueue<Metadata = NoReplayMetadata> {
     source: AdmissionSource,
     mode: ReplayMode,
@@ -431,6 +438,65 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
 
     pub(crate) fn is_external(&self) -> bool {
         matches!(self.source, AdmissionSource::External(_))
+    }
+
+    pub(crate) fn clock_origin_ms(&self) -> Option<f64> {
+        match &self.source {
+            AdmissionSource::External(external) => external.source.clock_origin_ms(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn coordinate_clock(
+        &mut self,
+        now_ms: f64,
+        next_ms: Option<f64>,
+        canonical_ms: Option<f64>,
+        quiescent: bool,
+    ) -> Result<ControlledStep> {
+        let AdmissionSource::External(external) = &mut self.source else {
+            anyhow::bail!("coordinated clocks require an external source");
+        };
+        let command = external
+            .source
+            .coordinate_clock(now_ms, next_ms, quiescent)
+            .map_err(workload_source_boundary)?;
+        let (at_ms, scaling_ticks) = match command {
+            ReplayClockCommand::Stop { at_ms } => {
+                anyhow::ensure!(
+                    at_ms.is_finite()
+                        && at_ms >= now_ms
+                        && next_ms.is_none_or(|next| at_ms <= next),
+                    "invalid replay cutoff {at_ms} at {now_ms}, next deadline is {next_ms:?}"
+                );
+                return Ok(ControlledStep::Stop(at_ms));
+            }
+            ReplayClockCommand::Advance {
+                at_ms,
+                scaling_ticks,
+            } => (at_ms, scaling_ticks),
+        };
+        anyhow::ensure!(
+            at_ms.is_finite() && at_ms >= now_ms && next_ms.is_none_or(|next| at_ms <= next),
+            "cannot advance replay from {now_ms} to {at_ms}, next deadline is {next_ms:?}"
+        );
+        external.wakeup_ms = external.source.next_wakeup_ms();
+        anyhow::ensure!(
+            external
+                .wakeup_ms
+                .is_none_or(|wakeup| wakeup.is_finite() && wakeup >= at_ms),
+            "coordinated arrival precedes replay time {at_ms}"
+        );
+        if scaling_ticks > 0 || canonical_ms == Some(at_ms) || external.wakeup_ms == Some(at_ms) {
+            Ok(ControlledStep::Settle {
+                at_ms,
+                scaling_ticks,
+            })
+        } else if next_ms == Some(at_ms) {
+            Ok(ControlledStep::Sample(at_ms))
+        } else {
+            Ok(ControlledStep::Idle(at_ms))
+        }
     }
 
     /// Run before engine settlement. Returns whether an external source stepped

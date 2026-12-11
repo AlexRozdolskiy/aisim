@@ -63,9 +63,8 @@ pub struct FleetSimConfig {
     /// [`TraceRequestConfig::prefix_hashes`].
     #[serde(default = "default_prefix_block_tokens")]
     pub prefix_block_tokens: usize,
-    /// Lockstep quantum: pools advance together in windows of this length,
-    /// and the router sees a pool's completions at the end of the window
-    /// they fall in.
+    /// Legacy synchronization interval, accepted for existing scenarios.
+    /// Pool and fleet deadlines now determine advancement.
     #[serde(default = "default_sync_interval")]
     pub sync_interval_ms: f64,
     /// How long past `duration_ms` in-flight requests may run before the
@@ -116,14 +115,13 @@ pub struct LinkConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
     pub id: String,
-    /// Optional logical virtual pool targeted by [`crate::fleet::FleetRoutingPolicy`].
-    /// Defaults to `id` when omitted.
-    #[serde(default)]
-    pub virtual_pool_id: Option<String>,
     pub region: String,
     pub model: String,
     #[serde(default)]
     pub engine: PoolEngineConfig,
+    /// Worker placement for this pool. KV-aware placement requires a pool runner adapter.
+    #[serde(default)]
+    pub local_router: LocalRouter,
     /// Capacity the pool's Relay reports; defaults to
     /// `max_sequences * replicas`.
     #[serde(default)]
@@ -132,10 +130,12 @@ pub struct PoolConfig {
     pub relay_report_window_ms: u64,
 }
 
-impl PoolConfig {
-    pub fn effective_virtual_pool_id(&self) -> &str {
-        self.virtual_pool_id.as_deref().unwrap_or(&self.id)
-    }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalRouter {
+    #[default]
+    RoundRobin,
+    KvRouter,
 }
 
 fn default_relay_window() -> u64 {
@@ -146,10 +146,6 @@ fn default_relay_window() -> u64 {
 pub struct RoutingConfig {
     #[serde(default = "default_routing_policy")]
     pub policy: String,
-    /// Local pool router mode (`"kv_router"` for KV-aware routing when a
-    /// Dynamo local router adapter is plugged in, or `"round_robin"`).
-    #[serde(default = "default_local_router")]
-    pub local_router: String,
     #[serde(default = "default_headroom")]
     pub headroom_factor: f64,
     #[serde(default = "default_idle_ttl")]
@@ -172,7 +168,6 @@ impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
             policy: default_routing_policy(),
-            local_router: default_local_router(),
             headroom_factor: default_headroom(),
             idle_ttl_sec: default_idle_ttl(),
             cache_ttl_sec: None,
@@ -187,9 +182,6 @@ impl Default for RoutingConfig {
 
 fn default_routing_policy() -> String {
     "least_in_flight".into()
-}
-fn default_local_router() -> String {
-    "kv_router".into()
 }
 fn default_headroom() -> f64 {
     2.0

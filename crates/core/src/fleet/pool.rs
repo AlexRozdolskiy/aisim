@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One pool generation: an AISim replay on its own thread, advanced in
-//! lockstep with the fleet.
+//! timestamp order with the fleet.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -13,14 +13,15 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, Result, anyhow, bail};
 use uuid::Uuid;
 
+use crate::fleet::config::LocalRouter;
 use crate::fleet::engine::{
     FleetPoolComposition, FleetScaling, PoolEngineConfig, RequestObservations, ScaleTarget,
 };
 use crate::replay::{
     DirectRequest, OfflineRuntimeEvidence, PerRequestRecord, ReplayCaptureOptions,
-    ReplayDeterminism, ReplayEngineFactory, ReplayReport, ReplayScalingPolicy, ReplaySpec,
-    ReplayTelemetryObserver, ReplayTelemetrySnapshot, ReplayTerminalStatus, ReplayWorkloadSource,
-    Replayer,
+    ReplayClockCommand, ReplayDeterminism, ReplayEngineFactory, ReplayReport, ReplayScalingPolicy,
+    ReplaySpec, ReplayTelemetryObserver, ReplayTelemetrySnapshot, ReplayTerminalStatus,
+    ReplayWorkloadSource, Replayer,
 };
 
 /// Context handed to a pluggable [`FleetPoolRunner`] when starting one pool
@@ -29,6 +30,7 @@ use crate::replay::{
 pub struct PoolReplayRequest {
     pub pool_id: String,
     pub generation: u64,
+    pub local_router: LocalRouter,
     pub engine: PoolEngineConfig,
     pub spec: ReplaySpec,
     pub capture_opts: ReplayCaptureOptions,
@@ -41,8 +43,9 @@ pub struct PoolReplayRequest {
 
 /// Pluggable per-pool AISim replay runner (e.g. Dynamo KV-aware local router).
 ///
-/// When omitted, [`crate::fleet::FleetReplayer`] runs AISim's built-in
-/// round-robin [`FleetPoolComposition`].
+/// Used by pools that select [`LocalRouter::KvRouter`]. The implementation must
+/// drive the provided source with `Replayer::run_with_source`. Round-robin
+/// pools use Replay's built-in placement.
 pub trait FleetPoolRunner: Send + Sync {
     fn run_pool(&self, req: PoolReplayRequest) -> Result<ReplayReport>;
 }
@@ -63,14 +66,8 @@ pub(crate) struct PoolCaptureConfig {
 }
 
 enum Command {
-    /// Run until `until_ms`, admitting these arrivals, which are all at or
-    /// after the end of the previous window and before `until_ms`.
-    Advance {
-        until_ms: f64,
-        arrivals: Vec<Arrival>,
-    },
-    /// Admit nothing more; finish what is in flight.
-    Finish,
+    Advance { at_ms: f64, arrivals: Vec<Arrival> },
+    Stop { at_ms: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,13 +93,15 @@ pub(crate) struct KvGauges {
     pub(crate) total_blocks: u64,
 }
 
-/// What a replay did during one window.
+/// What a replay did since yielding to Fleet at its last timestamp.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
+    pub(crate) next_ms: Option<f64>,
+    pub(crate) quiescent: bool,
     pub(crate) events: Vec<PoolEvent>,
     /// From the latest telemetry sample, if any yet.
     pub(crate) kv: Option<KvGauges>,
-    /// Telemetry samples emitted during this window (streamed continuously).
+    /// Telemetry samples emitted since the previous advancement.
     pub(crate) samples: Vec<ReplayTelemetrySnapshot>,
 }
 
@@ -114,7 +113,7 @@ pub(crate) struct PoolReplayArtifacts {
 }
 
 enum Message {
-    Reached(Progress),
+    Ready(Progress),
     Done(std::result::Result<(Progress, Box<PoolReplayArtifacts>), String>),
 }
 
@@ -126,8 +125,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn take_progress(&mut self) -> Progress {
+    fn take_progress(&mut self, next_ms: Option<f64>, quiescent: bool) -> Progress {
         Progress {
+            next_ms,
+            quiescent,
             events: mem::take(&mut self.events),
             kv: self.kv,
             samples: mem::take(&mut self.samples),
@@ -135,54 +136,66 @@ impl Shared {
     }
 }
 
-struct LockstepSource {
+struct FleetWorkloadSource {
     commands: Receiver<Command>,
     messages: Sender<Message>,
     shared: Arc<Mutex<Shared>>,
     observations: RequestObservations,
     pending: VecDeque<Arrival>,
-    until_ms: f64,
-    finishing: bool,
+    origin_ms: f64,
+    scale: Arc<ScaleTarget>,
     /// Requests that have emitted a token and not yet terminated.
     started: HashSet<Uuid>,
 }
 
-impl LockstepSource {
-    fn accept(&mut self, command: Option<Command>) {
-        match command {
-            Some(Command::Advance { until_ms, arrivals }) => {
-                self.until_ms = until_ms;
-                self.pending.extend(arrivals);
-            }
-            Some(Command::Finish) | None => self.finishing = true,
-        }
-    }
-
+impl FleetWorkloadSource {
     fn push(&self, event: PoolEvent) {
         self.shared.lock().unwrap().events.push(event);
     }
 }
 
-impl ReplayWorkloadSource for LockstepSource {
-    fn next_wakeup_ms(&mut self) -> Option<f64> {
-        let next_arrival = self.pending.front().map(|a| a.at_ms);
-        if self.finishing {
-            next_arrival
-        } else {
-            Some(next_arrival.map_or(self.until_ms, |at| at.min(self.until_ms)))
+impl ReplayWorkloadSource for FleetWorkloadSource {
+    fn clock_origin_ms(&self) -> Option<f64> {
+        Some(self.origin_ms)
+    }
+
+    fn coordinate_clock(
+        &mut self,
+        now_ms: f64,
+        next_ms: Option<f64>,
+        quiescent: bool,
+    ) -> Result<ReplayClockCommand> {
+        let progress = self
+            .shared
+            .lock()
+            .unwrap()
+            .take_progress(next_ms, quiescent);
+        if self.messages.send(Message::Ready(progress)).is_err() {
+            return Ok(ReplayClockCommand::Stop { at_ms: now_ms });
         }
+        Ok(match self.commands.recv() {
+            Ok(Command::Advance { at_ms, arrivals }) => {
+                if !arrivals.is_empty() {
+                    self.pending.extend(arrivals);
+                    self.pending
+                        .make_contiguous()
+                        .sort_by(|left, right| left.at_ms.total_cmp(&right.at_ms));
+                }
+                ReplayClockCommand::Advance {
+                    at_ms,
+                    scaling_ticks: self.scale.pending_count(),
+                }
+            }
+            Ok(Command::Stop { at_ms }) => ReplayClockCommand::Stop { at_ms },
+            Err(_) => ReplayClockCommand::Stop { at_ms: now_ms },
+        })
+    }
+
+    fn next_wakeup_ms(&mut self) -> Option<f64> {
+        self.pending.front().map(|a| a.at_ms)
     }
 
     fn pop_ready(&mut self, now_ms: f64, _cluster_in_flight: usize) -> Result<Vec<DirectRequest>> {
-        if !self.finishing && now_ms >= self.until_ms {
-            let progress = self.shared.lock().unwrap().take_progress();
-            if self.messages.send(Message::Reached(progress)).is_err() {
-                self.finishing = true;
-            } else {
-                let command = self.commands.recv().ok();
-                self.accept(command);
-            }
-        }
         let mut ready = Vec::new();
         while self.pending.front().is_some_and(|a| a.at_ms <= now_ms) {
             ready.push(self.pending.pop_front().unwrap().request);
@@ -222,7 +235,7 @@ impl ReplayWorkloadSource for LockstepSource {
     }
 
     fn is_drained(&self) -> bool {
-        self.finishing && self.pending.is_empty()
+        false
     }
 }
 
@@ -249,23 +262,34 @@ impl ReplayTelemetryObserver for TelemetryObserver {
 
 /// Handle to a pool generation's replay thread.
 pub(crate) struct PoolReplay {
-    commands: Sender<Command>,
+    commands: Option<Sender<Command>>,
     messages: Receiver<Message>,
     thread: Option<JoinHandle<()>>,
     scale: Arc<ScaleTarget>,
     label: String,
+    next_ms: Option<f64>,
+    quiescent: bool,
 }
 
 impl PoolReplay {
-    /// Start a replay of `engine`, idle until the first [`Self::advance`].
+    /// Start a replay at the pool generation’s initial timestamp.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         pool_id: String,
         generation: u64,
+        origin_ms: f64,
+        local_router: LocalRouter,
         engine: &PoolEngineConfig,
         capture: PoolCaptureConfig,
         pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     ) -> Result<Self> {
         let label = format!("{pool_id}#{generation}");
+        let pool_runner = match local_router {
+            LocalRouter::RoundRobin => None,
+            LocalRouter::KvRouter => {
+                Some(pool_runner.context("kv_router requires a FleetPoolRunner adapter")?)
+            }
+        };
         let spec = engine
             .replay_spec(capture.capture_per_request)
             .with_context(|| format!("pool {label}: invalid engine config"))?;
@@ -282,6 +306,8 @@ impl PoolReplay {
                 let outcome = run_replay(
                     thread_pool_id,
                     generation,
+                    origin_ms,
+                    local_router,
                     engine_cfg,
                     spec,
                     thread_scale,
@@ -297,26 +323,51 @@ impl PoolReplay {
                 let _ = message_tx.send(Message::Done(outcome));
             })
             .context("spawn pool replay thread")?;
-        Ok(Self {
-            commands: command_tx,
+        let mut pool = Self {
+            commands: Some(command_tx),
             messages: message_rx,
             thread: Some(thread),
             scale,
             label,
-        })
+            next_ms: None,
+            quiescent: false,
+        };
+        let initial = pool.progress()?;
+        anyhow::ensure!(
+            initial.next_ms == Some(origin_ms),
+            "pool {}: replay did not start at {origin_ms} ms",
+            pool.label
+        );
+        Ok(pool)
     }
 
-    /// Release the window ending at `until_ms`. Collect the result with
-    /// [`Self::progress`], so that all pools can run their windows at once.
-    pub(crate) fn advance(&self, until_ms: f64, arrivals: Vec<Arrival>) -> Result<()> {
+    pub(crate) fn next_ms(&self) -> Option<f64> {
+        self.next_ms
+    }
+
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.quiescent
+    }
+
+    pub(crate) fn has_scale_target(&self) -> bool {
+        self.scale.pending_count() > 0
+    }
+
+    pub(crate) fn advance(&self, at_ms: f64, arrivals: Vec<Arrival>) -> Result<()> {
         self.commands
-            .send(Command::Advance { until_ms, arrivals })
+            .as_ref()
+            .context("pool replay already stopped")?
+            .send(Command::Advance { at_ms, arrivals })
             .map_err(|_| anyhow!("pool {}: replay stopped early", self.label))
     }
 
     pub(crate) fn progress(&mut self) -> Result<Progress> {
         match self.messages.recv() {
-            Ok(Message::Reached(progress)) => Ok(progress),
+            Ok(Message::Ready(progress)) => {
+                self.next_ms = progress.next_ms;
+                self.quiescent = progress.quiescent;
+                Ok(progress)
+            }
             Ok(Message::Done(Err(error))) => bail!("pool {}: replay failed: {error}", self.label),
             Ok(Message::Done(Ok(_))) | Err(_) => {
                 self.join()?;
@@ -329,40 +380,20 @@ impl PoolReplay {
         self.scale.request(engine);
     }
 
-    /// Admit nothing more; let the replay finish its in-flight work in the
-    /// background. [`Self::finish`] collects it.
-    pub(crate) fn retire(&self) {
-        self.scale.stop();
-        let _ = self.commands.send(Command::Finish);
-    }
-
-    /// Finish in-flight work and return trailing events plus AISim telemetry artifacts.
-    pub(crate) fn finish(mut self) -> Result<(Progress, PoolReplayArtifacts)> {
-        self.retire();
-        let mut tail = Progress::default();
-        let mut artifacts = PoolReplayArtifacts::default();
-        loop {
-            match self.messages.recv() {
-                Ok(Message::Reached(progress)) => {
-                    tail.events.extend(progress.events);
-                    tail.samples.extend(progress.samples);
-                    tail.kv = progress.kv.or(tail.kv);
-                }
-                Ok(Message::Done(Ok((progress, done_artifacts)))) => {
-                    tail.events.extend(progress.events);
-                    tail.samples.extend(progress.samples);
-                    tail.kv = progress.kv.or(tail.kv);
-                    artifacts = *done_artifacts;
-                    break;
-                }
-                Ok(Message::Done(Err(error))) => {
-                    bail!("pool {}: replay failed: {error}", self.label)
-                }
-                Err(_) => break,
-            }
-        }
+    /// Finalize Replay without executing work beyond the Fleet clock.
+    pub(crate) fn finish(&mut self, at_ms: f64) -> Result<(Progress, PoolReplayArtifacts)> {
+        let Some(commands) = self.commands.take() else {
+            return Ok((Progress::default(), PoolReplayArtifacts::default()));
+        };
+        let _ = commands.send(Command::Stop { at_ms });
+        let result = self.messages.recv();
+        self.next_ms = None;
         self.join()?;
-        Ok((tail, artifacts))
+        match result {
+            Ok(Message::Done(Ok((progress, artifacts)))) => Ok((progress, *artifacts)),
+            Ok(Message::Done(Err(error))) => bail!("pool {}: replay failed: {error}", self.label),
+            _ => bail!("pool {}: replay stopped without finalizing", self.label),
+        }
     }
 
     fn join(&mut self) -> Result<()> {
@@ -377,8 +408,8 @@ impl PoolReplay {
 
 impl Drop for PoolReplay {
     fn drop(&mut self) {
-        self.scale.stop();
-        let _ = self.commands.send(Command::Finish);
+        self.commands.take();
+        let _ = self.join();
     }
 }
 
@@ -386,6 +417,8 @@ impl Drop for PoolReplay {
 fn run_replay(
     pool_id: String,
     generation: u64,
+    origin_ms: f64,
+    local_router: LocalRouter,
     engine: PoolEngineConfig,
     spec: ReplaySpec,
     scale: Arc<ScaleTarget>,
@@ -396,21 +429,16 @@ fn run_replay(
     pool_runner: Option<Arc<dyn FleetPoolRunner>>,
 ) -> Result<(Progress, PoolReplayArtifacts)> {
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let first = commands.recv().ok();
-    let mut source = LockstepSource {
+    let source = FleetWorkloadSource {
         commands,
         messages: messages.clone(),
         shared: Arc::clone(&shared),
         observations: Arc::clone(&observations),
         pending: VecDeque::new(),
-        until_ms: 0.0,
-        finishing: false,
+        origin_ms,
+        scale: Arc::clone(&scale),
         started: Default::default(),
     };
-    source.accept(first);
-    if source.finishing {
-        return Ok((Progress::default(), PoolReplayArtifacts::default()));
-    }
     let capture_opts = ReplayCaptureOptions {
         capture_per_request: capture.capture_per_request,
         capture_lifecycle_evidence: capture.capture_lifecycle_evidence,
@@ -425,6 +453,7 @@ fn run_replay(
         runner.run_pool(PoolReplayRequest {
             pool_id,
             generation,
+            local_router,
             engine,
             spec,
             capture_opts,
@@ -445,7 +474,7 @@ fn run_replay(
             .run_with_source(Box::new(source))?
     };
     let mut guard = shared.lock().unwrap();
-    let progress = guard.take_progress();
+    let progress = guard.take_progress(None, false);
     drop(guard);
     Ok((
         progress,

@@ -20,8 +20,8 @@ pub mod telemetry;
 pub mod trace;
 
 pub use config::{
-    AffinityStoreConfig, EventCaptureConfig, FleetSimConfig, LinkConfig, PoolConfig, RoutingConfig,
-    ScheduledEvent, SessionConfig, SlaTierConfig, TraceFormat, TraceRequestConfig,
+    AffinityStoreConfig, EventCaptureConfig, FleetSimConfig, LinkConfig, LocalRouter, PoolConfig,
+    RoutingConfig, ScheduledEvent, SessionConfig, SlaTierConfig, TraceFormat, TraceRequestConfig,
     TraceSourceConfig, TurnConfig,
 };
 pub use engine::{

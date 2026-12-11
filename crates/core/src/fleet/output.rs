@@ -26,8 +26,6 @@ pub struct RequestRecord {
     pub ok: bool,
     pub status_code: Option<u16>,
     pub pool_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub virtual_pool_id: Option<String>,
     pub pool_region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule_id: Option<String>,
@@ -85,8 +83,6 @@ pub struct RegionStats {
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolGenerationRecord {
     pub pool_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub virtual_pool_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -9,7 +9,8 @@ mod tokenization;
 mod types;
 
 pub(crate) use admission::{
-    AdmissionQueue, DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT, DpRankLimits, ReplayReadyArrival,
+    AdmissionQueue, ControlledStep, DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT, DpRankLimits,
+    ReplayReadyArrival,
 };
 pub use admission::{NoReplayMetadata, ReplayAdmissionMetadata};
 pub use detokenization::DetokenizationLatency;

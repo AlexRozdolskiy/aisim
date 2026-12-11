@@ -310,3 +310,27 @@ APIs live under `replay::loadgen`; see [workloads](../workloads.md#agentic-load-
 count and `AgenticSnapshotOptions`. It returns `Result<PreparedAgenticSnapshots>`
 and fails for zero lanes or an empty corpus. Pass the prepared snapshots to
 `WorkloadDriver::new_agentic_snapshots`.
+
+## Fleet replay
+
+`aisim_core::fleet::FleetReplayer` coordinates multiple pools on a shared
+virtual clock. Fleet processes scheduled control events and deliveries before
+pool work at the same timestamp. Network arrivals are admitted in pool arrival
+order. The fleet stops at `duration_ms + drain_limit_ms` and emits a row with no
+HTTP status or completion timestamp for each unfinished client request.
+
+Each pool has one `pools[].id`. Routing policy adapters return a
+`FleetPolicyMatch` with a `target_pool_id` and ordered `spillover_pool_ids`.
+Fleet routes to the active generation of that ID. A replacement gets a new
+generation, so earlier generations can finish draining independently.
+
+| Pool setting | Behavior |
+| --- | --- |
+| `local_router` | `round_robin` (default) or `kv_router`. KV-aware placement requires a `FleetPoolRunner` adapter. |
+| `relay_report_window_ms` | Positive interval between load reports. Defaults to 1000 ms. |
+| `engine.rank` | Optional native `EngineConfig`, replacing the Fleet rank presets. This accepts grouped KV cache geometry. |
+| `engine.kv_transfer_bandwidth` | Optional P/D transfer bandwidth in decimal GB/s, passed to both roles. Unset or zero uses `engine.handoff_latency_ms`. |
+| `engine.kv_transfer_bytes_per_token` | Native linear-cache payload bytes per token. A positive bandwidth requires these bytes or grouped cache geometry on the prefill rank. |
+
+The two transfer settings override the corresponding native rank values when
+provided. Replay validates the rank configuration and owns transfer timing.

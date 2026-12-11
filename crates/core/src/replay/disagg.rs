@@ -1262,7 +1262,7 @@ where
         collector.set_gpus_per_worker(prefill_gpus, decode_gpus);
 
         Ok(Self {
-            now_ms: 0.0,
+            now_ms: admission.clock_origin_ms().unwrap_or(0.0),
             next_event_seq: 0,
             next_scaling_tick_ordinal: 0,
             admission,
@@ -2300,8 +2300,11 @@ where
     /// Return true once the request workload is complete, even if `WorkerReady`
     /// or control-tick events remain in the queue.
     fn is_workload_done(&self) -> bool {
+        self.is_runtime_quiescent() && CoreAdmissionSource::is_drained(&self.admission)
+    }
+
+    fn is_runtime_quiescent(&self) -> bool {
         self.cluster_in_flight() == 0
-            && CoreAdmissionSource::is_drained(&self.admission)
             && self.prefill_engine.is_drained()
             && self.decode_engine.is_drained()
             && self.flow.action_queues.is_empty()
@@ -4230,6 +4233,9 @@ where
     /// Advance to the next fully settled semantic timestamp while preserving
     /// the live engine, router, handoff, placement, and KV state.
     pub(crate) fn step(&mut self) -> Result<ReplayStepOutcome> {
+        if self.admission.clock_origin_ms().is_some() {
+            return self.step_coordinated();
+        }
         let just_started = self.ensure_drive_started()?;
         if self.is_done() {
             return Ok(ReplayStepOutcome::Complete);
@@ -4295,6 +4301,55 @@ where
                 }
             });
         }
+    }
+
+    fn step_coordinated(&mut self) -> Result<ReplayStepOutcome> {
+        use crate::replay::components::ControlledStep;
+
+        let (next_ms, canonical_ms) = if self.drive_started {
+            self.next_timestamps()
+        } else {
+            (Some(self.now_ms), Some(self.now_ms))
+        };
+        let quiescent = self.is_runtime_quiescent();
+        anyhow::ensure!(
+            quiescent || canonical_ms.is_some(),
+            "coordinated replay reached a dead end with {} in-flight requests remaining",
+            self.cluster_in_flight()
+        );
+        match self
+            .admission
+            .coordinate_clock(self.now_ms, next_ms, canonical_ms, quiescent)?
+        {
+            ControlledStep::Stop(at_ms) => {
+                self.advance_now_ms(at_ms);
+                if let Some(capture) = &self.telemetry_capture {
+                    capture.mark_time_limited();
+                }
+                return Ok(ReplayStepOutcome::TimeLimitReached { now_ms: at_ms });
+            }
+            ControlledStep::Idle(at_ms) => self.advance_now_ms(at_ms),
+            ControlledStep::Sample(at_ms) => self.sample_telemetry_only_timestamp(at_ms)?,
+            ControlledStep::Settle {
+                at_ms,
+                scaling_ticks,
+            } => {
+                self.advance_now_ms(at_ms);
+                anyhow::ensure!(
+                    scaling_ticks == 0 || self.scaling_policy.is_some(),
+                    "coordinated scaling requires a Replay scaling policy"
+                );
+                for _ in 0..scaling_ticks {
+                    push_scaling_tick(&mut self.events, &mut self.next_event_seq, at_ms);
+                }
+                if !self.ensure_drive_started()? {
+                    self.drain_current_timestamp()?;
+                }
+            }
+        }
+        Ok(ReplayStepOutcome::Settled {
+            now_ms: self.now_ms,
+        })
     }
 
     fn run_to_completion(&mut self) -> Result<()> {

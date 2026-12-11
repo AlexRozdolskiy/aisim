@@ -57,8 +57,8 @@ impl FleetRoutingPolicy for TierRoutingPolicy {
         let (target, spill) = self.tier_map.get(tier)?;
         Some(FleetPolicyMatch {
             matched_rule_id: Some(format!("tier:{tier}")),
-            target_virtual_pool: target.clone(),
-            spillover_virtual_pools: spill.clone(),
+            target_pool_id: target.clone(),
+            spillover_pool_ids: spill.clone(),
         })
     }
 }
@@ -104,7 +104,6 @@ fn jsonl_trace_playback_with_aisim_telemetry_capture() {
         "pools": [
             {
                 "id": "pool-fast",
-                "virtual_pool_id": "vp-realtime",
                 "region": "us-east",
                 "model": "llama",
                 "engine": {
@@ -186,15 +185,14 @@ fn pluggable_policy_and_graceful_plan_change() {
         "pools": [
             {
                 "id": "pool-legacy",
-                "virtual_pool_id": "vp-shared",
                 "region": "us-east",
                 "model": "llama",
                 "engine": { "hardware": "h200_sxm", "replicas": 1 }
             }
         ],
         "routing_policy": {
-            "realtime": { "target": "vp-shared", "spillover": [] },
-            "batch": { "target": "vp-shared", "spillover": [] }
+            "realtime": { "target": "pool-legacy", "spillover": [] },
+            "batch": { "target": "pool-legacy", "spillover": [] }
         },
         "requests": [
             {
@@ -242,27 +240,25 @@ fn pluggable_policy_and_graceful_plan_change() {
                 "plan_id": "plan-split-v1",
                 "summary": "Split realtime onto GB300 and batch onto H200",
                 "reason": "Isolate realtime TTFT from batch traffic",
-                "reasoning": "Observed realtime contention; split virtual pools.",
+                "reasoning": "Observed realtime contention; split pools.",
                 "graceful": true,
                 "pools": [
                     {
                         "id": "pool-rt",
-                        "virtual_pool_id": "vp-realtime",
                         "region": "us-east",
                         "model": "llama",
                         "engine": { "hardware": "gb300_sxm", "replicas": 1 }
                     },
                     {
                         "id": "pool-batch",
-                        "virtual_pool_id": "vp-batch",
                         "region": "us-east",
                         "model": "llama",
                         "engine": { "hardware": "h200_sxm", "replicas": 1 }
                     }
                 ],
                 "routing_policy": {
-                    "realtime": { "target": "vp-realtime", "spillover": ["vp-batch"] },
-                    "batch": { "target": "vp-batch", "spillover": [] }
+                    "realtime": { "target": "pool-rt", "spillover": ["pool-batch"] },
+                    "batch": { "target": "pool-batch", "spillover": [] }
                 }
             }
         ],
@@ -306,7 +302,277 @@ fn pluggable_policy_and_graceful_plan_change() {
     assert_eq!(plan_ev.plan_id.as_deref(), Some("plan-split-v1"));
     assert_eq!(
         plan_ev.reasoning.as_deref(),
-        Some("Observed realtime contention; split virtual pools.")
+        Some("Observed realtime contention; split pools.")
     );
     assert_eq!(plan_ev.details["retired_pools"], json!(["pool-legacy"]));
+}
+
+fn timed_pool(id: &str, region: &str) -> Value {
+    json!({
+        "id": id,
+        "region": region,
+        "model": "llama",
+        "engine": { "timing_model": { "type": "fixed", "prefill_ms": 2.0, "decode_ms": 2.0 } }
+    })
+}
+
+fn request(id: &str, region: &str, arrival_ms: f64, output_tokens: usize) -> Value {
+    json!({
+        "request_id": id,
+        "client_region": region,
+        "arrival_ms": arrival_ms,
+        "input_tokens": 32,
+        "output_tokens": output_tokens,
+        "model": "llama",
+        "sla_tier": "realtime"
+    })
+}
+
+#[test]
+fn pool_controls_run_at_their_authored_timestamps() {
+    let run = |sync_interval_ms| {
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 20.0,
+            "sync_interval_ms": sync_interval_ms,
+            "pools": [timed_pool("pool", "local")],
+            "requests": [request("before-outage", "local", 0.0, 1)],
+            "capture": { "enabled": true },
+            "events": [
+                { "at_ms": 1.0, "type": "pool_scale", "pool_id": "pool", "replicas": 2 },
+                { "at_ms": 4.0, "type": "pool_scale", "pool_id": "pool", "replicas": 1 },
+                { "at_ms": 8.0, "type": "pool_outage", "pool_id": "pool" }
+            ]
+        }))
+        .unwrap();
+        let out = run_simulation(cfg).unwrap();
+        assert_eq!(out.records.len(), 1);
+        let rec = &out.records[0];
+        assert_eq!(rec.status_code, Some(200));
+        let transitions = out.telemetry.unwrap().worker_transitions;
+        assert!(transitions.iter().any(|row| row.operation.at_ms == 1.0));
+        assert!(transitions.iter().any(|row| row.operation.at_ms == 4.0));
+        rec.completed_at_ms.unwrap()
+    };
+    assert_eq!(run(0.2), run(10.0));
+}
+
+#[test]
+fn later_local_request_overtakes_wan_request_pending_at_pool() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 50.0,
+        "sync_interval_ms": 0.2,
+        "default_rtt_ms": 60.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [
+            request("wan", "remote", 0.0, 1),
+            request("local", "local", 1.0, 1)
+        ],
+        "capture": { "enabled": true }
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    let tel = out.telemetry.unwrap();
+    let captured = &tel.pool_telemetry["pool"].requests;
+    assert_eq!(captured[0].request.request_id.as_deref(), Some("local"));
+    assert_eq!(captured[0].request.arrival_time_ms, 1.5);
+    assert!(captured[0].request.first_token_ms.unwrap() < 10.0);
+    assert!(captured[1].request.arrival_time_ms > 30.0);
+}
+
+#[test]
+fn spillover_and_same_id_replacement_keep_the_old_generation_draining() {
+    let mut primary = timed_pool("primary", "local");
+    primary["max_concurrency"] = json!(1);
+    let cfg: FleetSimConfig = serde_json::from_value(json!({
+        "duration_ms": 30.0,
+        "pools": [primary, timed_pool("spill", "local")],
+        "requests": [
+            request("primary", "local", 0.0, 15),
+            request("old", "local", 1.0, 15),
+            request("replacement", "local", 5.0, 15)
+        ],
+        "routing_policy": { "realtime": { "target": "primary", "spillover": ["spill"] } },
+        "events": [
+            { "at_ms": 4.0, "type": "pool_add", "graceful": true, "pool": timed_pool("spill", "local") },
+            { "at_ms": 8.0, "type": "pool_outage", "pool_id": "spill" }
+        ],
+        "capture": { "enabled": true, "include_request_lifecycle": true }
+    }))
+    .unwrap();
+    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg));
+    let out = run_simulation_with_adapters(cfg, router, TierRoutingPolicy::default()).unwrap();
+    assert_eq!(out.records.len(), 3);
+    assert_eq!(out.records[0].pool_id.as_deref(), Some("primary"));
+    assert_eq!(out.records[1].pool_id.as_deref(), Some("spill"));
+    assert_eq!(out.records[1].spilled_over, Some(true));
+    assert_eq!(out.records[1].status_code, Some(200));
+    assert_eq!(out.records[2].pool_id.as_deref(), Some("spill"));
+    assert_eq!(out.records[2].status_code, Some(503));
+    assert_eq!(
+        out.pool_generations
+            .iter()
+            .filter(|row| row.pool_id == "spill")
+            .map(|row| row.generation)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let serialized = serde_json::to_string(&out).unwrap();
+    assert!(!serialized.contains("virtual_pool"));
+}
+
+#[test]
+fn drain_cutoff_accounts_for_running_and_returning_requests() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 12.0,
+        "drain_limit_ms": 0.0,
+        "pools": [timed_pool("pool", "local")],
+        "links": [
+            { "from_region": "remote", "to_region": "local", "rtt_ms": 0.0 },
+            { "from_region": "local", "to_region": "remote", "rtt_ms": 100.0 }
+        ],
+        "requests": [
+            request("returning", "remote", 0.0, 1),
+            request("running", "local", 5.0, 20)
+        ],
+        "capture": {
+            "enabled": true,
+            "sample_interval_ms": 10.0,
+            "include_request_lifecycle": true
+        }
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    assert_eq!(out.records.len(), 2);
+    for rec in &out.records {
+        assert!(!rec.ok);
+        assert_eq!(rec.completed_at_ms, None);
+        assert_eq!(rec.status_code, None);
+        assert_eq!(rec.error.as_deref(), Some("fleet drain cutoff reached"));
+    }
+    let tel = out.telemetry.unwrap();
+    let capture = &tel.pool_telemetry["pool"];
+    assert_eq!(capture.completion_status, "time_limited");
+    assert_eq!(capture.phase_boundaries[0].end_ms, 12.0);
+    assert!(
+        capture
+            .samples
+            .iter()
+            .all(|sample| sample.sample.sampled_at_ms <= 12.0)
+    );
+    assert_eq!(capture.requests.len(), 1);
+    assert_eq!(
+        capture.requests[0].request.request_id.as_deref(),
+        Some("returning")
+    );
+    assert_eq!(
+        tel.lifecycle
+            .iter()
+            .filter(|event| event.event == "incomplete" && event.at_ms == 12.0)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn zero_relay_interval_is_rejected_for_initial_and_added_pools() {
+    let mut pool = timed_pool("pool", "local");
+    pool["relay_report_window_ms"] = json!(0);
+    for scenario in [
+        json!({ "duration_ms": 20.0, "pools": [pool] }),
+        json!({ "duration_ms": 20.0, "pools": [], "events": [
+            { "at_ms": 2.0, "type": "pool_add", "pool": pool }
+        ] }),
+    ] {
+        let error = run_simulation(serde_json::from_value(scenario).unwrap()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("relay_report_window_ms must be positive")
+        );
+    }
+}
+
+#[test]
+fn local_router_is_selected_per_pool_and_preserved_on_restart() {
+    use std::sync::{Arc, Mutex};
+
+    use aisim_core::fleet::{
+        FleetPoolRunner, FleetReplayer, LocalRouter, NoOpRoutingPolicy, PoolReplayRequest,
+    };
+    use aisim_core::replay::{ReplayEngineFactory, ReplayReport, Replayer};
+
+    #[derive(Default)]
+    struct RecordingRunner(Mutex<Vec<(String, u64, LocalRouter)>>);
+
+    impl FleetPoolRunner for RecordingRunner {
+        fn run_pool(&self, req: PoolReplayRequest) -> anyhow::Result<ReplayReport> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((req.pool_id, req.generation, req.local_router));
+            Ok(Replayer::new(req.spec, ReplayEngineFactory::default())?
+                .with_capture_options(req.capture_opts)
+                .with_telemetry_observer(req.telemetry_interval_ms, req.telemetry_observer)?
+                .run_with_source(req.source)?)
+        }
+    }
+
+    let mut kv = timed_pool("kv", "local");
+    kv["local_router"] = json!("kv_router");
+    let cfg: FleetSimConfig = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("rr", "local"), kv],
+        "events": [{ "at_ms": 4.0, "type": "pool_restart", "pool_id": "kv" }]
+    }))
+    .unwrap();
+    let error = run_simulation(cfg.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("kv_router requires a FleetPoolRunner adapter"));
+    let runner = Arc::new(RecordingRunner::default());
+    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg));
+    FleetReplayer::new_with_pool_runner(cfg, router, NoOpRoutingPolicy, Some(runner.clone()))
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(
+        *runner.0.lock().unwrap(),
+        vec![
+            ("kv".into(), 1, LocalRouter::KvRouter),
+            ("kv".into(), 2, LocalRouter::KvRouter),
+        ]
+    );
+}
+
+#[test]
+fn disaggregated_pool_uses_native_bandwidth_validation_and_fixed_delay_fallback() {
+    let run = |bandwidth, bytes| {
+        let mut pool = timed_pool("pool", "local");
+        pool["engine"]["mode"] = json!("disaggregated");
+        pool["engine"]["handoff_latency_ms"] = json!(10.0);
+        pool["engine"]["kv_transfer_bandwidth"] = json!(bandwidth);
+        pool["engine"]["kv_transfer_bytes_per_token"] = json!(bytes);
+        run_simulation(
+            serde_json::from_value(json!({
+                "duration_ms": 40.0,
+                "pools": [pool],
+                "requests": [request("pd", "local", 0.0, 1)]
+            }))
+            .unwrap(),
+        )
+    };
+    let unset = run(None, None).unwrap().records[0].ttft_ms.unwrap();
+    let zero = run(Some(0.0), None).unwrap().records[0].ttft_ms.unwrap();
+    let limited = run(Some(50.0), Some(1_000_000)).unwrap().records[0]
+        .ttft_ms
+        .unwrap();
+    assert_eq!(unset, zero);
+    // Replay prices 32 MB of KV at 50 GB/s as 0.64 ms instead of the 10 ms fallback.
+    assert!(
+        (unset - limited - 9.36).abs() < 1e-8,
+        "{unset} vs {limited}"
+    );
+    let invalid = run(Some(50.0), None).unwrap_err();
+    assert!(
+        format!("{invalid:#}")
+            .contains("kv_transfer_bandwidth requires kv_transfer_bytes_per_token")
+    );
 }

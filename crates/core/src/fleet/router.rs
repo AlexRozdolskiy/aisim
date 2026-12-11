@@ -22,7 +22,6 @@ use crate::fleet::output::RegionStats;
 #[derive(Debug, Clone)]
 pub struct FleetPoolDescriptor {
     pub pool_id: String,
-    pub virtual_pool_id: String,
     pub region: String,
     pub model: String,
 }
@@ -44,7 +43,6 @@ pub struct FleetPoolLoad {
 #[derive(Debug, Clone, Copy)]
 pub struct FleetPoolCandidate<'a> {
     pub pool_id: &'a str,
-    pub virtual_pool_id: &'a str,
     pub region: &'a str,
     pub model: &'a str,
     pub in_flight: u64,
@@ -138,18 +136,18 @@ pub struct FleetArrivalContext<'a> {
     pub request_params: &'a BTreeMap<String, Value>,
 }
 
-/// Virtual-pool selection returned by [`FleetRoutingPolicy::evaluate`].
+/// Pool selection returned by [`FleetRoutingPolicy::evaluate`].
 #[derive(Debug, Clone)]
 pub struct FleetPolicyMatch {
     pub matched_rule_id: Option<String>,
-    pub target_virtual_pool: String,
-    pub spillover_virtual_pools: Vec<String>,
+    pub target_pool_id: String,
+    pub spillover_pool_ids: Vec<String>,
 }
 
 /// Pluggable arrival-time routing policy evaluated ahead of [`FleetRouter`].
 ///
-/// Maps each arriving request to a primary logical virtual pool and ordered
-/// spillover virtual pools. External systems (e.g. `dynamo-global-common`'s
+/// Maps each arriving request to a primary pool ID and ordered
+/// spillover pool IDs. External systems (e.g. `dynamo-global-common`'s
 /// `RoutingPolicy`) plug in here without coupling `aisim-core` to their AST.
 pub trait FleetRoutingPolicy {
     /// Install or replace the active policy from a JSON document (at startup or

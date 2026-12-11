@@ -71,6 +71,13 @@ pub trait AdmissionSource {
     fn total_requests(&self) -> usize;
 }
 
+/// A command from a caller coordinating several Replay clocks.
+#[doc(hidden)]
+pub enum ReplayClockCommand {
+    Advance { at_ms: f64, scaling_ticks: usize },
+    Stop { at_ms: f64 },
+}
+
 /// A reactive workload owned outside Replay and fed through the same
 /// admission seam as Replay's own workload driver.
 ///
@@ -115,6 +122,24 @@ pub trait AdmissionSource {
 // `DirectRequest`s and reports the client-visible terminal separately from
 // engine quiescence.
 pub trait ReplayWorkloadSource {
+    /// Coordinated runs start on the caller's absolute virtual clock.
+    #[doc(hidden)]
+    fn clock_origin_ms(&self) -> Option<f64> {
+        None
+    }
+
+    /// A coordinated run waits here before crossing its next possible timestamp.
+    /// The caller may add arrivals at or after the authorized advancement time.
+    #[doc(hidden)]
+    fn coordinate_clock(
+        &mut self,
+        _now_ms: f64,
+        _next_ms: Option<f64>,
+        _quiescent: bool,
+    ) -> Result<ReplayClockCommand> {
+        anyhow::bail!("workload source does not coordinate the replay clock")
+    }
+
     /// The instant at which the source next wants to be stepped, or `None`
     /// while it only waits for feedback. Replay reads it once before the first
     /// step, where it must be finite and no earlier than the run's first

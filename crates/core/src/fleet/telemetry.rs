@@ -158,8 +158,6 @@ pub struct FleetLifecycleEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub virtual_pool_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<ReplayTerminalStatus>,
@@ -177,7 +175,6 @@ pub struct AisimPoolTelemetryCapture {
     pub sample_interval_ms: f64,
     pub profile_start_ms: Option<f64>,
     pub pool_id: String,
-    pub virtual_pool_id: String,
     pub region: String,
     pub hardware: String,
     pub mode: String,
@@ -218,8 +215,6 @@ pub struct FleetTimelineEvent {
     pub actor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub virtual_pool_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

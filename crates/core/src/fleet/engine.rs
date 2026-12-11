@@ -3,8 +3,7 @@
 
 //! A pool's engine configuration, and the AISim replay it becomes.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result as AnyResult, bail};
@@ -47,7 +46,7 @@ impl From<EngineBackend> for Backend {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParallelismConfig {
     pub tensor: u32,
@@ -108,6 +107,13 @@ pub struct PoolEngineConfig {
     /// router this long after it starts.
     pub startup_delay_ms: f64,
     pub handoff_latency_ms: f64,
+    /// Native prefill-to-decode transfer bandwidth in decimal GB/s.
+    pub kv_transfer_bandwidth: Option<f64>,
+    /// Payload size for a linear KV cache, in bytes per token.
+    pub kv_transfer_bytes_per_token: Option<usize>,
+    /// Native rank settings, including grouped KV cache geometry.
+    /// When supplied, these replace the Fleet rank presets.
+    pub rank: Option<EngineConfig>,
 }
 
 impl Default for PoolEngineConfig {
@@ -128,6 +134,9 @@ impl Default for PoolEngineConfig {
             timing_model: TimingModelConfig::Polynomial,
             startup_delay_ms: 0.0,
             handoff_latency_ms: 0.0,
+            kv_transfer_bandwidth: None,
+            kv_transfer_bytes_per_token: None,
+            rank: None,
         }
     }
 }
@@ -191,7 +200,13 @@ impl PoolEngineConfig {
             .parallelism
             .as_ref()
             .map_or(1, |p| p.attention_data.max(1));
-        (self.max_sequences * self.decode_workers() * dp as usize).max(1) as u64
+        (self
+            .rank
+            .as_ref()
+            .map_or(self.max_sequences, |rank| rank.max_num_seqs)
+            * self.decode_workers()
+            * dp as usize)
+            .max(1) as u64
     }
 
     /// KV blocks across the pool's decode (or aggregated) workers.
@@ -200,7 +215,10 @@ impl PoolEngineConfig {
             .parallelism
             .as_ref()
             .map_or(1, |p| p.attention_data.max(1));
-        let per_worker = self.kv_cache.num_gpu_blocks.unwrap_or(DEFAULT_GPU_BLOCKS);
+        let per_worker = self.rank.as_ref().map_or_else(
+            || self.kv_cache.num_gpu_blocks.unwrap_or(DEFAULT_GPU_BLOCKS),
+            |rank| rank.num_gpu_blocks,
+        );
         (per_worker * self.decode_workers() * dp as usize).max(1) as u64
     }
 
@@ -220,6 +238,20 @@ impl PoolEngineConfig {
     }
 
     pub fn rank_config(&self) -> EngineConfig {
+        let mut rank = self
+            .rank
+            .clone()
+            .unwrap_or_else(|| self.default_rank_config());
+        if let Some(bandwidth) = self.kv_transfer_bandwidth {
+            rank.kv_transfer_bandwidth = Some(bandwidth);
+        }
+        if let Some(bytes) = self.kv_transfer_bytes_per_token {
+            rank.kv_transfer_bytes_per_token = Some(bytes);
+        }
+        rank
+    }
+
+    fn default_rank_config(&self) -> EngineConfig {
         let mut cfg = EngineConfig::for_backend(self.backend.into());
         cfg.block_size = self.kv_cache.block_size.max(1);
         cfg.num_gpu_blocks = self.kv_cache.num_gpu_blocks.unwrap_or(DEFAULT_GPU_BLOCKS);
@@ -303,41 +335,44 @@ impl PoolEngineConfig {
 /// Worker targets handed from the fleet to a running replay.
 #[derive(Debug, Default)]
 pub(crate) struct ScaleTarget {
-    pending: Mutex<Option<(Option<usize>, usize)>>,
-    stopped: AtomicBool,
+    pending: Mutex<VecDeque<WorkerTarget>>,
+}
+
+#[derive(Debug)]
+struct WorkerTarget {
+    prefill: Option<usize>,
+    decode: usize,
 }
 
 impl ScaleTarget {
     pub(crate) fn request(&self, engine: &PoolEngineConfig) {
-        let prefill = (engine.mode == EngineMode::Disaggregated).then(|| engine.prefill_workers());
-        *self.pending.lock().unwrap() = Some((prefill, engine.decode_workers()));
+        self.pending.lock().unwrap().push_back(WorkerTarget {
+            prefill: (engine.mode == EngineMode::Disaggregated).then(|| engine.prefill_workers()),
+            decode: engine.decode_workers(),
+        });
     }
 
-    pub(crate) fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
     }
 }
-
-/// How often a replay checks for a new worker target.
-const SCALE_TICK_MS: f64 = 100.0;
 
 pub(crate) struct FleetScaling(pub(crate) Arc<ScaleTarget>);
 
 impl ReplayScalingPolicy for FleetScaling {
     fn initial_tick_ms(&mut self) -> anyhow::Result<f64> {
-        Ok(SCALE_TICK_MS)
+        Ok(f64::INFINITY)
     }
 
     fn on_tick(
         &mut self,
-        snapshot: ReplayScalingSnapshot,
+        _snapshot: ReplayScalingSnapshot,
     ) -> anyhow::Result<ReplayScalingDecision> {
-        let pending = self.0.pending.lock().unwrap().take();
+        let pending = self.0.pending.lock().unwrap().pop_front();
         Ok(ReplayScalingDecision {
-            target_prefill: pending.and_then(|(prefill, _)| prefill),
-            target_decode: pending.map(|(_, decode)| decode),
-            next_tick_ms: (!self.0.stopped.load(Ordering::Relaxed))
-                .then_some(snapshot.now_ms + SCALE_TICK_MS),
+            target_prefill: pending.as_ref().and_then(|target| target.prefill),
+            target_decode: pending.map(|target| target.decode),
+            next_tick_ms: None,
         })
     }
 }
