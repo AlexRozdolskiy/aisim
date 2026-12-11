@@ -21,7 +21,6 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.performance.prefetch_op_latency import prefetch_op_latency
 from scripts.release.package_identity import installed_distribution, project_directory, wheels
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -267,8 +266,6 @@ def main() -> None:
         )
         return
     verify_installed_wheel(wheel)
-    if dataset_root := prefetch_op_latency(dataset_root=True):
-        os.environ["AISIM_OP_LATENCY_LOCAL"] = dataset_root
     sys.path.insert(0, str(prepare_harness(args.source_root, args.harness_dir)))
     if args.action == "discover":
         from tools.support_matrix.support_matrix import SupportMatrix, perf_database

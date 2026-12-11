@@ -15,14 +15,7 @@ from aisim import data_cli
 from aisim.cli_args import build_parser
 from aisim.main import main
 from aisim_core.data import Identity, _external_materials, configuration_id
-from aisim_core.data.config import (
-    InitConfig,
-    config_path,
-    load_config,
-    resolve_source,
-    save_config,
-    shipped_pin,
-)
+from aisim_core.data.config import InitConfig, config_path, load_config, resolve_source, save_config, shipped_pin
 from aisim_core.data.ensure import DataPin, _command, pin_from_environment
 from aisim_core.data.fetch import Selection
 from aisim_core.data.parquet import write_parquet
@@ -174,12 +167,7 @@ def build_unchecked(root, category, *, catalog_hardware=None):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     cache = tmp_path / "cache"
-    for name in (
-        "AISIM_DATASET",
-        "AISIM_DATA_MAX_BYTES",
-        "AISIM_DATA_OFFLINE",
-        "XDG_CACHE_HOME",
-    ):
+    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "AISIM_DATA_OFFLINE", "XDG_CACHE_HOME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
     monkeypatch.setattr("aisim_core.data.config.PIN_FILE", tmp_path / "absent-pin.json")

@@ -21,7 +21,6 @@ from tests.unit.data.test_fetch import REPO, SHA, SHA2, FakeTransport
 from tests.unit.data.test_loaders import _tree
 
 pytestmark = pytest.mark.unit
-_compose_default = default_systems._compose
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +29,6 @@ def isolated_dataset_environment(monkeypatch, tmp_path):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
-    monkeypatch.delenv(default_systems.LOCAL_ENV, raising=False)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no override held; restored afterwards
 
@@ -618,24 +616,20 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     assert branch.parallel_configs == (DisaggParallelConfig(prefill=tp1, decode=tp1),)
 
 
-@pytest.mark.parametrize(("mode", "online"), [("aggregated", False), ("disaggregated", False), ("disaggregated", True)])
-def test_compiled_timing_carries_the_selected_roots(replay_dataset, monkeypatch, mode, online):
-    """Native replay uses the operation data selected at compilation for each role."""
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, mode):
+    """Native replay of a role that skips capacity materialization (an explicit state cache) builds from the
+    compiled timing roots, so compilation must select the pinned dataset itself."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
 
     published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
 
     def no_default(*args, **kwargs):
         pytest.fail("the pinned dataset must be selected before composing the release default dataset")
 
-    if online:
-        transport = FakeTransport(_tree(published))
-        monkeypatch.setattr(default_systems, "_compose", _compose_default)
-        monkeypatch.setattr(default_systems, "HfTransport", lambda: transport)
-    else:
-        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
-        monkeypatch.setattr(default_systems, "_compose", no_default)
+    monkeypatch.setattr(default_systems, "_compose", no_default)
     shutil.rmtree(systems / "data")  # the compiled roots must name the published data
     roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
     prediction = CorePredictionConfig.model_validate(
@@ -666,16 +660,11 @@ def test_compiled_timing_carries_the_selected_roots(replay_dataset, monkeypatch,
 
     deployment = prediction_to_replay_spec(prediction).backend_deployment
     fields = ("agg_engine_args",) if mode == "aggregated" else ("prefill_engine_args", "decode_engine_args")
-    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / ("systems" if online else "materialized")
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
     for field in fields:
         roots = getattr(deployment, field)["timing_model"]["config"]["systems_paths"]
         assert roots and all(Path(root).is_relative_to(materialized) for root in roots), (field, roots)
         assert all((Path(root) / "data/h200_sxm").is_dir() for root in roots)
-        if online:
-            for root in roots:
-                assert json.loads((Path(root) / default_systems.MARKER).read_text())["revision"] == SHA
-    if online:
-        assert transport.resolves == 1
 
 
 @pytest.mark.parametrize(

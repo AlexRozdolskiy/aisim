@@ -5,7 +5,7 @@
 
 Operation tables are no longer packaged. On first use, an online process resolves
 ``ai-dynamo/aisim-data@main`` to one commit. Offline use defaults to the full SHA shipped in
-``op_latency_pin.json``. CI prepares that fixture explicitly. The selected commit stays fixed for the process:
+``op_latency_pin.json``. The selected commit stays fixed for the process:
 
 1. fetch every ``op-latency`` entry of that revision into the data cache (``AISIM_DATA_CACHE``; a warm cache
    reuses those files, a cold one downloads and hash-verifies),

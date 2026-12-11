@@ -205,22 +205,12 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
 
     trusted_python = tmp_path / "trusted-venv/bin/python"
     trusted_python.parent.mkdir(parents=True)
-    trusted_python.symlink_to(sys.executable)
-    data = tmp_path / "trusted/python/aisim/src/aisim_core/data"
-    data.mkdir(parents=True)
-    (data.parent / "__init__.py").touch()
-    (data / "__init__.py").touch()
-    (data / "fetch.py").write_text("class Cache: pass\n")
-    (data / "default_systems.py").write_text(
-        "DEFAULT_MAX_BYTES = 256 * 2**20\n"
-        "def default_systems_path(): raise AssertionError('old default uses the old shipped pin')\n"
-        "def _ensure_tree(repo, revision, cache, *, offline, max_bytes, transport):\n"
-        "    assert not offline and max_bytes == DEFAULT_MAX_BYTES and transport is None\n"
-        "    print(f'{repo}@{revision}')\n"
+    trusted_python.write_text(
+        '#!/bin/sh\nif [ "$1" = "-I" ]; then\n'
+        '  [ "$3" = "trusted/python/aisim/src" ] || exit 1\n'
+        '  printf "%s\\n" "$4"\nelse\n  printf "%s\\n" "$@"\nfi\n'
     )
-    handoff = tmp_path / "trusted/scripts/ci/op_latency_handoff.py"
-    handoff.parent.mkdir(parents=True)
-    handoff.write_text("import sys\nprint(*sys.argv[1:], sep='\\n')\n")
+    trusted_python.chmod(0o755)
     run = next(step["run"] for step in job_steps if "op_latency_handoff.py pack" in step.get("run", ""))
     result = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", run],
@@ -235,7 +225,8 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
     elif repo == "ai-dynamo/aisim-data" and len(revision) == 40:
         assert result.returncode == 0
         assert result.stdout.splitlines() == [
-            f"{repo}@{revision}",
+            revision,
+            "trusted/scripts/ci/op_latency_handoff.py",
             "pack",
             "--no-download",
             "--output",
@@ -243,36 +234,6 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
         ]
     else:
         assert result.returncode != 0 and "Expected a full revision" in result.stdout
-
-
-@pytest.mark.parametrize("has_dataset_root", [False, True])
-def test_agentx_prepares_data_using_the_evaluated_wheel_helper(tmp_path, has_dataset_root):
-    job = load("e2e-accuracy-branch.yml")["jobs"]["agentx"]
-    run = next(step["run"] for step in job["steps"] if "run_agentx_accuracy.py run" in step.get("run", ""))
-    setup = run.split("preview_args=()", 1)[0]
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/python").symlink_to(sys.executable)
-    evaluated = tmp_path / "scripts/performance/prefetch_op_latency.py"
-    evaluated.parent.mkdir(parents=True)
-    trusted = tmp_path / "trusted" / evaluated.relative_to(tmp_path)
-    trusted.parent.mkdir(parents=True)
-    trusted.write_text("raise SystemExit('old trusted tooling must not be called')\n")
-    dataset = tmp_path / "op-data"
-    (dataset / "catalog").mkdir(parents=True)
-    (dataset / "catalog/dataset.json").write_text("{}")
-    if has_dataset_root:
-        evaluated.write_text(f"import sys\nassert sys.argv[1] == '--dataset-root'\nprint({str(dataset)!r})\n")
-    else:
-        evaluated.write_text("raise SystemExit('old evaluated tooling must not receive a new option')\n")
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", setup + '\nprintf "%s\\n" "$AISIM_OP_LATENCY_LOCAL"'],
-        cwd=tmp_path,
-        env=os.environ | {"PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}", "AISIM_OP_LATENCY_LOCAL": ""},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == (str(dataset) if has_dataset_root else "")
 
 
 def test_credentialed_jobs_declare_the_environment_and_check_out_main():

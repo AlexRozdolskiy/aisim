@@ -654,14 +654,6 @@ jobs:
           PREVIEW: ${{ inputs.preview }}
           SHARD_INDEX: ${{ matrix.shard }}
         run: |
-          prefetch=scripts/performance/prefetch_op_latency.py
-          if [[ -f "${prefetch}" ]] && grep -q -- '--dataset-root' "${prefetch}"; then
-            dataset_root=$(python -I "${prefetch}" --dataset-root)
-            if [[ -n "${dataset_root}" ]]; then
-              test -f "${dataset_root}/catalog/dataset.json"
-              export AISIM_OP_LATENCY_LOCAL="${dataset_root}"
-            fi
-          fi
           preview_args=()
           if [[ "$PREVIEW" == true ]]; then preview_args+=(--preview); fi
           python scripts/e2e_accuracy/run_agentx_accuracy.py run \

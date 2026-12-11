@@ -195,7 +195,8 @@ jobs:
           FPE_BACKEND: ${{ matrix.shard.backend }}
         run: |
           if [ -f "${RELEASE_PROJECT}/src/aisim_core/data/op_latency_pin.json" ]; then
-            python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar"
+            AISIM_OP_LATENCY_LOCAL=$(python scripts/ci/op_latency_handoff.py unpack --dataset-root "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar")
+            export AISIM_OP_LATENCY_LOCAL
           fi
           "${RELEASE_PROJECT}/.venv/bin/python" scripts/fpe/run_release_fpe.py probe \
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \

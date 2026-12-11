@@ -56,6 +56,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       old: ${{ steps.resolve.outputs.old }}
+      operation-data: ${{ steps.data.outputs.sha }}
     steps:
       - name: Resolve comparison base
         id: resolve
@@ -65,6 +66,13 @@ jobs:
         run: |
           set -euo pipefail
           printf 'old=%s\n' "${OLD_REF_INPUT:-main}" >> "${GITHUB_OUTPUT}"
+      - name: Resolve the operation data for both sides
+        id: data
+        run: |
+          set -o pipefail
+          sha=$(git ls-remote --exit-code https://huggingface.co/datasets/ai-dynamo/aisim-data refs/heads/main | cut -f1)
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
   collect:
     name: Collect prediction snapshot (${{ matrix.side }})
@@ -131,10 +139,22 @@ jobs:
       - name: Collect static prediction snapshot
         if: steps.harness.outputs.present == 'true'
         working-directory: python/aisim
+        env:
+          OP_LATENCY_SHA: ${{ needs.refs.outputs.operation-data }}
         run: |
-          set -o pipefail
-          dataset_root=$(git show "${GITHUB_SHA}:scripts/performance/prefetch_op_latency.py" | python - --dataset-root)
-          if [[ -n "${dataset_root}" ]]; then export AISIM_OP_LATENCY_LOCAL="${dataset_root}"; fi
+          if [[ -f src/aisim_core/data/default_systems.py ]]; then
+            dataset_root=$(python -I - "$OP_LATENCY_SHA" <<'PY'
+          import sys
+          from aisim_core.data.default_systems import DEFAULT_MAX_BYTES, _ensure_tree
+          from aisim_core.data.fetch import Cache
+
+          root, _ = _ensure_tree("ai-dynamo/aisim-data", sys.argv[1], Cache(),
+                                 offline=False, max_bytes=DEFAULT_MAX_BYTES, transport=None)
+          print(root)
+          PY
+            )
+            export AISIM_OP_LATENCY_LOCAL="${dataset_root}"
+          fi
           python tools/prediction_regression_gate/collect_static.py \
             --output-dir /tmp/gate-snapshot \
             --jobs "$(nproc)"

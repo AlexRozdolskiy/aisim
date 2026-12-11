@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compose the default systems root (packaged specs plus the pinned op-latency dataset) and print its path.
+"""Compose the default systems root with the current operation data and print its path.
 
 Rust tests and other consumers that never run the Python data library read operation tables from a directory named
-by ``AICONFIGURATOR_SYSTEMS_PATH``. The first call downloads the pinned dataset into the data cache; later calls
+by ``AICONFIGURATOR_SYSTEMS_PATH``. The first call downloads the selected dataset into the data cache; later calls
 reuse it. Only needs ``pydantic``, ``pyarrow``, ``pyyaml`` and ``huggingface_hub`` (the download transport; it does not
 import the native extension)::
 
@@ -27,26 +27,20 @@ sys.path.insert(0, str(ROOT / "python" / "aisim" / "src"))
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--github-env", action="store_true", help="append AICONFIGURATOR_SYSTEMS_PATH to $GITHUB_ENV")
-    parser.add_argument(
-        "--github-data-env", action="store_true", help="append the verified dataset root to $GITHUB_ENV"
-    )
+    parser.add_argument("--dataset-root", action="store_true", help="print the downloaded dataset-layout cache path")
     args = parser.parse_args(argv)
-    from scripts.performance.prefetch_op_latency import prefetch_op_latency
+    from aisim_core.data.default_systems import default_systems_path
 
-    from aisim_core.data.default_systems import LOCAL_ENV, default_systems_path
-
-    dataset_root = prefetch_op_latency(dataset_root=True)
-    if dataset_root is None:
-        raise RuntimeError("expected a shipped op-latency dataset pin")
-    os.environ[LOCAL_ENV] = dataset_root
     root = default_systems_path()
-    if args.github_env or args.github_data_env:
+    if args.github_env:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-            if args.github_env:
-                env.write(f"AICONFIGURATOR_SYSTEMS_PATH={root}\n")
-            if args.github_data_env:
-                env.write(f"{LOCAL_ENV}={dataset_root}\n")
-    print(root)
+            env.write(f"AICONFIGURATOR_SYSTEMS_PATH={root}\n")
+    if args.dataset_root:
+        from scripts.ci.op_latency_handoff import downloaded_dataset_root
+
+        print(downloaded_dataset_root(root))
+    else:
+        print(root)
     return 0
 
 

@@ -310,14 +310,9 @@ subject to the 256 MiB automatic download limit. Missing, corrupt or offline-unc
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Use the cache without network access, move the cache, or change the automatic download limit. With no source configured, offline runs use the shipped revision. |
 
-To select the data for an offline run, use the full SHA shown in `aisim data fetch` as `plan.revision`.
-A composed default root also records its actual commit in `.aisim-default-systems.json` inside the
-cache's `systems/` directory. Copy the cache if needed and set both variables.
-
-```sh
-export AISIM_DATASET='ai-dynamo/aisim-data@<full SHA>'
-export AISIM_DATA_OFFLINE=1
-```
+To replay offline, copy the cache if needed and set `AISIM_DATA_OFFLINE=1` with
+`AISIM_DATASET=ai-dynamo/aisim-data@<full SHA>`. Find the SHA in `aisim data fetch` as
+`plan.revision` or in the composed root's `.aisim-default-systems.json`.
 
 Rust `perf_database` users, sweeper and planner embeddings and Rust tests read a `systems/` directory
 (`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) and never run the data library. Compose a root in Python once and

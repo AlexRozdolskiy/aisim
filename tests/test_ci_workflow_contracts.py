@@ -2546,6 +2546,9 @@ def test_numerics_jobs_keep_single_run_artifact_contracts() -> None:
 
     assert "strategy" not in golden
     assert collect["strategy"]["matrix"] == {"side": ["old", "new"]}
+    collect_snapshot = next(step for step in collect["steps"] if step.get("name") == "Collect static prediction snapshot")
+    assert collect_snapshot["env"]["OP_LATENCY_SHA"] == "${{ needs.refs.outputs.operation-data }}"
+    assert "sys.argv[1]" in collect_snapshot["run"]
     golden_upload = next(
         step for step in golden["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")
     )
@@ -2830,7 +2833,7 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
         name
         for name, job in jobs.items()
         if "prefetch-op-latency-data" in json.dumps(job) or "compose_systems_root" in json.dumps(job)
-    } | {"collector-data", "readme-commands"}  # reusable workflows that compose the dataset
+    } | {"collector-data", "readme-commands"}
     assert readers == set(DATA_READER_JOBS)
     producer = jobs["op-latency-data"]
     for name in readers:
@@ -2850,7 +2853,7 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
     (pack,) = [step for step in producer["steps"] if "op_latency_handoff.py pack" in step.get("run", "")]
     assert "--no-download" not in pack["run"]
-    assert "compose_systems_root.py --github-data-env" in compose["run"]
+    assert "op_latency_handoff.py unpack --dataset-root" in compose["run"]
 
 
 def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
@@ -6159,7 +6162,7 @@ def test_release_output_checks_embedded_identity_and_scripts(
             release_artifacts.verify_output(output, version, version)
 
 
-def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking():
+def test_performance_jobs_prepare_shared_data_before_benchmarking():
     """Each revision composes its own systems root before timed code runs."""
     prefetch = '/bin/python" scripts/performance/prefetch_op_latency.py'
     simulation = _workflow("simulation-performance.yml")["jobs"]
@@ -6170,65 +6173,31 @@ def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking()
         commands = _run_commands(job)
         assert commands.count(prefetch) == count
         assert commands.rindex(prefetch) < commands.index(consumers)
-    commands = _run_commands(_workflow("performance.yml")["jobs"]["compare"])
-    assert 'for python in "${BASE_VENV}/bin/python" "${HEAD_VENV}/bin/python"' in commands
-    assert commands.index("prefetch_op_latency.py --dataset-root") < commands.index("forward_perf_gate/run.py")
-    assert '--base-python "${BASE_VENV}/bin/python-pinned"' in commands
-    assert '--head-python "${HEAD_VENV}/bin/python-pinned"' in commands
-
-
-@pytest.mark.parametrize("scenario", ["packaged", "mixed", "same_pin", "different_pins", "missing", "foreign_repo"])
-def test_simulation_perf_prefetch_selects_unique_trusted_pins(tmp_path, scenario):
-    if shutil.which("jq") is None:
-        pytest.skip("simulation pin selection requires jq")
-    job = _workflow("simulation-performance.yml")["jobs"]["op-latency-data"]
-    checkout = next(step for step in job["steps"] if step.get("with", {}).get("path") == "trusted")
-    assert checkout["with"]["ref"] == "main"
-    fetch = next(step for step in job["steps"] if step.get("env", {}).get("HF_TOKEN"))
-    assert fetch["working-directory"] == "trusted"
-    selection = next(step["run"] for step in job["steps"] if step.get("id") == "pins")
-    repo = tmp_path / "evaluated"
-    repo.mkdir()
-    _git(repo, "init", "--quiet")
-    base = _commit_file(repo, "README.md", "packaged\n")
-    data = "python/aisim/src/aisim_core/data"
-    expected = []
-    head = base
-    if scenario != "packaged":
-        (repo / data).mkdir(parents=True)
-        head = _commit_file(repo, f"{data}/default_systems.py", "# downloads a dataset\n")
-        if scenario != "missing":
-            repo_id = "foreign/data" if scenario == "foreign_repo" else "ai-dynamo/aisim-data"
-            first = "a" * 40
-            pin = f"{data}/op_latency_pin.json"
-            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": first}))
-            expected.append(first)
-        if scenario in {"same_pin", "different_pins"}:
-            base = head
-        if scenario == "different_pins":
-            second = "b" * 40
-            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": second}))
-            expected.append(second)
-    output = tmp_path / "output"
-    result = subprocess.run(
-        ["bash", "-euc", selection],
-        cwd=tmp_path,
-        capture_output=True,
-        env={
-            **os.environ,
-            "BASE_SHA": base,
-            "HEAD_SHA": head,
-            "RUNNER_TEMP": str(tmp_path),
-            "GITHUB_OUTPUT": str(output),
-        },
+    forward = _workflow("performance.yml")["jobs"]["compare"]
+    tooling = next(
+        step["with"] for step in forward["steps"] if step.get("with", {}).get("path") == ".operation-data-tooling"
     )
-    if scenario in {"missing", "foreign_repo"}:
-        assert result.returncode != 0
-        assert not output.exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        assert (tmp_path / "simulation-op-latency-pins").read_text().splitlines() == expected
-        assert output.read_text() == f"has-data={str(bool(expected)).lower()}\n"
+    assert tooling["ref"] == "${{ github.sha }}"
+    commands = _run_commands(forward)
+    assert commands.count("compose_systems_root.py --dataset-root") == 1
+    assert commands.index(".operation-data-tooling/scripts/ci/compose_systems_root.py") < commands.index(prefetch)
+    assert commands.rindex(prefetch) < commands.index("forward_perf_gate/run.py")
+
+
+def test_simulation_perf_binds_both_sides_to_the_trusted_snapshot():
+    jobs = _workflow("simulation-performance.yml")["jobs"]
+    producer = jobs["op-latency-data"]
+    fetch = next(step for step in producer["steps"] if step.get("env", {}).get("HF_TOKEN"))
+    assert fetch["working-directory"] == "trusted"
+    assert '_ensure_tree("ai-dynamo/aisim-data", "main"' in fetch["run"]
+    for consumer in ("build", "compare"):
+        tooling = next(
+            step["with"] for step in jobs[consumer]["steps"] if step.get("with", {}).get("path") == ".wheel-tooling"
+        )
+        assert tooling["ref"] == "${{ github.sha }}" and "scripts/ci" in tooling["sparse-checkout"]
+        commands = _run_commands(jobs[consumer])
+        assert ".wheel-tooling/scripts/ci/op_latency_handoff.py unpack --dataset-root" in commands
+        assert 'echo "AISIM_OP_LATENCY_LOCAL=' in commands
 
 
 def test_standalone_composition_steps_install_the_download_transport():
@@ -6243,7 +6212,9 @@ def test_standalone_composition_steps_install_the_download_transport():
     assert composing
     for run in composing:
         before = run.split("compose_systems_root.py")[0]
-        assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before), run
+        assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before) or (
+            '"${HEAD_VENV}/bin/python" -m pip install "${HEAD_DIST}"' in before
+        ), run
 
 
 def _normalized(name: str) -> str:

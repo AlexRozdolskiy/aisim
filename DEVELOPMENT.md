@@ -59,6 +59,7 @@ configuration listed in the private test manifest.
 
 ```bash
 python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD
+export AISIM_DATASET="$(jq -r '.repo_id + "@" + .revision' python/aisim/src/aisim_core/data/op_latency_pin.json)"
 python scripts/ci/compose_systems_root.py
 python -m pytest python/aisim/tests/unit/sdk/models/test_deepseek_v41.py \
   -k test_model_geometries_hit_pinned_silicon_measurements
@@ -67,8 +68,8 @@ python scripts/ci/private_test_configs.py clean
 
 ### Operation data for Rust tests
 
-Rust tests read the same systems directory. Export its path before `cargo test`.
-The script reuses the cache or downloads the pinned dataset on first use.
+The CI comparisons stage one shared snapshot of the current Hugging Face dataset.
+To use the same snapshot across local Python and Rust tests, compose it once and export its systems directory:
 
 ```bash
 export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"

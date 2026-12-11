@@ -32,14 +32,12 @@ class DirTransport:
         self.root, self.opened = root, []
         self.revision = SHA
         self.resolved = []
-        self.read_revisions = set()
 
     def resolve_revision(self, repo, revision):
         self.resolved.append((repo, revision))
         return self.revision
 
     def open_file(self, repo, sha, path):
-        self.read_revisions.add(sha)
         self.opened.append(path)
         yield (self.root / path).read_bytes()
 
@@ -53,12 +51,7 @@ def published(tree, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
-    for name in (
-        ds.LOCAL_ENV,
-        "AISIM_DATA_CATEGORIES",
-        "AISIM_DATA_OFFLINE",
-        "AISIM_DATA_MAX_BYTES",
-    ):
+    for name in (ds.LOCAL_ENV, "AISIM_DATA_CATEGORIES", "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
@@ -92,6 +85,8 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert again.opened == []  # warm cache: no network
 
     ds.clear_default_systems_cache()  # as in a new process
+    monkeypatch.delenv(ds.DATASET_ENV)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("planned and re-hashed the cached dataset"))
     assert ds.default_systems_path() == str(first)
 
@@ -106,7 +101,6 @@ def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published,
     first = ds.default_systems_path(transport=transport)
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
     assert revision_at(first) == SHA
-    assert transport.read_revisions == {SHA}
 
     second_sha = "c" * 40
     transport.revision = second_sha
@@ -117,35 +111,16 @@ def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published,
     second = ds.default_systems_path(transport=transport)
     assert second != first and revision_at(second) == second_sha
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 2
-    assert transport.read_revisions == {SHA, second_sha}
 
     ds.clear_default_systems_cache()
     monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("replanned a composed revision"))
     assert ds.default_systems_path(transport=transport) == second
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 3
 
-    ds.clear_default_systems_cache()
-    monkeypatch.setenv("AISIM_DATASET", f"{ds.DEFAULT_REPO}@{SHA}")
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    assert ds.default_systems_path() == first
-    assert len(transport.resolved) == 3
 
-
-def test_offline_default_uses_the_shipped_commit(published, monkeypatch):
-    root = ds.default_systems_path(transport=DirTransport(published))
-    monkeypatch.delenv(ds.DATASET_ENV)
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    assert ds.default_systems_path() == root
-    assert revision_at(root) == SHA
-
-
-def test_non_operation_dataset_does_not_replace_the_operation_default(published, monkeypatch):
-    monkeypatch.delenv(ds.DATASET_ENV)
-    monkeypatch.setenv("AISIM_DATASET", f"other/fpm@{'c' * 40}")
-    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
-    transport = DirTransport(published)
-    assert revision_at(ds.default_systems_path(transport=transport)) == SHA
-    assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
+def test_non_operation_dataset_does_not_replace_the_operation_default():
+    env = {"AISIM_DATASET": f"other/fpm@{'c' * 40}", "AISIM_DATA_CATEGORIES": "fpm"}
+    assert ds._settings(env)[:2] == (ds.DEFAULT_REPO, "main")
 
 
 def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):
