@@ -485,9 +485,8 @@ class RustForwardPassPerfModel:
         any). With a pin, the dataset for the resolved ``system``/``backend``/
         ``backend_version``/``model`` is fetched, verified and wired into the
         configuration before construction, and the returned model's
-        ``dataset_revisions`` reports the revisions supplied by that pin.
-        ``op_latency_revision`` also identifies the commit of a composed
-        operation-data root. Missing data raises a ``DataFetchError``.
+        ``dataset_revisions`` reports the revision used. Without a pin nothing
+        changes. Missing data raises a ``DataFetchError`` and never falls back.
         """
         import aisim_core
 
@@ -498,16 +497,8 @@ class RustForwardPassPerfModel:
         ensured = _ensure_dataset(config, dataset) if state_snapshot is None else None
         if ensured is not None:
             config = ensured.config
-        payload_json = _forward_pass_config_json(config)
-        model = cls(aisim_core.RustForwardPassPerfModel.best_available(payload_json))
+        model = cls(aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config)))
         model.dataset_revisions = {} if ensured is None else ensured.revisions
-        model.op_latency_revision = model.dataset_revisions.get("op-latency")
-        if ensured is None and state_snapshot is None:
-            from aisim_core.data.default_systems import composed_op_latency_revision
-
-            payload = json.loads(payload_json)
-            if not _carries_state_snapshot(payload.get("estimator_config")):
-                model.op_latency_revision = composed_op_latency_revision(payload.get("systems_paths") or [])
         return model
 
     @staticmethod

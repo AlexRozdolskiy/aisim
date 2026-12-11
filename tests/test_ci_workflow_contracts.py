@@ -2825,9 +2825,7 @@ def test_full_ci_aggregate_requires_the_data_job_exactly_when_a_reader_is_select
 
 def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     """Parallel jobs that each download the dataset get rate limited by Hugging Face and time out."""
-    workflow = _workflow("ci.yml")
-    assert workflow["env"]["_AISIM_USE_SHIPPED_OP_LATENCY_PIN"] == "1"
-    jobs = workflow["jobs"]
+    jobs = _workflow("ci.yml")["jobs"]
     readers = {
         name
         for name, job in jobs.items()
@@ -2850,7 +2848,10 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert restore["continue-on-error"] is True  # a standalone run falls back to downloading the dataset itself
     assert "op-latency-data/op-latency-data.tar" in compose["run"]
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
-    assert "op_latency_handoff.py pack" in _run_commands(producer)
+    setting = "_AISIM_USE_SHIPPED_OP_LATENCY_PIN"
+    (pack,) = [step for step in producer["steps"] if "op_latency_handoff.py pack" in step.get("run", "")]
+    assert pack["env"][setting] == "1"
+    assert f'{setting}=1" >> "${{GITHUB_ENV}}"' in compose["run"]
 
 
 def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
@@ -3976,7 +3977,6 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert set(workflow["on"]) == {"workflow_call"}
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"] == {
-        "_AISIM_USE_SHIPPED_OP_LATENCY_PIN": "1",
         "FPE_BRANCH": "release/${{ inputs.release }}",
         "FPE_SOURCE_SHA": "${{ inputs.source_sha }}",
         "FPE_TOOLING_SHA": "${{ github.sha }}",

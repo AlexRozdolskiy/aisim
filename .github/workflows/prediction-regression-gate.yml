@@ -49,9 +49,6 @@ concurrency:
       && startsWith(github.ref, 'refs/heads/pull-request/') && github.ref || github.run_id }}
   cancel-in-progress: true
 
-env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
-
 jobs:
   refs:
     name: Resolve comparison revisions
@@ -134,6 +131,8 @@ jobs:
       - name: Collect static prediction snapshot
         if: steps.harness.outputs.present == 'true'
         working-directory: python/aisim
+        env:
+          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
         run: |
           python tools/prediction_regression_gate/collect_static.py \
             --output-dir /tmp/gate-snapshot \

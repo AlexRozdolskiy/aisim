@@ -344,6 +344,20 @@ def build_estimator(timing_config):
             os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = previous
 
 
+def composed_op_revision(estimator):
+    """Read the commit from the systems root actually selected by the native estimator."""
+    diagnostics = getattr(estimator, "diagnostics", None)
+    provenance = (diagnostics().get("provenance") or {}) if diagnostics else {}
+    if not (root := provenance.get("selected_systems_root")):
+        return None
+    try:
+        source = json.loads((Path(root) / ".aisim-default-systems.json").read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    revision = source.get("revision") if isinstance(source, dict) and source.get("source") == "hf" else None
+    return revision if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision) else None
+
+
 def sha256_file(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -1057,7 +1071,12 @@ def score(args):
     dataset_revisions = dict(getattr(estimator, "dataset_revisions", None) or {})
     if dataset_revisions:
         spec_sha256 = None  # a data pin replaced the requested roots: the spec that was read is not the one named
-    if op_revision := getattr(estimator, "op_latency_revision", None):
+    if (
+        op_level
+        and "op-latency" not in dataset_revisions
+        and not restores_snapshot(timing_config)
+        and (op_revision := composed_op_revision(estimator))
+    ):
         dataset_revisions["op-latency"] = op_revision
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))

@@ -60,7 +60,7 @@ planning downloads as well as the artifacts.
 | `--model`, `--hardware`, `--framework`, `--framework-version`, `--operation-family` | Catalog identity filters. For `model-config`, `--model` is the only one: Hugging Face model IDs, comma-separated. |
 | `--configuration ID` | Select by configuration ID; repeat or comma-separate for several. |
 | `--purpose` | `prediction` (default) selects the data a predictor reads (`op-latency` and `fpm` only); `full-evidence` applies no purpose filter. `validation` and `results` are reserved and exit `2` as unsupported. |
-| `--repo` | Hugging Face dataset repository, `owner/name`. Defaults in order are `$AISIM_DATASET`, `$AISIM_OP_LATENCY_DATASET` for operation data, the saved `init` config, and `ai-dynamo/aisim-data`. |
+| `--repo` | Hugging Face dataset repository, `owner/name`. Defaults in order are `$AISIM_DATASET`, the saved `init` config, and `ai-dynamo/aisim-data`. |
 | `--revision` | Branch, tag or commit SHA. Uses the same precedence as `--repo`. The default is `main` for online op-latency fetches and the shipped revision for offline op-latency fetches and other categories. A ref resolves once to the full SHA in `plan.revision`, which identifies its cache. |
 | `--cache-dir` | Cache root. Defaults to `$AISIM_DATA_CACHE`, then the user cache directory. |
 | `--dry-run` | Print the plan (`files`, `total_bytes`, `uncached_bytes`) and download no artifacts. The small catalog and manifest files needed to expand the plan are still cached. |
@@ -88,10 +88,10 @@ usage, and `1` for revision, transfer, integrity or offline failures.
 
 `--repo`, `--revision`, `--cache-dir`, `--offline` and `--no-limit` behave as for `fetch`. `--no-models` skips the
 model configs of `--all` and `--hardware`; `--on-demand` never fetches them. The choice is saved
-after the download succeeds, in `config.json` in the cache root. When a source is selected explicitly,
-`--all` and `--hardware` also save its repository and full SHA. Prefetching the default keeps later
-online runs on `main` and saves the downloaded SHA for offline use. The config path is `~/.cache/aisim/config.json` (honoring
-`XDG_CACHE_HOME`), or `$AISIM_DATA_CACHE/config.json` when `AISIM_DATA_CACHE` is set. No file means on-demand.
+after the download succeeds. `--all` and `--hardware` also save the downloaded repository and full SHA,
+so later runs with no explicit `systems_paths` can use that snapshot offline. The config path is
+`~/.cache/aisim/config.json` (honoring `XDG_CACHE_HOME`), or `$AISIM_DATA_CACHE/config.json` when
+`AISIM_DATA_CACHE` is set. No file means on-demand.
 Precedence is flag, then environment variable, then config file, then the default source.
 
 <a id="hugging-face-token"></a>
@@ -306,16 +306,16 @@ subject to the 256 MiB automatic download limit. Missing, corrupt or offline-unc
 | Setting | Effect |
 |---|---|
 | `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
-| `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Select a specific commit. A verified warm cache serves it without a network request. |
+| `AISIM_DATASET=<owner>/<name>@<revision>` | Select the dataset revision. A full commit SHA can be used offline when the selected data is cached. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
-| `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Use the cache without network access, move the cache, or change the automatic download limit. Offline runs without a source override reuse the revision prefetched by `aisim init`, or the shipped revision if no prefetch is recorded. |
+| `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Use the cache without network access, move the cache, or change the automatic download limit. With no source configured, offline runs use the shipped revision. |
 
-To repeat an online run offline, use the full SHA recorded as `op_latency_revision` in prediction provenance
-or the SDK estimator. `aisim data fetch` also reports the commit it downloaded in `plan.revision`. Copy the
-cache if needed and set both variables:
+To select the data for an offline run, use the full SHA shown in `aisim data fetch` as `plan.revision`.
+A composed default root also records its actual commit in `.aisim-default-systems.json` inside the
+cache's `systems/` directory. Copy the cache if needed and set both variables.
 
 ```sh
-export AISIM_OP_LATENCY_DATASET='ai-dynamo/aisim-data@<full SHA>'
+export AISIM_DATASET='ai-dynamo/aisim-data@<full SHA>'
 export AISIM_DATA_OFFLINE=1
 ```
 

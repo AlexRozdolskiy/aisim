@@ -24,8 +24,8 @@ _PREDICTION_PURPOSE = {"op-latency": "operation-tables", "fpm": "execution-profi
 def _add_source_args(parser: Any) -> None:
     parser.add_argument(
         "--repo",
-        help="Hugging Face dataset repository, owner/name (default: $AISIM_DATASET, "
-        "$AISIM_OP_LATENCY_DATASET for op-latency, the saved init config, then ai-dynamo/aisim-data)",
+        help="Hugging Face dataset repository, owner/name (default: $AISIM_DATASET, the saved init config, "
+        "then ai-dynamo/aisim-data)",
     )
     parser.add_argument(
         "--revision",

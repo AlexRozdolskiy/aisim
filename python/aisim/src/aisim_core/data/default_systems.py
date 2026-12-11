@@ -16,7 +16,7 @@ Operation tables are no longer packaged. On first use, an online process resolve
 Overrides, all explicit and never silently replaced by other data:
 
 * ``systems_paths`` / ``AICONFIGURATOR_SYSTEMS_PATH`` name a root directly and skip this module.
-* ``AISIM_OP_LATENCY_DATASET=<repo>@<full commit SHA>`` selects another revision.
+* ``AISIM_DATASET=<repo>@<revision>`` selects another dataset for operation data.
 * ``AISIM_OP_LATENCY_LOCAL=<dir>`` uses a local dataset-layout directory (no network).
 * ``AISIM_DATA_OFFLINE=1`` forbids any download; ``AISIM_DATA_CACHE`` and ``AISIM_DATA_MAX_BYTES`` apply as for
   :func:`~aisim_core.data.ensure.pin_from_environment`.
@@ -43,11 +43,6 @@ from threading import Lock
 from aisim_core.data.config import (
     DEFAULT_REPO,
     FALLBACK_REVISION,
-    OP_LATENCY_DATASET_ENV,
-    OP_LATENCY_LOCAL_ENV,
-    SHIPPED_OP_LATENCY_ENV,
-    config_path,
-    load_config,
     uses_shipped_op_latency_pin,
 )
 from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
@@ -69,11 +64,12 @@ from aisim_core.data.fetch import (
 )
 from aisim_core.data.op_schema import DATA_PREFIX, QUERY_VERSIONS_NAME, REUSE_MANIFEST_NAME
 from aisim_core.data.op_tree import load_op_latency_tree
+from aisim_core.data.repos import resolve_ref
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
-DATASET_ENV = OP_LATENCY_DATASET_ENV
-LOCAL_ENV = OP_LATENCY_LOCAL_ENV
+DATASET_ENV = "AISIM_OP_LATENCY_DATASET"  # compatibility with existing callers
+LOCAL_ENV = "AISIM_OP_LATENCY_LOCAL"
 # A supervising process names a file here; it exists for as long as a first-use download runs.
 DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
 MARKER = ".aisim-default-systems.json"
@@ -85,7 +81,7 @@ _resolution_lock = Lock()
 
 
 def op_latency_pin() -> tuple[str, str]:
-    """``(repo, full commit SHA)`` this release reads op-latency data from (``op_latency_pin.json``)."""
+    """``(repo, full commit SHA)`` selected for offline defaults and repository CI."""
     pin = json.loads(PIN_FILE.read_text(encoding="utf-8"))
     repo, revision = pin["repo_id"], pin["revision"]
     if not _FULL_SHA.fullmatch(revision):
@@ -97,17 +93,17 @@ def _settings(env: Mapping[str, str]) -> tuple:
     local = env.get(LOCAL_ENV)
     offline = env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"}
     repo, revision = DEFAULT_REPO, FALLBACK_REVISION
-    spec = env.get(DATASET_ENV)
+    categories = (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",")
+    source_env = DATASET_ENV
+    if env.get("AISIM_DATASET") and "op-latency" in {category.strip() for category in categories}:
+        source_env = "AISIM_DATASET"
+    spec = env.get(source_env)
     if spec:
         repo, sep, revision = spec.partition("@")
         if not sep or not repo or not revision:
-            raise ValueError(f"{DATASET_ENV} must be <owner>/<name>@<revision>")
+            raise ValueError(f"{source_env} must be <owner>/<name>@<revision>")
     elif not local and uses_shipped_op_latency_pin(env, offline=offline):
         repo, revision = op_latency_pin()
-        if offline and env.get(SHIPPED_OP_LATENCY_ENV) != "1":
-            saved = load_config(config_path(env))
-            if saved and saved.prefetched_op_latency_revision and not (saved.repo or saved.revision):
-                revision = saved.prefetched_op_latency_revision
     return (
         repo,
         revision,
@@ -134,20 +130,6 @@ def resolved_default_systems_path() -> str | None:
         return _resolved.get((*_settings(os.environ), None))
     except (ValueError, OSError):
         return None
-
-
-def composed_op_latency_revision(roots: list[str]) -> str | None:
-    """The commit recorded by a single composed Hugging Face root, when available."""
-    if len(roots) != 1:
-        return None
-    try:
-        marker = json.loads((Path(roots[0]) / MARKER).read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        return None
-    if not isinstance(marker, dict) or marker.get("source") != "hf":
-        return None
-    revision = marker.get("revision")
-    return revision if isinstance(revision, str) and _FULL_SHA.fullmatch(revision) else None
 
 
 def clear_default_systems_cache() -> None:
@@ -186,6 +168,8 @@ def _compose(
         name = "local-" + hashlib.sha256(index.read_bytes()).hexdigest()[:16]
         source = {"source": "local", "root": local}
     else:
+        source_ref = resolve_ref(repo, revision)
+        repo, revision = source_ref.repo, source_ref.revision
         sha = revision
         if not _FULL_SHA.fullmatch(revision):
             if not offline and transport is None:

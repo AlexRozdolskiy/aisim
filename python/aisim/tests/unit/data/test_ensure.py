@@ -739,8 +739,7 @@ def test_pin_from_environment_resolves_saved_source_like_fetch(tmp_path, monkeyp
     save_config(InitConfig(mode="on-demand", repo=shipped_pin()[0]), cfg)  # shipped repository, no revision
     p = pin_from_environment(env)
     saved = InitConfig(mode="on-demand", repo=shipped_pin()[0])
-    assert (p.repo, p.revision) == resolve_source(env=env, config=saved, category="op-latency")
-    assert (p.repo, p.revision) == shipped_pin()
+    assert (p.repo, p.revision) == resolve_source(env=env, config=saved)
     cfg.write_text("{truncated")  # corrupt saved config is reported, not ignored
     with pytest.raises(ConfigError):
         pin_from_environment(env)

@@ -26,8 +26,6 @@ from aisim_core.data.repos import PUBLIC_REPO
 DEFAULT_REPO = PUBLIC_REPO
 #: Revision used when the shipped pin file is absent. Moves with the dataset's ``main`` branch.
 FALLBACK_REVISION = "main"
-OP_LATENCY_DATASET_ENV = "AISIM_OP_LATENCY_DATASET"
-OP_LATENCY_LOCAL_ENV = "AISIM_OP_LATENCY_LOCAL"
 # Repository CI and qualification select the immutable revision bundled with each wheel.
 SHIPPED_OP_LATENCY_ENV = "_AISIM_USE_SHIPPED_OP_LATENCY_PIN"
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
@@ -79,7 +77,6 @@ class InitConfig:
     hardware: str | None = None
     repo: str | None = None
     revision: str | None = None
-    prefetched_op_latency_revision: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in {"version": 1, **self.__dict__}.items() if v is not None}
@@ -97,11 +94,7 @@ def load_config(path: Path | None = None) -> InitConfig | None:
     if not isinstance(raw, dict) or raw.get("mode") not in MODES:
         raise ConfigError(f"{path}: expected an object with mode one of {', '.join(MODES)}")
     return InitConfig(
-        mode=raw["mode"],
-        hardware=raw.get("hardware"),
-        repo=raw.get("repo"),
-        revision=raw.get("revision"),
-        prefetched_op_latency_revision=raw.get("prefetched_op_latency_revision"),
+        mode=raw["mode"], hardware=raw.get("hardware"), repo=raw.get("repo"), revision=raw.get("revision")
     )
 
 
@@ -129,29 +122,16 @@ def resolve_source(
     shipped_repo, shipped_revision = shipped_pin()
     op_latency = category == "op-latency"
     env_repo = env_revision = None
-    env_name = "AISIM_DATASET"
-    spec = env.get(env_name)
-    if not spec and op_latency:
-        env_name = OP_LATENCY_DATASET_ENV
-        spec = env.get(env_name)
+    spec = env.get("AISIM_DATASET")
     if spec:
         env_repo, sep, env_revision = spec.partition("@")
         if not sep or not env_repo or not env_revision:
-            raise ValueError(f"{env_name} must be <owner>/<name>@<revision>")
+            raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
     repo = repo or env_repo or (config.repo if config else None) or shipped_repo
     # A revision only means something for its repository: keep the pair together unless overridden.
     saved_repository = config is not None and config.repo == repo
     use_latest = op_latency and not saved_repository and not uses_shipped_op_latency_pin(env, offline=offline)
     default_revision = shipped_revision if repo == shipped_repo and not use_latest else FALLBACK_REVISION
-    if (
-        op_latency
-        and offline
-        and config
-        and config.prefetched_op_latency_revision
-        and repo == shipped_repo
-        and env.get(SHIPPED_OP_LATENCY_ENV) != "1"
-    ):
-        default_revision = config.prefetched_op_latency_revision
     revision = (
         revision
         or (env_revision if repo == env_repo else None)

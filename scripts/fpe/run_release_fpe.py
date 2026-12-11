@@ -265,6 +265,8 @@ def main() -> None:
             source_project=Path("release-source/python") / project_directory(args.source_root).name,
         )
         return
+    # Inventory and probes use the immutable data revision of the verified wheel.
+    os.environ.setdefault("_AISIM_USE_SHIPPED_OP_LATENCY_PIN", "1")
     verify_installed_wheel(wheel)
     sys.path.insert(0, str(prepare_harness(args.source_root, args.harness_dir)))
     if args.action == "discover":

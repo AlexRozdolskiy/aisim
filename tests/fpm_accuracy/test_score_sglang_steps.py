@@ -1691,8 +1691,9 @@ def test_the_result_records_the_system_spec_digest_and_composed_revision(tmp_pat
     root = tmp_path / "roots"
     root.mkdir()
     (root / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\ngpu: {}\n")
+    (root / ".aisim-default-systems.json").write_text(json.dumps({"source": "hf", "revision": "c" * 40}))
     estimator = Ratio()
-    estimator.op_latency_revision = "c" * 40
+    estimator.diagnostics = lambda: {"provenance": {"selected_systems_root": str(root)}}
     out = score_cell(
         tmp_path,
         monkeypatch,

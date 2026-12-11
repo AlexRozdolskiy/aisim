@@ -10,9 +10,6 @@ on:
         default: false
 permissions:
   contents: read
-env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
-
 jobs:
   commands:
     name: README / ${{ matrix.profile }}

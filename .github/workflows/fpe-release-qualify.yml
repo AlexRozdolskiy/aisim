@@ -34,7 +34,6 @@ permissions:
   contents: read
 
 env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
   FPE_BRANCH: release/${{ inputs.release }}
   FPE_SOURCE_SHA: ${{ inputs.source_sha }}
   FPE_TOOLING_SHA: ${{ github.sha }}

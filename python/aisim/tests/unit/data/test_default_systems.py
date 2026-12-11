@@ -4,6 +4,7 @@
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
 import importlib.util
+import json
 import re
 import shutil
 import tomllib
@@ -54,7 +55,14 @@ def published(tree, tmp_path):
 def _isolated(monkeypatch, tmp_path):
     from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
 
-    for name in (ds.LOCAL_ENV, SHIPPED_OP_LATENCY_ENV, "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
+    for name in (
+        ds.LOCAL_ENV,
+        SHIPPED_OP_LATENCY_ENV,
+        "AISIM_DATASET",
+        "AISIM_DATA_CATEGORIES",
+        "AISIM_DATA_OFFLINE",
+        "AISIM_DATA_MAX_BYTES",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
@@ -92,12 +100,16 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert ds.default_systems_path() == str(first)
 
 
+def revision_at(root):
+    return json.loads((Path(root) / ds.MARKER).read_text())["revision"]
+
+
 def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published, monkeypatch):
     monkeypatch.delenv(ds.DATASET_ENV)
     transport = DirTransport(published)
     first = ds.default_systems_path(transport=transport)
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
-    assert ds.composed_op_latency_revision([first]) == SHA
+    assert revision_at(first) == SHA
     assert transport.read_revisions == {SHA}
 
     second_sha = "c" * 40
@@ -107,7 +119,7 @@ def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published,
 
     ds.clear_default_systems_cache()  # a fresh process
     second = ds.default_systems_path(transport=transport)
-    assert second != first and ds.composed_op_latency_revision([second]) == second_sha
+    assert second != first and revision_at(second) == second_sha
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 2
     assert transport.read_revisions == {SHA, second_sha}
 
@@ -117,7 +129,7 @@ def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published,
     assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 3
 
     ds.clear_default_systems_cache()
-    monkeypatch.setenv(ds.DATASET_ENV, f"{ds.DEFAULT_REPO}@{SHA}")
+    monkeypatch.setenv("AISIM_DATASET", f"{ds.DEFAULT_REPO}@{SHA}")
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     assert ds.default_systems_path() == first
     assert len(transport.resolved) == 3
@@ -131,7 +143,16 @@ def test_repository_ci_uses_the_shipped_commit(published, monkeypatch):
     transport = DirTransport(published)
     root = ds.default_systems_path(transport=transport)
     assert transport.resolved == []
-    assert ds.composed_op_latency_revision([root]) == SHA
+    assert revision_at(root) == SHA
+
+
+def test_non_operation_dataset_does_not_replace_the_operation_default(published, monkeypatch):
+    monkeypatch.delenv(ds.DATASET_ENV)
+    monkeypatch.setenv("AISIM_DATASET", f"other/fpm@{'c' * 40}")
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+    transport = DirTransport(published)
+    assert revision_at(ds.default_systems_path(transport=transport)) == SHA
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
 
 
 def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):

@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any
 
 from aisim_core.data.config import (
-    OP_LATENCY_DATASET_ENV,
     ConfigError,
     InitConfig,
     config_path,
@@ -240,13 +239,7 @@ def run_init(args: argparse.Namespace) -> int:
             revision = saved.revision
         elif repo is None and revision is not None:
             repo = saved.repo
-    config = InitConfig(
-        mode=mode,
-        hardware=args.hardware,
-        repo=repo,
-        revision=revision,
-        prefetched_op_latency_revision=saved.prefetched_op_latency_revision if saved else None,
-    )
+    config = InitConfig(mode=mode, hardware=args.hardware, repo=repo, revision=revision)
     payload: dict[str, Any] = {"mode": mode, "config": str(path)}
     if mode != "on-demand":
         repo, revision = resolve_source(
@@ -257,12 +250,9 @@ def run_init(args: argparse.Namespace) -> int:
         )
         ns = argparse.Namespace(cache_dir=args.cache_dir, offline=args.offline, no_limit=args.no_limit, dry_run=False)
         payload["fetch"] = _download(selection, ns, repo, revision)
-        # Keep a source the user selected reproducible. Prefetching the default keeps following main online.
-        downloaded_revision = payload["fetch"]["plan"]["revision"]
-        if config.repo or config.revision or os.getenv("AISIM_DATASET") or os.getenv(OP_LATENCY_DATASET_ENV):
-            config = replace(config, repo=repo, revision=downloaded_revision)
-        else:
-            config = replace(config, prefetched_op_latency_revision=downloaded_revision)
+        # Save the source the download used, with the revision resolved to its commit, so later runs select
+        # exactly that data (and an offline fetch needs no lookup) even with no flag or saved source.
+        config = replace(config, repo=repo, revision=payload["fetch"]["plan"]["revision"])
     save_config(config, path)  # saved only after the download succeeded
     if mode != "on-demand" and not args.no_models:
         # Best effort: a model that is gated, denied or unreachable is reported, never a failed init; the loader

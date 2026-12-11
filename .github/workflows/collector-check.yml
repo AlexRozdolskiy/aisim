@@ -23,9 +23,6 @@ concurrency:
   # Manual and reusable invocations are isolated and never cancel one another.
   group: collector-data-${{ github.run_id }}
 
-env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
-
 jobs:
   check:
     name: Check collector data

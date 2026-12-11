@@ -36,9 +36,6 @@ concurrency:
       && github.ref || github.run_id }}
   cancel-in-progress: true
 
-env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
-
 jobs:
   verify-target:
     name: Verify Exact Target
@@ -312,6 +309,7 @@ jobs:
       - name: Download the pinned op-latency dataset once for this run
         if: steps.dataset-cache.outputs.cache-hit != 'true'
         env:
+          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
           # A token lifts the anonymous rate limit; the dataset is public, so any valid read token works.
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
         run: |

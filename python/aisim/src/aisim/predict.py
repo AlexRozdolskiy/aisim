@@ -259,13 +259,6 @@ def run_prediction(
         provenance = {"runner": {"unavailable_reason": "runner did not report effective timing provenance"}}
     if not isinstance(provenance, dict):
         raise PredictionExecutionError("runner prediction_provenance must be a mapping of worker roles")
-    provenance = dict(provenance)
-    deployment = spec.backend_deployment
-    role_args = {
-        "aggregated": deployment.agg_engine_args,
-        "prefill": deployment.prefill_engine_args,
-        "decode": deployment.decode_engine_args,
-    }
     for role, entry in provenance.items():
         if not isinstance(role, str) or not role or not isinstance(entry, dict):
             raise PredictionExecutionError("runner prediction_provenance requires named roles with mapping values")
@@ -285,14 +278,6 @@ def run_prediction(
             raise PredictionExecutionError(
                 f"runner prediction_provenance.{role}.database_mode must be SILICON, HYBRID, EMPIRICAL, SOL, or null"
             )
-        if entry.get("estimator") == "op_level":
-            from aisim_core.data.default_systems import composed_op_latency_revision
-
-            timing = (role_args.get(role) or {}).get("timing_model", {}).get("config", {})
-            if not (timing.get("estimator_config") or {}).get("state_snapshot"):
-                revision = composed_op_latency_revision(timing.get("systems_paths") or [])
-                if revision is not None:
-                    provenance[role] = {**entry, "op_latency_revision": revision}
     summary["prediction_provenance"] = provenance
     summary.update(normalize_power_summary(report.metrics))
     if encoder is not None:

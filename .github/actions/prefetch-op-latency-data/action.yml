@@ -40,3 +40,4 @@ runs:
         else
           python scripts/ci/compose_systems_root.py
         fi
+        echo "_AISIM_USE_SHIPPED_OP_LATENCY_PIN=1" >> "${GITHUB_ENV}"

@@ -14,7 +14,7 @@ import pytest
 from aisim.main import main
 from aisim_core.data import default_systems
 from aisim_core.data import ensure as ensure_mod
-from aisim_core.data.config import DEFAULT_REPO, SHIPPED_OP_LATENCY_ENV, InitConfig, save_config
+from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
 from aisim_core.sdk import perf_database
 from aisim_core.sdk import rust_engine_step as res
 from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
@@ -619,38 +619,24 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     assert branch.parallel_configs == (DisaggParallelConfig(prefill=tp1, decode=tp1),)
 
 
-@pytest.mark.parametrize(
-    ("mode", "source"),
-    [("aggregated", "local"), ("disaggregated", "local"), ("disaggregated", "saved-repo"), ("disaggregated", "online")],
-)
-def test_compiled_timing_carries_one_revision_into_replay(replay_dataset, monkeypatch, mode, source):
-    """Native replay consumes the roots in the compiled timing for each role."""
+@pytest.mark.parametrize(("mode", "online"), [("aggregated", False), ("disaggregated", False), ("disaggregated", True)])
+def test_compiled_timing_carries_the_selected_roots(replay_dataset, monkeypatch, mode, online):
+    """Native replay uses the operation data selected at compilation for each role."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
 
     published, systems, config = replay_dataset
 
     def no_default(*args, **kwargs):
-        pytest.fail("the pinned dataset must be selected before composing the default dataset")
+        pytest.fail("the pinned dataset must be selected before composing the release default dataset")
 
-    class MovingMain(FakeTransport):
-        def resolve_revision(self, repo, revision):
-            sha = super().resolve_revision(repo, revision)
-            self.refs["main"] = SHA2
-            return sha
-
-    transport = MovingMain(_tree(published))
-    if source == "online":
+    if online:
+        transport = FakeTransport(_tree(published))
         monkeypatch.setattr(default_systems, "_compose", _compose_default)
         monkeypatch.setattr(default_systems, "HfTransport", lambda: transport)
     else:
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
         monkeypatch.setattr(default_systems, "_compose", no_default)
-        if source == "local":
-            monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
-        else:
-            save_config(InitConfig(mode="on-demand", repo=DEFAULT_REPO))
-            monkeypatch.setattr("aisim_core.data.config.shipped_pin", lambda: (DEFAULT_REPO, SHA))
-            monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     shutil.rmtree(systems / "data")  # the compiled roots must name the published data
     roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
     prediction = CorePredictionConfig.model_validate(
@@ -681,17 +667,16 @@ def test_compiled_timing_carries_one_revision_into_replay(replay_dataset, monkey
 
     deployment = prediction_to_replay_spec(prediction).backend_deployment
     fields = ("agg_engine_args",) if mode == "aggregated" else ("prefill_engine_args", "decode_engine_args")
-    directory = "systems" if source == "online" else "materialized"
-    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / directory
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / ("systems" if online else "materialized")
     for field in fields:
         roots = getattr(deployment, field)["timing_model"]["config"]["systems_paths"]
         assert roots and all(Path(root).is_relative_to(materialized) for root in roots), (field, roots)
         assert all((Path(root) / "data/h200_sxm").is_dir() for root in roots)
-        if source == "online":
-            assert default_systems.composed_op_latency_revision(roots) == SHA
-        elif source == "saved-repo":
-            assert all(SHA in root for root in roots)
-    assert transport.resolves == (1 if source == "online" else 0)
+        if online:
+            for root in roots:
+                assert json.loads((Path(root) / default_systems.MARKER).read_text())["revision"] == SHA
+    if online:
+        assert transport.resolves == 1
 
 
 @pytest.mark.parametrize(

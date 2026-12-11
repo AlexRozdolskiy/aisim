@@ -61,9 +61,6 @@ permissions:
   # Download the wheel artifact produced by the wheel job in this run.
   actions: read
 
-env:
-  _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
-
 jobs:
   wheel:
     environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
@@ -641,6 +638,7 @@ jobs:
       - name: Replay one point at a time (evaluated code, no secret)
         shell: bash
         env:
+          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
           EXPECTED_SHA: ${{ inputs.sha }}
           EVALUATED_BRANCH: ${{ inputs.branch }}
           WHEEL_SHA256: ${{ needs.wheel.outputs.sha256 }}
