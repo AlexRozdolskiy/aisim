@@ -221,11 +221,21 @@ jobs:
           AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
         run: |
           set -euo pipefail
-          export PYTHONPATH=python/aisim/src
+          fetch_op_latency() {
+            python -I - python/aisim/src "$1" <<'PY'
+          import sys
+
+          sys.path.insert(0, sys.argv[1])
+          from aisim_core.data.default_systems import DEFAULT_MAX_BYTES, _ensure_tree
+          from aisim_core.data.fetch import Cache
+
+          _ensure_tree("ai-dynamo/aisim-data", sys.argv[2], Cache(),
+                       offline=False, max_bytes=DEFAULT_MAX_BYTES, transport=None)
+          PY
+          }
           while IFS= read -r revision; do
-            export AISIM_OP_LATENCY_DATASET="ai-dynamo/aisim-data@${revision}"
-            if ! python scripts/performance/prefetch_op_latency.py; then
-              env -u HF_TOKEN python scripts/performance/prefetch_op_latency.py
+            if ! fetch_op_latency "${revision}"; then
+              (unset HF_TOKEN; fetch_op_latency "${revision}")
             fi
           done < "${RUNNER_TEMP}/simulation-op-latency-pins"
           python scripts/ci/op_latency_handoff.py pack --no-download \

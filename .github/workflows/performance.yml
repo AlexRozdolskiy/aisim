@@ -55,8 +55,6 @@ jobs:
     name: Forward Prediction Performance (advisory)
     runs-on: prod-aisim-default-amd64-v1
     timeout-minutes: 45
-    env:
-      _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
     defaults:
       run:
         shell: bash
@@ -206,8 +204,21 @@ jobs:
           "${BASE_VENV}/bin/python" -m pip install "${BASE_DIST}"/*.whl
           "${HEAD_VENV}/bin/python" -m pip install "${HEAD_DIST}"/*.whl
           # Keep the dataset download out of the timed prewarm batch.
-          "${BASE_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
-          "${HEAD_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
+          for python in "${BASE_VENV}/bin/python" "${HEAD_VENV}/bin/python"; do
+            dataset_root=$("${python}" scripts/performance/prefetch_op_latency.py --dataset-root)
+            {
+              echo '#!/usr/bin/env bash'
+              if [[ -n "${dataset_root}" ]]; then
+                printf 'export AISIM_OP_LATENCY_LOCAL=%q\n' "${dataset_root}"
+              fi
+              printf 'exec %q "$@"\n' "${python}"
+            } > "${python}-pinned"
+            chmod +x "${python}-pinned"
+            if [[ -n "${dataset_root}" ]]; then
+              "${python}-pinned" -I -c 'from aisim_core.data.default_systems import default_systems_path
+          default_systems_path()'
+            fi
+          done
 
       - name: Restore model configurations that are not distributed
         # AISim distributes no model configuration, so a wheel holds none. Both revisions read the restored
@@ -228,10 +239,10 @@ jobs:
           set -euo pipefail
           "${BASE_VENV}/bin/python" \
             "${BASE_SRC}/python/aisim/tools/forward_perf_gate/run.py" \
-            --base-python "${BASE_VENV}/bin/python" \
+            --base-python "${BASE_VENV}/bin/python-pinned" \
             --base-worker "${BASE_SRC}/python/aisim/tools/forward_perf_gate/worker.py" \
             --base-revision "${BASE_SHA}" \
-            --head-python "${HEAD_VENV}/bin/python" \
+            --head-python "${HEAD_VENV}/bin/python-pinned" \
             --head-worker "${HEAD_SRC}/python/aisim/tools/forward_perf_gate/worker.py" \
             --head-revision "${HEAD_SHA}" \
             --output-dir "${RESULTS_DIR}"
@@ -242,10 +253,10 @@ jobs:
           set -euo pipefail
           "${HEAD_VENV}/bin/python" \
             "${HEAD_SRC}/python/aisim/tools/forward_perf_gate/run.py" \
-            --base-python "${BASE_VENV}/bin/python" \
+            --base-python "${BASE_VENV}/bin/python-pinned" \
             --base-worker "${BASE_SRC}/python/aisim/tools/forward_perf_gate/worker.py" \
             --base-revision "${BASE_SHA}" \
-            --head-python "${HEAD_VENV}/bin/python" \
+            --head-python "${HEAD_VENV}/bin/python-pinned" \
             --head-worker "${HEAD_SRC}/python/aisim/tools/forward_perf_gate/worker.py" \
             --head-revision "${HEAD_SHA}" \
             --output-dir "${RESULTS_DIR}/head-controller"

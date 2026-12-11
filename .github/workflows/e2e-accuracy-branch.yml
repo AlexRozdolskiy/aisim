@@ -232,9 +232,19 @@ jobs:
             select(length == 1) | .[0] | select(.repo_id == "ai-dynamo/aisim-data")
             | .revision | select(type == "string" and length == 40 and test("^[0-9a-f]+$"))
           ' "${pin}") || { echo "::error::Expected a full revision of ai-dynamo/aisim-data in ${pin}"; exit 1; }
-          export AISIM_OP_LATENCY_DATASET="ai-dynamo/aisim-data@${revision}"
+          # This checkout of main may predate the evaluated wheel's source-selection rules.
+          "${RUNNER_TEMP}/trusted-venv/bin/python" -I - trusted/python/aisim/src "${revision}" <<'PY'
+          import sys
+
+          sys.path.insert(0, sys.argv[1])
+          from aisim_core.data.default_systems import DEFAULT_MAX_BYTES, _ensure_tree
+          from aisim_core.data.fetch import Cache
+
+          _ensure_tree("ai-dynamo/aisim-data", sys.argv[2], Cache(),
+                       offline=False, max_bytes=DEFAULT_MAX_BYTES, transport=None)
+          PY
           "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/ci/op_latency_handoff.py pack \
-            --output "${RUNNER_TEMP}/accuracy-measurements/op-latency-data.tar"
+            --no-download --output "${RUNNER_TEMP}/accuracy-measurements/op-latency-data.tar"
       - name: Encrypt private measurements
         env:
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
@@ -638,13 +648,20 @@ jobs:
       - name: Replay one point at a time (evaluated code, no secret)
         shell: bash
         env:
-          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
           EXPECTED_SHA: ${{ inputs.sha }}
           EVALUATED_BRANCH: ${{ inputs.branch }}
           WHEEL_SHA256: ${{ needs.wheel.outputs.sha256 }}
           PREVIEW: ${{ inputs.preview }}
           SHARD_INDEX: ${{ matrix.shard }}
         run: |
+          prefetch=scripts/performance/prefetch_op_latency.py
+          if [[ -f "${prefetch}" ]] && grep -q -- '--dataset-root' "${prefetch}"; then
+            dataset_root=$(python -I "${prefetch}" --dataset-root)
+            if [[ -n "${dataset_root}" ]]; then
+              test -f "${dataset_root}/catalog/dataset.json"
+              export AISIM_OP_LATENCY_LOCAL="${dataset_root}"
+            fi
+          fi
           preview_args=()
           if [[ "$PREVIEW" == true ]]; then preview_args+=(--preview); fi
           python scripts/e2e_accuracy/run_agentx_accuracy.py run \

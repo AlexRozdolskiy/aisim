@@ -25,6 +25,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "python" / "aisim" / "src"))
 
 COMPOSED_ROOTS = "systems"  # composed roots are rebuilt by every job, never handed over
@@ -49,9 +50,9 @@ def dataset_directories(root: Path) -> list[Path]:
 def pack(output: Path, *, download: bool = True, root: Path | None = None) -> int:
     """Download and verify the pinned dataset (unless ``download`` is false), then archive the cache files."""
     if download:
-        from aisim_core.data.default_systems import default_systems_path
+        from scripts.performance.prefetch_op_latency import prefetch_op_latency
 
-        default_systems_path()  # fetches every op-latency entry into the cache and verifies it
+        prefetch_op_latency(dataset_root=True)
     root = cache_root() if root is None else root
     directories = dataset_directories(root)
     if not directories:

@@ -16,7 +16,6 @@ from aisim.cli_args import build_parser
 from aisim.main import main
 from aisim_core.data import Identity, _external_materials, configuration_id
 from aisim_core.data.config import (
-    SHIPPED_OP_LATENCY_ENV,
     InitConfig,
     config_path,
     load_config,
@@ -179,7 +178,6 @@ def env(monkeypatch, tmp_path):
         "AISIM_DATASET",
         "AISIM_DATA_MAX_BYTES",
         "AISIM_DATA_OFFLINE",
-        SHIPPED_OP_LATENCY_ENV,
         "XDG_CACHE_HOME",
     ):
         monkeypatch.delenv(name, raising=False)

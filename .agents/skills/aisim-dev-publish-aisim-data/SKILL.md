@@ -373,7 +373,7 @@ example `aisim data fetch --revision`).
 1. A pin names a full SHA ([rules](#rules)) of a commit on the dataset's `main` branch, never a PR
    revision (`refs/pr/<n>`): a PR may never merge.
 2. Before the pin moves, read the new revision the way AISim will and rerun the queries the data
-   was collected for: `AISIM_OP_LATENCY_DATASET=<repo>@<sha>` for op tables,
+   was collected for: `AISIM_DATASET=<repo>@<sha>` for op tables,
    `AISIM_HOST_COST_DATASET=<repo>@<sha>` for host cost, and for an FPM profile a pin manifest that
    names the new revision ([reuse a published
    profile](../../../docs/perf-model/fpm-self-service/README.md#reuse-a-published-profile)).

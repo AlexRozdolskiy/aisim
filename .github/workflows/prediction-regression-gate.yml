@@ -131,9 +131,10 @@ jobs:
       - name: Collect static prediction snapshot
         if: steps.harness.outputs.present == 'true'
         working-directory: python/aisim
-        env:
-          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
         run: |
+          set -o pipefail
+          dataset_root=$(git show "${GITHUB_SHA}:scripts/performance/prefetch_op_latency.py" | python - --dataset-root)
+          if [[ -n "${dataset_root}" ]]; then export AISIM_OP_LATENCY_LOCAL="${dataset_root}"; fi
           python tools/prediction_regression_gate/collect_static.py \
             --output-dir /tmp/gate-snapshot \
             --jobs "$(nproc)"

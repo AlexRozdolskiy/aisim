@@ -26,8 +26,6 @@ from aisim_core.data.repos import PUBLIC_REPO
 DEFAULT_REPO = PUBLIC_REPO
 #: Revision used when the shipped pin file is absent. Moves with the dataset's ``main`` branch.
 FALLBACK_REVISION = "main"
-# Repository CI and qualification select the immutable revision bundled with each wheel.
-SHIPPED_OP_LATENCY_ENV = "_AISIM_USE_SHIPPED_OP_LATENCY_PIN"
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
 CONFIG_NAME = "config.json"
 MODES = ("all", "hardware", "on-demand")
@@ -54,10 +52,6 @@ def shipped_pin() -> tuple[str, str]:
         return str(data.get("repo_id") or data.get("repo") or DEFAULT_REPO), str(data["revision"])
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ConfigError(f"{PIN_FILE}: malformed shipped pin: {type(exc).__name__}: {exc}") from exc
-
-
-def uses_shipped_op_latency_pin(env: Mapping[str, str], *, offline: bool) -> bool:
-    return offline or env.get(SHIPPED_OP_LATENCY_ENV) == "1"
 
 
 def config_path(env: Mapping[str, str] | None = None, cache_dir: str | Path | None = None) -> Path:
@@ -130,7 +124,7 @@ def resolve_source(
     repo = repo or env_repo or (config.repo if config else None) or shipped_repo
     # A revision only means something for its repository: keep the pair together unless overridden.
     saved_repository = config is not None and config.repo == repo
-    use_latest = op_latency and not saved_repository and not uses_shipped_op_latency_pin(env, offline=offline)
+    use_latest = op_latency and not saved_repository and not offline
     default_revision = shipped_revision if repo == shipped_repo and not use_latest else FALLBACK_REVISION
     revision = (
         revision

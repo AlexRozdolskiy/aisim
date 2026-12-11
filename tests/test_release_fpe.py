@@ -573,6 +573,10 @@ def test_discovery_plan_round_trips_through_packaging_cli(tmp_path, monkeypatch,
         tuple(p[k] for k in ("model", "system", "backend", "backend_version")) for p in probe_plan["probes"]
     ]
     verified = Mock()
+    dataset_root = tmp_path / "verified-operation-data"
+    prefetch = Mock(return_value=str(dataset_root))
+    monkeypatch.setattr(RELEASE, "prefetch_op_latency", prefetch)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
 
     def resolve_version(system, backend, alias):
         verified.assert_called_once()
@@ -615,6 +619,8 @@ def test_discovery_plan_round_trips_through_packaging_cli(tmp_path, monkeypatch,
     ]
     monkeypatch.setattr(sys, "argv", ["run_release_fpe.py", "discover", *arguments])
     RELEASE.main()
+    assert os.environ["AISIM_OP_LATENCY_LOCAL"] == str(dataset_root)
+    prefetch.assert_called_once_with(dataset_root=True)
     assert json.loads(plan_path.read_text()) == probe_plan
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert json.loads(outputs["required_probes"]) == probe_plan
@@ -625,6 +631,7 @@ def test_discovery_plan_round_trips_through_packaging_cli(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["run_release_fpe.py", "package", *arguments])
     RELEASE.main()
     verified.assert_not_called()
+    prefetch.assert_called_once_with(dataset_root=True)
     result = json.loads((destination / "fpe-qualification.json").read_text())
     assert result["required_probes"] == probe_plan["probes"]
     commands = []

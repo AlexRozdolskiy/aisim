@@ -14,7 +14,6 @@ import pytest
 from aisim.main import main
 from aisim_core.data import default_systems
 from aisim_core.data import ensure as ensure_mod
-from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
 from aisim_core.sdk import perf_database
 from aisim_core.sdk import rust_engine_step as res
 from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
@@ -31,7 +30,7 @@ def isolated_dataset_environment(monkeypatch, tmp_path):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
-    monkeypatch.delenv(SHIPPED_OP_LATENCY_ENV, raising=False)
+    monkeypatch.delenv(default_systems.LOCAL_ENV, raising=False)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no override held; restored afterwards
 

@@ -2848,10 +2848,9 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert restore["continue-on-error"] is True  # a standalone run falls back to downloading the dataset itself
     assert "op-latency-data/op-latency-data.tar" in compose["run"]
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
-    setting = "_AISIM_USE_SHIPPED_OP_LATENCY_PIN"
     (pack,) = [step for step in producer["steps"] if "op_latency_handoff.py pack" in step.get("run", "")]
-    assert pack["env"][setting] == "1"
-    assert f'{setting}=1" >> "${{GITHUB_ENV}}"' in compose["run"]
+    assert "--no-download" not in pack["run"]
+    assert "compose_systems_root.py --github-data-env" in compose["run"]
 
 
 def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
@@ -6167,11 +6166,15 @@ def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking()
     for job, consumers, count in (
         (simulation["build"], "check_dynamo_callback.py source dynamo", 1),
         (simulation["compare"], "simulation_perf_gate/run.py", 1),  # one loop over both environments
-        (_workflow("performance.yml")["jobs"]["compare"], "forward_perf_gate/run.py", 2),
     ):
         commands = _run_commands(job)
         assert commands.count(prefetch) == count
         assert commands.rindex(prefetch) < commands.index(consumers)
+    commands = _run_commands(_workflow("performance.yml")["jobs"]["compare"])
+    assert 'for python in "${BASE_VENV}/bin/python" "${HEAD_VENV}/bin/python"' in commands
+    assert commands.index("prefetch_op_latency.py --dataset-root") < commands.index("forward_perf_gate/run.py")
+    assert '--base-python "${BASE_VENV}/bin/python-pinned"' in commands
+    assert '--head-python "${HEAD_VENV}/bin/python-pinned"' in commands
 
 
 @pytest.mark.parametrize("scenario", ["packaged", "mixed", "same_pin", "different_pins", "missing", "foreign_repo"])

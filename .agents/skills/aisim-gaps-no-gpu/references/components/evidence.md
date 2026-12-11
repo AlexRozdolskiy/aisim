@@ -40,13 +40,12 @@ reproduction of the prediction.
   can degrade a `SILICON` request to `HYBRID` over a missing linear-attention table
   ([selection and fallback](../../../../../docs/perf-model/configuration.md#selection-and-fallback)).
   Confirm that the estimator you analyze is the one that served.
-- `prediction.json` names an FPM profile's revision (`data_version`) but not the op-latency or
-  host-cost dataset revision. Read those at the commit that predicted:
-  `python/aisim/src/aisim_core/data/op_latency_pin.json` and `host_cost_pin.json`, unless the run
-  set `AISIM_OP_LATENCY_DATASET` or `AISIM_HOST_COST_DATASET`. `AISIM_OP_LATENCY_LOCAL`,
-  `AISIM_HOST_COST_LOCAL` or a systems root (`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) read a
-  local directory instead, which has no revision. `aisim data status` lists the cached
-  revisions. A case-by-case reproduction at those revisions makes them reproduced at your pins
+- `prediction.json` names an FPM profile's revision (`data_version`). For operation data, check the
+  run's `AISIM_DATASET` or the composed root's `.aisim-default-systems.json`. An offline run with
+  no saved or selected source uses the shipped `op_latency_pin.json`. Host cost uses the shipped
+  `host_cost_pin.json` or the run's `AISIM_HOST_COST_DATASET`. A local dataset or explicit systems
+  root needs its own provenance. `aisim data status` lists cached revisions. A case-by-case
+  reproduction at those revisions makes them reproduced at your pins
   ([claims](../../SKILL.md#claims)); otherwise label them inferred.
 - `kv_cache_precision.<role>` gives the KV dtype the prediction used and its source; compare it
   with the dtype the server allocated.
@@ -71,7 +70,7 @@ reproduction of the prediction.
    - step records: rerun the step scorer on the same shards at the record's code version and data
      pins;
    - a replay: rerun it through the caller that produced it, at the stated AISim commit, with the
-     data revisions pinned (`AISIM_OP_LATENCY_DATASET`, the FPM profile revision;
+     data revisions pinned (`AISIM_DATASET`, the FPM profile revision;
      [default operation data](../../../../../docs/reference/cli.md#default-operation-data)).
      `aisim predict --stack engine -c <config> --format json --output-dir <dir>` prices only the
      host cost the config sets: it never reads host-cost data. A prediction that filled host cost

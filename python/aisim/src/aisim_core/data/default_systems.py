@@ -4,8 +4,8 @@
 """The default ``systems/`` root: packaged specs plus op-latency data.
 
 Operation tables are no longer packaged. On first use, an online process resolves
-``ai-dynamo/aisim-data@main`` to one commit. Offline and repository CI default to the full SHA shipped in
-``op_latency_pin.json``. The selected commit stays fixed for the process:
+``ai-dynamo/aisim-data@main`` to one commit. Offline use defaults to the full SHA shipped in
+``op_latency_pin.json``. CI prepares that fixture explicitly. The selected commit stays fixed for the process:
 
 1. fetch every ``op-latency`` entry of that revision into the data cache (``AISIM_DATA_CACHE``; a warm cache
    reuses those files, a cold one downloads and hash-verifies),
@@ -43,7 +43,6 @@ from threading import Lock
 from aisim_core.data.config import (
     DEFAULT_REPO,
     FALLBACK_REVISION,
-    uses_shipped_op_latency_pin,
 )
 from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
 from aisim_core.data.fetch import (
@@ -68,7 +67,7 @@ from aisim_core.data.repos import resolve_ref
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
-DATASET_ENV = "AISIM_OP_LATENCY_DATASET"  # compatibility with existing callers
+DATASET_ENV = "AISIM_DATASET"
 LOCAL_ENV = "AISIM_OP_LATENCY_LOCAL"
 # A supervising process names a file here; it exists for as long as a first-use download runs.
 DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
@@ -94,15 +93,12 @@ def _settings(env: Mapping[str, str]) -> tuple:
     offline = env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"}
     repo, revision = DEFAULT_REPO, FALLBACK_REVISION
     categories = (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",")
-    source_env = DATASET_ENV
-    if env.get("AISIM_DATASET") and "op-latency" in {category.strip() for category in categories}:
-        source_env = "AISIM_DATASET"
-    spec = env.get(source_env)
+    spec = env.get(DATASET_ENV) if "op-latency" in {category.strip() for category in categories} else None
     if spec:
         repo, sep, revision = spec.partition("@")
         if not sep or not repo or not revision:
-            raise ValueError(f"{source_env} must be <owner>/<name>@<revision>")
-    elif not local and uses_shipped_op_latency_pin(env, offline=offline):
+            raise ValueError(f"{DATASET_ENV} must be <owner>/<name>@<revision>")
+    elif not local and offline:
         repo, revision = op_latency_pin()
     return (
         repo,

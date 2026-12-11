@@ -53,12 +53,8 @@ def published(tree, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
-    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
-
     for name in (
         ds.LOCAL_ENV,
-        SHIPPED_OP_LATENCY_ENV,
-        "AISIM_DATASET",
         "AISIM_DATA_CATEGORIES",
         "AISIM_DATA_OFFLINE",
         "AISIM_DATA_MAX_BYTES",
@@ -135,14 +131,11 @@ def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published,
     assert len(transport.resolved) == 3
 
 
-def test_repository_ci_uses_the_shipped_commit(published, monkeypatch):
-    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
-
+def test_offline_default_uses_the_shipped_commit(published, monkeypatch):
+    root = ds.default_systems_path(transport=DirTransport(published))
     monkeypatch.delenv(ds.DATASET_ENV)
-    monkeypatch.setenv(SHIPPED_OP_LATENCY_ENV, "1")
-    transport = DirTransport(published)
-    root = ds.default_systems_path(transport=transport)
-    assert transport.resolved == []
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    assert ds.default_systems_path() == root
     assert revision_at(root) == SHA
 
 

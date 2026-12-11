@@ -20,21 +20,32 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "python" / "aisim" / "src"))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--github-env", action="store_true", help="append AICONFIGURATOR_SYSTEMS_PATH to $GITHUB_ENV")
+    parser.add_argument(
+        "--github-data-env", action="store_true", help="append the verified dataset root to $GITHUB_ENV"
+    )
     args = parser.parse_args(argv)
-    from aisim_core.data.config import SHIPPED_OP_LATENCY_ENV
-    from aisim_core.data.default_systems import default_systems_path
+    from scripts.performance.prefetch_op_latency import prefetch_op_latency
 
-    os.environ.setdefault(SHIPPED_OP_LATENCY_ENV, "1")
+    from aisim_core.data.default_systems import LOCAL_ENV, default_systems_path
+
+    dataset_root = prefetch_op_latency(dataset_root=True)
+    if dataset_root is None:
+        raise RuntimeError("expected a shipped op-latency dataset pin")
+    os.environ[LOCAL_ENV] = dataset_root
     root = default_systems_path()
-    if args.github_env:
+    if args.github_env or args.github_data_env:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-            env.write(f"AICONFIGURATOR_SYSTEMS_PATH={root}\n")
+            if args.github_env:
+                env.write(f"AICONFIGURATOR_SYSTEMS_PATH={root}\n")
+            if args.github_data_env:
+                env.write(f"{LOCAL_ENV}={dataset_root}\n")
     print(root)
     return 0
 

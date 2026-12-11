@@ -412,7 +412,6 @@ def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
-    monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
     run = {"repo": "Qwen/Qwen3-32B", "tp": 2, "system": "l40s", "backend": "sglang", "version": "0.5.21"}
     cdir = pd.campaign_dir("offline")
     monkeypatch.setattr(pd, "_RENDERED", {})

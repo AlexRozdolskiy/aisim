@@ -36,8 +36,7 @@ runs:
           python scripts/ci/op_latency_handoff.py unpack "${archive}"
         fi
         if [ "${EXPORT_TO_JOB_ENV}" = "true" ]; then
-          python scripts/ci/compose_systems_root.py --github-env
+          python scripts/ci/compose_systems_root.py --github-env --github-data-env
         else
-          python scripts/ci/compose_systems_root.py
+          python scripts/ci/compose_systems_root.py --github-data-env
         fi
-        echo "_AISIM_USE_SHIPPED_OP_LATENCY_PIN=1" >> "${GITHUB_ENV}"
