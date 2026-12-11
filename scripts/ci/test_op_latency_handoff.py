@@ -6,6 +6,7 @@ import io
 import sys
 import tarfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -55,22 +56,23 @@ def test_pack_without_a_downloaded_dataset_fails(tmp_path, capsys):
 
 
 def test_restore_selects_the_producers_sha_even_if_the_cache_holds_others(tmp_path, monkeypatch, capsys):
-    from aisim_core.data import default_systems
-
     cache = tmp_path / "cache"
     repo = "ai-dynamo__aisim-data"
     for ref in ("a" * 40, "b" * 40):
         index = cache / repo / ref / "catalog" / "dataset.json"
         index.parent.mkdir(parents=True)
-        index.write_text("{}")
+        index.write_text(f'{{"revision":"{ref}"}}')
     composed = cache / "systems" / "composed"
     composed.mkdir(parents=True)
     sha = "b" * 40
+    default_systems = ModuleType("aisim_core.data.default_systems")
+    default_systems.MARKER = ".aisim-default-systems.json"
+    default_systems.default_systems_path = lambda: str(composed)
     (composed / default_systems.MARKER).write_text(
         f'{{"source":"hf","repo":"ai-dynamo/aisim-data","revision":"{sha}"}}'
     )
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
-    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(composed))
+    monkeypatch.setitem(sys.modules, default_systems.__name__, default_systems)
     archive = tmp_path / "data.tar"
     assert h.pack(archive) == 0
     capsys.readouterr()
@@ -79,6 +81,8 @@ def test_restore_selects_the_producers_sha_even_if_the_cache_holds_others(tmp_pa
     assert h.unpack(archive, root=target, dataset_root=True) == 0
     assert capsys.readouterr().out.strip() == str(target / repo / sha)
     assert sorted(p.name for p in (target / repo).iterdir()) == [sha]
+    index_path = Path(repo) / sha / "catalog" / "dataset.json"
+    assert (target / index_path).read_bytes() == (cache / index_path).read_bytes()
 
 
 @pytest.mark.parametrize(

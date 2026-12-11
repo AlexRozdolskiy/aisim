@@ -2546,7 +2546,9 @@ def test_numerics_jobs_keep_single_run_artifact_contracts() -> None:
 
     assert "strategy" not in golden
     assert collect["strategy"]["matrix"] == {"side": ["old", "new"]}
-    collect_snapshot = next(step for step in collect["steps"] if step.get("name") == "Collect static prediction snapshot")
+    collect_snapshot = next(
+        step for step in collect["steps"] if step.get("name") == "Collect static prediction snapshot"
+    )
     assert collect_snapshot["env"]["OP_LATENCY_SHA"] == "${{ needs.refs.outputs.operation-data }}"
     assert "sys.argv[1]" in collect_snapshot["run"]
     golden_upload = next(
