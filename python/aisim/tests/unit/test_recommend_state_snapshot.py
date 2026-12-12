@@ -3253,3 +3253,65 @@ def test_replay_rootless_learned_alias_checks_a_flat_role_systems_path(tmp_path,
         assert runner.run(spec).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
+def test_replay_unknown_snapshot_uses_learned_companions_flat_release_policy(tmp_path, monkeypatch, unknown_role):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm", backend_version="current")
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    known_role = "decode" if unknown_role == "prefill" else "prefill"
+    for role, worker in raw["engine"]["workers"].items():
+        if role == unknown_role:
+            snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "unknown", backend="vllm")
+            timing = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        else:
+            timing = {
+                "systems_paths": [str(policy)],
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                },
+            }
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing=timing,
+            kv_cache={
+                "block_size": _BLOCK,
+                "capacity": {"type": "fixed", "blocks": 1024},
+                "bytes_per_token": 131072,
+                "host_offload": {"scope": "cluster_shared", "num_host_blocks": 4096},
+            },
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    deployment = spec.backend_deployment
+    args = deepcopy(getattr(deployment, f"{known_role}_engine_args"))
+    args["timing_model"]["config"].pop("systems_paths", None)
+    args["systems_path"] = str(policy)
+    # A public ReplaySpec can retain the deployment alias and put the learned
+    # role's policy on the flat rank rather than in its immutable identity.
+    spec = replace(
+        spec,
+        backend_deployment=replace(deployment, backend_version="current", **{f"{known_role}_engine_args": args}),
+    )
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    before = deepcopy(spec.backend_deployment)
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    for role in ("prefill", "decode"):
+        rank = wire["spec"]["engine"][role]["rank"]
+        layout = json.loads(rank["native_host_offload"]["kv_layout_id"])
+        assert layout["backend_version"] == "1.0"
+        assert rank["timing_model"]["config"]["backend_version"] == ("unknown" if role == unknown_role else "current")
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert spec.backend_deployment == before

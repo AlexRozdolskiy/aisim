@@ -872,6 +872,16 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
+def _timing_policy_systems_paths(identity, flat_systems_path):
+    """Use the timing identity's roots before falling back to its rank's root."""
+    roots = identity.get("systems_paths")
+    if not roots and identity.get("systems_path") is not None:
+        roots = [identity["systems_path"]]
+    if not roots and flat_systems_path is not None:
+        roots = [flat_systems_path]
+    return roots
+
+
 def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions):
     if role in deployment.afd_roles:
         if "rank" in raw:
@@ -881,6 +891,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
 
     identities = {}
     hardware = {}
+    policy_roots = {}
     active_roles = (
         (("aggregated", deployment.agg_engine_args),)
         if deployment.deployment_mode == "agg"
@@ -894,6 +905,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             if isinstance(identity, Mapping):
                 identities[other_role] = identity
                 hardware[other_role] = (args or {}).get("aic_system")
+                policy_roots[other_role] = _timing_policy_systems_paths(identity, rank.get("systems_path"))
     backend_version = deployment.backend_version
     if (
         backend_version in {"current", "previous", "next"}
@@ -907,7 +919,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         for other_role, identity in identities.items():
             if identity.get("backend_version") in {None, UNKNOWN_IDENTITY}:
                 continue
-            policy = {**identity, "backend_version": backend_version}
+            policy = {**identity, "backend_version": backend_version, "systems_paths": policy_roots[other_role]}
             if policy.get("system") == UNKNOWN_IDENTITY:
                 policy["system"] = hardware[other_role]
             resolve_estimator_policy_alias(policy, other_role)
@@ -1846,18 +1858,12 @@ def _materialize_engine_role(
 
             from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias, resolve_systems_paths
 
-            roots = identity.get("systems_paths")
-            if not roots and identity.get("systems_path") is not None:
-                roots = [identity["systems_path"]]
-            if not roots:
-                # Capacity lowering consumes flat roots when it canonicalizes
-                # fitted timing. The authored role root still owns its alias
-                # policy, even if the fitted identity normalizes to no roots.
-                flat_root = aic_timing_overrides.get("systems_path") or (raw_config.get("rank") or raw_config).get(
-                    "systems_path"
-                )
-                if flat_root is not None:
-                    roots = [flat_root]
+            # Capacity lowering can consume a flat root while canonicalizing
+            # fitted timing. Use the same precedence as the deployment prepass.
+            flat_root = aic_timing_overrides.get("systems_path") or (raw_config.get("rank") or raw_config).get(
+                "systems_path"
+            )
+            roots = _timing_policy_systems_paths(identity, flat_root)
             if fitted_timing:
                 policy = {**identity, "backend_version": value, "systems_paths": roots}
                 if policy.get("system") == UNKNOWN_IDENTITY:
