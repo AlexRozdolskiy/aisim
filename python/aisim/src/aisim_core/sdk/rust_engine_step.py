@@ -1071,6 +1071,24 @@ def _packed_snapshot_systems_root(estimator_config: Any) -> str | None:
     return root if isinstance(identity, Mapping) and identity.get("systems_paths") == [root] else None
 
 
+def _snapshot_restore_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Omit policy-only roots when a snapshot supplies its own timing inputs."""
+    controls = config.get("estimator_config")
+    roots = config.get("systems_paths") or ()
+    if not _carries_state_snapshot(controls) or not any(
+        isinstance(root, str) and root.strip().lower() == "default" for root in roots
+    ):
+        return config
+    if config.get("estimation_mode") not in {"fpm_learned", "fpm_regression"} and (
+        _packed_snapshot_systems_root(controls) is None
+    ):
+        return config
+    return {
+        **config,
+        "systems_paths": [root for root in roots if not isinstance(root, str) or root.strip().lower() != "default"],
+    }
+
+
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
@@ -1170,6 +1188,7 @@ def _forward_pass_config_json(
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
+    payload = _snapshot_restore_config(payload)
     if payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.

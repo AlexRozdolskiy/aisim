@@ -115,17 +115,12 @@ def prediction_to_replay_spec(
                 timing_config["estimation_mode"] in {"fpm_learned", "fpm_regression"}
                 or packed_systems_root(timing_config.get("estimator_config")) is not None
             )
-            if owns_timings:
-                # Alias policy was checked before lowering. Keep concrete
-                # hardware roots, but do not pass policy-only default tokens
-                # into restoration or capacity normalization.
-                timing_config["systems_paths"] = [
-                    root for root in timing_config.get("systems_paths", ()) if root.strip().lower() != "default"
-                ]
-            else:
+            if not owns_timings:
                 # Ordinary timing and unpacked native snapshots need their
                 # external operation data during replay.
                 resolve_afd_estimator_roots(timing_config)
+            # Self-contained snapshots retain their policy roots for replay's
+            # alias checks. Restoration omits policy-only default tokens.
             identity = {
                 key: value
                 for key, value in timing["config"].items()
@@ -289,6 +284,10 @@ def _pin_estimator_version_aliases(
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         resolved = diagnostics["provenance"]["config"]
+        if config.get("estimator_config", {}).get("state_snapshot") and any(
+            root.strip().lower() == "default" for root in config.get("systems_paths", ())
+        ):
+            resolved = {**resolved, "systems_paths": config["systems_paths"]}
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:

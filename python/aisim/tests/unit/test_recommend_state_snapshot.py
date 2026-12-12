@@ -2964,13 +2964,52 @@ def test_cold_offline_explicit_default_is_not_composed_for_snapshot_timing(tmp_p
         worker["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
         compiled = prediction_to_replay_spec(_alias_prediction(raw)).backend_deployment
         timing = compiled.agg_engine_args["timing_model"]["config"]
-        assert timing["systems_paths"] == []
+        assert timing["systems_paths"] == ["default"]
         assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
     else:
         # Operation timing still resolves the required default data and fails
         # loudly when its uncached pin cannot be loaded offline.
         with pytest.raises(MissingDataError, match="offline"):
             prediction_to_replay_spec(_alias_prediction(raw))
+
+
+@pytest.mark.parametrize("capacity", ["fixed", "default"])
+@pytest.mark.parametrize("requested", ["current", "1.0"])
+def test_snapshot_explicit_default_policy_survives_compilation_and_capacity(
+    tmp_path, learned_default_policy, capacity, requested
+):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version=requested, systems_paths=["default"])
+    for role, version in (("prefill", "current"), ("decode", "1.0")):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": capacity}},
+        )
+        if capacity == "fixed":
+            raw["engine"]["workers"][role]["kv_cache"]["capacity"]["blocks"] = 1024
+
+    prediction = _alias_prediction(raw)
+    spec = prediction_to_replay_spec(prediction)
+    assert spec.backend_deployment.backend_version == "1.0"
+    # The environment/SDK fleet maps current to 9.0. The explicit default
+    # maps it to 1.0, independently of the snapshot's self-contained timings.
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        result = runner.run(spec)
+    finally:
+        runner.close()
+    assert result.metrics["completed_requests"] == 8
+
+    # Concrete policy roots are the control for the complete native replay.
+    raw["engine"]["systems_paths"] = [str(learned_default_policy)]
+    literal = _replay(_alias_prediction(raw).model_dump(mode="json"))
+    for args in (spec.backend_deployment.prefill_engine_args, spec.backend_deployment.decode_engine_args):
+        assert args["timing_model"]["config"]["systems_paths"] == ["default"]
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert result.metrics[metric] == pytest.approx(literal.metrics[metric])
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])

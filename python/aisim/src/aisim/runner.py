@@ -2159,6 +2159,14 @@ def _materialize_engine_role(
         prefill_context_parallel_size,
         f"engine provider {role} prefill context parallel size",
     )
+    if timing_config:
+        from aisim_core.sdk.rust_engine_step import _snapshot_restore_config
+
+        # Alias agreement above uses the request policy. Native restoration
+        # reads only the snapshot's timing inputs, without composing a fleet.
+        restored = _snapshot_restore_config(timing_config)
+        if restored is not timing_config:
+            rank["timing_model"] = {**timing, "config": restored}
     return {
         "dp_size": dp_size,
         "tensor_parallel_size": tensor_parallel_size,
