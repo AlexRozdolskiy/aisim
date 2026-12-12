@@ -266,24 +266,13 @@ def test_an_oversized_cached_catalog_is_repaired_online_and_refused_offline(tmp_
 
 @pytest.mark.parametrize("network_bytes", [80, 140])
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_hub_xet_counts_network_progress_without_reconstruction(monkeypatch, network_bytes, interrupted):
+def test_hub_xet_counts_network_progress_without_reconstruction(
+    monkeypatch, network_bytes, interrupted, report_xet_progress
+):
     from pathlib import Path
 
-    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
-
     def download(*, local_dir, tqdm_class, **_):
-        with XetDownloadProgressReporter(
-            reconstruction_desc="Reconstructing", total=100, log_level=100, name="test.xet", tqdm_class=tqdm_class
-        ) as reporter:
-            reporter.update_progress(
-                SimpleNamespace(
-                    total_bytes_completed=100,
-                    total_transfer_bytes_completed=network_bytes,
-                    total_bytes_completion_rate=100,
-                    total_transfer_bytes_completion_rate=network_bytes,
-                    total_bytes=100,
-                )
-            )
+        report_xet_progress(tqdm_class, reconstructed_bytes=100, network_bytes=network_bytes)
         if interrupted:
             raise OSError("Xet interrupted before yield")
         local = Path(local_dir) / "file"

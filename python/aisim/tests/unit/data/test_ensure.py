@@ -1100,11 +1100,9 @@ def test_retired_pin_guidance_preserves_the_available_commit():
     assert "unsupported by ensure_data" in hint and "commit and artifacts remain available" in hint
 
 
-def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(tmp_path, files, monkeypatch):
-    from types import SimpleNamespace
-
-    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
-
+def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(
+    tmp_path, files, monkeypatch, report_xet_progress
+):
     from aisim_core.data.ensure import data_download_budget
     from aisim_core.data.fetch import HfTransport
 
@@ -1112,18 +1110,7 @@ def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(t
 
     def download(*, filename, local_dir, tqdm_class, **_):
         content = files[filename]
-        with XetDownloadProgressReporter(
-            reconstruction_desc=filename, total=len(content), log_level=100, name="test.xet", tqdm_class=tqdm_class
-        ) as reporter:
-            reporter.update_progress(
-                SimpleNamespace(
-                    total_bytes_completed=len(content),
-                    total_transfer_bytes_completed=4 * len(content) // 5,
-                    total_bytes_completion_rate=100,
-                    total_transfer_bytes_completion_rate=80,
-                    total_bytes=len(content),
-                )
-            )
+        report_xet_progress(tqdm_class, reconstructed_bytes=len(content), network_bytes=4 * len(content) // 5)
         path = Path(local_dir) / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
