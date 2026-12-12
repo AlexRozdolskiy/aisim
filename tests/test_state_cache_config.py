@@ -98,6 +98,31 @@ def test_manual_geometry_reaches_native_wire_without_estimation(forbid_estimator
         assert engine["rank"]["timing_model"]["config"]["kv_block_size"] == 64
 
 
+def test_manual_state_cache_expands_explicit_default_once_at_native_handoff(tmp_path, monkeypatch, forbid_estimators):
+    from aisim_core.data import default_systems
+
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "default"
+    root.mkdir()
+    calls = []
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: calls.append(True) or str(root))
+    raw = _public(timing="default")
+    raw["engine"].update(backend_version="1.0", systems_paths=["default"])
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == [str(root)]
+    assert calls == [True]
+    runtime = RecordingRuntime()
+    replay_runner = EngineReplayRunnerFactory(runtime=runtime).create(0)
+    try:
+        replay_runner.run(spec)
+    finally:
+        replay_runner.close()
+    timing = runtime.execution_spec["spec"]["engine"]["rank"]["timing_model"]
+    assert timing["config"]["systems_paths"] == [str(root)]
+    assert calls == [True]
+
+
 @pytest.mark.parametrize("field", STATE)
 def test_manual_geometry_requires_all_fields(field):
     state = {key: value for key, value in STATE.items() if key != field}

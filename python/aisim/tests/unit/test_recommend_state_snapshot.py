@@ -2943,7 +2943,8 @@ def test_explicit_literal_checks_every_alias_saved_snapshot(tmp_path, command):
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
-def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path, command, requested):
+@pytest.mark.parametrize("alias_binding", [False, True])
+def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path, command, requested, alias_binding):
     model = _synthetic_alias_model(tmp_path)
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "current")
     policy = _policy_root(tmp_path / "snapshot-policy", current="unused")
@@ -2951,7 +2952,7 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path,
     companion_policy = _policy_root(tmp_path / "companion-policy", current="unused")
     # A literal deployment must stay literal even when the companion's alias
     # points elsewhere; the saved snapshot still restores with `current`.
-    companion_release = "0.5.23" if requested == "current" else "0.5.21"
+    companion_release = "0.5.23" if requested == "current" or alias_binding else "0.5.21"
     (companion_policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{companion_release}'}}}}\n")
     artifact = _frozen_forest(tmp_path / "companion.json", "decode")
     raw = _planner_request(None)
@@ -2973,21 +2974,35 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path,
     compiled = _compile_alias_request(raw, "predict")
     config = {**compiled.decode_engine_args["timing_model"]["config"], "backend_version": requested}
     bound = json.loads(artifact.read_text())
-    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    binding = "current" if alias_binding else requested
+    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity({**config, "backend_version": binding})}
     artifact.write_text(json.dumps(bound))
     compiled = _compile_alias_request(raw, command)
     assert compiled.backend_version == ("0.5.23" if command == "recommend" else requested)
     if command == "predict":
-        assert compiled.decode_engine_args["timing_model"]["config"]["backend_version"] == requested
+        assert compiled.decode_engine_args["timing_model"]["config"]["backend_version"] == binding
         assert compiled.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"
         assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
     else:
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
         [candidate] = result.selected_candidates
-        assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == requested
-        assert candidate.prediction_config["engine"]["backend_version"] == requested
+        assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == binding
+        assert candidate.prediction_config["engine"]["backend_version"] == binding
         assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+    if alias_binding and requested == "0.5.23":
+        # The literal may restore an alias-bound artifact only when that
+        # artifact's policy denotes the same concrete deployment release.
+        mismatched = _policy_root(tmp_path / "mismatched-policy", current="unused")
+        (mismatched / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.21'}}\n")
+        raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(mismatched)]
+        if command == "predict":
+            with pytest.raises(ValueError, match="learned companion binding"):
+                _compile_alias_request(raw, command)
+        else:
+            rejected = _planner_run(raw)
+            assert rejected.counts.feasible == 0
+            assert any("learned companion binding" in record.reason for record in rejected.candidates)
 
 
 def test_predict_replays_unknown_snapshot_at_the_known_roles_release(tmp_path):

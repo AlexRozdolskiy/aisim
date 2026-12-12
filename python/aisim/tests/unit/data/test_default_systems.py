@@ -181,6 +181,69 @@ def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatc
     assert next(iter(ds._resolved.values()))[0] == "c" * 40
 
 
+def test_expanded_default_keeps_saved_source_after_another_request_advances_ref(published, tmp_path, monkeypatch):
+    from aisim_core.data import ensure as ensure_mod
+    from aisim_core.sdk import ForwardPassPerfModelConfig, perf_database
+    from aisim_core.sdk.rust_engine_step import _ensure_dataset
+
+    class Moving(DirTransport):
+        revision = SHA
+
+        def resolve_revision(self, repo, revision):
+            return self.revision
+
+    transport = Moving(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    config = ForwardPassPerfModelConfig(model="m", system="h200_sxm", backend="vllm", worker_type="decode")
+    mapping = config.to_dict()
+    [first] = mapping["systems_paths"]
+    transport.revision = "c" * 40
+    assert ds.default_systems_path() != first
+    saved = ensure_mod.DataPin(repo="o/saved", revision=SHA, saved_source=True)
+    selected = []
+    monkeypatch.setattr(ensure_mod, "ensure_data", lambda payload, pin: selected.append(pin) or "saved source")
+    assert _ensure_dataset(mapping, saved) == "saved source"
+    assert selected == [saved]
+    custom = tmp_path / "named"
+    custom.mkdir()
+    assert _ensure_dataset({**mapping, "systems_paths": [str(custom)]}, saved) is None
+    assert selected == [saved]
+
+
+@pytest.mark.parametrize("overhead", [0, 1])
+def test_fleet_enforces_observed_transfer_total(published, tmp_path, monkeypatch, overhead):
+    from aisim_core.data.fetch import Cache
+
+    measured = DirTransport(published)
+    ds._fetch_all("o/n", SHA, Cache(tmp_path / "measure"), offline=False, max_bytes=10**9, transport=measured)
+    cap = sum((published / path).stat().st_size for path in measured.opened)
+
+    class Buffered(DirTransport):
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            for content in super().open_file(repo, sha, path):
+                self.received_bytes += len(content) + (cap if path.endswith("_perf.parquet") else 0) * overhead
+                yield content
+
+    transport = Buffered(published)
+    cache = Cache(tmp_path / "limited")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(cache.root))
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", str(cap))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    if overhead:
+        with pytest.raises(DataTooLargeError) as error:
+            ds.default_systems_path()
+        assert error.value.uncached_bytes == transport.received_bytes > cap
+    else:
+        ds.default_systems_path()
+    # Successful table transfers remain verified and usable after an overage.
+    assert list(cache.commit_root("o/n", SHA).rglob("*_perf.parquet"))
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_buffered_fleet_metadata_is_charged_before_the_next_admission(published, tmp_path, interrupted):
     from aisim_core.data.fetch import BudgetExceededError, Cache

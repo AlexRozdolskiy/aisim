@@ -351,11 +351,7 @@ def require_agreed_estimator_versions(
 
 def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
     """Resolve a companion's release while retaining its immutable identity spelling."""
-    if config.get("estimation_mode") != "fpm_learned" or config.get("backend_version") not in {
-        "current",
-        "previous",
-        "next",
-    }:
+    if config.get("estimation_mode") != "fpm_learned":
         return config
     from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset, _learned_bound_backend_version
 
@@ -365,11 +361,23 @@ def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, A
     # Read only the binding's spelling. Core still validates the whole artifact,
     # including its normalized source digest and every other identity field.
     bound = _learned_bound_backend_version(config)
+    aliases = {"current", "previous", "next"}
+    if authored not in aliases and bound not in aliases:
+        return config
     ensured = _ensure_dataset(config, None)
     config = dict(ensured.config if ensured is not None else config)
     resolve_estimator_policy_alias(config, role)
     if bound == authored:
         config["backend_version"] = authored
+    elif bound in aliases:
+        policy = {**config, "backend_version": bound}
+        resolve_estimator_policy_alias(policy, role)
+        if policy["backend_version"] != config["backend_version"]:
+            raise ForwardPassEstimatorResolutionError(
+                f"{role} learned companion binding {bound!r} resolves to {policy['backend_version']!r}, "
+                f"not requested release {config['backend_version']!r}"
+            )
+        config["backend_version"] = bound
     return config
 
 

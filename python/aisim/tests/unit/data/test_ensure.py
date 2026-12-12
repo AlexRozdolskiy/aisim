@@ -148,14 +148,17 @@ def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, fai
 
 
 @pytest.mark.parametrize("target", ["catalog/fpm.json", "fpm/m1/data.parquet"])
-def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path, files, monkeypatch, target):
+@pytest.mark.parametrize("reports_progress", [False, True])
+def test_hub_failure_before_yield_keeps_the_request_download_allowance(
+    tmp_path, files, monkeypatch, target, reports_progress
+):
     from huggingface_hub import hf_hub_download
 
     from aisim_core.data.ensure import data_download_budget
     from aisim_core.data.fetch import HfTransport, TransferError
 
     total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
-    partial = len(files[target]) // 2
+    partial = len(files[target]) // 2 if reports_progress else len(files[target])
     cap = total + partial // 2
     received = 0
     interrupted = False
@@ -168,7 +171,7 @@ def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path,
             if filename == target and not interrupted:
                 interrupted = True
                 received += partial
-                if progress is not None:
+                if progress is not None and reports_progress:
                     progress.update(partial)
                 raise OSError("synthetic Hub connection failure before yielding")
             received += len(files[filename])
@@ -194,6 +197,58 @@ def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path,
         assert received <= cap
     # A new request can finish using the files verified before the failure.
     ensure_data(CONFIG, limited, transport=transport)
+
+
+@pytest.mark.parametrize("incoming", [None, SHA, "b" * 40])
+def test_replay_worker_retains_revisions_discovered_during_creation(tmp_path, files, monkeypatch, incoming):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from aisim.sweeper import search
+    from aisim_core.data.ensure import (
+        _resolved_pin,
+        data_download_budget,
+        resolved_data_revisions,
+        shared_data_download_budget,
+    )
+
+    symbolic = replace(pin(tmp_path), revision="main")
+    transport = FakeTransport(files)
+    resolves = []
+    transport.resolve_revision = lambda *args: resolves.append(True) or (SHA if len(resolves) == 1 else "b" * 40)
+
+    class Runner:
+        def close(self):
+            pass
+
+    class Factory:
+        def create(self, worker_id):
+            assert _resolved_pin(symbolic, transport)[0].revision == SHA
+            return Runner()
+
+    observed = []
+
+    def replay(*args):
+        observed.append(_resolved_pin(symbolic, transport)[0].revision)
+        return "replayed"
+
+    monkeypatch.setattr(search, "_WORKER_CTX", {})
+    monkeypatch.setattr(search, "_run_replay_detailed", replay)
+    # The coordinator has not touched this repository; create() discovers it.
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        assert resolved_data_revisions() is None
+        search._init_worker(Factory(), data_budget=ledger)
+    pins = None if incoming is None else ((REPO, "main", incoming),)
+    if incoming not in (None, SHA):
+        with pytest.raises(DataConflictError, match="conflicting resolved dataset revisions"):
+            search._worker_eval(SimpleNamespace(data_revisions=pins))
+        assert not observed
+    else:
+        assert search._worker_eval(SimpleNamespace(data_revisions=pins)) == "replayed"
+        assert observed == [SHA]
+    assert len(resolves) == 1
+    assert search._WORKER_CTX["data_revisions"] == ((REPO, "main", SHA),)
 
 
 def test_cold_cache_downloads_wires_config_and_reports_revision(tmp_path, files):

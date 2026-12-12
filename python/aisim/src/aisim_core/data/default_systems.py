@@ -77,6 +77,7 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _LOOKUP_FILES = tuple(f"{DATA_PREFIX}/{name}.parquet" for name in (REUSE_MANIFEST_NAME, QUERY_VERSIONS_NAME))
 _WORKERS = 16
 _resolved: dict[tuple, tuple[str, str]] = {}
+_resolved_roots: dict[tuple, set[str]] = {}
 
 
 def op_latency_pin() -> tuple[str, str]:
@@ -138,6 +139,7 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
         finally:
             if counted is not None:
                 out.downloaded_bytes += counted.downloaded_bytes
+    _resolved_roots.setdefault(key, set()).add(str(root))
     _resolved[key] = pin.revision, str(root)
     return str(root)
 
@@ -170,9 +172,18 @@ def resolved_default_systems_path() -> str | None:
         return None
 
 
+def is_resolved_default_systems_path(root: str) -> bool:
+    """Recognize earlier default expansions even after a symbolic ref advances; never fetch data."""
+    try:
+        return root in _resolved_roots.get((*_settings(os.environ), None), ())
+    except (ValueError, OSError):
+        return False
+
+
 def clear_default_systems_cache() -> None:
     """Forget composed roots held by this process (tests); the on-disk cache is untouched."""
     _resolved.clear()
+    _resolved_roots.clear()
 
 
 def _specs_fingerprint() -> str:
@@ -253,6 +264,8 @@ def _ensure_tree(
     try:
         with _download_marker():
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
+    except DataTooLargeError:
+        raise
     except BudgetExceededError as exc:
         raise DataTooLargeError(
             exc.plan.uncached_bytes + exc.plan.metadata_bytes,
@@ -322,6 +335,14 @@ def _fetch_all(
             raise BudgetExceededError(fleet, max_bytes)
         with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
             list(pool.map(lambda f: _download(transport, cache, repo, sha, f), fleet.uncached))
+        observed = getattr(transport, "downloaded_bytes", 0)
+        if observed > max_bytes:
+            raise DataTooLargeError(
+                observed,
+                max_bytes,
+                f"aisim data fetch --category op-latency --repo {repo}",
+                already_downloaded=observed,
+            )
     # Verify the complete fleet again without allowing another transfer.
     fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
     for path in _LOOKUP_FILES:

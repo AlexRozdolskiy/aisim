@@ -1228,11 +1228,10 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
     Never composes or downloads it: a root list that was not expanded from the default cannot equal a root this
     process has not built, and a comparison must not make a custom root depend on the dataset cache.
     """
-    from aisim_core.data.default_systems import resolved_default_systems_path
+    from aisim_core.data.default_systems import is_resolved_default_systems_path
 
-    default = resolved_default_systems_path()
     roots = tuple(roots)
-    return default is not None and bool(roots) and all(root == default for root in roots)
+    return bool(roots) and all(root == roots[0] for root in roots) and is_resolved_default_systems_path(roots[0])
 
 
 def _resolve_forward_pass_systems_paths(

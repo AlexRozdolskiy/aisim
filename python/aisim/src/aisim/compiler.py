@@ -104,6 +104,11 @@ def prediction_to_replay_spec(
     ):
         timing = (getattr(deployment, field) or {}).get("timing_model", {})
         if timing.get("provider") == "aic" and "estimation_mode" in timing.get("config", {}):
+            from .sweeper.forward_pass_estimator import resolve_afd_estimator_roots
+
+            # Keep an explicit default through SDK selection, then expand it
+            # once for native replay (including roles with a manual state cache).
+            resolve_afd_estimator_roots(timing["config"])
             identity = {
                 key: value
                 for key, value in timing["config"].items()
@@ -204,8 +209,6 @@ def _snapshot_backend_version(
 def _pin_estimator_version_aliases(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
 ) -> BackendDeploymentSpec:
-    if deployment.backend_version not in {"current", "previous", "next"}:
-        return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
 
     updates = {}
@@ -231,6 +234,9 @@ def _pin_estimator_version_aliases(
         and saved.get("backend_version") not in {None, UNKNOWN_IDENTITY}
         for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
     )
+    resolving_alias = deployment.backend_version in {"current", "previous", "next"}
+    if not resolving_alias and not snapshot_deployment:
+        return deployment
     for role, field in (
         ("aggregated", "agg_engine_args"),
         ("prefill", "prefill_engine_args"),
@@ -253,6 +259,11 @@ def _pin_estimator_version_aliases(
         }
         if snapshot_deployment:
             config = prepare_snapshot_companion(config, role)
+        if not resolving_alias:
+            # Only the companion binding needs translation for an already
+            # validated literal. Leave model construction to its consumer.
+            updates[field] = {**args, "timing_model": {**timing, "config": {**config, **memory}}}
+            continue
         model = RustForwardPassPerfModel.best_available(config)
         try:
             diagnostics = model.diagnostics()
@@ -270,6 +281,8 @@ def _pin_estimator_version_aliases(
             unversioned.append(role)
         updates[field] = {**args, "timing_model": {**timing, "config": {**resolved, **memory}}}
         metadata[role] = {**metadata.get(role, {}), "provider": "aic", "config": resolved, "selection": diagnostics}
+    if not resolving_alias:
+        return replace(deployment, **updates)
     if not versions and unversioned:
         # No role knows its version: the alias resolves on the hardware those
         # roles run on, which their identities do not record.

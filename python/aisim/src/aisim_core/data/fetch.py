@@ -30,6 +30,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -241,6 +242,13 @@ class HfTransport:
                     local_dir=scratch,
                     tqdm_class=TransferProgress,
                 )
+            except Exception:
+                if not has_transfer_progress and not progress_bytes:
+                    # HTTP can discard its buffered tail before the first
+                    # progress update. Reserve the whole file on that failure;
+                    # an unavailable size must exhaust any practical allowance.
+                    transport.received_bytes += self.file_size(repo, sha, path) or sys.maxsize
+                raise
             finally:
                 # Xet reports reconstruction and network traffic separately.
                 # Plain HTTP (and older Hub clients) only report file progress.
