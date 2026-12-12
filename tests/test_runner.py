@@ -128,6 +128,32 @@ def test_public_namespace_exports_engine_runner_contract():
     assert aisim.EngineReplayRunnerFactory is EngineReplayRunnerFactory
 
 
+@pytest.mark.parametrize("commits", [("a" * 40, "a" * 40), ("a" * 40, "b" * 40), ("b" * 40, "a" * 40)])
+def test_runner_checks_duplicate_dataset_revisions_before_preparation(monkeypatch, commits):
+    from aisim_core.data.ensure import DataConflictError, resolved_data_revisions
+
+    runtime = RecordingRuntime()
+    runner = EngineReplayRunnerFactory(runtime=runtime).create(0)
+    spec = replace(_spec(), data_revisions=tuple(("test/dataset", "main", sha) for sha in commits))
+    prepared = []
+    run = runner._run
+
+    def prepare(spec, **kwargs):
+        prepared.append(resolved_data_revisions())
+        return run(spec, **kwargs)
+
+    monkeypatch.setattr(runner, "_run", prepare)
+    if commits[0] != commits[1]:
+        with pytest.raises(DataConflictError, match="conflicting resolved dataset revisions for test/dataset@main"):
+            runner.run(spec)
+        assert not prepared
+        assert runtime.execution_spec is None
+    else:
+        runner.run(spec)
+        assert prepared == [(("test/dataset", "main", commits[0]),)]
+        assert runtime.execution_spec is not None
+
+
 def test_ordinary_null_rank_uses_flat_role_fields_through_runner():
     args = {**_engine_args(), "rank": None}
     deployment = BackendDeploymentSpec(

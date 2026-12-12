@@ -121,7 +121,12 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
     starts fresh and may reuse everything the earlier request cached.
     """
     request = _download_budgets.get()
-    pinned = {(repo, revision): sha for repo, revision, sha in revisions or ()}
+    pinned = {}
+    for repo, revision, sha in revisions or ():
+        key = (repo, revision)
+        if key in pinned and pinned[key] != sha:
+            raise DataConflictError(f"conflicting resolved dataset revisions for {repo}@{revision}")
+        pinned[key] = sha
     if request is not None:
         if shared_path is not None and shared_path != request.shared_path:
             raise DataConflictError("conflicting request download ledgers")

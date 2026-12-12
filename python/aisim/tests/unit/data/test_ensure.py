@@ -105,6 +105,32 @@ def test_no_pin_is_a_noop():
     assert out.config == CONFIG and out.datasets == {}
 
 
+@pytest.mark.parametrize("scope", ["fresh", "nested", "shared"])
+@pytest.mark.parametrize("commits", [(SHA, SHA), (SHA, "b" * 40), ("b" * 40, SHA)])
+def test_request_rejects_conflicting_duplicate_revisions_before_admission(scope, commits):
+    from aisim_core.data.ensure import data_download_budget, resolved_data_revisions, shared_data_download_budget
+
+    first, second = commits
+    revisions = ((REPO, "main", first), (REPO, "other", SHA), (REPO, "main", second))
+    with nullcontext() if scope == "fresh" else data_download_budget():
+        ledger = shared_data_download_budget() if scope == "shared" else None
+        if first == second:
+            with data_download_budget(revisions=revisions, shared_path=ledger):
+                assert resolved_data_revisions() == ((REPO, "main", first), (REPO, "other", SHA))
+        else:
+            with (
+                pytest.raises(DataConflictError, match=f"conflicting resolved dataset revisions for {REPO}@main"),
+                data_download_budget(revisions=revisions, shared_path=ledger),
+            ):
+                pytest.fail("conflicting revisions reached request preparation")
+            assert resolved_data_revisions() is None
+            # A rejected input must not publish even its non-conflicting pins
+            # to the enclosing request or the process-shared ledger.
+            with data_download_budget(revisions=((REPO, "other", "c" * 40),), shared_path=ledger):
+                assert resolved_data_revisions() == ((REPO, "other", "c" * 40),)
+    assert resolved_data_revisions() is None
+
+
 @pytest.mark.parametrize("failure", ["selection", "metadata", "artifact"])
 def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, failure):
     from aisim_core.data.ensure import data_download_budget
