@@ -2501,6 +2501,49 @@ def test_recommend_checks_identical_saved_aliases_under_every_role_policy(tmp_pa
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("changed_role", ["prefill", "decode"])
+def test_reloaded_search_revalidates_the_saved_alias_on_every_snapshot(tmp_path, alias, changed_role):
+    from aisim_core.sdk.perf_database import _load_query_slots_doc
+
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version=alias)
+    policies = {}
+    for role in ("prefill", "decode"):
+        policy = _policy_root(tmp_path / f"{role}-policy", current="1.0", previous="1.0")
+        policies[role] = policy
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "1.0", backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    space = _compile_alias_request(raw, "recommend")
+    saved = space.model_dump(mode="json")
+    assert saved["backend_version"] == "1.0"
+    assert saved["snapshot_version_alias"] == alias
+    assert SearchSpace.model_validate(deepcopy(saved)).model_dump(mode="json") == saved
+
+    # Only a role's external policy changes after saving. Its literal fitted
+    # identity still agrees with the deployment, but the retained alias does
+    # not. Reload must reject the same conflict as a fresh alias request.
+    slot = "previous" if alias == "previous" else "current"
+    (policies[changed_role] / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0", "previous": "1.0", slot: "2.0"}}})
+    )
+    _load_query_slots_doc.cache_clear()  # reload in a fresh process has no cached policy document
+    for load in (lambda: _space(raw), lambda: SearchSpace.model_validate(deepcopy(saved))):
+        with pytest.raises(ValueError, match=rf"{alias}.*2.0.*{changed_role} snapshot records '1.0'"):
+            load()
+
+    # A caller who explicitly selected the literal has no saved alias policy
+    # to revalidate; sizing and the fitted restoration keep the literal.
+    saved.pop("snapshot_version_alias")
+    literal = SearchSpace.model_validate(deepcopy(saved))
+    assert literal.backend_version == "1.0"
+    assert literal.snapshot_version_alias is None
+
+
 def test_shared_g2_pool_uses_concrete_snapshot_release(tmp_path):
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)

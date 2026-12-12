@@ -33,12 +33,21 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
+from aisim_core.data.ensure import (
+    DEFAULT_MAX_BYTES,
+    DataPin,
+    DataTooLargeError,
+    EnsuredData,
+    MissingDataError,
+    _pin_download_budget,
+    _resolved_pin,
+)
 from aisim_core.data.fetch import (
     BudgetExceededError,
     Cache,
@@ -50,7 +59,6 @@ from aisim_core.data.fetch import (
     SelectionError,
     Transport,
     fetch,
-    load_category_index,
     plan,
     resolve_revision,
 )
@@ -67,7 +75,7 @@ MARKER = ".aisim-default-systems.json"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _LOOKUP_FILES = tuple(f"{DATA_PREFIX}/{name}.parquet" for name in (REUSE_MANIFEST_NAME, QUERY_VERSIONS_NAME))
 _WORKERS = 16
-_resolved: dict[tuple, str] = {}
+_resolved: dict[tuple, tuple[str, str]] = {}
 
 
 def op_latency_pin() -> tuple[str, str]:
@@ -101,17 +109,39 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     """The composed default ``systems/`` root (built on first use, then reused). Raises, never falls back."""
     settings = _settings(os.environ)
     key = (*settings, id(transport) if transport is not None else None)
-    if key not in _resolved:
-        _resolved[key] = str(_compose(*settings, transport=transport))
-    return _resolved[key]
+    pin, transport = _resolved_pin(_default_pin(settings), transport)
+    cached = _resolved.get(key)
+    if cached is None or cached[0] != pin.revision:
+        out = EnsuredData(config={})
+        counted = _FleetCountingTransport(transport) if transport is not None else None
+        with _pin_download_budget(out, pin):
+            try:
+                root = _compose(
+                    pin.repo,
+                    pin.revision,
+                    settings[2],
+                    pin.offline,
+                    settings[4],
+                    max(pin.max_bytes - out.downloaded_bytes, 0),
+                    transport=counted,
+                )
+            except DataTooLargeError as exc:
+                raise DataTooLargeError(
+                    out.downloaded_bytes + exc.uncached_bytes,
+                    pin.max_bytes,
+                    exc.command,
+                    already_downloaded=out.downloaded_bytes + (counted.downloaded_bytes if counted else 0),
+                ) from exc
+            finally:
+                if counted is not None:
+                    out.downloaded_bytes += counted.downloaded_bytes
+        _resolved[key] = pin.revision, str(root)
+    return _resolved[key][1]
 
 
-def default_backend_version(system: str, backend: str, requested: str) -> str:
-    """Resolve a fitted estimator's alias from the default fleet without composing operation tables."""
-    from aisim_core.data.ensure import DataPin, _backend_version_from_pin
-
-    repo, revision, local, offline, cache_dir, max_bytes = _settings(os.environ)
-    pin = DataPin(
+def _default_pin(settings: tuple) -> DataPin:
+    repo, revision, local, offline, cache_dir, max_bytes = settings
+    return DataPin(
         repo=repo,
         revision=revision,
         local_root=Path(local) if local is not None else None,
@@ -119,13 +149,20 @@ def default_backend_version(system: str, backend: str, requested: str) -> str:
         cache_dir=Path(cache_dir) if cache_dir is not None else None,
         max_bytes=max_bytes,
     )
-    return _backend_version_from_pin(pin, system, backend, requested)
+
+
+def default_backend_version(system: str, backend: str, requested: str) -> str:
+    """Resolve a fitted estimator's alias from the default fleet without composing operation tables."""
+    from aisim_core.data.ensure import _backend_version_from_pin
+
+    return _backend_version_from_pin(_default_pin(_settings(os.environ)), system, backend, requested)
 
 
 def resolved_default_systems_path() -> str | None:
     """The default root if already composed in this process (never builds or downloads)."""
     try:
-        return _resolved.get((*_settings(os.environ), None))
+        cached = _resolved.get((*_settings(os.environ), None))
+        return None if cached is None else cached[1]
     except (ValueError, OSError):
         return None
 
@@ -215,7 +252,9 @@ def _ensure_tree(
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
     except BudgetExceededError as exc:
         raise DataTooLargeError(
-            exc.plan.uncached_bytes, max_bytes, f"aisim data fetch --category op-latency --repo {repo}"
+            exc.plan.uncached_bytes + exc.plan.metadata_bytes,
+            max_bytes,
+            f"aisim data fetch --category op-latency --repo {repo}",
         ) from exc
     except (DataFetchError, SelectionError, OSError) as exc:
         raise MissingDataError(f"cannot obtain op-latency data {where}: {exc}", source=where) from exc
@@ -241,28 +280,47 @@ def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: Planne
     cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
 
 
+class _FleetCountingTransport:
+    """Count concurrent fleet downloads once, including a buffered transfer that fails before yielding."""
+
+    def __init__(self, transport: Transport):
+        self.transport = transport
+        self._before = getattr(transport, "received_bytes", 0)
+        self._yielded = 0
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    @property
+    def downloaded_bytes(self):
+        with self._lock:
+            return max(self._yielded, getattr(self.transport, "received_bytes", 0) - self._before)
+
+    def open_file(self, repo, sha, path):
+        for chunk in self.transport.open_file(repo, sha, path):
+            with self._lock:
+                self._yielded += len(chunk)
+            yield chunk
+
+
 def _fetch_all(
     repo: str, revision: str, cache: Cache, *, offline: bool, max_bytes: int, transport: Transport | None
 ) -> tuple[Path, str]:
     sha = resolve_revision(transport, repo, revision, offline=offline)
-    _, index, _dataset = load_category_index(
-        "op-latency", repo=repo, revision=sha, transport=transport, cache=cache, offline=offline
-    )
-    selections = [
-        Selection(category="op-latency", hardware=hardware)
-        for hardware in sorted({e.identity.hardware for e in index.entries})
-    ]
+    selection = Selection(category="op-latency", select_all=True)
     common = {"repo": repo, "revision": sha, "transport": transport, "cache": cache}
     if not offline:
-        # Thousands of small files: plan every hardware, enforce one budget, then download concurrently.
+        # One fleet plan avoids re-reading shared metadata per hardware and
+        # charges that metadata before admitting the concurrent table transfer.
+        fleet = plan(selection, **common, max_bytes=max_bytes)
+        fleet.metadata_bytes = max(fleet.metadata_bytes, getattr(transport, "downloaded_bytes", 0))
+        if fleet.metadata_bytes + fleet.uncached_bytes > max_bytes:
+            raise BudgetExceededError(fleet, max_bytes)
         with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-            plans = list(pool.map(lambda sel: plan(sel, **common), selections))
-            todo = {f.path: f for p in plans for f in p.uncached}
-            if sum(f.bytes or 0 for f in todo.values()) > max_bytes:
-                raise BudgetExceededError(plans[0], max_bytes)
-            list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo.values()))
-    for selection in selections:  # verifies every cached file again; offline, so no transfer can happen here
-        fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
+            list(pool.map(lambda f: _download(transport, cache, repo, sha, f), fleet.uncached))
+    # Verify the complete fleet again without allowing another transfer.
+    fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
     for path in _LOOKUP_FILES:
         if cache.valid(repo, sha, path, None):
             continue

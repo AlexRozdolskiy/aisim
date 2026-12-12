@@ -4,6 +4,7 @@
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
 import importlib.util
+import json
 import re
 import shutil
 import tomllib
@@ -12,7 +13,12 @@ from pathlib import Path
 import pytest
 
 from aisim_core.data import default_systems as ds
-from aisim_core.data.ensure import MissingDataError
+from aisim_core.data.ensure import (
+    DataTooLargeError,
+    MissingDataError,
+    data_download_budget,
+    shared_data_download_budget,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -109,6 +115,133 @@ def test_a_branch_revision_is_resolved_through_the_dataset(published, monkeypatc
     monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
     root = Path(ds.default_systems_path(transport=DirTransport(published)))
     assert root.name.startswith(f"o__n-{SHA}-")  # named by the commit, not by the branch
+
+
+def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, published, tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    other_sha = "c" * 40
+    table_path = "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
+    pq.write_table(_fixtures._table(rows=5), tree / table_path)
+    moved = tmp_path / "moved"
+    _build(tree, moved)
+
+    class MovingTransport(DirTransport):
+        resolutions = 0
+
+        def resolve_revision(self, repo, revision):
+            self.resolutions += 1
+            return SHA if self.resolutions == 1 else other_sha
+
+        def open_file(self, repo, sha, path):
+            self.opened.append((sha, path))
+            yield ((published if sha == SHA else moved) / path).read_bytes()
+
+    transport = MovingTransport(published)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    with data_download_budget():
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        root = Path(ds.default_systems_path())
+        assert json.loads((root / ds.MARKER).read_text())["revision"] == SHA
+        assert pq.read_table(root / table_path).num_rows == 3
+        assert transport.resolutions == 1
+        assert {sha for sha, _ in transport.opened} == {SHA}
+        assert ds.resolved_default_systems_path() == str(root)
+
+    # A later request may resolve the branch again; the process cache must not
+    # substitute the earlier composed revision for its new policy.
+    with data_download_budget():
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        new_root = Path(ds.default_systems_path())
+        assert json.loads((new_root / ds.MARKER).read_text())["revision"] == other_sha
+        assert pq.read_table(new_root / table_path).num_rows == 5
+        assert transport.resolutions == 2
+        assert new_root != root
+
+
+@pytest.mark.parametrize("revision", [SHA, "main"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_default_policy_and_tables_share_the_requests_allowance(published, tmp_path, monkeypatch, revision, shared):
+    transport = DirTransport(published)
+    monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{revision}")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    with data_download_budget():
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        policy_bytes = sum((published / path).stat().st_size for path in transport.opened)
+        ds.default_systems_path()
+        total = sum((published / path).stat().st_size for path in transport.opened)
+        ledger = json.loads(Path(shared_data_download_budget()).read_text())
+        assert sum(ledger.values()) == total
+    assert 0 < policy_bytes < total
+
+    # Either stage fits on its own. Together they exceed the request's cap.
+    cap = total - 1
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "limited"))
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", str(cap))
+    ds.clear_default_systems_cache()
+    transport.opened.clear()
+    with data_download_budget():
+        if shared:
+            shared_data_download_budget()
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        for _ in range(2):  # retries must retain the bytes already received
+            with pytest.raises(DataTooLargeError):
+                ds.default_systems_path()
+        assert not any(path.endswith("_perf.parquet") for path in transport.opened)
+        assert sum((published / path).stat().st_size for path in transport.opened) <= cap
+
+    # A fresh allowance may finish using the metadata cached by the failed
+    # request; the fully warm request then needs no transfer at all.
+    with data_download_budget():
+        ds.default_systems_path()
+    transport.opened.clear()
+    with data_download_budget():
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        ds.default_systems_path()
+    assert transport.opened == []
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_failed_default_table_transfers_keep_the_request_charge(published, tmp_path, monkeypatch, buffered):
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    with data_download_budget():
+        ds.default_systems_path()
+    total = sum((published / path).stat().st_size for path in transport.opened)
+
+    class Interrupted(DirTransport):
+        failed = False
+
+        def __init__(self, root):
+            super().__init__(root)
+            if buffered:
+                self.received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            self.opened.append(path)
+            data = (self.root / path).read_bytes()
+            if buffered:
+                self.received_bytes += len(data)
+            if path.endswith("gemm_perf.parquet") and not self.failed:
+                self.failed = True
+                if not buffered:
+                    yield data
+                raise OSError("interrupted table transfer")
+            yield data
+
+    transport = Interrupted(published)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "interrupted"))
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", str(total))
+    with data_download_budget():
+        shared_data_download_budget()
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        with pytest.raises(MissingDataError, match="interrupted table transfer"):
+            ds.default_systems_path()
+        opened = list(transport.opened)
+        with pytest.raises(DataTooLargeError):
+            ds.default_systems_path()
+        assert transport.opened == opened
 
 
 def test_offline_with_cold_cache_fails_instead_of_falling_back(monkeypatch):

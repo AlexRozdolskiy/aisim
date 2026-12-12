@@ -741,13 +741,16 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
+    # Reloaded spaces retain the original alias beside the sizing literal.
+    # Revalidate it under every role's current policy just as on first input.
+    requested_alias = value.get("snapshot_version_alias") or (current if current in aliases else None)
     if version != UNKNOWN:
-        if current in aliases and current != version:
-            value["snapshot_version_alias"] = current
+        if requested_alias is not None:
+            value["snapshot_version_alias"] = requested_alias
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]
                 resolve_snapshot_version(
-                    current,
+                    requested_alias,
                     snapshot.identity["backend_version"],
                     system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
                     backend=backend,
@@ -760,7 +763,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             if version in aliases:
                 controls = value["role_estimator_controls"][owner.role]
                 version = resolve_snapshot_version(
-                    current,
+                    requested_alias,
                     version,
                     system=value.get(f"{owner.role}_hardware_sku") or value["hardware_sku"],
                     backend=backend,
@@ -768,7 +771,8 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     role=owner.role,
                     concrete=True,
                 )
-            current = version
+            if current in aliases:
+                current = version
         if current is not None and str(current).strip() != version:
             if version in aliases:
                 # Identical saved aliases can name different releases under
