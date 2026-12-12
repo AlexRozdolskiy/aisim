@@ -146,7 +146,7 @@ def _drop_systems_caches() -> None:
 
 
 def explicit_systems_paths() -> list[str] | None:
-    """The roots this process holds now (an override or an earlier lookup), or ``None``; never composes the default."""
+    """The process override, or ``None``; never composes or retains the default."""
     return None if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
 
 
@@ -173,9 +173,10 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 
 
 def get_systems_paths() -> list[str]:
-    global _SYSTEMS_PATHS
     if _SYSTEMS_PATHS is None:
-        _SYSTEMS_PATHS = [_default_systems_path()]
+        # The default loader caches by request revision. Retaining its result
+        # as a process override would bypass that check for later replays.
+        return [_default_systems_path()]
     return list(_SYSTEMS_PATHS)
 
 

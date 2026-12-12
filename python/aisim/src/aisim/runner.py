@@ -881,11 +881,12 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
 
     identities = {}
     hardware = {}
-    for other_role, args in (
-        ("aggregated", deployment.agg_engine_args),
-        ("prefill", deployment.prefill_engine_args),
-        ("decode", deployment.decode_engine_args),
-    ):
+    active_roles = (
+        (("aggregated", deployment.agg_engine_args),)
+        if deployment.deployment_mode == "agg"
+        else (("prefill", deployment.prefill_engine_args), ("decode", deployment.decode_engine_args))
+    )
+    for other_role, args in active_roles:
         rank = (args or {}).get("rank") or args or {}
         timing = rank.get("timing_model") if isinstance(rank, Mapping) else None
         if isinstance(timing, Mapping) and timing.get("provider") == "aic":
@@ -915,6 +916,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         backend_version = next(iter(versions.values()), backend_version)
     authored_version = (
         bool(identities)
+        and len(identities) == len(active_roles)
         and not deployment.afd_roles
         and len({identity.get("system") for identity in identities.values()}) == 1
         and all(

@@ -213,6 +213,12 @@ def test_buffered_fleet_metadata_is_charged_before_the_next_admission(published,
 def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, published, tmp_path, monkeypatch):
     import pyarrow.parquet as pq
 
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+
     other_sha = "c" * 40
     table_path = "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
     pq.write_table(_fixtures._table(rows=5), tree / table_path)
@@ -241,6 +247,8 @@ def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, pu
         assert transport.resolutions == 1
         assert {sha for sha, _ in transport.opened} == {SHA}
         assert ds.resolved_default_systems_path() == str(root)
+        assert perf_database.get_systems_paths() == [str(root)]
+        assert _resolve_forward_pass_systems_paths(()) == [str(root)]
 
     # A later request may resolve the branch again; the process cache must not
     # substitute the earlier composed revision for its new policy.
@@ -251,6 +259,27 @@ def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, pu
         assert pq.read_table(new_root / table_path).num_rows == 5
         assert transport.resolutions == 2
         assert new_root != root
+        assert _resolve_forward_pass_systems_paths(()) == [str(new_root)]
+        assert perf_database.get_systems_paths() == [str(new_root)]
+
+
+def test_replay_default_cannot_reuse_an_earlier_root_when_its_pin_is_missing(published, monkeypatch):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    with data_download_budget(revisions=(("o/n", "main", SHA),)):
+        root = _resolve_forward_pass_systems_paths(())
+        assert Path(root[0], ds.MARKER).is_file()
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    with (
+        data_download_budget(revisions=(("o/n", "main", "c" * 40),)),
+        pytest.raises(MissingDataError, match="offline.*no fallback"),
+    ):
+        _resolve_forward_pass_systems_paths(())
 
 
 @pytest.mark.parametrize("revision", [SHA, "main"])

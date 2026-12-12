@@ -2999,6 +2999,46 @@ def test_predict_replays_unknown_snapshot_at_the_known_roles_release(tmp_path):
         assert replayed.metrics[metric] == literal.metrics[metric]
 
 
+@pytest.mark.parametrize("versions", [("0.30.0", "0.32.0"), ("0.30.0", "0.30.0"), ("current", "0.30.0")])
+def test_omitted_deployment_version_checks_snapshot_releases(tmp_path, monkeypatch, versions):
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "policy", current="0.30.0")
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(policy)])
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm")
+    assert "backend_version" not in raw["engine"]
+    for role, version in zip(("prefill", "decode"), versions, strict=True):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    raw["engine"]["kv_transfer"] = {
+        "bytes_per_token": 131072,
+        "bandwidth_gb_per_second": 50,
+    }
+    if versions[1] == "0.32.0":
+        with pytest.raises(ValueError, match="inconsistent backend versions.*prefill.*0.30.0.*decode.*0.32.0"):
+            prediction_to_replay_spec(_alias_prediction(raw))
+        return
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "0.30.0"
+    for role, version in zip(("prefill", "decode"), versions, strict=True):
+        assert (
+            getattr(spec.backend_deployment, f"{role}_engine_args")["timing_model"]["config"]["backend_version"]
+            == version
+        )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+        conflicting = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="0.32.0"))
+        with pytest.raises(ValueError, match="backend_version=.*conflicts with.*backend_version='0.32.0'"):
+            runner.run(conflicting)
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
 def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(tmp_path, unknown_role):
     model = _synthetic_alias_model(tmp_path)

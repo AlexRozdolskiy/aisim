@@ -1826,6 +1826,160 @@ def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
         runner.close()
 
 
+@pytest.fixture
+def snapshot_replay_dataset(native_dataset, tmp_path):
+    """Extend the prefill-only dataset with a synthetic 3 ms decode cell."""
+    _, systems, config = native_dataset
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "batch_size": 1,
+                    "isl": 4,
+                    "step": 1,
+                    "num_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 4,
+                    "kv_cache_dtype": "bfloat16",
+                    "latency": 3.0,
+                }
+            ]
+        ),
+        systems / "data/h200_sxm/attention/vllm/1.0/generation_attention_perf.parquet",
+    )
+    published = tmp_path / "snapshot-replay-published"
+    _build(systems, published)
+    return published, systems, config
+
+
+@pytest.mark.parametrize("root_source", ["configured", "sdk", "environment"])
+@pytest.mark.parametrize("has_hardware", [False, True])
+def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin(
+    snapshot_replay_dataset, tmp_path, monkeypatch, root_source, has_hardware
+):
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import RustForwardPassPerfModel
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _request
+
+    _, systems, config = snapshot_replay_dataset
+    raw = _request(None, mode="disaggregated")
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="1.0", context_length=128)
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=4)
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = tmp_path / f"{role}-packed"
+        perf = RustForwardPassPerfModel.best_available(replace(config, worker_type=role, kv_block_size=16))
+        try:
+            perf.save_state_snapshot(snapshot, include_perf_db=True)
+        finally:
+            perf.close()
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    # The request root supplies hardware only; both snapshots own their tables.
+    shutil.rmtree(systems / "data")
+    if not has_hardware:
+        (systems / "h200_sxm.yaml").unlink()
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AISIM_DATASET", "owner/uncached@" + "d" * 40)
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    if root_source == "configured":
+        raw["engine"]["systems_paths"] = [str(systems)]
+    elif root_source == "sdk":
+        monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(systems)])
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
+    if not has_hardware:
+        with pytest.raises(MissingDataError, match="offline"):
+            prediction_to_replay_spec(_alias_prediction(raw))
+        return
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    for role in ("prefill", "decode"):
+        assert (tmp_path / f"{role}-packed/perf_db/systems/data").is_dir()
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert not (tmp_path / "cold-cache" / "datasets").exists()
+
+
+@pytest.mark.parametrize("ordinary_role", ["prefill", "decode"])
+@pytest.mark.parametrize("ordinary_current", ["1.0", "2.0"])
+def test_runner_checks_flat_aic_role_policy_beside_rootless_learned_role(
+    snapshot_replay_dataset, tmp_path, monkeypatch, ordinary_role, ordinary_current
+):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _frozen_forest, _planner_request
+
+    published, systems, config = snapshot_replay_dataset
+    raw = _planner_request(None)
+    raw["engine"].update(
+        model=config.model, backend="vllm", backend_version="current", systems_paths=[str(systems)], context_length=128
+    )
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=4)
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            kv_cache={"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}},
+            timing={
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                },
+            },
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    ordinary_policy = tmp_path / "ordinary-policy"
+    shutil.copytree(systems, ordinary_policy)
+    (ordinary_policy / "query_versions.yaml").write_text(f'defaults: {{vllm: {{current: "{ordinary_current}"}}}}\n')
+    updates = {"backend_version": "current"}
+    for role in ("prefill", "decode"):
+        args = deepcopy(getattr(spec.backend_deployment, f"{role}_engine_args"))
+        if role == ordinary_role:
+            args.pop("timing_model")
+            args.update(
+                aic_model_path=config.model,
+                aic_system=config.system,
+                aic_backend_version="1.0",
+                systems_path=str(ordinary_policy),
+            )
+        else:
+            args["timing_model"]["config"]["systems_paths"] = []
+        updates[f"{role}_engine_args"] = args
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, **updates))
+    # Rootless learned timing uses the default hardware policy. The flat AIC
+    # role's explicit root has its own policy, which must also be checked.
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        if ordinary_current != "1.0":
+            with pytest.raises(ValueError, match=f"{ordinary_role} backend version '1.0'.*backend_version='2.0'"):
+                runner.run(spec)
+        else:
+            assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_learned_policy_only_pin_supplies_hardware_and_validates_configuration_id(two_families, tmp_path, remote):
     from aisim_core.data.fetch import Cache

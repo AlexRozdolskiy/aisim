@@ -473,6 +473,26 @@ def _deployment(
                 raise ValueError(
                     f"pipeline parallelism on {role} requires an AIC timing model, not {worker.timing.type!r} timing"
                 )
+    if engine.backend_version is None:
+        from .sweeper.forward_pass_estimator import require_agreed_estimator_versions
+        from .sweeper.state_snapshot import saved_snapshot_config
+
+        snapshots = {}
+        hardware = {}
+        for role in ("aggregated",) if mode == "agg" else ("prefill", "decode"):
+            worker = getattr(engine.workers, role)
+            if worker is None or worker.timing.type != "default":
+                continue
+            controls = worker.timing.estimator_config
+            saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if saved and saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
+                # Compare releases under each request's policy, while leaving
+                # the saved spelling intact for exact snapshot restoration.
+                snapshots[role] = {**saved, "systems_paths": worker.timing.systems_paths or engine.systems_paths}
+                hardware[role] = worker.hardware or engine.hardware
+        version = require_agreed_estimator_versions(snapshots, hardware_by_role=hardware)
+        if version is not None:
+            engine = engine.model_copy(update={"backend_version": version})
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 

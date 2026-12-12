@@ -58,9 +58,23 @@ def resolve_systems_paths(
                 # still needs hardware. Use the loader's hardware-only mode
                 # directly: the SDK intentionally skips saved sources for FPM
                 # construction. Explicit roots continue to outrank that source.
+                # A literal snapshot request with concrete hardware roots
+                # already has all preflight inputs, even under an explicit pin.
+                named_roots = _names_systems_paths(request)
+                has_hardware = False
+                if (
+                    named_roots
+                    and request["systems_paths"]
+                    and "default" not in request["systems_paths"]
+                    and request.get("backend_version") not in {None, UNKNOWN_IDENTITY, "current", "previous", "next"}
+                ):
+                    from aisim_core.data.systems import is_system_spec
+                    from aisim_core.sdk.perf_database import load_system_spec
+
+                    has_hardware = is_system_spec(load_system_spec(request.get("system"), request["systems_paths"]))
                 ensured = (
                     None
-                    if pin.saved_source and _names_systems_paths(request)
+                    if (pin.saved_source and named_roots) or has_hardware
                     else ensure_data(
                         {**request, "estimation_mode": "fpm_learned", "fallback_policy": "deny"},
                         pin,
