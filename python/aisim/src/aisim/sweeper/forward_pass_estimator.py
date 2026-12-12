@@ -61,17 +61,27 @@ def resolve_systems_paths(
                 # A literal snapshot request with concrete hardware roots
                 # already has all preflight inputs, even under an explicit pin.
                 named_roots = _names_systems_paths(request)
+                hardware_roots = request["systems_paths"]
+                literal_version = request.get("backend_version") not in {
+                    None,
+                    UNKNOWN_IDENTITY,
+                    "current",
+                    "previous",
+                    "next",
+                }
+                if not hardware_roots and literal_version:
+                    from .state_snapshot import packed_systems_root
+
+                    packed = packed_systems_root(request.get("estimator_config"))
+                    hardware_roots = (packed,) if packed else ()
                 has_hardware = False
-                if (
-                    named_roots
-                    and request["systems_paths"]
-                    and "default" not in request["systems_paths"]
-                    and request.get("backend_version") not in {None, UNKNOWN_IDENTITY, "current", "previous", "next"}
-                ):
+                if hardware_roots and "default" not in hardware_roots and literal_version:
                     from aisim_core.data.systems import is_system_spec
                     from aisim_core.sdk.perf_database import load_system_spec
 
-                    has_hardware = is_system_spec(load_system_spec(request.get("system"), request["systems_paths"]))
+                    has_hardware = is_system_spec(load_system_spec(request.get("system"), hardware_roots))
+                    if has_hardware:
+                        configured = list(hardware_roots)
                 ensured = (
                     None
                     if (pin.saved_source and named_roots) or has_hardware
@@ -271,7 +281,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     from aisim_core.data.default_systems import default_backend_version, default_systems_path
 
     roots = config.get("systems_paths") or request_systems_paths(None)
-    if not roots:
+    if not roots or [root.strip().lower() for root in roots] == ["default"]:
         # Match SDK discovery's effective fleet even before it initializes
         # its roots. Only policy/catalog inputs are needed for fitted timings.
         config["backend_version"] = default_backend_version(system, backend, alias)

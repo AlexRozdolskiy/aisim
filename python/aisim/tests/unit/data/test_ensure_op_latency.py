@@ -1852,8 +1852,11 @@ def snapshot_replay_dataset(native_dataset, tmp_path):
     return published, systems, config
 
 
-@pytest.mark.parametrize("root_source", ["configured", "sdk", "environment"])
-@pytest.mark.parametrize("has_hardware", [False, True])
+@pytest.mark.parametrize(
+    "root_source,has_hardware",
+    [(source, hardware) for source in ("configured", "sdk", "environment") for hardware in (False, True)]
+    + [("packed", True), ("unpacked", False)],
+)
 def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin(
     snapshot_replay_dataset, tmp_path, monkeypatch, root_source, has_hardware
 ):
@@ -1872,7 +1875,7 @@ def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin
         snapshot = tmp_path / f"{role}-packed"
         perf = RustForwardPassPerfModel.best_available(replace(config, worker_type=role, kv_block_size=16))
         try:
-            perf.save_state_snapshot(snapshot, include_perf_db=True)
+            perf.save_state_snapshot(snapshot, include_perf_db=root_source != "unpacked")
         finally:
             perf.close()
         worker.update(
@@ -1896,7 +1899,7 @@ def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin
         raw["engine"]["systems_paths"] = [str(systems)]
     elif root_source == "sdk":
         monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(systems)])
-    else:
+    elif root_source == "environment":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
     if not has_hardware:
         with pytest.raises(MissingDataError, match="offline"):

@@ -1675,10 +1675,12 @@ def test_compares_concrete_learned_companion_versions(tmp_path, current, identit
             model.close()
 
 
-def _snapshot_with_afd_companion(tmp_path, *, known_version=True):
+def _snapshot_with_afd_companion(tmp_path, *, known_version=True, snapshot_version=None):
     version = resolve_query_version(_SYSTEM, "sglang", "current")
     model = _synthetic_alias_model(tmp_path, moe=True)
-    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", version if known_version else "unknown")
+    snapshot = _synthetic_alias_snapshot(
+        tmp_path, model, "prefill", (snapshot_version or version) if known_version else "unknown"
+    )
     policy = _policy_root(tmp_path / "hardware-only", current=version)
     (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
     raw = _planner_request(snapshot)
@@ -1890,6 +1892,17 @@ def learned_default_policy(tmp_path, monkeypatch):
     (newer / "gemm.parquet").touch()
     (policy / "other.yaml").write_text("data_dir: data/other\n")
     monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(policy))
+
+    def policy_version(system, backend, alias):
+        from aisim.sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+
+        config = {"system": system, "backend": backend, "backend_version": alias, "systems_paths": [str(policy)]}
+        resolve_estimator_policy_alias(config, "decode")
+        return config["backend_version"]
+
+    # Both accessors expose the same synthetic fleet. Policy-only discovery
+    # must not accidentally read the real default dataset instead of this one.
+    monkeypatch.setattr("aisim_core.data.default_systems.default_backend_version", policy_version)
 
     other = tmp_path / "other-policy"
     shutil.copytree(policy, other)
@@ -3144,3 +3157,84 @@ def test_afd_default_token_uses_the_same_root_for_pool_probes_and_replay(tmp_pat
     reference = _replay(literal)
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert replayed.metrics[metric] == reference.metrics[metric]
+
+
+@pytest.mark.parametrize("saved_alias", [False, True])
+def test_omitted_afd_version_uses_snapshot_release_instead_of_pool_default(tmp_path, saved_alias):
+    raw, version = _snapshot_with_afd_companion(tmp_path, snapshot_version="current" if saved_alias else None)
+    del raw["engine"]["backend_version"]
+    pool = Path(raw["engine"]["systems_paths"][0])
+    (pool / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.0.1'}}\n")
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == version
+    assert spec.backend_deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == (
+        "current" if saved_alias else version
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+def test_omitted_afd_version_rejects_unavailable_snapshot_release(tmp_path):
+    raw, _ = _snapshot_with_afd_companion(tmp_path, snapshot_version="0.0.1")
+    del raw["engine"]["backend_version"]
+    # The pools can construct their current release, but cannot substitute it
+    # for the known release of the snapshot that times prefill.
+    with pytest.raises(ValueError, match="0.0.1"):
+        prediction_to_replay_spec(_alias_prediction(raw))
+
+
+def test_literal_afd_version_rejects_a_different_snapshot_release(tmp_path):
+    raw, version = _snapshot_with_afd_companion(tmp_path, snapshot_version="0.5.21")
+    raw["engine"]["backend_version"] = version
+    with pytest.raises(ValueError, match="0.5.23.*prefill snapshot records '0.5.21'"):
+        prediction_to_replay_spec(_alias_prediction(raw))
+
+
+@pytest.mark.parametrize("flat_role", ["prefill", "decode"])
+def test_replay_rootless_learned_alias_checks_a_flat_role_systems_path(tmp_path, monkeypatch, flat_role):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                },
+            },
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    deployment = spec.backend_deployment
+    updates = {}
+    for role in ("prefill", "decode"):
+        args = deepcopy(getattr(deployment, f"{role}_engine_args"))
+        args["timing_model"]["config"].pop("systems_paths", None)
+        updates[f"{role}_engine_args"] = args
+    policy = _policy_root(tmp_path / "flat-policy", current="unused")
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.21'}}\n")
+    updates[f"{flat_role}_engine_args"]["systems_path"] = str(policy)
+    spec = replace(spec, backend_deployment=replace(deployment, **updates))
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        with pytest.raises(ValueError, match="inconsistent backend versions.*0.5.(21|23).*(21|23)"):
+            runner.run(spec)
+        # Matching policies preserve the immutable `current` artifact spelling
+        # and reach the native replay consumer successfully.
+        matching = _policy_root(tmp_path / "matching-policy", current="unused")
+        (matching / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
+        updates[f"{flat_role}_engine_args"]["systems_path"] = str(matching)
+        spec = replace(spec, backend_deployment=replace(deployment, **updates))
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()

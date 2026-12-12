@@ -918,6 +918,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         bool(identities)
         and len(identities) == len(active_roles)
         and not deployment.afd_roles
+        and all(((args or {}).get("rank") or args or {}).get("systems_path") is None for _, args in active_roles)
         and len({identity.get("system") for identity in identities.values()}) == 1
         and all(
             identity.get("estimation_mode") == "fpm_learned"
@@ -1846,10 +1847,17 @@ def _materialize_engine_role(
             from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias, resolve_systems_paths
 
             roots = identity.get("systems_paths")
-            if roots is None and identity.get("systems_path") is not None:
+            if not roots and identity.get("systems_path") is not None:
                 roots = [identity["systems_path"]]
-            if roots is None and aic_timing_overrides.get("systems_path") is not None:
-                roots = [aic_timing_overrides["systems_path"]]
+            if not roots:
+                # Capacity lowering consumes flat roots when it canonicalizes
+                # fitted timing. The authored role root still owns its alias
+                # policy, even if the fitted identity normalizes to no roots.
+                flat_root = aic_timing_overrides.get("systems_path") or (raw_config.get("rank") or raw_config).get(
+                    "systems_path"
+                )
+                if flat_root is not None:
+                    roots = [flat_root]
             if fitted_timing:
                 policy = {**identity, "backend_version": value, "systems_paths": roots}
                 if policy.get("system") == UNKNOWN_IDENTITY:

@@ -161,9 +161,9 @@ def prediction_to_replay_spec(
 def _snapshot_backend_version(
     engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str, *, saved: dict | None = None
 ) -> str | None:
-    """Resolve a snapshot's alias before preflight or memory sizing reads it."""
+    """Resolve a snapshot's deployment release before preflight or memory sizing."""
     version = engine.backend_version
-    if worker.timing.type != "default" or version not in {"current", "previous", "next"}:
+    if worker.timing.type != "default":
         return version
     from .sweeper.state_snapshot import resolve_snapshot_version, saved_snapshot_config
 
@@ -173,6 +173,8 @@ def _snapshot_backend_version(
     if not saved:
         return version
     if saved.get("backend_version") in (None, UNKNOWN_IDENTITY):
+        if version not in {"current", "previous", "next"}:
+            return version
         # An unversioned fitted role does not impose its own alias policy on
         # the deployment. Size its KV transfers at the known snapshot version,
         # while leaving the original request intact for every role's checks.
@@ -189,7 +191,7 @@ def _snapshot_backend_version(
             raise ValueError("estimator version alias resolves to different backend versions across snapshot roles")
         return next(iter(versions), version)
     return resolve_snapshot_version(
-        version,
+        version if version is not None else saved.get("backend_version"),
         saved.get("backend_version"),
         system=worker.hardware or engine.hardware,
         backend=engine.backend,
@@ -845,13 +847,20 @@ def _roles_with_afd_deployment(engine, *, workload):
             saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
             if saved:
                 version = _snapshot_backend_version(engine, worker, role, saved=saved)
-                if version != engine.backend_version:
+                if saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
                     snapshot_versions.add(version)
                 continue  # the snapshot supplies timing data; no ordinary data gate applies
             role_paths = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
             systems.add((worker.hardware or engine.hardware, tuple(role_paths)))
+    if len(snapshot_versions) > 1:
+        raise ValueError("backend versions resolve differently across AFD/snapshot roles")
     if systems:
-        version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+        requested = engine.backend_version
+        if requested is None and snapshot_versions:
+            # A known fitted release constrains the pools even when the
+            # request leaves its version unset; their default cannot replace it.
+            requested = next(iter(snapshot_versions))
+        version = resolve_afd_backend_version(engine.backend, requested, tuple(sorted(systems)))
     elif len(snapshot_versions) == 1:
         version = next(iter(snapshot_versions))
     else:
@@ -896,6 +905,15 @@ def _roles_with_afd_deployment(engine, *, workload):
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
             raw, meta, topology = prepared_afd.get(role) or _afd_role(engine, worker, role, workload)
+            if snapshot_versions and role not in prepared_afd:
+                from .sweeper.forward_pass_estimator import resolve_afd_pool_version
+
+                # Aliases were probed above. A snapshot-constrained literal
+                # must also be constructible by both pools before compilation
+                # succeeds, rather than failing only when replay starts.
+                resolve_afd_pool_version(
+                    engine.model, engine.backend, version, engine.hardware, topology.provenance()["topology"], meta
+                )
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1

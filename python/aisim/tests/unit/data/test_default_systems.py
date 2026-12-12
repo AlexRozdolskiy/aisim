@@ -379,10 +379,11 @@ def test_local_override_needs_no_network(published, monkeypatch):
 
 
 @pytest.mark.parametrize("discovered", [False, True])
+@pytest.mark.parametrize("explicit_default", [False, True])
 @pytest.mark.parametrize("source", ["local", "remote"])
 @pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])
 def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
-    tree, tmp_path, monkeypatch, discovered, source, alias, version
+    tree, tmp_path, monkeypatch, discovered, explicit_default, source, alias, version
 ):
     from aisim_core.sdk import perf_database
     from tests.unit.test_recommend_state_snapshot import (
@@ -415,6 +416,8 @@ def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", version, backend="vllm")
     raw = _request(snapshot)
     raw["engine"].update(model=model, backend_version=alias)
+    if explicit_default:
+        raw["engine"]["systems_paths"] = ["default"]
     assert _space(raw).backend_version == version
     # A mismatched request must still be rejected against the same fleet policy.
     raw["engine"]["backend_version"] = "previous" if alias != "previous" else "current"

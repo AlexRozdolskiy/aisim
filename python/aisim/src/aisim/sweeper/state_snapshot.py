@@ -671,16 +671,13 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
 
 
 def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, concrete=False):
-    """Validate an alias against a snapshot, preserving an already saved alias."""
+    """Validate a request against a snapshot, preserving its saved spelling."""
     from .forward_pass_estimator import resolve_estimator_policy_alias
 
     if saved in {None, UNKNOWN}:
         return alias
     if alias is None:
         return saved
-    aliases = {"current", "previous", "next"}
-    if alias not in aliases and saved not in aliases:
-        return alias
     if alias == saved and not concrete:
         return saved
 
