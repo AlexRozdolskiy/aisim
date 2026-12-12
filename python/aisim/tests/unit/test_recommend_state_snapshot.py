@@ -2789,8 +2789,12 @@ def test_shared_g2_pool_rejects_distinct_rank_versions_without_deployment_versio
             },
         )
     prediction = _alias_prediction(raw)
-    assert prediction_to_replay_spec(prediction).backend_deployment.backend_version == ""
-    with pytest.raises(RuntimeError, match="cluster_shared host_offload participants are incompatible"):
+    # Release agreement is required before constructing either participant,
+    # even when a later shared-pool compatibility check would also reject it.
+    message = "inconsistent backend versions.*prefill.*1.0.*decode.*2.0"
+    with pytest.raises(ValueError, match=message):
+        prediction_to_replay_spec(prediction)
+    with pytest.raises(ValueError, match=message):
         _replay(prediction.model_dump(mode="json"))
 
 
