@@ -105,10 +105,27 @@ def prediction_to_replay_spec(
         timing = (getattr(deployment, field) or {}).get("timing_model", {})
         if timing.get("provider") == "aic" and "estimation_mode" in timing.get("config", {}):
             from .sweeper.forward_pass_estimator import resolve_afd_estimator_roots
+            from .sweeper.state_snapshot import packed_systems_root
 
-            # Keep an explicit default through SDK selection, then expand it
-            # once for native replay (including roles with a manual state cache).
-            resolve_afd_estimator_roots(timing["config"])
+            # Snapshots supply their own timing inputs; their policy roots
+            # must not trigger composition of the default operation fleet.
+            timing_config = timing["config"]
+            snapshot = timing_config.get("estimator_config", {}).get("state_snapshot")
+            owns_timings = snapshot and (
+                timing_config["estimation_mode"] in {"fpm_learned", "fpm_regression"}
+                or packed_systems_root(timing_config.get("estimator_config")) is not None
+            )
+            if owns_timings:
+                # Alias policy was checked before lowering. Keep concrete
+                # hardware roots, but do not pass policy-only default tokens
+                # into restoration or capacity normalization.
+                timing_config["systems_paths"] = [
+                    root for root in timing_config.get("systems_paths", ()) if root.strip().lower() != "default"
+                ]
+            else:
+                # Ordinary timing and unpacked native snapshots need their
+                # external operation data during replay.
+                resolve_afd_estimator_roots(timing_config)
             identity = {
                 key: value
                 for key, value in timing["config"].items()

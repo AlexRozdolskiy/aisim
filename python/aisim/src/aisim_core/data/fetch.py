@@ -132,9 +132,10 @@ class TransferError(DataFetchError):
 class BudgetExceededError(DataFetchError):
     code = "over-budget"
 
-    def __init__(self, plan: FetchPlan, max_bytes: int):
+    def __init__(self, plan: FetchPlan, max_bytes: int, *, downloaded_bytes: int = 0):
+        self.required_bytes = plan.uncached_bytes + plan.metadata_bytes + downloaded_bytes
         super().__init__(
-            f"plan needs {plan.uncached_bytes + plan.metadata_bytes} uncached bytes ({plan.total_bytes} total) "
+            f"plan needs {self.required_bytes} uncached bytes ({plan.total_bytes} total) "
             f"which exceeds max_bytes={max_bytes}; pass allow_over_budget=True to proceed"
         )
         self.plan = plan
@@ -145,7 +146,7 @@ class BudgetExceededError(DataFetchError):
             **super().to_dict(),
             "max_bytes": self.max_bytes,
             "total_bytes": self.plan.total_bytes,
-            "uncached_bytes": self.plan.uncached_bytes + self.plan.metadata_bytes,
+            "uncached_bytes": self.required_bytes,
         }
 
 
@@ -781,9 +782,18 @@ def fetch(
     for f in result_plan.files:
         if f.cached:
             continue
+        if (
+            max_bytes is not None
+            and not allow_over_budget
+            and result_plan.metadata_bytes + downloaded + (f.bytes or 0) > max_bytes
+        ):
+            raise BudgetExceededError(result_plan, max_bytes, downloaded_bytes=downloaded)
+        before = getattr(transport, "received_bytes", None)
         _, size = cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
-        downloaded += size
+        downloaded += size if before is None else max(size, transport.received_bytes - before)
         f.cached = True
+        if max_bytes is not None and not allow_over_budget and result_plan.metadata_bytes + downloaded > max_bytes:
+            raise BudgetExceededError(result_plan, max_bytes, downloaded_bytes=downloaded)
     paths = {f.path: cache.path_for(repo, sha, f.path) for f in result_plan.files}
     return FetchResult(plan=result_plan, root=cache.commit_root(repo, sha), paths=paths, downloaded_bytes=downloaded)
 

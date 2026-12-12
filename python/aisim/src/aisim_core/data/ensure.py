@@ -595,14 +595,16 @@ def _resolved_pin(pin: DataPin, transport: Transport | None):
             sha = None if request is None else request.revisions.get(key)
             if sha is None:
                 if request is not None and request.shared_path is not None:
-                    # Publish the first resolution before any worker can use
-                    # it, including sources the coordinator never prepared.
+                    name = _budget_key(key)
                     with _shared_budget_ledger(request.shared_path + ".revisions") as shared:
-                        name = _budget_key(key)
                         sha = shared.get(name)
-                        if sha is None:
-                            sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
-                            shared[name] = sha
+                    if sha is None:
+                        # Hub resolution must not block unrelated cached pins.
+                        resolved = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                        with _shared_budget_ledger(request.shared_path + ".revisions") as shared:
+                            # A concurrent lookup may have published first.
+                            # Every worker uses that winner, even if the ref moved.
+                            sha = shared.setdefault(name, resolved)
                 else:
                     sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
                 if request is not None:
@@ -798,7 +800,7 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
             model=(out.config.get("model") if out is not None else None),
         )
         raise DataTooLargeError(
-            spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
+            spent + exc.required_bytes,
             pin.max_bytes,
             _command(pin, selection),
             already_downloaded=spent + counted.downloaded_bytes,
@@ -1174,7 +1176,7 @@ def _fetch_pinned(
         return fetch(selection, transport=counted, max_bytes=max(pin.max_bytes - spent, 0), **common)
     except BudgetExceededError as exc:
         raise DataTooLargeError(
-            spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
+            spent + exc.required_bytes,
             pin.max_bytes,
             _command(pin, selection),
             already_downloaded=spent + counted.downloaded_bytes,

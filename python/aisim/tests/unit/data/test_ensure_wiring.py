@@ -474,9 +474,10 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
 @pytest.mark.parametrize("as_mapping", [False, True])
 @pytest.mark.parametrize("roots", ["expanded", "unset"])
-def test_environment_root_reaches_prediction_for_packaged_only_paths(
+def test_explicit_default_expansion_stays_pinned_while_unset_roots_follow_environment(
     native_dataset,  # noqa: F811
     monkeypatch,
+    default_root,
     mode,
     as_mapping,
     roots,
@@ -486,6 +487,9 @@ def test_environment_root_reaches_prediction_for_packaged_only_paths(
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     perf_database.set_systems_paths(None)
+    # Both roots contain verified fixture tables, so provenance distinguishes
+    # an explicit selection from environment-based default discovery.
+    shutil.copytree(systems, default_root, dirs_exist_ok=True)
     entries = {"expanded": tuple(perf_database.get_systems_paths()), "unset": ()}[roots]
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
     config = replace(config, estimation_mode=mode, systems_paths=entries)
@@ -494,7 +498,8 @@ def test_environment_root_reaches_prediction_for_packaged_only_paths(
     assert res._ensure_dataset(request, None) is None
     model = res.RustForwardPassPerfModel.best_available(request)
     assert model.dataset_revisions == {}
-    assert Path(model.diagnostics()["provenance"]["selected_systems_root"]) == systems
+    expected = Path(default_root) if roots == "expanded" else systems
+    assert Path(model.diagnostics()["provenance"]["selected_systems_root"]) == expected
     assert model.predict_prefill_latency(1, 4) >= 7.0  # the fixture's 7 ms attention measurement is consumed
     assert not transport.opened
 
@@ -506,7 +511,7 @@ def test_a_literal_default_stays_the_default_data_when_the_environment_names_a_r
     assert perf_database.get_systems_paths() == [default_root]
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     assert res._resolve_forward_pass_systems_paths(("default",)) == [default_root]  # an explicit request for it
-    assert res._resolve_forward_pass_systems_paths((default_root,)) == [str(tmp_path)]  # the expansion of unset roots
+    assert res._resolve_forward_pass_systems_paths((default_root,)) == [default_root]  # an explicit resolved root
     assert res._resolve_forward_pass_systems_paths(()) == [str(tmp_path)]
 
 

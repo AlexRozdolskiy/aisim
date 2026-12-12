@@ -2941,14 +2941,51 @@ def test_explicit_literal_checks_every_alias_saved_snapshot(tmp_path, command):
     assert _replay(payload).metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("snapshot_timing", [False, True])
+def test_cold_offline_explicit_default_is_not_composed_for_snapshot_timing(tmp_path, monkeypatch, snapshot_timing):
+    from aisim_core.data.ensure import MissingDataError
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.setenv("AISIM_DATASET", "test/cold@" + "a" * 40)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=model, backend="sglang", backend_version="0.32.0", systems_paths=["default"])
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker.update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    if snapshot_timing:
+        worker["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        compiled = prediction_to_replay_spec(_alias_prediction(raw)).backend_deployment
+        timing = compiled.agg_engine_args["timing_model"]["config"]
+        assert timing["systems_paths"] == []
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    else:
+        # Operation timing still resolves the required default data and fails
+        # loudly when its uncached pin cannot be loaded offline.
+        with pytest.raises(MissingDataError, match="offline"):
+            prediction_to_replay_spec(_alias_prediction(raw))
+
+
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
 @pytest.mark.parametrize("alias_binding", [False, True])
-def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path, command, requested, alias_binding):
+@pytest.mark.parametrize("snapshot_binding", ["current", "0.5.23"])
+def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(
+    tmp_path, command, requested, alias_binding, snapshot_binding
+):
     model = _synthetic_alias_model(tmp_path)
-    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "current")
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", snapshot_binding)
     policy = _policy_root(tmp_path / "snapshot-policy", current="unused")
-    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
+    # A literal snapshot/request needs no alias slot in the snapshot policy.
+    snapshot_slots = {} if snapshot_binding == requested == "0.5.23" else {"current": "0.5.23"}
+    (policy / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"sglang": snapshot_slots}}))
     companion_policy = _policy_root(tmp_path / "companion-policy", current="unused")
     # A literal deployment must stay literal even when the companion's alias
     # points elsewhere; the saved snapshot still restores with `current`.
@@ -2978,18 +3015,24 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path,
     bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity({**config, "backend_version": binding})}
     artifact.write_text(json.dumps(bound))
     compiled = _compile_alias_request(raw, command)
-    assert compiled.backend_version == ("0.5.23" if command == "recommend" else requested)
+    expected_version = "current" if command == "predict" and snapshot_binding == requested == "current" else "0.5.23"
+    assert compiled.backend_version == expected_version
     if command == "predict":
         assert compiled.decode_engine_args["timing_model"]["config"]["backend_version"] == binding
-        assert compiled.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"
+        assert compiled.prefill_engine_args["timing_model"]["config"]["backend_version"] == snapshot_binding
         assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
     else:
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
         [candidate] = result.selected_candidates
         assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == binding
-        assert candidate.prediction_config["engine"]["backend_version"] == binding
-        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+        assert candidate.config["backend_version"] == "0.5.23"
+        assert candidate.prediction_config["engine"]["backend_version"] == "0.5.23"
+        saved = json.loads(json.dumps(candidate.prediction_config))
+        replayed = _replay(saved)
+        assert replayed.metrics["completed_requests"] == 8
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert replayed.metrics[metric] == candidate.metrics[metric]
     if alias_binding and requested == "0.5.23":
         # The literal may restore an alias-bound artifact only when that
         # artifact's policy denotes the same concrete deployment release.

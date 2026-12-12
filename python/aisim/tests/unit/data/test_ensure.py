@@ -105,6 +105,57 @@ def test_no_pin_is_a_noop():
     assert out.config == CONFIG and out.datasets == {}
 
 
+def test_cold_revision_lookup_does_not_block_cached_pins_and_uses_first_publisher(tmp_path, files):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+
+    from aisim_core.data.ensure import (
+        _fetch_pinned,
+        _resolved_pin,
+        data_download_budget,
+        shared_data_download_budget,
+    )
+    from aisim_core.data.fetch import fetch
+
+    cached = pin(tmp_path)
+    selection = Selection(category="fpm", hardware="h200", model="m1")
+    fetch(selection, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=Cache(cached.cache_dir))
+    symbolic = replace(cached, revision="main")
+    entered, release = Event(), Event()
+
+    class Slow(FakeTransport):
+        def resolve_revision(self, repo, revision):
+            entered.set()
+            assert release.wait(30)
+            return "b" * 40
+
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+
+        def resolve(source, transport, *, read_cache=False):
+            with data_download_budget(shared_path=ledger):
+                resolved, transport = _resolved_pin(source, transport)
+                if read_cache:
+                    assert _fetch_pinned(selection, resolved, transport).downloaded_bytes == 0
+                    assert transport.opened == []
+                return resolved.revision
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            slow = workers.submit(resolve, symbolic, Slow(files))
+            try:
+                assert entered.wait(10)
+                # This fully cached, different pin finishes while Hub is blocked.
+                assert workers.submit(resolve, cached, FakeTransport(files), read_cache=True).result(10) == SHA
+                # A competing lookup publishes first, so even the slow lookup
+                # must use its result rather than its own newer resolution.
+                assert workers.submit(resolve, symbolic, FakeTransport(files)).result(10) == SHA
+            finally:
+                release.set()
+            assert slow.result(10) == SHA
+        assert resolve(symbolic, Slow(files)) == SHA
+
+
 @pytest.mark.parametrize("scope", ["fresh", "nested", "shared"])
 @pytest.mark.parametrize("commits", [(SHA, SHA), (SHA, "b" * 40), ("b" * 40, SHA)])
 def test_request_rejects_conflicting_duplicate_revisions_before_admission(scope, commits):

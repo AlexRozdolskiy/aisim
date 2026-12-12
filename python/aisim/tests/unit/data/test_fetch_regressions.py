@@ -174,6 +174,60 @@ class SizedTransport(FakeTransport):
         return len(self.files[path])
 
 
+@pytest.mark.parametrize("reader", ["fetch", "ensure"])
+@pytest.mark.parametrize("extra", [40, 140])
+@pytest.mark.parametrize("overhead_at", [0, 1])
+def test_artifact_admission_uses_observed_bytes_and_retains_overage(tmp_path, reader, extra, overhead_at):
+    from aisim_core.data.ensure import DataPin, DataTooLargeError, EnsuredData, _fetch_pinned
+    from tests.unit.data.test_fetch import _republish
+
+    files = build_repo(tmp_path)
+    manifest_path = "fpm/m1/manifest.json"
+    manifest = json.loads(files[manifest_path])
+    artifacts = ["fpm/m1/a.json", "fpm/m1/b.json"]
+    for path in artifacts:
+        files[path] = b" " * 98 + b"{}"
+    manifest["artifacts"] = [
+        _artifact_json(str(i), path, files[path], format="json", schema="unversioned")
+        for i, path in enumerate(artifacts)
+    ]
+    _republish(files, manifest_path, manifest)
+    cache = Cache(tmp_path / "cache")
+    plan(SEL, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+
+    class Buffered(SizedTransport):
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            self.received_bytes += len(files[path]) + (extra if path == artifacts[overhead_at] else 0)
+            yield from super().open_file(repo, sha, path)
+
+    transport = Buffered(files)
+    out = EnsuredData(config={})
+    error = DataTooLargeError if reader == "ensure" else BudgetExceededError
+    with pytest.raises(error) as raised:
+        if reader == "ensure":
+            _fetch_pinned(SEL, DataPin(repo=REPO, revision=SHA, cache_dir=cache.root, max_bytes=200), transport, out)
+        else:
+            fetch(SEL, repo=REPO, revision=SHA, transport=transport, cache=cache, max_bytes=200)
+    charged = 100 * (overhead_at + 1) + extra
+    assert transport.opened == artifacts[: overhead_at + 1]
+    assert transport.received_bytes == charged
+    assert raised.value.to_dict()["uncached_bytes"] == 200 + extra
+    if reader == "ensure":
+        assert out.downloaded_bytes == charged
+        assert f"{charged} bytes of this pin were already charged" in str(raised.value)
+    # Verified artifacts stay cached. A later request pays only for the
+    # remaining artifact, and the completely warm request pays nothing.
+    quiet = SizedTransport(files)
+    assert fetch(SEL, repo=REPO, revision=SHA, transport=quiet, cache=cache, max_bytes=100).downloaded_bytes == (
+        100 if overhead_at == 0 else 0
+    )
+    quiet.opened.clear()
+    assert fetch(SEL, repo=REPO, revision=SHA, transport=quiet, cache=cache, max_bytes=0).downloaded_bytes == 0
+    assert quiet.opened == []
+
+
 @pytest.mark.parametrize("reader", ["plan", "support", "preselection"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_buffered_metadata_is_charged_before_the_next_admission(tmp_path, reader, interrupted):

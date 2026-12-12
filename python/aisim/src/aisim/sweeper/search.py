@@ -42,6 +42,7 @@ from typing import Any
 from tqdm import tqdm
 
 from aisim_core.data.ensure import data_download_budget, resolved_data_revisions
+from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
@@ -646,8 +647,17 @@ def _materialize_one(
                 ),
                 None,
             )
+            snapshot_constrained = any(
+                spec.config.get("estimator_config", {}).get("state_snapshot")
+                and spec.backend_version not in (None, UNKNOWN_IDENTITY)
+                for spec in forward_pass_estimators.values()
+            )
             backend_version = (
-                artifact_alias or agreed_version
+                (
+                    agreed_version
+                    if snapshot_constrained and agreed_version is not None
+                    else artifact_alias or agreed_version
+                )
                 if forward_pass_estimators
                 else config.search_space.requested_backend_version(selection["backend"])
             )

@@ -590,6 +590,37 @@ def test_environment_root_is_used_before_the_default_is_composed(cold_offline, t
     assert _resolve_forward_pass_systems_paths(()) == [str(custom)]
 
 
+def test_explicit_historical_default_roots_survive_environment_override(published, tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import ForwardPassPerfModelConfig, _forward_pass_config_json
+
+    class Moving(DirTransport):
+        revision = SHA
+
+        def resolve_revision(self, repo, revision):
+            return self.revision
+
+    transport = Moving(published)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    first = ds.default_systems_path()
+    transport.revision = "c" * 40
+    second = ds.default_systems_path()
+    assert first != second and ds.is_resolved_default_systems_path(first)
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    for root in (first, second, None):
+        config = ForwardPassPerfModelConfig(
+            model="m", system="h200_sxm", backend="vllm", worker_type="decode", systems_paths=(root,) if root else ()
+        )
+        expected = [root or str(environment)]
+        assert json.loads(_forward_pass_config_json(config))["systems_paths"] == expected
+        assert json.loads(_forward_pass_config_json(config.to_dict()))["systems_paths"] == expected
+
+
 def test_a_process_override_is_used_without_composing_the_default(cold_offline, tmp_path, monkeypatch):
     from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
