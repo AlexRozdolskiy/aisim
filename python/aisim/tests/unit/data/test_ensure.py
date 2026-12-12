@@ -239,16 +239,108 @@ def test_replay_worker_retains_revisions_discovered_during_creation(tmp_path, fi
         ledger = shared_data_download_budget()
         assert resolved_data_revisions() is None
         search._init_worker(Factory(), data_budget=ledger)
-    pins = None if incoming is None else ((REPO, "main", incoming),)
-    if incoming not in (None, SHA):
-        with pytest.raises(DataConflictError, match="conflicting resolved dataset revisions"):
-            search._worker_eval(SimpleNamespace(data_revisions=pins))
-        assert not observed
-    else:
-        assert search._worker_eval(SimpleNamespace(data_revisions=pins)) == "replayed"
-        assert observed == [SHA]
+        pins = None if incoming is None else ((REPO, "main", incoming),)
+        if incoming not in (None, SHA):
+            with pytest.raises(DataConflictError, match="conflicting resolved dataset revisions"):
+                search._worker_eval(SimpleNamespace(data_revisions=pins))
+            assert not observed
+        else:
+            assert search._worker_eval(SimpleNamespace(data_revisions=pins)) == "replayed"
+            assert observed == [SHA]
     assert len(resolves) == 1
     assert search._WORKER_CTX["data_revisions"] == ((REPO, "main", SHA),)
+
+
+@pytest.mark.parametrize("stage", ["init", "replay"])
+def test_cold_replay_workers_share_first_revision_before_using_data(tmp_path, files, stage):
+    import pickle
+    import subprocess
+    import sys
+    from dataclasses import replace
+
+    from aisim_core.data.ensure import (
+        _resolved_pin,
+        data_download_budget,
+        resolved_data_revisions,
+        shared_data_download_budget,
+    )
+
+    symbolic = replace(pin(tmp_path), revision="main")
+    payload = tmp_path / "worker.pkl"
+    script = """
+import json, pickle, sys
+from types import SimpleNamespace
+from aisim.sweeper import search
+from aisim_core.data.ensure import DataConflictError, _resolved_pin
+from tests.unit.data.test_fetch import SHA, FakeTransport
+
+pin, files, ledger = pickle.loads(open(sys.argv[1], 'rb').read())
+transport = FakeTransport(files)
+def resolve(*args):
+    transport.resolves += 1
+    return sys.argv[3]
+transport.resolve_revision = resolve
+observed = []
+class Runner:
+    def close(self): pass
+    def prepare(self):
+        observed.append(_resolved_pin(pin, transport)[0].revision)
+class Factory:
+    def create(self, worker_id):
+        runner = Runner()
+        if sys.argv[2] == 'init': runner.prepare()
+        return runner
+def replay(spec, runner, requirements):
+    runner.prepare()
+    return 'replayed'
+search._run_replay_detailed = replay
+pins = ((pin.repo, 'main', sys.argv[3]),) if sys.argv[4] == 'conflict' else None
+try:
+    search._init_worker(Factory(), data_budget=ledger, data_revisions=pins)
+    assert search._worker_eval(SimpleNamespace(data_revisions=None)) == 'replayed'
+    assert set(observed) == {SHA}, observed
+    # A conflicting candidate must be rejected before any replay.
+    before = list(observed)
+    try:
+        search._worker_eval(SimpleNamespace(data_revisions=((pin.repo, 'main', 'b' * 40),)))
+    except DataConflictError:
+        assert observed == before
+    else:
+        raise AssertionError('conflicting candidate replayed')
+    outcome = 'replayed'
+except DataConflictError:
+    assert not observed  # initializer rejects a conflicting prepared identity
+    outcome = 'conflict'
+print(json.dumps({'outcome': outcome, 'revisions': observed, 'resolves': transport.resolves}))
+"""
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        assert resolved_data_revisions() is None
+        payload.write_bytes(pickle.dumps((symbolic, files, ledger)))
+        # No coordinator/spec pins. The upstream ref advances before a later
+        # worker (or replacement pool) starts, but every runner must use SHA.
+        for advertised, incoming, expected in (
+            (SHA, "none", "replayed"),
+            ("b" * 40, "none", "replayed"),
+            ("b" * 40, "conflict", "conflict"),
+        ):
+            child = subprocess.run(
+                [sys.executable, "-c", script, str(payload), stage, advertised, incoming],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert child.returncode == 0, child.stderr
+            result = json.loads(child.stdout)
+            assert result["outcome"] == expected
+            assert result["resolves"] == int(advertised == SHA)
+            assert result["revisions"] == ([SHA] * (2 if stage == "init" else 1) if expected == "replayed" else [])
+        # Preparation after the pool also reuses the worker's first resolution.
+        transport = FakeTransport(files)
+        transport.resolve_revision = lambda *args: pytest.fail("coordinator resolved the ref again")
+        assert _resolved_pin(symbolic, transport)[0].revision == SHA
+        assert resolved_data_revisions() == ((REPO, "main", SHA),)
+    assert not Path(ledger).exists()
 
 
 def test_cold_cache_downloads_wires_config_and_reports_revision(tmp_path, files):

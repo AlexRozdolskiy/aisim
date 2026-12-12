@@ -125,13 +125,11 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
     if request is not None:
         if shared_path is not None and shared_path != request.shared_path:
             raise DataConflictError("conflicting request download ledgers")
-        for key, sha in pinned.items():
-            if key in request.revisions and request.revisions[key] != sha:
-                raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
-        request.revisions.update(pinned)
+        _merge_data_revisions(request, pinned)
         yield
         return
-    request = _RequestData(revisions=pinned, shared_path=shared_path)
+    request = _RequestData(shared_path=shared_path)
+    _merge_data_revisions(request, pinned)
     token = _download_budgets.set(request)
     try:
         yield
@@ -142,7 +140,7 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
 
 
 def shared_data_download_budget() -> str:
-    """Promote the active allowance for process workers; the request owns its lifetime."""
+    """Share revisions and the allowance with process workers; the request owns their lifetime."""
     request = _download_budgets.get()
     if request is None:
         raise RuntimeError("sharing a download allowance requires an active request")
@@ -151,6 +149,9 @@ def shared_data_download_budget() -> str:
         request.shared_path = str(Path(request.directory.name) / "spent.json")
         Path(request.shared_path).write_text(
             json.dumps({_budget_key(key): value for key, value in request.downloaded_bytes.items()})
+        )
+        Path(request.shared_path + ".revisions").write_text(
+            json.dumps({_budget_key(key): sha for key, sha in request.revisions.items()})
         )
     return request.shared_path
 
@@ -180,6 +181,23 @@ def _shared_budget_ledger(path: str):
         temporary = ledger.with_suffix(".tmp")
         temporary.write_text(json.dumps(spent))
         os.replace(temporary, ledger)
+
+
+def _merge_data_revisions(request: _RequestData, pinned: dict[tuple[str, str], str]) -> None:
+    for key, sha in pinned.items():
+        if key in request.revisions and request.revisions[key] != sha:
+            raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
+    # Already checked pins stay in memory during nested candidate preparation.
+    # New prepared pins reconcile against commits discovered by other workers.
+    if request.shared_path is not None and pinned.keys() - request.revisions.keys():
+        with _shared_budget_ledger(request.shared_path + ".revisions") as shared:
+            for key, sha in pinned.items():
+                name = _budget_key(key)
+                if name in shared and shared[name] != sha:
+                    raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
+                shared[name] = sha
+            request.revisions.update((tuple(json.loads(key)), sha) for key, sha in shared.items())
+    request.revisions.update(pinned)
 
 
 @contextmanager
@@ -571,7 +589,17 @@ def _resolved_pin(pin: DataPin, transport: Transport | None):
         try:
             sha = None if request is None else request.revisions.get(key)
             if sha is None:
-                sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                if request is not None and request.shared_path is not None:
+                    # Publish the first resolution before any worker can use
+                    # it, including sources the coordinator never prepared.
+                    with _shared_budget_ledger(request.shared_path + ".revisions") as shared:
+                        name = _budget_key(key)
+                        sha = shared.get(name)
+                        if sha is None:
+                            sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                            shared[name] = sha
+                else:
+                    sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
                 if request is not None:
                     request.revisions[key] = sha
             pin = replace(pin, revision=sha)
