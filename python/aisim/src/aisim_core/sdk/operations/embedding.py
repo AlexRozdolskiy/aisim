@@ -23,3 +23,7 @@ if TYPE_CHECKING:
 
 class Embedding(_core.Embedding, OpShellKit):
     """Embedding operation (Rust-backed; see py_ops.rs)."""
+
+
+class HostEmbedding(_core.HostEmbedding, OpShellKit):
+    """Pinned-host embedding gather: zero GPU weights, host-interconnect latency."""

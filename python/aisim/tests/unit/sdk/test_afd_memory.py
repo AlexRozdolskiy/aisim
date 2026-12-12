@@ -9,8 +9,6 @@ plan weights and per-rank buffer peaks are accounted for independently.
 
 from __future__ import annotations
 
-import importlib
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -32,14 +30,6 @@ def _pure_model(monkeypatch):
 
 _CAPACITY_BYTES = 140 * (1 << 30)
 _CAPACITY_GB = _CAPACITY_BYTES / (1 << 30)
-
-
-def test_legacy_sdk_import_path_is_the_same_module():
-    """Old imports and patches must reach the module the Rust core calls."""
-    legacy = importlib.import_module("aisim.sdk.afd_memory")
-
-    assert legacy is afd_memory
-    assert sys.modules["aisim.sdk.afd_memory"] is sys.modules["aisim.afd_memory"]
 
 
 @pytest.mark.parametrize("tp,ep", [(1, 1)])

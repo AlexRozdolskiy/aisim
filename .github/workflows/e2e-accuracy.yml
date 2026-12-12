@@ -200,6 +200,10 @@ jobs:
     secrets:
       ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
       HF_READ_AISIM_INFX_CACHE: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
+      AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+      AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+      AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+      AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
     permissions:
       contents: read
       actions: read

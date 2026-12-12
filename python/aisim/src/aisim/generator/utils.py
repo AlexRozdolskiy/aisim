@@ -146,8 +146,8 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     shipped SM100/103 MSA perf tables are collected with
     ``implementation="msa"`` (the performance path the config field exists
     for, hard-gated to those SMs by ``ensure_msa_available``). Emitting the
-    knob makes generated deployments — BOTH the optimized (module_bridge)
-    and the naive entry points — run exactly the configuration the perf
+    knob makes generated deployments — from BOTH the Sweeper request and
+    the naive entry points — run exactly the configuration the perf
     data represents (PR #1507 review 4969690316). Keyed on the checkpoint
     ARCHITECTURE (never model-name patterns) and the system's sm_version
     fact; returns None everywhere else so the field is dropped.
@@ -274,15 +274,15 @@ def vllm_dsa_kv_cache_dtype(
     says what ``auto`` means for these artifacts.
 
     Keyed on the checkpoint ARCHITECTURE (DSA) plus an artifact fact — never
-    a model-name pattern: the task's ``nvfp4`` GEMM quant mode on the
-    optimized path, or the bundled config's fp8 KV scheme on the naive
-    ``cli generate`` path (which has no perf task). Bundled configs without a
+    a model-name pattern: the ``nvfp4`` GEMM quant mode when the caller
+    passes one, or the bundled config's fp8 KV scheme on the naive
+    path (which has no quant mode). Bundled configs without a
     ``quantization_config`` (the Hub config of DeepSeek-V3.2-NVFP4 keeps its
     quantization only in hf_quant_config.json) get no prescription until the
     SDK bundles that fact — a known gap, recorded in the opharness findings.
     Evidence: findings ``vllm_fp8kv`` (0.29 addendum),
     ``glm53_onboarding_2026_09_24``; owner decision 2026-09-24. Returns None
-    everywhere else so the task's own kv mode stands.
+    everywhere else so the caller's own kv mode stands.
     """
     if backend_name != "vllm":
         return None

@@ -83,13 +83,9 @@ reviews:
         - Check that CLI argument changes preserve backward compatibility, validation behavior, defaults, and plain-output expectations.
         - For new or changed user-facing options, verify docs updates and generator/SDK wiring.
         - Watch for non-TTY assumptions in tests or output formatting.
-    - path: "src/aisim/sdk/**"
-      instructions: |
-        - Verify SDK API changes remain compatible with generator inputs, profiler data flow, and documented examples.
-        - Flag silent schema or field-name drift between SDK models and generator/module bridge code.
     - path: "src/aisim_core/sdk/**"
       instructions: |
-        - Verify core SDK API changes remain compatible with legacy aisim.sdk imports, generator inputs, profiler data flow, and documented examples.
+        - Verify core SDK API changes remain compatible with generator inputs, profiler data flow, and documented examples.
         - Flag upper-layer dependencies or silent schema drift introduced into the minimal core distribution.
     - path: "src/aisim_core/sdk/operations/**"
       instructions: |
@@ -97,10 +93,6 @@ reviews:
     - path: "src/aisim_core/sdk/perf_database.py"
       instructions: |
         - Enforce `.claude/rules/rust-core/parity.md` Rule 2 and tests/cross_package/test_single_oracle_contract.py for the `query_*` surface. Data loading remains in scope for this file and fine to extend.
-    - path: "src/aisim/generator/module_bridge.py"
-      instructions: |
-        - Treat this as a compatibility bridge between profiler/SDK outputs and generator inputs.
-        - Flag field renames, default changes, or type conversions unless corresponding tests and downstream generator expectations are updated.
     - path: "tools/generator_validator/**"
       instructions: |
         - Check that validator changes keep generated artifact coverage aligned across supported backends and versions.

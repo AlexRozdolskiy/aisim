@@ -17,8 +17,7 @@ The redesign's first goal (spec section 4.1) has two enforceable halves:
 - DELETION: the five per-regime wideEP model classes
   (``SGLangEPMOEModel``, ``WideEPDeepSeekModel``, ``TrtllmWideEPDeepSeekModel``,
   ``WideEPDeepSeekV32Model``, ``TrtllmWideEPDeepSeekV32Model``) are gone: not
-  importable from ``aisim_core.sdk.models`` nor from the legacy
-  ``aisim.sdk.models`` alias, absent from their old defining
+  importable from ``aisim_core.sdk.models``, absent from their old defining
   submodules, and listed in no ``__all__``.
 """
 
@@ -47,7 +46,7 @@ DELETED_WIDEEP_CLASSES = (
     "TrtllmWideEPDeepSeekV32Model",
 )
 
-MODEL_PACKAGES = ("aisim_core.sdk.models", "aisim.sdk.models")
+MODELS_PACKAGE = "aisim_core.sdk.models"
 
 #: The submodules the deleted classes used to live in.
 FORMER_DEFINING_SUBMODULES = ("moe", "deepseek", "deepseek_v32")
@@ -228,40 +227,37 @@ def test_constructor_scanner_ignores_non_constructions(path: Path, source: str) 
 
 
 # ---------------------------------------------------------------------------
-# Deletion: the five wideEP classes are gone from both namespaces
+# Deletion: the five wideEP classes are gone
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("package", MODEL_PACKAGES)
 @pytest.mark.parametrize("name", DELETED_WIDEEP_CLASSES)
-def test_deleted_wideep_class_is_unimportable(package: str, name: str) -> None:
-    mod = importlib.import_module(package)
+def test_deleted_wideep_class_is_unimportable(name: str) -> None:
+    mod = importlib.import_module(MODELS_PACKAGE)
     with pytest.raises(AttributeError):
         getattr(mod, name)
     # The from-import spelling of the same access raises ImportError.
     with pytest.raises(ImportError):
-        exec(f"from {package} import {name}", {})  # fixed template over parametrized names
+        exec(f"from {MODELS_PACKAGE} import {name}", {})  # fixed template over parametrized names
     assert name not in getattr(mod, "__all__", ())
 
 
-@pytest.mark.parametrize("package", MODEL_PACKAGES)
 @pytest.mark.parametrize("submodule", FORMER_DEFINING_SUBMODULES)
-def test_deleted_wideep_classes_absent_from_former_defining_modules(package: str, submodule: str) -> None:
-    mod = importlib.import_module(f"{package}.{submodule}")
+def test_deleted_wideep_classes_absent_from_former_defining_modules(submodule: str) -> None:
+    mod = importlib.import_module(f"{MODELS_PACKAGE}.{submodule}")
     present = [name for name in DELETED_WIDEEP_CLASSES if hasattr(mod, name)]
     assert present == []
     assert not set(DELETED_WIDEEP_CLASSES) & set(getattr(mod, "__all__", ()))
 
 
 def test_surviving_family_classes_still_export() -> None:
-    """Deletion control: the surviving classes still import from both
-    namespaces (the alias delegates, so a broken facade would fail here, not
-    silently pass the deletion checks above)."""
-    for package in MODEL_PACKAGES:
-        mod = importlib.import_module(package)
-        for name in ("MOEModel", "DeepSeekModel", "DeepSeekV32Model"):
-            assert getattr(mod, name) is not None
-            assert name in mod.__all__
+    """Deletion control: the surviving classes still import from the package
+    (a broken package would fail here, not silently pass the deletion checks
+    above)."""
+    mod = importlib.import_module(MODELS_PACKAGE)
+    for name in ("MOEModel", "DeepSeekModel", "DeepSeekV32Model"):
+        assert getattr(mod, name) is not None
+        assert name in mod.__all__
 
 
 if __name__ == "__main__":

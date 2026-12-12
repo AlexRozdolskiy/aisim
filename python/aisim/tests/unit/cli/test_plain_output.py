@@ -9,15 +9,11 @@ import logging
 import sys
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 
 from aisim.logging_utils import setup_logging, use_plain_cli_output
-from aisim.sdk.pareto_analysis import draw_pareto_to_string
 
 pytestmark = pytest.mark.unit
-
-_ESC = "\x1b["
 
 
 @pytest.fixture(autouse=True)
@@ -55,35 +51,3 @@ def test_colored_formatter_force_no_color_disables_colors():
     assert handler.formatter.use_colors is False
     assert handler.formatter.force_no_color is True
     assert use_plain_cli_output() is True
-
-
-@pytest.mark.parametrize("use_ansi", [True, False])
-def test_draw_pareto_to_string(use_ansi):
-    setup_logging(no_color=not use_ansi)
-    df = pd.DataFrame({"tokens/s/user": [1.0, 2.0], "tokens/s/gpu_cluster": [10.0, 20.0]})
-    out = draw_pareto_to_string(
-        "Test",
-        [{"df": df, "label": "a"}],
-        highlight={"df": df.head(1), "label": "best"},
-    )
-    assert (_ESC in out) == use_ansi
-
-
-def test_draw_pareto_plain_output_is_pure_ascii():
-    """Ensure piped Pareto chart output is pure ASCII (no mojibake under `cat -v`).
-
-    Prior to this fix, plotext's Unicode box-drawing characters (U+2500-U+257F)
-    and block elements (U+2580-U+259F) appeared as M-bM-^T... sequences when
-    piped through `cat -v`, breaking CI logs and scripted post-processing.
-    """
-    setup_logging(no_color=True)
-    df = pd.DataFrame({"tokens/s/user": [1.0, 2.0, 3.0], "tokens/s/gpu_cluster": [10.0, 40.0, 90.0]})
-    out = draw_pareto_to_string(
-        "cat-v test",
-        [{"df": df, "label": "series"}],
-    )
-    non_ascii = [c for c in out if ord(c) > 127]
-    assert non_ascii == [], (
-        f"Plain output contains non-ASCII characters that would break `cat -v`: "
-        f"{[f'U+{ord(c):04X}' for c in set(non_ascii)]}"
-    )

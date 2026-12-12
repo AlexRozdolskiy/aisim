@@ -207,6 +207,19 @@ jobs:
           "${BASE_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
           "${HEAD_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
 
+      - name: Restore model configurations that are not distributed
+        # AISim distributes no model configuration, so a wheel holds none. Both revisions read the restored
+        # copies: a download inside the timed session setup would count against one revision only. The files go
+        # into this checkout, never into a source tree that a wheel above was built from.
+        if: steps.revisions.outputs.run_comparison == 'true' && hashFiles('scripts/ci/private_test_configs.py') != ''
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+          REQUIRE_PAYLOAD: ${{ github.repository == 'ai-dynamo/aisim' && '--require' || '' }}
+        run: python scripts/ci/private_test_configs.py restore --github-env ${REQUIRE_PAYLOAD}
+
       - name: Run paired benchmark
         if: steps.revisions.outputs.run_comparison == 'true'
         run: |

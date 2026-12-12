@@ -38,7 +38,7 @@ before changing them:
 | `src/aisim/generator/rendering/engine.py` | High | Context building + template rendering; changes affect ALL backends and versions |
 | `src/aisim/generator/rendering/rule_engine.py` | High | Rule DSL evaluator; bugs here corrupt ALL computed parameters silently |
 | `src/aisim/generator/rendering/schemas.py` | High | Default application; wrong defaults propagate through every downstream stage |
-| `src/aisim/generator/module_bridge.py` | Medium | SDK/profiler bridge; field name mismatches break the profiler -> generator flow |
+| `src/aisim/generator/request/sweeper.py` | Medium | Converts ranked Sweeper candidates to generator requests; field mismatches break deployment generation |
 
 ## Universal Rules
 
@@ -65,8 +65,8 @@ See `.claude/rules/generator/guard_rails.md` for the full catalog of constraints
 
 Before implementing a generator change, check whether it affects:
 
-- **CLI** (`src/aisim/legacy_cli/`) -- new params need CLI arg registration
-- **SDK/profiler bridge** (`src/aisim/generator/module_bridge.py`) -- field name changes break the bridge
+- **Generator entry points** (`src/aisim/generator/main.py`, `src/aisim/generator/api.py`) -- keep rendering commands and request generation aligned
+- **Sweeper request adapter** (`src/aisim/generator/request/sweeper.py`) -- field changes must preserve `from_sweeper_candidate` and `api.generate_from_request`
 - **Dynamo profiler** (https://github.com/ai-dynamo/dynamo/tree/main/components/src/dynamo/profiler) -- profiler feeds data that generator consumes; schema changes propagate
 - **Generator validator** (`tools/generator_validator/`) -- new flags need validator updates
 - **Support matrix** (`tools/support_matrix/`) -- new backends/models may need matrix updates

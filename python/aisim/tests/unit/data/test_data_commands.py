@@ -179,7 +179,7 @@ def env(monkeypatch, tmp_path):
 
 
 ALPHA, BETA, GATED, LIMITED = "acme/Alpha", "acme/Beta", "acme/Gated", "acme/Limited"
-BUNDLED = "meta-llama/Meta-Llama-3.1-8B"  # a model AISim bundles: nothing to fetch
+BUNDLED = "Qwen/Qwen3-8B"  # a model whose file the configuration directory holds: nothing to fetch
 MODEL_SHA = "d" * 40
 
 
@@ -230,6 +230,11 @@ def run(monkeypatch, tmp_path, capsys, env):
     manifest.write_text(json.dumps({"version": 1, "models": [ALPHA, BETA, GATED, LIMITED, BUNDLED]}))
     monkeypatch.setattr(hf_model_files, "make_transport", lambda: hub)
     monkeypatch.setattr(hf_model_files, "MANIFEST_PATH", manifest)
+    # AISim distributes no model configuration, so the directory is the test's own: it holds one file.
+    configs = tmp_path / "model_configs"
+    configs.mkdir()
+    (configs / f"{BUNDLED.replace('/', '--')}_config.json").write_bytes(MODEL_CONFIG)
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(configs))
 
     def _run(*argv):
         status = main(list(argv))
@@ -976,7 +981,7 @@ def test_init_all_caches_the_manifest_models_and_warns_about_the_ones_it_cannot_
     assert _cached_models(run.cache) == ["Alpha", "Beta"]
     assert f"warning: model config {GATED} skipped" in err and f"warning: model config {LIMITED} failed" in err
     assert "1 model config(s) are not cached" in err and "aisim data fetch --category model-config" in err
-    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # AISim ships it: no request
+    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # the directory holds it: no request
 
 
 def test_init_hardware_also_caches_the_model_configs(run):

@@ -5,9 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Migrate from AIC to AISim
 
-AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
-it, AISim has no `aiconfigurator` command and no `aisim.legacy_cli` Python
-package.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command and
+the AIC SDK. After it, AISim has no `aiconfigurator` command, no
+`aisim.legacy_cli` Python package and none of the AIC SDK modules listed under
+[Python imports and resources](#python-imports-and-resources).
 
 This guide maps each AIConfigurator (AIC) command, flag and Python/Rust API to
 `aisim predict`, `aisim recommend` or the generator API. A mapping does not
@@ -491,7 +492,7 @@ Use unified `aisim recommend` and `aisim predict` with SGLang.
 | --- | --- | --- |
 | `engine.mode: afd`, top-level `engine.afd`, `phase: both` | `mode: aggregated`, `workers.aggregated.type: afd`, role-local `afd` | Recompile the deployment and regenerate qualification. |
 | `combined_with_pd: true`, `phase: prefill` or `decode` | `mode: disaggregated`; put AFD on that role and configure the opposite role explicitly | Recompile; dual-sided AFD needs an independent block per role. |
-| `boundary_on_attn`, even `true` | Remove from YAML, topology and native rank/timing inputs; boundary work stays on A | Regenerate saved deployments. Legacy Task `afd_boundary_on_attn` is still discarded for old agg/disagg experiments. |
+| `boundary_on_attn`, even `true` | Remove from YAML, topology and native rank/timing inputs; boundary work stays on A | Regenerate saved deployments. |
 | Timing provider `aic-afd` | `afd`; the input boundary normalizes the old name | New metadata uses `afd`; ordinary provider `aic` is unchanged. |
 | `estimator_config.afd.frozen_decode_identity` or saved `frozen_decode_identity` | Per-pass replay batch/context pricing | Regenerate for every old value, including `false` and `null`; static forward queries remain available. |
 | Development ReplaySpec API 2, obsolete AFD topology or qualification | ReplaySpec API 1; AFD topology and qualification schema 2 | Regenerate; development intermediate formats are unsupported. |
@@ -616,7 +617,10 @@ faster search can reduce recommendation quality. Search budgets should be chosen
 
 The `aiconfigurator` and `aiconfigurator_core` import namespaces were removed in
 0.13.0. The `aisim.legacy_cli` package, the former `aiconfigurator.cli`, is
-removed together with the `aiconfigurator` command. There is no legacy import
+removed together with the `aiconfigurator` command. The AIC SDK modules, which
+AISim shipped as `aisim.sdk.<module>` through 0.15.0, are removed too, and so is
+the rest of the `aisim.sdk` package; see
+[imports from `aisim.sdk`](#imports-from-aisimsdk). There is no legacy import
 hook. Convert old pickles that encode removed module paths in the old
 environment before upgrading.
 
@@ -624,10 +628,14 @@ environment before upgrading.
 |---|---|
 | `aiconfigurator_core` | `aisim_core` |
 | `aiconfigurator_core.sdk` | `aisim_core.sdk` |
-| `aiconfigurator.sdk.task_v2` | `aisim.sdk.task_v2` |
-| `aiconfigurator.sdk.config_adapter` | `aisim.sdk.config_adapter` |
 | `aiconfigurator.sdk.<core module>` | `aisim_core.sdk.<core module>` |
+| `aiconfigurator.sdk.task_v2`, `task_v1_compat`, `sweep`, `pareto_analysis`, `picking` | None; see [SDK entry points](#sdk-entry-points). |
+| `aiconfigurator.sdk.inference_session`, `predict`, `predictor` | None; see [SDK entry points](#sdk-entry-points). |
+| `aiconfigurator.sdk.speculative` | None; configure `aisim_core.sdk.speculation.SpeculationConfig`. See the [speculation limits](../../python/aisim/src/aisim_core/sdk/speculation/README.md). |
+| `aiconfigurator.sdk.moe_comm_resolver` | None. |
+| `aiconfigurator.sdk.config_adapter` | None; it built requests for the removed `estimate` command. |
 | `aiconfigurator.generator` | `aisim.generator` |
+| `aiconfigurator.generator.module_bridge` | None; see [SDK entry points](#sdk-entry-points). |
 | `aiconfigurator.cli` | None; see the [command mapping](#command-mapping). `cli_generate` was `aisim.generator.api.generate_naive_config`. |
 
 For new estimator integrations, prefer the supported
@@ -635,64 +643,97 @@ For new estimator integrations, prefer the supported
 
 ```python
 from aisim_core.sdk import EngineHandle, estimate_kv_cache
-from aisim.sdk.task_v2 import Task
 ```
 
 Resource lookup must use `importlib.resources.files("aisim_core")` for
 `model_configs/` and `systems/`. The old `aic-core/` source symlinks are removed.
+The wheel no longer ships `aisim_core/systems/silicon_sample.csv`, because
+nothing in AISim reads it any more. If you read that file directly, keep a copy
+from a 0.15.0 wheel before you upgrade.
 
 The `aisim` package owns orchestration, configuration adapters, Replay,
 Sweeper, the generator, and `_runtime`. `aisim_core` owns the
-estimator SDK, model/performance data, and `_native` facade. Application SDK
-aliases delegate to canonical core modules to preserve registry, exception, and
-cache identity. Core code does not import application orchestration.
+estimator SDK, model/performance data, and `_native` facade. Core code does not
+import application orchestration.
 
 `aisim_core.fpm_profile` and `aisim_core.quantization` own lightweight
 metadata types; application exports refer to those same types. Importing
 metadata does not load the native extension.
 
-### Flat Task YAML
+### Imports from `aisim.sdk`
 
-The retained `aisim.sdk.task_v2.Task` accepts flat YAML whose keys match its
-dataclass fields. For example:
+AISim 0.15.0 is the last release that ships the `aisim.sdk` package. Apart from
+the AIC SDK modules, every module in it stood for the core module with the same
+name, and only the import path changes. A leaf module, such as
+`aisim.sdk.perf_database`, was an alias: `aisim_core.sdk.perf_database` is the
+same module object, with the same names, registries, and caches. The six
+packages (`aisim.sdk.memory`, `models`, `models.blocks`, `operations`,
+`speculation`, and `work_delta`) were facades: separate package objects that
+forwarded every attribute to the core package. The classes and functions they
+exported are the core objects, but code that inspects a package's `__name__` or
+`__path__` now sees the `aisim_core.sdk` values.
 
-```yaml
-serving_mode: agg
-model_path: Qwen/Qwen3-32B
-system_name: h200_sxm
-backend_name: trtllm
-total_gpus: 8
-isl: 4000
-osl: 1000
+| Import through 0.15.0 | Import now |
+|---|---|
+| `aisim.sdk.<core module>`, such as `aisim.sdk.common`, `aisim.sdk.perf_database`, `aisim.sdk.models`, or `aisim.sdk.operations.gemm` | `aisim_core.sdk.<core module>` |
+| `aisim.sdk.afd_memory` | `aisim.afd_memory` |
+| `aisim.sdk.task_v2`, `task_v1_compat`, `sweep`, `pareto_analysis`, `picking`, `inference_session`, `predict`, `predictor`, `speculative`, `moe_comm_resolver`, `config_adapter` | None. The `aiconfigurator.sdk` rows for the same modules under [Python imports and resources](#python-imports-and-resources) apply, with the [SDK entry points](#sdk-entry-points). |
+
+```python
+from aisim.sdk.perf_database import get_database  # through 0.15.0
+from aisim_core.sdk.perf_database import get_database  # now
 ```
 
-Load the mapping with `Task.from_yaml(yaml.safe_load(text))`. Legacy nested V1
-YAML is converted with a deprecation warning; save `task.to_yaml()` to migrate
-it to this flat format. Task YAML is an SDK input, separate from the unified
-`aisim predict` and `aisim recommend` configuration.
+`import aisim.sdk` now raises `ModuleNotFoundError`. Rename
+`unittest.mock.patch` targets and other dotted paths that name `aisim.sdk` in
+the same way.
 
 ### SDK entry points
 
 | Previous interface | Current interface | Required caller change |
 | --- | --- | --- |
-| Legacy `sweep_agg`, `sweep_disagg` | `aisim.sweeper.Sweeper(...).run(config)` | Both remain callable as deprecated compatibility APIs. For new code, supply a runner factory and typed search configuration; workload/search semantics differ. See the [Sweeper guide](../sweeper/README.md). |
+| `Task`, `sweep_agg`, `sweep_disagg`, the Pareto helpers and `pick_default`, `pick_load_match`, `pick_autoscale` | `aisim recommend`, or `aisim.sweeper.Sweeper(...).run(config)` | These interfaces are removed. Supply a runner factory and typed search configuration; workload/search semantics differ. See the [Sweeper guide](../sweeper/README.md). |
+| `InferenceSession`, `DisaggInferenceSession`, `predict_agg_worker`, `predict_disagg_worker`, `AnalyticPredictor` | `aisim predict`; for step estimates, the [core SDK facade](../perf-model/api/python.md) | These wrappers are removed. The backend methods they called, `run_static` and `run_agg` of `aisim_core.sdk.backends.factory.get_backend(...)`, stay importable by module path but are outside the facade. The disaggregated session has no SDK replacement. |
+| `task_config_to_generator_config`, `task_config_to_request` | `aisim.generator.request.from_sweeper_candidate` with `generate_from_request` | The Task bridge is removed. `from_sweeper_candidate` does not copy every launch setting that the bridge took from a `Task`. An explicit SGLang `attention_backend` of the candidate is not written to the launch artifacts, so SGLang chooses its own default and can run a different kernel from the evaluated one. Before `generate_from_request`, copy each active role's evaluated `attention_backend` into that role's `extra`, as shown below. A caller with complete generator parameters can pass them to `generate_backend_artifacts`. See the [deployment-generation recipe](../sweeper/deployment-generation.md). |
 | Legacy `sweep_afd`, `afd_pareto`, and AFD `Task` fields | Unified CLI with `workers.<role>.type: afd` | These legacy interfaces are removed. Use the [AFD workflow](#afd-translation). |
 | Flat Rust `build_aic_engine` adapter | `aisim_core::perfmodel::AicEngineBuilder` | Construct through the builder; the flat adapter is removed. |
 | Positional worker/options and separate estimator constructors | `RustForwardPassPerfModel.best_available(config)` / Rust `ForwardPassPerfModel::best_available(config)` | Pass one complete `ForwardPassPerfModelConfig`; use its Rust constructor or Python SDK config class. |
 | Flat `EngineConfig` plus `ForwardPassPerfOptions` | Canonical `ForwardPassPerfModelConfig` | Convert saved legacy values with the explicit migration helper below. |
 
+For SGLang, use each role's resolved estimator configuration from the evaluated
+candidate to build `evaluated_attention_backend_by_role`. The active roles are
+`agg`, or `prefill` and `decode`; prefill and decode can have different resolved
+values. `flashinfer` is only an example backend, not a value to copy for every
+candidate. Preserve the evaluated value for each role:
+
+```python
+from dataclasses import replace
+
+roles = {
+    role: replace(
+        sizing,
+        extra={**sizing.extra, "attention_backend": evaluated_attention_backend_by_role[role]},
+    )
+    for role, sizing in request.topology.roles.items()
+}
+request = replace(request, topology=replace(request.topology, roles=roles))
+artifacts = generate_from_request(request)
+```
+
+Each role's command then carries its own `--attention-backend` value.
+
 ### SDK power results and accessors
 
-SDK static, aggregate, and disaggregated schema-6 and schema-7 FPM results now
+SDK static and aggregate schema-6 and schema-7 FPM results now
 publish `power_w: null` (`None` in Python), previously `0.0`. The row and
-`get_e2e_power_avg()` preserve unavailable power as `None`. For static and
-disaggregated summaries, `get_context_power_avg()` and
+`get_e2e_power_avg()` preserve unavailable power as `None`. For static
+summaries, `get_context_power_avg()` and
 `get_generation_power_avg()` also return `None`. Handle unavailable power
 before arithmetic or numeric formatting; do not interpret it as zero watts.
 Latency and available operation energy are unchanged, and true coverage remains
 available through `get_power_data_coverage()`.
 
-For op-level aggregate and disaggregated summaries, `get_e2e_power_avg()` now
+For op-level aggregate summaries, `get_e2e_power_avg()` now
 returns the published row's `power_w`, rather than the previously unset default
 `0.0`. For FPM it returns `None` whenever that row withholds watts. Optimization
 summaries use their first ranked row and return `None` for an empty result.
@@ -704,17 +745,18 @@ the power values and accessor behavior change as described above.
 
 The synthetic SDK regressions in
 [`TestFPMPowerPublication`](../../python/aisim/tests/unit/sdk/test_fpm_forward.py)
-cover schema-6/schema-7 static, aggregate, and disaggregated nulls, the three
-getters, and op-level row/accessor agreement. The optimization regressions in
-[`test_inference_session.py`](../../python/aisim/tests/unit/sdk/test_inference_session.py)
+cover the schema-6/schema-7 nulls, the getters, and op-level row/accessor
+agreement. The optimization regressions in
+[`test_agg_optimization_power.py`](../../python/aisim/tests/unit/sdk/test_agg_optimization_power.py)
 cover selected, withheld, NaN, and empty results. These tests establish output
 contracts, not measured power accuracy.
 
 ### Saved performance-model configuration
 
-Saved agg/disagg `exp_config.yaml` files remain loadable: `Task.from_yaml()`
-ignores removed legacy `afd_*` fields with a deprecation warning.
-Other unknown keys remain errors.
+Saved AIC `exp_config.yaml` files have no loader: `Task.from_yaml()` is removed
+with the AIC SDK. Write the deployment as an `aisim predict` or
+`aisim recommend` configuration; see
+[configuration and workflow mapping](#configuration-and-workflow-mapping).
 
 Use `ForwardPassPerfModelConfig.from_legacy_engine_config(old_config,
 worker_type, old_options, allow_regression=False)` to convert a saved flat

@@ -80,6 +80,7 @@ import torch
 from collector.case_generator import get_moe_quantization_module_config
 from collector.helper import (
     FIRST_POINT_WARMUP_SECONDS,
+    MODEL_CONFIG_FETCH_HINT,
     MOE_WEIGHT_MATRIX_SUFFIXES,
     balanced_logits,
     benchmark_with_power,
@@ -88,6 +89,7 @@ from collector.helper import (
     flashinfer_tuning_bucket,
     get_sm_version,
     log_perf,
+    model_config_path,
     power_law_logits_v3,
 )
 from collector.op_plans import plan_cases
@@ -98,10 +100,12 @@ _MODEL_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "src/aisim_core/model
 
 
 def _load_model_moe_config(model_name: str) -> dict:
-    """Load the checked-in HF config used to derive vLLM's FusedMoE args."""
-    config_path = _MODEL_CONFIG_ROOT / f"{model_name.replace('/', '--')}_config.json"
+    """Load the checked-in, or downloaded, HF config used to derive vLLM's FusedMoE args."""
+    config_path = Path(model_config_path(model_name, directory=_MODEL_CONFIG_ROOT))
     if not config_path.exists():
-        raise FileNotFoundError(f"missing packaged model config for vLLM MoE case {model_name!r}: {config_path}")
+        raise FileNotFoundError(
+            f"missing packaged model config for vLLM MoE case {model_name!r}: {config_path}. {MODEL_CONFIG_FETCH_HINT}"
+        )
 
     with config_path.open() as config_file:
         config = json.load(config_file)
@@ -115,9 +119,11 @@ def _load_checkpoint_quantization_config(model_name: str) -> dict:
     ``quantization_config`` is null for multimodal wrappers such as
     GLM-5.3-Flash; vLLM reads the top-level one (weight_utils.py:224).
     """
-    config_path = _MODEL_CONFIG_ROOT / f"{model_name.replace('/', '--')}_config.json"
+    config_path = Path(model_config_path(model_name, directory=_MODEL_CONFIG_ROOT))
     if not config_path.exists():
-        raise FileNotFoundError(f"missing packaged model config for vLLM MoE case {model_name!r}: {config_path}")
+        raise FileNotFoundError(
+            f"missing packaged model config for vLLM MoE case {model_name!r}: {config_path}. {MODEL_CONFIG_FETCH_HINT}"
+        )
     with config_path.open() as config_file:
         return json.load(config_file).get("quantization_config") or {}
 

@@ -21,9 +21,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL_PATH = "MiniMaxAI/MiniMax-M3"
 ARCHITECTURE = "MiniMaxM3ForCausalLM"
 QWEN4EXP_PATH = "Qwen/Qwen3.8-Flash-Next"
-_QWEN4EXP_TEXT_CONFIG = json.loads(
-    (REPO_ROOT / "src" / "aisim_core" / "model_configs" / "Qwen--Qwen3.8-Flash-Next_config.json").read_text()
-)["text_config"]
+
+
+def _qwen4exp_text_config() -> dict:
+    """The decoder section of the checkpoint configuration, from the checkout's model configuration directory.
+
+    AISim distributes no model configuration: without a restored copy, a test that needs this one is skipped.
+    """
+    path = REPO_ROOT / "src" / "aisim_core" / "model_configs" / "Qwen--Qwen3.8-Flash-Next_config.json"
+    return json.loads(path.read_text())["text_config"]
 
 
 class _Dummy:
@@ -212,9 +218,9 @@ def _load_backend(monkeypatch, backend: str):
     spec.loader.exec_module(module)
     if backend == "vllm":
         # The stub above makes _resolve_local_model_path an identity, so the
-        # plan-time QSA geometry read must be fed the real bundled checkpoint
-        # config instead of hitting the filesystem.
-        monkeypatch.setattr(module, "_qsa_text_config", lambda _path: dict(_QWEN4EXP_TEXT_CONFIG))
+        # plan-time QSA geometry read must be fed the real checkpoint config
+        # instead of resolving a model path.
+        monkeypatch.setattr(module, "_qsa_text_config", lambda _path: _qwen4exp_text_config())
     return module
 
 
@@ -502,7 +508,7 @@ def test_vllm_mrope_detection_follows_the_rope_parameters(monkeypatch):
     """``_uses_mrope_from_config`` mirrors vLLM's ``uses_mrope`` predicate."""
     module = _load_backend(monkeypatch, "vllm")
 
-    assert module._uses_mrope_from_config(dict(_QWEN4EXP_TEXT_CONFIG)) is True
+    assert module._uses_mrope_from_config(_qwen4exp_text_config()) is True
     assert module._uses_mrope_from_config({}) is False
     assert module._uses_mrope_from_config({"rope_parameters": {"rope_type": "default"}}) is False
     # The legacy ``rope_scaling`` spelling is accepted too.

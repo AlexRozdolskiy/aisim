@@ -155,6 +155,7 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         database_mode: Default::default(),
         tolerate_dirless_version: false,
         transfer_policy: None,
+        cuda_graph_batch_sizes: Vec::new(),
         extra: BTreeMap::new(),
     }
 }

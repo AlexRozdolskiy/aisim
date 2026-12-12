@@ -67,21 +67,13 @@ on SGLang 0.5.14 SM90 FA3, for the measured BF16 model with 512-rank KV and
 64-dimensional RoPE. FA3 uses BF16 compute with either BF16 or FP8 KV storage.
 This mapping does not consult profile availability. Explicit FMHA overrides,
 FPM identities, Blackwell, and unaudited runtime/geometry combinations remain
-unchanged. Native compilation, KV memory construction, and the estimate-path
-FMHA resolver share this rule. Task preserves explicit-versus-inferred provenance
-when building each role's model config, including AFD's static prefill pool
-and its inherited aggregate overrides. Direct aggregate/prefill sweeps, the
-legacy `agg_pareto()` API, and prefill-session construction also resolve against
-their database's runtime version and system.
-Explicit modes and decode-only construction remain unchanged.
-Task YAML keeps inferred FMHA modes unset so loading it preserves runtime
-precision resolution; `to_dict()` still reports the resolved public fields.
+unchanged. Native compilation, KV memory construction, and
+`resolve_context_fmha_by_data()` share this rule.
 Wide-EP's implicit FlashInfer backend is outside the FA3 mapping.
 The raw three-argument `get_model()` API has no database version or system
 specification. External callers, including Dynamo's legacy estimator, must call
 the resolver with their database context before construction to adopt this mapping.
-It is exported by both `aisim_core.sdk.models` and the legacy
-`aisim.sdk.models` package.
+It is exported by `aisim_core.sdk.models`.
 `tests/unit/sdk/models/test_context_fmha_compat.py` checks the real constructed
 context-op identities through these callers, including `KVCacheEstimator.from_request()`,
 for inferred precision and explicit FP8 overrides.

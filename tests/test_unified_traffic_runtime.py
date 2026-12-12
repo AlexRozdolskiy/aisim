@@ -778,11 +778,15 @@ def test_prediction_spec_lowers_fpm_forward_model_into_canonical_timing() -> Non
 
 
 @pytest.mark.parametrize("explicit_mode", [False, True])
-def test_prediction_spec_omits_the_forward_model_rank_field_for_op_level(monkeypatch, explicit_mode: bool) -> None:
+def test_prediction_spec_omits_the_forward_model_rank_field_for_op_level(
+    monkeypatch, needs_model_config, explicit_mode: bool
+) -> None:
     from aisim_core.sdk import RustForwardPassPerfModel
 
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     engine = _fpm_engine()
+    # Without the model's configuration the automatic mode selects another estimator instead of failing.
+    needs_model_config(engine["model"])
     engine["backend_version"] = "0.24.0"  # A shipped op-level database, independent of external FPM data.
     engine["workers"]["aggregated"]["timing"] = {"type": "default"}
     if explicit_mode:

@@ -654,7 +654,7 @@ impl MooncakeTraceBuilder {
         let hash_ids = self.hash_id_interner.intern_all(hash_ids)?;
 
         session.turns.push(TurnTrace {
-            request_id,
+            request_id: request_id.filter(|id| !id.trim().is_empty()),
             input_length,
             max_output_tokens: output_length,
             output_token_ids,

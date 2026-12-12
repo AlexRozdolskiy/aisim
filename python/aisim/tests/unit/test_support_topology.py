@@ -620,7 +620,7 @@ def test_cold_process_suggestions_do_not_import_native_runtime_models_or_timing_
         path.write_text(json.dumps({"torch_dtype": raw.pop("torch_dtype"), "text_config": raw}))
     code = """
 import builtins, importlib.abc, json, sys
-forbidden = ('aiconfigurator', 'aiconfigurator_core', 'aisim.sdk', 'aisim_core.sdk',
+forbidden = ('aiconfigurator', 'aiconfigurator_core', 'aisim_core.sdk',
              'aisim_core._native', 'aisim._native', 'aisim._runtime',
              'aisim.runner', 'aisim.engine', 'transformers', 'huggingface_hub',
              'collector', 'numpy', 'pandas', 'pyarrow', 'torch')

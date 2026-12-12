@@ -22,7 +22,7 @@ pub(super) use super::components::ReplayMode;
 use super::components::TrafficStats;
 use super::components::{
     AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-    EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
+    EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
     TokenizationLatency, TokenizationStage, TrafficAccumulators,
 };
 #[cfg(test)]
@@ -285,7 +285,7 @@ impl DisaggActionQueues {
 }
 
 struct DisaggFlowState {
-    requests: HashMap<Uuid, DisaggRequestState>,
+    requests: FxHashMap<Uuid, DisaggRequestState>,
     requests_by_handoff: HashMap<HandoffId, Uuid>,
     next_handoff_ordinal: u128,
     handoff_order: HandoffOrder,
@@ -444,7 +444,7 @@ impl DisaggFlowState {
         capture_conformance: bool,
     ) -> Self {
         Self {
-            requests: HashMap::new(),
+            requests: FxHashMap::default(),
             requests_by_handoff: HashMap::new(),
             next_handoff_ordinal: 1,
             handoff_order,
@@ -2599,13 +2599,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.decode_engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid, |id| {
-                self.flow
-                    .requests
-                    .get(&id)
-                    .and_then(|state| state.authored_detokenizer_hash)
-            });
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_decode_signal(rank, signal, received_ms)?;
         }
         self.process_lifecycle_events(lifecycle_events)?;
@@ -2634,13 +2630,10 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs, |id| {
-            self.flow
-                .requests
-                .get(&id)
-                .and_then(|state| state.authored_detokenizer_hash)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.flow.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
         })
     }
 
@@ -2872,6 +2865,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.flow.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }
@@ -4423,6 +4424,11 @@ where
         conformance.validate()?;
         Ok(conformance)
     }
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, DisaggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 fn command_cleanup_outcome(result: CommandResult) -> Result<HandoffActionOutcome> {

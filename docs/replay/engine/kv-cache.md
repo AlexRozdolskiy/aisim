@@ -306,8 +306,11 @@ the host only after repeated hits, so the device pool alone bounds the cached
 SWA pages.
 
 `auto` sizes the pool as SGLang's `cap` mode does: four tails per running
-request (`max_sequences`). It applies to a checkpoint whose bundled or local
-config has architecture `DeepseekV4ForCausalLM` or `DeepseekV41ForCausalLM`.
+request (`max_sequences`). It applies to a supported model or a local model
+directory whose config has architecture `DeepseekV4ForCausalLM` or
+`DeepseekV41ForCausalLM`. For a supported model, AISim reads the config from its
+data cache and downloads it on the first run; when it can do neither, as in an
+offline run before `aisim data fetch --category model-config`, `auto` is off.
 Set a number to match a server that sized its SWA pool another way (for
 `swa_full_tokens_ratio`, the pool's tokens beyond 384 per running request,
 divided by 384), or `null` to match full KV at any page. These are modeling

@@ -544,24 +544,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
                     let arrival_time_ms = request
                         .arrival_timestamp_ms
                         .expect("due prefix has validated arrival timestamps");
-                    let (session_id, turn_index) = request
-                        .replay_context
-                        .as_ref()
-                        .map(|context| (context.session_id.clone(), context.turn_index))
-                        .unwrap_or_default();
-                    ready.push(map(ReplayReadyArrival {
-                        request: ReplayRequestPayload::materialized(request),
-                        arrival_time_ms,
-                        scheduled_ready_at_ms: arrival_time_ms,
-                        authored_request_id: None,
-                        play_id: None,
-                        dispatched_at_ms: now_ms,
-                        metadata: Metadata::from_hashes(None),
-                        replay_hashes: None,
-                        session_id,
-                        synthetic_session_id: false,
-                        turn_index,
-                    }));
+                    ready.push(map(Self::direct_arrival(request, arrival_time_ms, now_ms)));
                 }
                 Ok(ready)
             }
@@ -617,7 +600,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             (_, AdmissionSource::External(source)) => Ok(source
                 .release(now_ms, cluster_in_flight)?
                 .into_iter()
-                .map(|request| map(Self::arrival_now(request, now_ms)))
+                .map(|request| map(Self::direct_arrival(request, now_ms, now_ms)))
                 .collect()),
             (ReplayMode::Concurrency { .. }, AdmissionSource::Workload { driver, .. }) => {
                 // The driver owns the session cap and only ever holds active sessions'
@@ -666,14 +649,21 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             let Some(request) = next_request()? else {
                 break;
             };
-            ready.push(map(Self::arrival_now(request, now_ms)));
+            ready.push(map(Self::direct_arrival(request, now_ms, now_ms)));
             simulated_in_flight += 1;
         }
         Ok(ready)
     }
 
-    fn arrival_now(mut request: DirectRequest, now_ms: f64) -> ReplayReadyArrival<Metadata> {
-        request.arrival_timestamp_ms = Some(now_ms);
+    fn direct_arrival(
+        mut request: DirectRequest,
+        arrival_time_ms: f64,
+        now_ms: f64,
+    ) -> ReplayReadyArrival<Metadata> {
+        request.arrival_timestamp_ms = Some(arrival_time_ms);
+        let authored_request_id = request.replay_context.as_ref().and_then(|context| {
+            (!context.authored_id.trim().is_empty()).then(|| context.authored_id.clone())
+        });
         let (session_id, turn_index) = request
             .replay_context
             .as_ref()
@@ -681,9 +671,9 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             .unwrap_or_default();
         ReplayReadyArrival {
             request: ReplayRequestPayload::materialized(request),
-            arrival_time_ms: now_ms,
-            scheduled_ready_at_ms: now_ms,
-            authored_request_id: None,
+            arrival_time_ms,
+            scheduled_ready_at_ms: arrival_time_ms,
+            authored_request_id,
             play_id: None,
             dispatched_at_ms: now_ms,
             metadata: Metadata::from_hashes(None),

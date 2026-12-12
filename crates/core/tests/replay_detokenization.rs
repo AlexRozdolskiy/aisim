@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use aisim_core::engine::{Backend, EngineConfig, SglangConfig, TimingModelConfig};
 use aisim_core::replay::loadgen::{
     AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope, AgenticMooncakeHeader,
-    AgenticMooncakeRow, AgenticSnapshotOptions, AgenticSourceProvenance, MooncakeRow,
-    PreparedAgenticSnapshots, Trace, ValidatedAgenticGraph, WorkloadDriver,
+    AgenticMooncakeRow, AgenticSourceProvenance, MooncakeRow, Trace, ValidatedAgenticGraph,
+    WorkloadDriver,
 };
 use aisim_core::replay::{
     CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord, ReplayEngineConfig,
@@ -273,97 +273,33 @@ fn mooncake_detokenizer_uses_the_authored_id_across_runs() {
 }
 
 #[test]
-fn snapshot_lanes_keep_independent_detokenizer_assignments() {
-    let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
-        AgenticMooncakeHeader {
-            schema: AGENTIC_MOONCAKE_SCHEMA.into(),
-            version: AGENTIC_MOONCAKE_VERSION,
-            block_size: 4,
-            hash_id_scope: AgenticHashIdScope::Local,
-            source: AgenticSourceProvenance {
-                format: "self-authored".into(),
-                digest: "detokenization-snapshot-lanes".into(),
-            },
-        },
-        vec![AgenticMooncakeRow {
-            request_id: "root".into(),
-            play_id: "play".into(),
-            session_id: "root".into(),
-            model: "synthetic-model".into(),
-            input_length: Some(4),
-            output_length: Some(2),
-            hash_ids: Some(vec![1]),
-            ..Default::default()
-        }],
-    )
-    .unwrap();
-    let prepared = graph
-        .prepare_snapshots(4, AgenticSnapshotOptions::seeded(42))
-        .unwrap();
-    let plays = (0..4)
-        .map(|lane| prepared.context().prepare_play_from_start(lane, 0).unwrap())
-        .collect::<Vec<_>>();
-    for disagg in [false, true] {
+fn direct_arrivals_use_the_authored_id_for_detokenization() {
+    for arrival in [Some(0.0), None] {
+        let requests: VecDeque<_> = (1..=4)
+            .map(|id| {
+                let mut req = request(id, 4, 2, arrival);
+                req.replay_context = Some(aisim_core::replay::ReplayRequestContext {
+                    authored_id: "same-source".into(),
+                    ..Default::default()
+                });
+                req
+            })
+            .collect();
         let replay = |workers| {
-            let driver = WorkloadDriver::new_agentic_snapshots(
-                PreparedAgenticSnapshots::from_plays(plays.clone()).unwrap(),
-                4,
-                true,
-                1.0,
-            )
-            .unwrap();
-            let mut replayer = Replayer::new(
-                spec(Backend::Vllm, disagg, None),
-                ReplayEngineFactory::new(),
+            run(
+                spec(Backend::Vllm, false, arrival.is_none().then_some(4)),
+                requests.clone(),
+                Some((workers, 100.0, 20.0)),
             )
             .unwrap()
-            .with_runtime_input(ReplayRuntimeInput::Workload(driver));
-            if let Some(workers) = workers {
-                replayer = replayer.with_detokenization(workers, 100.0, 20.0).unwrap();
-            }
-            let mut report = replayer.run().unwrap();
-            assert_eq!(report.request_counts.completed_requests, 4);
-            assert_eq!(report.per_request.len(), 4);
-            report.per_request.sort_by(|a, b| a.uuid.cmp(&b.uuid));
-            for (index, record) in report.per_request.iter().enumerate() {
-                assert_eq!(
-                    record.uuid,
-                    Uuid::from_u128(2 * index as u128 + 1).to_string()
-                );
-                assert_eq!(record.request_id.as_deref(), Some("root"));
-                assert_eq!(record.arrival_time_ms, 0.0);
-                assert_eq!(record.terminal_status, ReplayTerminalStatus::Completed);
-                assert_eq!(record.output_length, 2);
-            }
-            report.per_request
         };
-        let direct = replay(None);
-        let one = replay(Some(1));
-        let two = replay(Some(2));
-        assert_eq!(
-            serde_json::to_value(&two).unwrap(),
-            serde_json::to_value(replay(Some(2))).unwrap(),
-            "disagg={disagg}"
-        );
-        for (index, ((direct, one), two)) in direct.iter().zip(&one).zip(&two).enumerate() {
-            // Runtime UUIDs 1, 3, 5, 7 retain their original server split: three
-            // outputs on one server, one on the other. The first jobs cost
-            // 100 + 20*3 = 160 ms and 100 + 20*1 = 120 ms, respectively.
-            let split_ms = if index == 0 { 120.0 } else { 160.0 };
-            let context = format!("disagg={disagg} lane={index}");
-            assert_close(one.ttft_ms, direct.ttft_ms.map(|ms| ms + 180.0), &context);
-            assert_close(
-                two.ttft_ms,
-                direct.ttft_ms.map(|ms| ms + split_ms),
-                &context,
-            );
-            // Both output passes finish before the first detokenizer job;
-            // the second job takes the same cost on its assigned server.
-            assert_close(
-                Some(two.terminal_time_ms),
-                direct.first_token_ms.map(|ms| ms + 2.0 * split_ms),
-                &context,
-            );
+        let one = replay(1);
+        let two = replay(2);
+        assert_eq!(two.request_counts.completed_requests, 4);
+        for id in 1..=4 {
+            let (one, two) = (record(&one, id), record(&two, id));
+            assert_eq!(two.ttft_ms, one.ttft_ms);
+            assert_eq!(two.terminal_time_ms, one.terminal_time_ms);
         }
     }
 }
@@ -523,6 +459,97 @@ fn attention_dp_ranks_of_a_worker_share_its_detokenizer_servers() {
         });
         delays.sort_by(f64::total_cmp);
         assert_eq!(delays, expected, "workers={workers}");
+    }
+}
+
+/// Eight single-request plays that start together. Each request carries the
+/// id the trace authored for it.
+fn agentic_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| AgenticMooncakeRow {
+            request_id: format!("r{row}"),
+            play_id: format!("p{row}"),
+            session_id: format!("s{row}"),
+            model: "synthetic-model".into(),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            not_before_ms: 0.0,
+            ..Default::default()
+        })
+        .collect();
+    let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
+        AgenticMooncakeHeader {
+            schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+            version: AGENTIC_MOONCAKE_VERSION,
+            block_size: 4,
+            hash_id_scope: AgenticHashIdScope::Local,
+            source: AgenticSourceProvenance {
+                format: "self-authored".into(),
+                digest: "detokenization-repeated-runs".into(),
+            },
+        },
+        rows,
+    )
+    .unwrap();
+    WorkloadDriver::new_agentic_trace_with_lanes(graph, 4, 8).unwrap()
+}
+
+/// Eight requests that arrive together. A Mooncake trace carries no request
+/// id to the engine.
+fn mooncake_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| MooncakeRow {
+            session_id: Some(format!("s{row}")),
+            timestamp: Some(0.0),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            ..Default::default()
+        })
+        .collect();
+    WorkloadDriver::new_trace(Trace::from_mooncake_rows(rows, 4).unwrap(), 4).unwrap()
+}
+
+#[test]
+fn repeated_trace_runs_give_each_request_the_same_client_times() {
+    // Requests with and without an authored id, on both topologies.
+    let cases: [(&str, fn() -> WorkloadDriver, bool); 3] = [
+        ("agentic", agentic_driver, false),
+        ("mooncake", mooncake_driver, false),
+        ("agentic", agentic_driver, true),
+    ];
+    for (trace, driver, disagg) in cases {
+        let client_times = || {
+            let report = Replayer::new(
+                spec(Backend::Vllm, disagg, None),
+                ReplayEngineFactory::new(),
+            )
+            .unwrap()
+            .with_runtime_input(ReplayRuntimeInput::Workload(driver()))
+            .with_detokenization(2, 1.0, 1.0)
+            .unwrap()
+            .run()
+            .unwrap();
+            let mut times: Vec<_> = report
+                .per_request
+                .iter()
+                .map(|record| {
+                    (
+                        record.session_id.clone().unwrap(),
+                        record.first_token_ms,
+                        record.terminal_time_ms,
+                    )
+                })
+                .collect();
+            times.sort_by(|left, right| left.0.cmp(&right.0));
+            times
+        };
+        let first = client_times();
+        assert_eq!(first.len(), 8);
+        for _ in 0..7 {
+            assert_eq!(client_times(), first, "trace={trace} disagg={disagg}");
+        }
     }
 }
 

@@ -1672,17 +1672,27 @@ def expert_parallel_point():
 def source_config_adapter(monkeypatch):
     # Pages installs only its pinned Python dependencies, not an AISim wheel.
     # The adapter/replay contracts are pure Python; the runner is stubbed below.
+    # The adapter stands in for the one inside an older released wheel: the
+    # current tree has no aisim.sdk.config_adapter, so the tests load the copy
+    # that releases up to 0.15.0 shipped (tests/fixtures/released_config_adapter).
     existing_modules = set(sys.modules)
     monkeypatch.syspath_prepend(str(ROOT / "python" / "aisim" / "src"))
+    monkeypatch.syspath_prepend(str(ROOT / "tests" / "fixtures"))
     try:
-        from aisim.sdk import config_adapter
+        import released_config_adapter
 
-        yield config_adapter
+        yield released_config_adapter
     finally:
         # Do not make later Pages tests mistake source imports for an installed
         # wheel with a native runtime, after monkeypatch restores sys.path.
         for name in set(sys.modules) - existing_modules:
-            if name.split(".")[0] in {"aisim", "aisimulate", "aisim_core", "aisimulate_core"}:
+            if name.split(".")[0] in {
+                "aisim",
+                "aisimulate",
+                "aisim_core",
+                "aisimulate_core",
+                "released_config_adapter",
+            }:
                 sys.modules.pop(name, None)
 
 

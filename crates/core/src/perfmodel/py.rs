@@ -1225,6 +1225,7 @@ struct EngineBuildRequest {
         crate::perfmodel::execution_profile::ExecutionProfileSelection,
         crate::ForwardPassWorkerType,
     )>,
+    cuda_graph_batch_sizes: Vec<u32>,
     moe_tp_size: Option<u32>,
     moe_ep_size: Option<u32>,
     cp_size: Option<u32>,
@@ -1286,6 +1287,7 @@ impl AicEngineBuilder {
                 dcp_size: None,
                 fpm_options: crate::FpmInterpolationConfig::default(),
                 execution_profile: None,
+                cuda_graph_batch_sizes: Vec::new(),
                 moe_tp_size: None,
                 moe_ep_size: None,
                 cp_size: None,
@@ -1792,11 +1794,19 @@ fn compile_engine_from_request(
         )));
     }
     if let Some((selection, worker_type)) = &request.execution_profile {
-        let spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        let mut spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        if !request.cuda_graph_batch_sizes.is_empty() {
+            spec.engine.cuda_graph_batch_sizes = request.cuda_graph_batch_sizes.clone();
+        }
         let (spec, snapshot) = selection.apply(spec, &systems_root, *worker_type)?;
         let mut engine = Engine::from_spec_bytes(&spec.to_bincode()?, snapshot.path())?;
         engine.profile_snapshot = Some(snapshot);
         return Ok(engine);
+    }
+    if !request.cuda_graph_batch_sizes.is_empty() {
+        let mut spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        spec.engine.cuda_graph_batch_sizes = request.cuda_graph_batch_sizes.clone();
+        return Engine::from_spec_bytes(&spec.to_bincode()?, systems_root.as_path() as &Path);
     }
     Engine::from_spec_bytes(&spec_bytes, systems_root.as_path() as &Path)
 }
@@ -1940,6 +1950,15 @@ pub(crate) fn compile_forward_pass_model_to_engine(
             .execution_profile
             .clone()
             .map(|selection| (selection, config.worker_type)),
+        cuda_graph_batch_sizes: if forward_model == "op_level" {
+            config
+                .estimator_config
+                .op_level
+                .cuda_graph_batch_sizes
+                .clone()
+        } else {
+            Vec::new()
+        },
         moe_tp_size: config.moe_tp_size,
         moe_ep_size: config.moe_ep_size,
         cp_size: config.cp_size,
@@ -2104,6 +2123,7 @@ fn engine_build_request(
         dcp_size: config.parallel.dcp_size,
         fpm_options: crate::FpmInterpolationConfig::default(),
         execution_profile: None,
+        cuda_graph_batch_sizes: config.cuda_graph_batch_sizes.clone(),
         moe_tp_size: config.parallel.moe_tp_size,
         moe_ep_size: config.parallel.moe_ep_size,
         cp_size: config.parallel.cp_size,
@@ -3077,6 +3097,7 @@ mod tests {
             tolerate_dirless_version: false,
             database_mode: Default::default(),
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

@@ -388,7 +388,7 @@ def enumerate_profiling_configs(
         enable_wideep: DEPRECATED name, kept for API compatibility. Only
             widens the multi-node enumeration breadth here (which parallel
             lists get enumerated); it selects no modeling path — the SDK's
-            ``enable_wideep`` task flags are deprecated and ignored, with
+            ``enable_wideep`` flags are deprecated and ignored, with
             large-EP participation decided per config from perf-data
             coverage. For MoE models larger than half a node the internal
             VRAM rule below auto-enables it regardless of this argument.

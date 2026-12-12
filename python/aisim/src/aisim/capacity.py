@@ -635,7 +635,7 @@ def estimate_kv_bytes_per_token(
     from aisim_core.sdk.utils import _load_model_config_documents
 
     raw_config = (
-        NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+        NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)[0]
         if Path(model_name).is_dir()
         # Memory needs the original serving declaration, before the timing
         # parser normalizes ModelOpt sidecar fields and loses their scope.
@@ -729,7 +729,7 @@ def resolve_model_context_length(model_name: str) -> int:
     from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     # Both modules ship in the same distribution; reuse the canonical loader.
-    config = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+    config, _ = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
     if not isinstance(config, dict):
         raise ValueError(f"could not load Hugging Face config for {model_name!r}")
     if (problem := wrapper_key_problem(config)) is not None:

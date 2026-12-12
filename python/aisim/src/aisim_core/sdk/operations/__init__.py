@@ -33,7 +33,7 @@ from aisim_core.sdk.operations.dsv4 import (
     GenerationDeepSeekV4AttentionModule,
 )
 from aisim_core.sdk.operations.elementwise import ElementWise
-from aisim_core.sdk.operations.embedding import Embedding
+from aisim_core.sdk.operations.embedding import Embedding, HostEmbedding
 from aisim_core.sdk.operations.fpm_forward import FPMForwardOp
 from aisim_core.sdk.operations.gemm import GEMM
 from aisim_core.sdk.operations.mamba import GDNKernel, KDAKernel, Mamba2Kernel
@@ -78,6 +78,7 @@ __all__ = [
     "GenerationDeepSeekV4AttentionModule",
     "GenerationMLA",
     "GenerationMSAModule",
+    "HostEmbedding",
     "KDAKernel",
     "MLABmm",
     "MLAModule",

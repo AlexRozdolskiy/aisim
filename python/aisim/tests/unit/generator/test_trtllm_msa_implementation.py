@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from aisim.generator.api import generate_backend_artifacts
+from aisim.generator.utils import msa_sparse_algorithm, msa_sparse_implementation
 
 pytestmark = pytest.mark.unit
 
@@ -57,7 +58,7 @@ def _engine_yaml(artifacts) -> dict:
     raise AssertionError(f"no agg engine args artifact in {sorted(artifacts)}")
 
 
-def test_msa_implementation_rendered_when_bridge_sets_it():
+def test_msa_implementation_rendered_when_the_model_config_sets_it():
     artifacts = generate_backend_artifacts(
         backend="trtllm",
         backend_version=_BACKEND_VERSION,
@@ -67,7 +68,7 @@ def test_msa_implementation_rendered_when_bridge_sets_it():
     assert engine.get("sparse_attention_config") == {"implementation": "msa"}
 
 
-def test_no_sparse_block_without_the_bridge_field():
+def test_no_sparse_block_without_the_model_config_field():
     artifacts = generate_backend_artifacts(
         backend="trtllm",
         backend_version=_BACKEND_VERSION,
@@ -75,13 +76,6 @@ def test_no_sparse_block_without_the_bridge_field():
     )
     engine = _engine_yaml(artifacts)
     assert "sparse_attention_config" not in engine
-
-
-class _FakeTask:
-    def __init__(self, backend="trtllm", model="MiniMaxAI/MiniMax-M3", system="b200_sxm"):
-        self.primary_backend_name = backend
-        self.primary_model_path = model
-        self.primary_system_name = system
 
 
 @pytest.mark.parametrize(
@@ -98,17 +92,15 @@ class _FakeTask:
         ("vllm", "MiniMaxAI/MiniMax-M3", "b200_sxm", None),  # trtllm-only knob
     ],
 )
-def test_bridge_prescribes_msa_only_for_m3_on_the_sm100_family(backend, model, system, expected):
-    from aisim.generator.module_bridge import _msa_sparse_implementation
-
-    assert _msa_sparse_implementation(_FakeTask(backend, model, system)) == expected
+def test_msa_is_prescribed_only_for_m3_on_the_sm100_family(backend, model, system, expected):
+    assert msa_sparse_implementation(backend, model, system) == expected
 
 
 def test_naive_generator_carries_the_msa_prescription():
-    """The naive entry point (`cli generate` path) must emit the same
-    MiniMax-M3/SM100-family prescription as the optimized path — otherwise a
-    naive deployment runs the TRT-LLM default the perf rows do not represent
-    (review 4972622548 item 1)."""
+    """The naive entry point (`cli generate` path) must emit the
+    MiniMax-M3/SM100-family prescription — otherwise a naive deployment runs
+    the TRT-LLM default the perf rows do not represent (review 4972622548
+    item 1)."""
     from aisim.generator.naive import build_naive_generator_params
 
     params = build_naive_generator_params(
@@ -172,9 +164,7 @@ def test_rc23_template_ignores_the_algorithm_key():
     ],
 )
 def test_algorithm_prescription_is_architecture_keyed_and_trtllm_only(backend, model, expected):
-    from aisim.generator.module_bridge import _msa_sparse_algorithm
-
-    assert _msa_sparse_algorithm(_FakeTask(backend, model, "h200_sxm")) == expected
+    assert msa_sparse_algorithm(backend, model) == expected
 
 
 def test_naive_generator_carries_the_algorithm_on_every_system():

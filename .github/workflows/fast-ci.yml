@@ -126,6 +126,7 @@ jobs:
             tests/test_fast_ci_policy.py
             scripts/ci/test_op_latency_handoff.py
             scripts/ci/test_check_locked_versions.py
+            scripts/ci/test_private_test_configs.py
         run: |
           python - <<'PY'
           import os

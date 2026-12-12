@@ -168,6 +168,11 @@ The [CI guide](docs/ci/README.md) explains the Fast/Full/Nightly workflows, code
 the complete application test inventory, and manual coverage exceptions. The
 local marker subset above does not reproduce all Full CI validation.
 
+AISim distributes no model configuration, so a checkout holds none. Tests that
+read one are skipped locally with a reason that names the file. Full CI restores
+the files from Actions secrets; see
+[Tests read a private copy from an Actions secret](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret).
+
 On macOS, pass `-p no:timeout` if pytest-timeout's `SIGALRM` triggers a crash
 reporter dialog. Keep the timeout enabled when running CI.
 

@@ -28,8 +28,9 @@ use super::telemetry::{
 use super::{
     components::{
         AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-        EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
-        ReplayReadyArrival, TokenizationLatency, TokenizationStage, TrafficAccumulators,
+        EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata,
+        ReplayEngineObservation, ReplayReadyArrival, TokenizationLatency, TokenizationStage,
+        TrafficAccumulators,
     },
     state::AggRequestState,
 };
@@ -109,6 +110,11 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, AggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -489,7 +495,11 @@ where
                 );
                 self.requests.insert(
                     uuid,
-                    AggRequestState::new_running(&request, placement.scheduler_id),
+                    AggRequestState::new_running(
+                        input_length,
+                        output_length,
+                        placement.scheduler_id,
+                    ),
                 );
                 self.dispatch_to_worker(
                     request.into_direct_request(),
@@ -743,12 +753,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid, |id| {
-                self.requests
-                    .get(&id)
-                    .and_then(|state| state.authored_detokenizer_hash)
-            });
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -776,12 +783,10 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs, |id| {
-            self.requests
-                .get(&id)
-                .and_then(|state| state.authored_detokenizer_hash)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
         })
     }
 
@@ -1010,6 +1015,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }

@@ -402,7 +402,7 @@ def validate_modelopt_targets_only_gemm_mode(raw_config: dict, gemm_quant_mode: 
         return
     quant_dynamic = raw_config.get("quant_dynamic")
     # Non-Blackwell hardware runs the same NVFP4 checkpoint on the
-    # weight-only lane (resolve_nvfp4_for_system / Task quant resolution).
+    # weight-only lane (resolve_nvfp4_for_system).
     expected = common.GEMMQuantMode.nvfp4 if gemm_quant_mode == common.GEMMQuantMode.nvfp4_wo else gemm_quant_mode
     mismatched: dict[str, list[str]] = {}
     for key, _, path in _modelopt_decoder_targets(raw_config, targets):
@@ -436,8 +436,8 @@ def attention_op_keys(
     """(context_op, generation_op) support-matrix keys for a model family /
     backend / large-EP combination.
 
-    Single source of truth shared by ``task_v2.Task`` (resolve-time FMHA
-    fallback + validate) and the estimate-path FMHA guard
+    Single source of truth shared by the support-matrix task (resolve-time
+    FMHA fallback) and the estimate-path FMHA guard
     (:func:`resolve_context_fmha_by_data`). Every context op keys on fmha at
     the top level; every generation op keys on kv dtype.
     """
@@ -768,6 +768,11 @@ def _normalize_mixed_precision_layer_algo(value: object) -> str | None:
         "fp8": "fp8",
         "e4m3": "fp8",
         "e5m2": "fp8",
+        # Block-scaled FP8 (128x128): ModelOpt config.json spells it FP8_PB_WO
+        # while hf_quant_config.json spells the same layer FP8_BLOCK_SCALES.
+        "fp8_block": "fp8_block",
+        "fp8_pb_wo": "fp8_block",
+        "fp8_block_scales": "fp8_block",
         # Kept distinct from "fp8": MXFP8 is 32-element block-scaled FP8, so
         # it must land on the fp8_block SDK modes, not the per-tensor
         # fp8_static/fp8 pair the "fp8" branch resolves to.
@@ -828,6 +833,13 @@ def _collect_mixed_precision_layer_algos(raw_config: dict) -> tuple[set[str], se
         algo = _normalize_mixed_precision_layer_algo(algo_value)
         if algo is None:
             return
+        target_name = str(target).lower()
+        if "ngram_embedding" in target_name or ".ple_embedding." in target_name:
+            # Embedding tables are not linear GEMMs; leave model-wide GEMM quant unaffected.
+            return
+        if target_name.startswith("mtp.") or ".mtp." in target_name:
+            # MTP draft layers resolve their own precision and must not alter trunk defaults.
+            return
         if _is_routing_expert_target(target):
             moe_algos.add(algo)
         else:
@@ -865,12 +877,12 @@ def _collect_mixed_precision_layer_algos(raw_config: dict) -> tuple[set[str], se
 # Coarse GEMM-lane priority over the non-expert algorithms a mixed-precision
 # checkpoint lists (rationale at the use site in
 # _infer_mixed_precision_quant_modes).
-_MIXED_PRECISION_GEMM_ALGO_PRIORITY = ("mxfp8", "fp8", "w4a16_nvfp4", "nvfp4")
+_MIXED_PRECISION_GEMM_ALGO_PRIORITY = ("fp8_block", "mxfp8", "fp8", "w4a16_nvfp4", "nvfp4")
 
 
 def _mixed_precision_algo_gemm_mode(algo: str | None, quant_dynamic: bool | None) -> common.GEMMQuantMode | None:
     """SDK GEMM mode of one normalized non-expert mixed-precision algorithm."""
-    if algo == "mxfp8":
+    if algo in ("fp8_block", "mxfp8"):
         return common.GEMMQuantMode.fp8_block
     if algo == "fp8":
         return common.GEMMQuantMode.fp8 if quant_dynamic is True else common.GEMMQuantMode.fp8_static
@@ -926,7 +938,7 @@ def _infer_mixed_precision_quant_modes(raw_config: dict, quant_dynamic: bool | N
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_nvfp4
     elif "nvfp4" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.nvfp4
-    elif "mxfp8" in moe_algos:
+    elif "fp8_block" in moe_algos or "mxfp8" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8_block
     elif "fp8" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8
@@ -1039,10 +1051,20 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
     # when the checkpoint names no pool or names an unquantized one, so an
     # explicit ``bf16``/``none`` declaration is preserved and an explicit ``fp8``
     # still resolves to an FP8 pool.
+    qwen4_targets = modelopt_mixed_precision_targets(raw_config)
     if (
         architecture == "Qwen4ExpForConditionalGeneration"
         and kv_cache_algo in (None, "bfloat16", "none")
-        and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+        and (
+            any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+            or (
+                qwen4_targets is not None
+                and bool(
+                    frozenset(ATTENTION_PROJECTION_GROUPS)
+                    - _modelopt_listed_attention_groups(raw_config, qwen4_targets)
+                )
+            )
+        )
     ):
         overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
@@ -1127,10 +1149,10 @@ def _apply_model_quant_defaults(
     if applied:
         logger.debug("Using inferred quantization defaults: %s", ", ".join(applied))
 
-    # Legacy FMHA guards for direct get_model() callers that bypass Task /
+    # Legacy FMHA guards for direct get_model() callers that bypass the
     # estimate-path resolution.  They apply ONLY when fmha arrived unset (i.e.
     # this function inferred it from the checkpoint just above): a value that
-    # arrived already resolved is owned by Task._resolve_quant_modes or
+    # arrived already resolved is owned by the caller's own resolution or
     # resolve_context_fmha_by_data, whose data-driven decision must not be
     # overridden here.
     if fmha_was_unset:
@@ -1343,7 +1365,7 @@ def resolve_sglang_mla_compute(
 
     This is a runtime mapping, independent of performance-table availability.
     Explicit precision and whole-model FPM identities remain caller-owned.
-    Task supplies provenance when its config already contains inferred modes.
+    A caller whose config already contains inferred modes passes the provenance.
     """
     if fmha_quant_mode_explicit is None:
         fmha_quant_mode_explicit = model_config.fmha_quant_mode is not None
@@ -1409,7 +1431,7 @@ def resolve_trtllm_mla_compute(
     so an explicit bfloat16 is resolved to the precision it runs. An unset FMHA
     is left to the checkpoint inference, which already picks FP8 for an FP8 KV
     cache. Whole-model FPM identities remain caller-owned, and so is a bfloat16
-    a data-driven fallback chose (the Task's, or ``resolve_context_fmha_by_data``
+    a data-driven fallback chose (the caller's, or ``resolve_context_fmha_by_data``
     on the estimate path) because the reachable context table has no fp8 slice:
     resolving it to fp8 again would look up rows that do not exist
     (``_fmha_quant_mode_from_data``).
@@ -1444,11 +1466,10 @@ def resolve_context_fmha_by_data(
     *,
     is_context_role: bool,
 ) -> None:
-    """Data-driven context-FMHA guard for the estimate path (no Task involved).
+    """Data-driven context-FMHA guard for callers that build a model config directly.
 
     Must be called BEFORE ``get_model`` so the resolution lands before the
-    model (and its attention ops) are built. Mirrors the resolve-time fallback
-    in ``task_v2.Task._resolve_quant_modes``, driven by the perf DB's
+    model (and its attention ops) are built. It is driven by the perf DB's
     fmha-keyed context table instead of a hand-written architecture list:
 
     * Whole-model FPM: preserve explicit FMHA or promote checkpoint inference;

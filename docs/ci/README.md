@@ -258,7 +258,10 @@ for the latest Fast run on the exact branch and SHA. A push requires a Fast push
 run on that branch; manual Full CI accepts a same-branch Fast push or manual run.
 It verifies the current attempt and every job, rejects missing/failed/skipped or
 wrong-commit evidence, and rechecks for a newer run or attempt before succeeding.
-API errors fail closed. Draft PR aggregate success cannot satisfy this gate.
+Temporary connection errors, rate limits, and transient HTTP errors restart
+verification within the same ten-minute deadline. Permission errors, invalid
+responses, and missing evidence at the deadline fail the gate. Draft PR
+aggregate success cannot satisfy this gate.
 The summary links the standalone run used as evidence.
 
 Fast CI runs alongside Full CI on lifecycle and trusted-copy pushes. For a

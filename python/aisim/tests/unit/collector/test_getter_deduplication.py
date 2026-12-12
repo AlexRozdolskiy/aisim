@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from collector.case_generator import MoeCommonTestCase
+from collector.helper import MODEL_CONFIG_FETCH_HINT, model_config_path
 
 pytestmark = pytest.mark.unit
 
@@ -104,10 +105,12 @@ def _install_trtllm_stubs(monkeypatch):
         "collector.helper",
         EXIT_CODE_RESTART=1,
         FIRST_POINT_WARMUP_SECONDS=0.1,
+        MODEL_CONFIG_FETCH_HINT=MODEL_CONFIG_FETCH_HINT,
         balanced_logits=_noop,
         benchmark_with_power=_noop,
         get_sm_version=lambda: 100,
         log_perf=_noop,
+        model_config_path=model_config_path,
         power_law_logits_v3=_noop,
     )
 
@@ -153,6 +156,7 @@ def _install_vllm_stubs(monkeypatch):
         monkeypatch,
         "collector.helper",
         FIRST_POINT_WARMUP_SECONDS=0.1,
+        MODEL_CONFIG_FETCH_HINT=MODEL_CONFIG_FETCH_HINT,
         MOE_WEIGHT_MATRIX_SUFFIXES=("_weight",),
         balanced_logits=_noop,
         benchmark_with_power=_noop,
@@ -161,6 +165,7 @@ def _install_vllm_stubs(monkeypatch):
         flashinfer_tuning_bucket=_noop,
         get_sm_version=lambda: 100,
         log_perf=_noop,
+        model_config_path=model_config_path,
         power_law_logits_v3=_noop,
     )
 

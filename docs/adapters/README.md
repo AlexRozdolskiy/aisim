@@ -37,11 +37,6 @@ constructors or preconstructed values are accepted where the resolver permits.
 Provider objects stay in the coordinator process; replay workers receive a
 serializable factory and data-only `ReplaySpec`, not a pickled provider.
 
-The legacy recipe configuration importer, the `aisim.sdk.config_adapter`
-package, converts external recipes to AIC requests. It is neither
-`SimulationConfigAdapter` nor `SweepConfigProvider` and does not add a replay
-framework.
-
 ## Dashboard server-knob taxonomy
 
 `aisim/config_adapter/config/server_knob_groups.yaml` is the presentation

@@ -1020,6 +1020,12 @@ pub(crate) mod tests {
                     shared_exposed_ms: 0.0,
                 }],
             }),
+            OpSpec::HostEmbedding(crate::operators::HostEmbeddingOp::new(
+                "ple_host_embed",
+                20_000_000,
+                2560,
+                GemmQuantMode::Fp8Static,
+            )),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1078,6 +1084,7 @@ pub(crate) mod tests {
                 | OpSpec::AfdFAllGather(_)
                 | OpSpec::AfdFReduceScatter(_)
                 | OpSpec::AfdCombine(_)
+                | OpSpec::HostEmbedding(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1119,6 +1126,7 @@ pub(crate) mod tests {
             database_mode: Default::default(),
             tolerate_dirless_version: false,
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -1224,7 +1232,12 @@ pub(crate) mod tests {
             "Kimi fused MoE index moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[53]),
             53,
+            "HostEmbedding index moved"
+        );
+        assert_eq!(
+            54,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

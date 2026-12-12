@@ -110,6 +110,7 @@ engine-only configuration engine-only.
 |---|---:|---|---|---|
 | `router.policy` | `round_robin` | `{choices: [round_robin, kv_router]}` | `-` | `round_robin` or `kv_router`. |
 | `router.prefill_load_model.type` | `none` | `{choices: [none, aic]}` | `-` | `aic` is the current legacy Router identifier and is KV-router-only. |
+| `router.policy_config` | unset | `-` | `-` | Path to the router policy YAML that the live router takes with `--router-policy-config`. KV-router-only; a relative path resolves from the working directory. |
 | `router.overlap_score_credit` | `1.0` | `{choices: [0.0, 0.5, 1.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
 | `router.prefill_load_scale` | `1.0` | `{choices: [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
 | `router.temperature` | `0.0` | `{choices: [0.0, 0.2, 0.5, 1.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
@@ -140,23 +141,19 @@ run may download model metadata from Hugging Face.
 
 Use Linux with Python 3.12 and a compatible AISim/Dynamo environment
 following the [installation guide](../getting-started/installation.md#optional-dynamo-integration).
-The Dynamo Python adapter **and native runtime** must include
-[Dynamo #17856](https://github.com/ai-dynamo/dynamo/pull/17856), which supplies
-router fetch hints. The older validated pair in the installation guide predates
-this change. Installing that pair is not enough for this example.
+The Dynamo Python adapter **and native runtime** must be Dynamo 1.8.0 or later.
+From that release the router sends fetch hints only when its policy file selects
+a worker-selection policy that sends them, such as `kvcr`
+([Dynamo replay reference](https://github.com/ai-dynamo/dynamo/blob/0a5d963b7a3269e06cce16e915635b9db7537472/docs/fern/pages/reference/components/dynosim-replay-cli-reference.mdx)).
+The older validated pair in the installation guide predates router fetch hints.
+Installing that pair is not enough for this example.
 
-Validation used Dynamo source commit
-`147b78a8aa6ffc8d11baa06c1f589bbfa46b7523` with its pinned
-`aisim==0.13.0.dev202610290000000087`. Use matching artifacts containing
-the change, or build Dynamo's Python package and runtime from that revision
-using its [source-build guide](https://github.com/ai-dynamo/dynamo/blob/147b78a8aa6ffc8d11baa06c1f589bbfa46b7523/docs/fern/pages/developer-guide/advanced-customizations/building-from-source.md).
+This example was validated with AISim 0.15.0 and Dynamo 1.8.0 built from
+source. To build those Dynamo components, use the [source-build guide](https://github.com/ai-dynamo/dynamo/blob/0a5d963b7a3269e06cce16e915635b9db7537472/docs/fern/pages/developer-guide/advanced-customizations/building-from-source.md).
 Include the `ais-forward-pass` feature when building the native Python bindings
 (for example, `maturin develop --uv --features ais-forward-pass` from
 `lib/bindings/python` after preparing the build dependencies).
-Keep this environment separate from a current AISim source installation, and
-run `python -m pip check` before continuing. The tested November 3 public
-nightly completed requests but produced no peer pulls; a successful exit alone
-does not verify KVCR.
+Run `python -m pip check` before continuing.
 
 ### Download the trace and run
 
@@ -176,14 +173,17 @@ aisim predict --stack dynamo \
   --set engine.workers.aggregated.kv_cache.kvcr=null
 ```
 
-Keep this working directory: the trace path in the
-[complete YAML](../../examples/cli/dynamo-kvcr-predict.yaml) is relative to it.
+Run both commands from the repository root. The [example](../../examples/cli/dynamo-kvcr-predict.yaml)
+resolves the trace and its [router policy](../../examples/cli/dynamo-kvcr-router.yaml) from there.
 For reruns, choose new output directories or pass `--overwrite`.
 The off run retains G2 and the same routing settings; it disables only KVCR.
 
 Each worker has private G2 (`host_offload.scope: dp_rank_local`). With
 `router.policy: kv_router` and positive `overlap_score_credit`, the Dynamo
 adapter can provide a fetch hint when another worker holds a reusable prefix.
+The router policy selects `kvcr` for the aggregated workers. That policy sends
+the hints and credits a worker for the blocks it could copy from a peer. Without
+`router.policy_config` the default policy sends no hints and KVCR pulls nothing.
 `--stack dynamo` is required: the engine-only CLI does not generate these hints.
 The capacity and transfer settings are explicit modeling assumptions, not
 measured hardware parameters.
@@ -204,12 +204,15 @@ jq -e '.summary | .completed_requests == 1000 and
 Both runs should complete 1,000 requests. The enabled run should report landed
 peer pulls and loaded blocks; the disabled run may omit `kvcr` entirely.
 Exact counts can change with routing or engine versions. See the
-[validation record](../../benchmarks/evidence/kvcr-quickstart-20261104.md)
+[validation record](../../benchmarks/evidence/kvcr-quickstart-20261211.md)
 for the tested versions and results. This is a functional example, not a
-GPU-validated performance claim.
+GPU-validated performance claim. Do not read the TTFT difference between the two
+runs as a KVCR speedup or slowdown: enabling KVCR changes both the pulls and the
+router's worker choice, and this pair of runs does not separate them.
 
-If all counters are zero, first check that both Dynamo packages contain the
-router-hint change and that the command selects `--stack dynamo`. Then check
+If all counters are zero, first check that `router.policy_config` names a policy
+file that selects `kvcr` (or lists the `kv_fetch` hint), that both Dynamo
+packages are 1.8.0 or later, and that the command selects `--stack dynamo`. Then check
 the trace and the YAML's worker count, private G2, and router settings. Repeated
 prefixes alone do not guarantee a peer pull: the router must select a destination
 that can reuse blocks held by another worker.

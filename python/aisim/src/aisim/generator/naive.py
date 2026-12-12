@@ -550,7 +550,7 @@ def build_naive_generator_params(
         "gpus_per_worker": min_gpus,
     }
     # NVFP4 DSA checkpoints on vLLM need an explicit fp8 kv-cache dtype (see
-    # utils.vllm_dsa_kv_cache_dtype); the naive path has no perf task, so the
+    # utils.vllm_dsa_kv_cache_dtype); the naive path has no quant mode, so the
     # artifact fact comes from the bundled config
     _kv_dtype = vllm_dsa_kv_cache_dtype(backend_name, model_name, model_config=model_config)
     if _kv_dtype is not None:

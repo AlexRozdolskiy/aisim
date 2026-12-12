@@ -1393,6 +1393,15 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     detokenization: DetokenizationConfig | None = None
     kv_connector: KvConnectorConfig | None = None
 
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers) and "context_length" not in self.model_fields_set:
+            payload.pop("context_length", None)
+        return payload
+
     @field_validator("model", "hardware")
     @classmethod
     def _validate_nonempty(cls, value: str) -> str:

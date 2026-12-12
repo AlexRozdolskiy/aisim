@@ -63,8 +63,16 @@ and the release-artifact validator checks the bytes installed in the wheel.
 
 ### Bundled model configuration provenance
 
+AISim distributes no model configuration file
+([model configurations are not distributed](#model-configurations-are-not-distributed)),
+so `scripts/ci/bundled_configs.json`, the inventory of configurations copied into
+the wheel, lists no file. The checker below still runs everywhere it did: a
+configuration file found in the source tree or in a wheel has no inventory entry
+and fails the check. The rest of this section describes what an entry must
+carry. It applies to a release branch that still bundles configurations.
+
 Python and Cargo dependency inventories do not describe model configuration files
-copied into the wheel. `scripts/ci/bundled_configs.json` records each configuration's
+copied into the wheel. An entry in `scripts/ci/bundled_configs.json` records a configuration's
 packaged path, SHA256, origin, upstream file URL and immutable commit, modification
 status, license, copyright owner and canonical notice reference. The checker
 validates the complete referenced license text against its recorded digest;
@@ -98,6 +106,212 @@ The checker pins the baseline file's digest. Adding a file or editing its bytes
 cannot use this exception, even if its inventory hash is updated. Resolving an
 entry replaces it with verified source/license metadata; do not label unknown
 content Apache-2.0 to make CI pass. The baseline is not an OSRB approval.
+
+### Model configurations are not distributed
+
+The source tree and the wheel contain no Hugging Face model configuration or
+quantization JSON file. Release 0.14.0 removed the 31 files of models whose
+upstream repositories use custom license terms, on its release branch
+([PR #1007](https://github.com/ai-dynamo/aisim/pull/1007)). `main` then removed
+every file, 130 files of 99 model repositories, so that no third-party
+configuration is left in the product to review license by license. Later
+releases inherit the removal instead of repeating it per release branch.
+`THIRD_PARTY_NOTICES.md` keeps the notices of the removed files as a record of
+earlier releases.
+
+The supported model IDs did not change: `DefaultHFModels` in
+`python/aisim/src/aisim_core/sdk/common.py`. The loader retrieves a
+configuration from the model's own Hugging Face repository, under that
+repository's license, through the
+[model-config cache](../reference/cli.md#hugging-face-model-configs), or reads a
+local directory that the user supplies. `aisim init --all` and
+`aisim data fetch --category model-config` cache the models listed in
+`aisim_core/data/hf_model_manifest.json` for offline use; a gated repository
+needs a token for an account that accepted its license. Two supported IDs have
+no public Hugging Face repository and are not in the manifest:
+`Qwen/Qwen3-32B-FP8-Static-PerTensor` and
+`nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8`. A run of either needs a local
+directory containing the checkpoint's `config.json`. For Nemotron Ultra FP8,
+also include the checkpoint's `hf_quant_config.json`, which declares FP8 weights
+and KV cache; omitting it can select BF16 defaults.
+
+A prediction follows the file that the upstream repository serves. The cache
+resolves `main` to one commit and keeps it, so a prediction is stable on one
+machine, but two machines that downloaded on different days can hold different
+commits. Where an upstream file differs from the copy AISim used to bundle,
+the prediction of that model can differ from an earlier release.
+
+Loaded by ID at the default revision, the Kimi and Qwen3-VL models keep the
+default processor limits that their bundled configurations used; an explicit
+revision or a local directory reads the processor files. Do not add a model
+configuration file to the repository or to the wheel:
+`check_bundled_configs.py`, `verify_release_wheels.py` and
+`verify_installed_package_layers.py` reject one.
+
+The collector reads configurations without opening a connection. It takes
+the copy in the checkout's `model_configs` directory when one was restored
+there, and otherwise the copy that `aisim data fetch --category model-config`
+downloaded into the model-config cache. A plan or a run that needs a
+configuration found in neither place stops and names that command. The DeepEP
+plans take their shapes from every supported MoE model, so they need the
+configuration of every model in the manifest.
+
+#### Tests read a private copy from an Actions secret
+
+The tests read model configurations from the model configuration directory, and
+the collector reads that directory first. Full CI keeps one private copy of the
+130 files in Actions secrets, so the tests do not download from Hugging Face and
+nothing is distributed. One secret holds just under 48 KB and the payload is
+larger, so it is split over `AISIM_PRIVATE_TEST_CONFIGS`,
+`AISIM_PRIVATE_TEST_CONFIGS_2` and `AISIM_PRIVATE_TEST_CONFIGS_3`
+(`AISIM_PRIVATE_TEST_CONFIGS_4` is declared for growth and is not set).
+`scripts/ci/private_test_configs.py restore` joins the parts and writes the
+files into the checkout's `model_configs` directory after the job has installed
+the package, and exports `AICONFIGURATOR_MODEL_CONFIGS_PATH` so that an
+installed wheel reads the same directory. These jobs run this step:
+
+| Workflow | Jobs |
+|---|---|
+| `ci.yml` | `application-tests`, `engine-golden-regression` |
+| `prediction-regression-gate.yml` | `collect` |
+| `performance.yml` | `compare` |
+| `simulation-performance.yml` | `build`, `compare` |
+
+The step runs after every wheel build of its job, and the files go into the
+workflow's own checkout, never into a source tree that a wheel is built from.
+Jobs that build, verify or publish a wheel never receive the secrets.
+
+The nightly FPE support matrix, the release FPE qualification
+(`fpe-release-qualify.yml`) and the E2E, AgentX and FPM accuracy campaigns
+evaluate an installed wheel that can come from another commit. After the
+install they run `restore --keep-existing --directory` on that wheel's own
+`model_configs` directory, which the step creates when the wheel has none: the
+files are added next to any file an older wheel ships and never replace one.
+The step that holds the secrets runs repository code only, not the evaluated
+wheel. Without the secrets the nightly and accuracy workflows continue and read
+the configurations from Hugging Face; the release qualification probes offline
+and fails for a wheel that distributes no configuration.
+
+Jobs on GitHub-hosted runners receive no secret. `rust-feature-modes` runs
+`aisim data fetch --category model-config` for the five public configurations
+its embedded-Python tests read, before the tests. The platform-wheel
+verification and the README command checks read the few public configurations
+they need from Hugging Face, as a user's first run does. In
+`python-compatibility`, a test that needs a configuration is skipped.
+
+`scripts/ci/private_test_configs.json` lists each file with its size and
+SHA-256. A restore accepts exactly those bytes and refuses anything else in the
+payload. Git ignores the whole `model_configs` directory, the wheel build
+excludes it (`[tool.maturin] exclude` in `python/aisim/pyproject.toml`), and
+`check_bundled_configs.py` rejects a source tree or a wheel that holds a
+configuration.
+
+A fork has no secret, and a local checkout usually has no files. There, a test
+that needs a configuration is skipped with a reason that names the file; any
+other failure is reported as usual. In `ai-dynamo/aisim` the restore step fails
+when the secrets are missing, so Full CI never passes on skips alone.
+
+To run those tests locally, use a payload that matches the checkout's manifest:
+
+```bash
+python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD
+python scripts/ci/private_test_configs.py clean
+```
+
+Run `clean` before building a wheel.
+
+##### Rotate the private payload without breaking older revisions
+
+Each secret set is immutable for the lifetime of its manifest. The current,
+unsuffixed names above are the first generation. Adding, removing or replacing
+a file requires a new generation of secrets: overwriting the current secrets
+would make older checkouts fail, while keeping the old payload under the new
+manifest would make the new checkout fail. Repository collaborator access is
+enough to upload a generation; use the normal review and CI admission process
+for the accompanying source changes.
+
+Before changing the manifest, land a preparation change that pins any moving
+trusted restore checkout (for example, `trusted/` at `main`) to a full, reviewed
+trusted commit SHA with the current manifest and secret bindings. Apply that
+preparation to supported release branches, and let runs predating it finish
+before the manifest transition. Retire historical workflows that still follow
+the moving ref from rerun support. Otherwise an old workflow could read a new
+manifest after `main` advances even though its secrets stayed unchanged.
+
+1. In the candidate checkout, prepare a directory containing all reviewed
+   files. `pack --update-manifest` updates only files already listed in
+   `scripts/ci/private_test_configs.json`; it does not discover new files. To add
+   a file, first add an entry to its `files` array with the plain filename and
+   placeholder values, for example
+   `{"name": "org--Model_config.json", "bytes": 0, "sha256": ""}`. To remove a
+   file, remove its entry. Pack into a new or empty directory so that stale part
+   files cannot be uploaded:
+
+   ```bash
+   PARTS=$(mktemp -d)
+   python scripts/ci/private_test_configs.py pack DIRECTORY --update-manifest --split "${PARTS}"
+   ```
+
+2. Choose an unused generation suffix, such as `V2`, and upload every generated
+   part under that suffix **before** running the candidate's Full CI. The
+   command below creates `AISIM_PRIVATE_TEST_CONFIGS_V2`,
+   `AISIM_PRIVATE_TEST_CONFIGS_2_V2`, and so on. Leave unused part names in this
+   new generation unset. Keep every old secret unchanged, including parts that
+   the new payload no longer needs; `pack`'s deletion message applies only to
+   unused names in the new generation.
+
+   ```bash
+   CONFIG_GENERATION=V2
+   for part in "${PARTS}"/*; do
+     gh secret set "$(basename "${part}")_${CONFIG_GENERATION}" < "${part}"
+   done
+   ```
+
+3. In the same commit as the manifest change, bind its restore steps to the new
+   secret names. Keep the script's environment variable names unchanged:
+
+   ```yaml
+   env:
+     AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_V2 }}
+     AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2_V2 }}
+     AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3_V2 }}
+     AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4_V2 }}
+   ```
+
+   Trace every consumer with `rg -n AISIM_PRIVATE_TEST_CONFIGS .github/workflows`.
+   Update reusable-workflow `workflow_call.secrets` declarations and caller
+   `jobs.<job>.secrets` mappings together, passing each generation under its
+   distinct suffixed names through every call. Update the workflow contract
+   tests to verify those bindings and preserve step-only secret exposure and
+   required-payload checks. Check repository and environment secret scopes for
+   shadowing; every used scope must supply the same generation's bytes.
+
+   Select the generation for the **manifest used by the restoring script**,
+   which can differ from the evaluated wheel or the workflow revision. In
+   particular, prediction regression checks out both comparison revisions:
+   retain the old generation for the old side and use the new one for the new
+   side when their manifests differ, passing both sets to that reusable
+   workflow. Bind each side by its reviewed manifest, rather than assuming that
+   every comparison base uses the same generation. Keep the prepared `trusted/`
+   pin and old mapping until a separate reviewed change advances both to an
+   approved trusted source and its matching generation. Do not make credentialed
+   steps run untrusted candidate code or fall back to a different payload on a
+   hash mismatch.
+
+4. Validate both checkouts with their respective payloads, and obtain passing
+   Full CI evidence for both exact SHAs while both secret sets coexist. Include
+   the mixed-revision comparison jobs, reusable calls and workflow contract
+   tests. The old workflow must still restore the old bytes, and the candidate
+   must restore the new bytes without skips. Commit the manifest and all
+   consumer bindings together; the recorded sizes and SHA-256 digests are what
+   a reviewer approves, since secrets cannot be read back. Merge through the
+   normal approval gates only after this validation.
+
+5. Retain the old generation for supported release branches, historical reruns,
+   queued or in-progress jobs, and rollback. Delete it only after those consumers
+   have been retired and no supported workflow references it. Never reuse its
+   names for another payload. A rollback selects the old source and its old
+   secret bindings together.
 
 To validate and collect evidence locally:
 

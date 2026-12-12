@@ -14,8 +14,9 @@ from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 from aisim_core.sdk.common import DefaultHFModels
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
-from aisim_core.sdk.utils import _load_local_config, _load_pre_downloaded_hf_config
+from aisim_core.sdk.utils import _download_hf_config, _load_available_hf_config, _load_local_config
 
 from .capacity import (
     estimate_kv_bytes_per_token,
@@ -389,14 +390,29 @@ def _deployment(
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        resolve_role_versions = engine.backend_version is None and any(
+            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            for worker in workers
+        )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
+            # Expanding an unset root can fetch operation tables. Fixed and polynomial
+            # roles without overrides only need directory validation of explicit roots.
+            if (
+                worker is not None
+                and worker.timing.type != "default"
+                and worker.hardware is None
+                and paths is None
+                and not resolve_role_versions
+            ):
+                request_systems_paths(None)
+                continue
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
             if worker is not None and worker.timing.type == "default":
@@ -420,10 +436,7 @@ def _deployment(
                 and not load_system_spec(worker.hardware, **root_kwargs[role])
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
-        if engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
-        ):
+        if resolve_role_versions:
             versions = {
                 role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)
@@ -535,7 +548,7 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role):
+def _afd_role(engine, worker, role, workload):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
@@ -573,6 +586,19 @@ def _afd_role(engine, worker, role):
         and worker.parallelism.attention_data != topology.a_replica_count
     ):
         raise ValueError("parallelism.attention_data conflicts with the AFD A-replica count")
+    context_length = worker.context_length or engine.context_length
+    default_context_length = None
+    if context_length == "max":
+        # Reuse the checkpoint already resolved for this role. A second loader
+        # can resolve a different Hub revision or misinterpret a local ~/ path.
+        default_context_length = facts.max_context
+        if default_context_length is None or default_context_length <= 0:
+            raise ValueError(f"model {engine.model!r} does not declare a maximum context length")
+        fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
+        if fixed_workload and "context_length" not in engine.model_fields_set:
+            context_length = None
+        else:
+            context_length = default_context_length
     performance_metadata: dict[str, dict[str, JSONValue]] = {
         role: {
             "provider": "afd",
@@ -583,14 +609,12 @@ def _afd_role(engine, worker, role):
             # the frozen measurement provenance.
             "model": engine.model,
             "hardware": engine.hardware,
-            # KV window for the native memory gate: the qualification reserves
-            # KV for the full context window per request — "max" resolves to
-            # the model's max context length.
-            "context_length": (
-                worker.context_length or engine.context_length
-                if isinstance(worker.context_length or engine.context_length, int)
-                else resolve_model_context_length(engine.model)
-            ),
+            # An omitted fixed-workload window lets the native memory gate
+            # reserve the measured request length separately from scheduler headroom.
+            "context_length": context_length,
+            # Keep the public model ceiling and default batching budget even
+            # when the KV declaration is workload-sized.
+            **({"default_context_length": default_context_length} if context_length is None else {}),
             # Estimator policy passthrough for the afd provider: the
             # native path honors these verbatim.
             "estimator": {
@@ -721,7 +745,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role)
+            raw, meta, topology = _afd_role(engine, worker, role, workload)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -1359,8 +1383,8 @@ _SWA_PREFIX_ARCHITECTURES = frozenset({"DeepseekV4ForCausalLM", "DeepseekV41ForC
 
 def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> int | None:
     """SGLang keeps a DeepSeek-V4 sequence's sliding-window KV only at its tail, so a prefix hit ends
-    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint whose
-    config is available offline, with SGLang's default of four tails per running request."""
+    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint that is
+    a supported model or a local directory, with SGLang's default of four tails per running request."""
     configured = worker.kv_cache.swa_prefix_tails
     if configured is None:
         return None
@@ -1372,19 +1396,21 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
         return None
     if configured != "auto":
         return configured
-    # Bundled or local configs only: resolving any other model path would download it. Only the
+    # Supported or local models only: resolving any other model path would download it. Only the
     # raw architecture is read, so a model without a performance model keeps SWA reuse off.
     try:
         if os.path.isdir(engine.model):
             raw = _load_local_config(engine.model)
         elif engine.model in DefaultHFModels:
-            raw = _load_pre_downloaded_hf_config(engine.model)
+            # AISim distributes no model config. The run of a supported model downloads this one anyway;
+            # without it here, a model's first run would replay without SWA reuse and every later run with it.
+            raw = _load_available_hf_config(engine.model) or _download_hf_config(engine.model)
         else:
             return None
     except json.JSONDecodeError as error:
         # A config that is present but corrupt is invalid input, not a model without SWA reuse.
         raise ValueError(f"{engine.model} config is not valid JSON: {error}") from error
-    except (OSError, ValueError):
+    except (OSError, ValueError, HuggingFaceDownloadError):
         # A missing or unreadable config is not a DeepSeek-V4 checkpoint `auto` can recognize.
         return None
     if not isinstance(raw, dict):

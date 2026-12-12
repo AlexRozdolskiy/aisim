@@ -6,8 +6,7 @@
 Dynamo runs one Pod per node for a worker with ``multinode.nodeCount`` and
 gives each Pod the service's GPU limit, so a TP16 worker on 8-GPU nodes is
 ``nodeCount: 2`` with ``gpu: "8"`` (as in Dynamo's 16-GPU recipes). Emitting
-the total (``gpu: "16"``) asks every Pod for 16 GPUs on an 8-GPU node, and the
-DGD config adapter reads it back as a 32-GPU worker.
+the total (``gpu: "16"``) asks every Pod for 16 GPUs on an 8-GPU node.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ import yaml
 from aisim.generator.api import generate_backend_artifacts
 from aisim.generator.builders.dgd_model import DGDService
 from aisim.generator.builders.fpm_builder import _resolve_topology
-from aisim.sdk.config_adapter import AdapterOverrides, DynamoRecipeSource, adapt_config
 
 _VERSIONS = {"vllm": "0.20.1", "sglang": "0.5.11", "trtllm": "1.3.0rc23"}
 
@@ -141,20 +139,3 @@ def test_fpm_topology_rejects_a_per_node_limit_above_the_node_size():
 
     with pytest.raises(ValueError, match="per-node GPU count exceeds"):
         _resolve_topology(context, worker, ["--tensor-parallel-size", "32"])
-
-
-def test_generated_multinode_dgd_reads_back_as_its_total_gpus():
-    # Round trip: the DGD config adapter multiplies the per-Pod limit by
-    # nodeCount, so a generated TP16 worker reads back as 16 GPUs, not 32.
-    # vLLM only: the adapter does not read the generated sglang and trtllm
-    # worker commands (shell parameter expansion), independent of this limit.
-    deployment = _k8s_deploy("vllm", _params(total_gpus=16))
-
-    outcome = adapt_config(
-        DynamoRecipeSource(deployment),
-        AdapterOverrides(isl=1024, osl=256, concurrency=16, system_name="h200_sxm"),
-    ).outcomes[0]
-
-    assert outcome.request is not None, outcome
-    assert outcome.request.topology.worker.gpus_per_replica == 16
-    assert outcome.request.topology.worker.tp_size == 16

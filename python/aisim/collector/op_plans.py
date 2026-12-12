@@ -78,7 +78,12 @@ from collector.case_generator import (
     without_models,
 )
 from collector.coverage import includes_long_context, long_context_coverage, long_context_points
-from collector.helper import _AIC_MODEL_CONFIG_DIR
+from collector.helper import (
+    _AIC_MODEL_CONFIG_DIR,
+    MODEL_CONFIG_FETCH_HINT,
+    missing_model_configs,
+    model_config_path,
+)
 
 # Plan logs go to the collector log, never stdout: --plan-only prints JSON there.
 logger = logging.getLogger(__name__)
@@ -687,15 +692,36 @@ class DeepepCase(NamedTuple):
     __str__ = __repr__ = _list_form
 
 
+_MODEL_MANIFEST = Path(__file__).resolve().parents[1] / "src" / "aisim_core" / "data" / "hf_model_manifest.json"
+
+
+@functools.cache
+def _manifest_models() -> frozenset[str]:
+    """The models whose configuration ``aisim data fetch --category model-config`` downloads: the SDK's manifest.
+
+    Read from this checkout's file, not through the SDK: a framework image may hold no AISim install, or one
+    built from another commit, and a plan depends on the checkout alone.
+    """
+    return frozenset(json.loads(_MODEL_MANIFEST.read_text(encoding="utf-8"))["models"])
+
+
 def _expand_deepep() -> list[DeepepCase]:
-    """Every distinct ``(hidden_size, num_experts, topk)`` among the packaged MoE model configs, in order.
+    """Every distinct ``(hidden_size, num_experts, topk)`` among the supported MoE model configs, in order.
+
+    AISim distributes no model configuration, so each one is a copy restored into the checkout or the download
+    of a model in the manifest. A plan that lacked one of the manifest's models would lose its shape without a
+    trace, so a missing one raises.
 
     Field names differ across DeepSeek, Qwen, Llama, MiniMax and gpt-oss
     configs; VL models nest the language config under ``text_config``.
     """
+    paths = set(Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"))
+    listed = {model: Path(model_config_path(model, directory=_AIC_MODEL_CONFIG_DIR)) for model in _manifest_models()}
+    if missing := [model for model, path in listed.items() if not path.exists()]:
+        raise missing_model_configs(missing, _AIC_MODEL_CONFIG_DIR)
     shapes = set()
-    for path in Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"):
-        # A packaged config that does not parse is a packaging error, not a shape to skip.
+    for path in sorted(paths | set(listed.values())):
+        # A config that does not parse is an error, not a shape to skip.
         config = json.loads(path.read_text())
         text = config.get("text_config") or {}
         num_experts = (
@@ -1198,16 +1224,17 @@ def _mla_module_plan(phase: str) -> OpPlan:
 def _packaged_config(model_path: str, kind: str = "config") -> dict:
     """A checkpoint's packaged config.json (kind "config") or hf_quant_config.json.
 
-    Every planned model ships its config.json; a missing one is a packaging
-    error and raises, since the plan would otherwise read every field as
-    absent and queue a different case set. hf_quant_config.json ships for
+    Every planned model has its config.json, packaged or, for a model AISim
+    does not distribute, restored or downloaded (:func:`model_config_path`).
+    A missing one raises, since the plan would otherwise read every field as
+    absent and queue a different case set. hf_quant_config.json exists for
     ModelOpt checkpoints only, so a missing one is {}.
     """
-    path = Path(_AIC_MODEL_CONFIG_DIR) / f"{model_path.replace('/', '--')}_{kind}.json"
+    path = Path(model_config_path(model_path, kind, directory=_AIC_MODEL_CONFIG_DIR))
     if path.exists():
         return json.loads(path.read_text())
     if kind == "config":
-        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}")
+        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}. {MODEL_CONFIG_FETCH_HINT}")
     return {}
 
 

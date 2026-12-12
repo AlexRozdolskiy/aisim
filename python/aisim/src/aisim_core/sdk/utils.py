@@ -200,7 +200,7 @@ def enumerate_parallel_config(
 ) -> list[list[int]]:
     """
     Enumerate parallel configurations based on parallel list.
-    This is a helper function for agg_pareto and disagg_pareto to define search space.
+    Callers use it to define the search space of one worker's topology.
 
     Args:
         num_gpu_list: list of number of gpus, this is used to filter out invalid parallel
@@ -553,7 +553,7 @@ def _qwen_pixel_bounds(processor_cfg: dict | None) -> tuple[int, int]:
     """Pixel budget of ``Qwen2VLImageProcessor``: ``size.shortest_edge`` /
     ``size.longest_edge``, overridden by legacy ``min_pixels`` / ``max_pixels``.
 
-    ``None`` is a bundled checkpoint on the pinned Qwen3-VL budget; a loaded
+    ``None`` is a supported checkpoint on the pinned Qwen3-VL budget; a loaded
     checkpoint without a budget falls back to it with a warning.
     """
     if processor_cfg is None:
@@ -2113,7 +2113,14 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # ple_layer_ids are 1-BASED (runtime: ``(layer_id + 1) in ple_layer_ids``).
         # A 0 or an out-of-range id means the config changed convention, which
         # would move the PLE branch onto the wrong layer and misprice the model.
-        ple_layer_ids = tuple(int(idx) for idx in (config.get("ple_layer_ids") or ()))
+        ple_layer_ids_raw = config.get("ple_layer_ids")
+        if ple_layer_ids_raw is None:
+            ple_layer_ids_raw = ()
+        if not isinstance(ple_layer_ids_raw, list | tuple) or any(type(idx) is not int for idx in ple_layer_ids_raw):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next ple_layer_ids must contain integer layer ids; got {ple_layer_ids_raw!r}"
+            )
+        ple_layer_ids = tuple(ple_layer_ids_raw)
         invalid = [idx for idx in ple_layer_ids if idx < 1 or idx > layers]
         if invalid:
             raise ValueError(
@@ -2125,6 +2132,19 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # per list entry would price a table the process never allocates.
         if len(set(ple_layer_ids)) != len(ple_layer_ids):
             raise ValueError(f"Qwen3.8-Flash-Next ple_layer_ids must not repeat a layer; got {sorted(ple_layer_ids)}")
+
+        ple_offload = config.get("ple_offload_embedding")
+        raw_backend = config.get("ple_offload_backend")
+        if raw_backend is not None and not (isinstance(raw_backend, str) and raw_backend == "pinned"):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend only supports 'pinned'; got {raw_backend!r}")
+        if ple_offload is None:
+            ple_placement = None
+        elif type(ple_offload) is not bool:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
+        elif ple_offload:
+            ple_placement = "pinned"
+        else:
+            ple_placement = "resident"
 
         # The six PLE geometry fields have no safe zero. A missing key would emit
         # a zero-width table plus zero-width ``key_proj``/``value_proj`` GEMMs —
@@ -2186,6 +2206,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             moe_inter_size=moe_inter_size,
             shared_expert_inter_size=config.get("shared_expert_intermediate_size", 0),
             mtp_num_hidden_layers=mtp_layers,
+            ple_placement=ple_placement,
             vision_config=_parse_qwen_vision_encoder_config(
                 vision_cfg,
                 expected_out_hidden_size=hidden_size,
@@ -2309,6 +2330,16 @@ def _get_model_config_path():
     return pkg_resources.files("aisim_core") / "model_configs"
 
 
+def _has_pre_downloaded_hf_config(hf_id: str) -> bool:
+    """Whether the model's configuration is read from the model_configs directory instead of Hugging Face.
+
+    AISim distributes no model configuration, so the directory is empty in a wheel and in a fresh checkout. A
+    supported model is read from it when it holds the model's file, as in Full CI and in a collector checkout,
+    where ``scripts/ci/private_test_configs.py`` restores reviewed copies.
+    """
+    return hf_id in DefaultHFModels and (_get_model_config_path() / f"{hf_id.replace('/', '--')}_config.json").is_file()
+
+
 def _load_pre_downloaded_hf_config(hf_id: str) -> dict:
     """Load a cached HuggingFace config.json from the model_configs package directory."""
     config_path = _get_model_config_path() / f"{hf_id.replace('/', '--')}_config.json"
@@ -2323,6 +2354,32 @@ def _load_pre_downloaded_hf_quant_config(hf_id: str) -> dict | None:
     if not config_path.exists():
         return None
     return _load_json_with_infinity(config_path)
+
+
+def _load_available_hf_config(hf_id: str) -> dict | None:
+    """A model's ``config.json`` when it can be read without a download, else ``None``.
+
+    The model_configs directory comes first, then the commit that ``main`` is pinned to in the AISim data cache,
+    which holds what ``aisim init``, ``aisim data fetch --category model-config`` or an earlier run downloaded.
+    For a caller that must not open a connection.
+    """
+    if _has_pre_downloaded_hf_config(hf_id):
+        return _load_pre_downloaded_hf_config(hf_id)
+    try:
+        return load_model_json(hf_id, "config.json", offline=True)
+    except HuggingFaceDownloadError:  # not downloaded yet, or not a Hugging Face model ID
+        return None
+
+
+def _load_available_hf_quant_config(hf_id: str) -> dict | None:
+    """The ``hf_quant_config.json`` that belongs to :func:`_load_available_hf_config`, without a download.
+
+    Return ``None`` only for confirmed absence. An unfetched or corrupt sidecar in the data cache raises:
+    callers must not treat unknown checkpoint precision as unquantized.
+    """
+    if _has_pre_downloaded_hf_config(hf_id):
+        return _load_pre_downloaded_hf_quant_config(hf_id)
+    return load_model_json(hf_id, "hf_quant_config.json", offline=True, required=False)
 
 
 def _load_local_config(path: str) -> dict:
@@ -2703,7 +2760,7 @@ def _attach_llama4_processor_config(
     elif Path(model_path).is_absolute():
         processor_path = Path(model_path) / "preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
-    elif model_revision is None and model_path in DefaultHFModels:
+    elif model_revision is None and _has_pre_downloaded_hf_config(model_path):
         processor_path = _get_model_config_path() / f"{model_path.replace('/', '--')}_preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
     else:
@@ -2765,7 +2822,7 @@ def _read_model_config_sources(
         sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, revision=model_revision)
         _check_quant_sidecar(sidecar)
         return copy.deepcopy(config), sidecar, None
-    if model_path in DefaultHFModels:
+    if _has_pre_downloaded_hf_config(model_path):
         return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
     # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
     # prefetch refreshes the on-disk branch pin between reads. The pin to a freshly resolved commit is published by
@@ -2890,7 +2947,7 @@ _QWEN_VL_PROCESSOR_ARCHITECTURES = ("Qwen3VLForConditionalGeneration", "Qwen3VLM
 
 
 def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
-    """The Hugging Face files, besides ``config.json``, that loading a non-bundled model with this config reads.
+    """The Hugging Face files, besides ``config.json``, that loading a model with this config reads.
 
     ``aisim init`` and ``aisim data fetch --category model-config`` cache exactly these, so an offline run finds
     everything the loader asks for: the optional quantization metadata for every model, and the processor files of
@@ -2962,11 +3019,20 @@ def _attach_processor_config(
     architecture = (raw_config.get("architectures") or [None])[0]
     kimi = architecture in _KIMI_PROCESSOR_ARCHITECTURES
     qwen_vl = architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES
-    if (kimi or qwen_vl) and (files is not None or model_revision is not None or model_path not in DefaultHFModels):
-        # Only Kimi and Qwen3-VL consume these processor files. Bundled
-        # checkpoints use the pinned processor defaults; local/downloaded
-        # checkpoints may override them with the original media_proc_cfg or
-        # native HF layout. Qwen's per-clip video budget is not modeled.
+    # A supported model at its default revision was modeled with the processor defaults. It keeps them whether its
+    # configuration comes from the model_configs directory or from the `main` pin of the download, so that where
+    # the file comes from does not change a prediction.
+    supported_default = (
+        model_revision is None
+        and model_path in DefaultHFModels
+        and (files is None or files.revision == DEFAULT_REVISION)
+    )
+    if (kimi or qwen_vl) and not supported_default:
+        # Only Kimi and Qwen3-VL consume these processor files. Supported
+        # checkpoints at their default revision use the pinned processor
+        # defaults; other local/downloaded checkpoints may override them with
+        # the original media_proc_cfg or native HF layout. Qwen's per-clip
+        # video budget is not modeled.
         processor = raw_config.get("preprocessor_config", {})
         if not isinstance(processor, dict):
             raise ValueError("checkpoint preprocessor_config must be an object")

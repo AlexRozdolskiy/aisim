@@ -13,6 +13,21 @@ distributed with those packages.
 Unless otherwise stated, AISim file paths in this document are relative
 to `python/aisim/` in the repository source tree.
 
+AISim no longer distributes model-configuration files. Every file that earlier releases
+shipped under `src/aisim_core/model_configs/`, including the provenance notes next to
+them, was removed from the source tree and the wheel; AISim retrieves a model's
+configuration from that model's own Hugging Face repository instead. The two
+Qwen3.8-Flash-Next files were on the `main` branch only and in no release. Two notes,
+`GLM53FLASH_PROVENANCE.md` and `QWEN38_FLASH_NEXT_PROVENANCE.md`, moved to
+`src/aisim_core/sdk/models/`: the first holds the license text for the GLM-5.3-Flash
+analytical model, which is still distributed, and the second records what the
+Qwen3.8-Flash-Next model was built against. The notices for
+those files are retained conservatively for historical attribution. Where a notice
+refers to a file in that directory, it describes those earlier releases. A retained
+notice does not mean that a configuration is still packaged: the repository-root
+`scripts/ci/bundled_configs.json` inventory, which CI checks the source tree and the
+wheel against, lists none.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
@@ -510,7 +525,7 @@ NOTICE exists.
 
 The speculation SDK, compatibility exports, task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
 
-Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim/sdk/speculation/`, `python/aisim/src/aisim_core/sdk/speculation/`, `python/aisim/src/aisim/sdk/{speculative,task_v2}.py`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
+Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim_core/sdk/speculation/`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
 
 Upstream source:
 https://github.com/ai-dynamo/aiconfigurator/tree/6290c161a354da5250c391bd43372b2e9c6f4a51
@@ -2542,7 +2557,7 @@ For any questions regarding this license, please contact glmlicense@z.ai.
 
 ## GLM-5.3-Flash configurations and analytical model
 
-Unmodified configurations are included at
+Earlier releases included unmodified configurations at
 `src/aisim_core/model_configs/zai-org--GLM-5.3-Flash_config.json`,
 `nvidia--GLM-5.3-Flash-NVFP4_config.json`, and
 `nvidia--GLM-5.3-Flash-NVFP4_hf_quant_config.json` in the same directory.
@@ -2551,7 +2566,7 @@ https://huggingface.co/zai-org/GLM-5.3-Flash/tree/eb9eb208eb0d988989d07a6a12d0fd
 and NVIDIA's `config.json` / `hf_quant_config.json` at
 https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4/tree/09b04e5e74bca08ca8549fc736d4cdd8624bfde3.
 Copyright (c) 2026 Z.AI Co., Ltd. MIT license; the full license is preserved
-in the adjacent distributed `GLM53FLASH_PROVENANCE.md`.
+in the distributed `src/aisim_core/sdk/models/GLM53FLASH_PROVENANCE.md`.
 
 The geometry in `src/aisim_core/sdk/glm53flash.py`,
 `src/aisim_core/sdk/models/glm53flash.py`, repository-root
@@ -3019,6 +3034,23 @@ https://github.com/LPhgh/aisimulate/blob/af56328c4ba7ffa1b8c42c8375244568c2e7bb8
   The fixture holds values computed by the pinned AIPerf metric classes with
   `benchmarks/evidence/aiperf-metrics/aiperf_expected.py`.
   No AIPerf runtime dependency or source files are bundled.
+
+## vLLM SM90 sparse MLA runtime test fixture
+
+`python/aisim/tests/unit/collector/test_runtime_adapter.py` contains a modified,
+synthetic CPU fixture informed by the backend identity, supported cache shape,
+block size and row-alignment contracts in these upstream files:
+
+- `vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py`
+- `vllm/v1/attention/backends/mla/sparse_utils.py`
+
+Source repository: https://github.com/vllm-project/vllm
+Immutable revision: `4ba787ec9959e566d3b587a796dff07673324da5`.
+Source URL: https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla
+Copyright contributors to the vLLM project. Licensed under Apache-2.0, included
+in the repository root `LICENSE` and Python distribution. No upstream kernel
+implementation is copied. The fixture uses synthetic hardware capacity and
+does not constitute a measured H200 probe.
 
 ## vLLM Kimi K3.1 FPM runtime evidence mapping
 

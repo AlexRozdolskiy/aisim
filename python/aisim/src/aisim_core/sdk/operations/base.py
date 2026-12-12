@@ -289,8 +289,7 @@ class OpShellKit:
     def supported_quant_modes(cls, database: PerfDatabase) -> set:
         """Return the quant modes for which this op has CSV data on the
         given database. Default empty — ops with quant-mode-keyed data
-        override. Used by ``_update_support_matrix`` (moves to
-        ``inference_session`` in ISSUE-16).
+        override. Used by ``_update_support_matrix``.
 
         Takes the full ``database`` for symmetry with ``load_data``."""
         return set()

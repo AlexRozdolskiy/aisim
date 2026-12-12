@@ -394,7 +394,7 @@ def resolve_query_version(
     if version in slots.values() or allow_unlisted:
         return version
     # Transition escape for legacy test fixtures that pin data coordinates
-    # through user-level surfaces (Task/CLI) with no allow parameter. Not for
+    # through user-level surfaces with no allow parameter. Not for
     # production use; the fixture-discipline follow-up retires it.
     if os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS", "").lower() in ("1", "true", "yes"):
         return version

@@ -30,7 +30,8 @@ from aisim_core.sdk.models import (
 )
 from aisim_core.sdk.performance_result import PerformanceResult
 from aisim_core.sdk.speculation import SpeculationConfig
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
+from tests.private_configs import available_models
 
 pytestmark = pytest.mark.unit
 
@@ -2165,8 +2166,9 @@ class TestBundledModelConfigsOffline:
             assert model_config.kvcache_quant_mode == common.KVCacheQuantMode[kv]
 
     def test_glm53_registered_identifiers_match_the_published_repositories(self):
-        assert "zai-org/GLM-5.3-BF16" in common.DefaultHFModels
-        assert "zai-org/GLM-5.3-FP8" not in common.DefaultHFModels
+        supported = common.DefaultHFModels
+        assert "zai-org/GLM-5.3-BF16" in supported
+        assert "zai-org/GLM-5.3-FP8" not in supported
 
     def test_qwen38max_loads_from_bundle_with_gdn_and_moe_fields(self, monkeypatch):
         import aisim_core.sdk.utils as sdk_utils
@@ -2355,7 +2357,8 @@ class TestQwen38MaxRegistration:
 
 # ── DSA and MLA activation width (AISIM-2180) ───────────────────────────────────
 
-_CONFIGS = Path(str(files("aisim_core") / "model_configs"))
+# The directory the loader reads: Full CI restores there the configurations AISim does not distribute.
+_CONFIGS = Path(str(_get_model_config_path()))
 
 _RESIDUAL_WIDTH_CONFIGS = {
     "zai-org/GLM-5": 96,
@@ -2400,7 +2403,8 @@ def test_no_packaged_dsa_or_mla_config_is_missing_from_the_width_table():
         if not path.name.endswith("_hf_quant_config.json")
         and set(json.loads(path.read_text()).get("architectures") or []) & architectures
     }
-    assert packaged == set(_RESIDUAL_WIDTH_CONFIGS)
+    # A configuration AISim does not distribute counts only where it was restored.
+    assert available_models(_RESIDUAL_WIDTH_CONFIGS) <= packaged <= set(_RESIDUAL_WIDTH_CONFIGS)
 
 
 @pytest.mark.parametrize("model", ["zai-org/GLM-5", "zai-org/GLM-5.2"])

@@ -4,8 +4,8 @@
 """Prefill CP / decode CP rendering through the generator.
 
 Covers the single decision point (``generator/context_parallel.py``), the
-rule + mapping + versioned-template chain on both request paths (Sweeper
-candidate and SDK result bridge), and the FPM world-size check.
+rule + mapping + versioned-template chain from a Sweeper candidate and from
+complete worker parameters, and the FPM world-size check.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
-import pandas as pd
 import pytest
 from jinja2 import FileSystemLoader
 
@@ -27,7 +26,6 @@ from aisim.generator.context_parallel import (
     cp_strategy_for,
 )
 from aisim.generator.jinja_env import text_environment
-from aisim.generator.module_bridge import task_config_to_generator_config
 from aisim.generator.rendering.engine import render_backend_templates
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
 
@@ -124,6 +122,14 @@ def test_dcp_comm_backend_is_validated_per_backend():
         )
     with pytest.raises(ContextParallelUnsupportedError, match="needs decode_context_parallel_size > 1"):
         context_parallel_params(backend="vllm", backend_version="0.20.1", dcp_comm_backend="a2a")
+
+
+@pytest.mark.parametrize("knob", ["context_parallel_size", "decode_context_parallel_size"])
+@pytest.mark.parametrize("bad", ["invalid", 2.5, True, 0])
+def test_malformed_sizes_are_rejected_not_coerced(knob, bad):
+    # A malformed value is rejected, never coerced into another topology.
+    with pytest.raises(ContextParallelUnsupportedError, match="must be a positive integer"):
+        context_parallel_params(backend="sglang", backend_version="0.5.17", **{knob: bad})
 
 
 @pytest.mark.parametrize(
@@ -495,200 +501,80 @@ def test_trtllm_moe_fold_does_not_count_attention_dp_twice(rule):
 
 
 # --------------------------------------------------------------------------- #
-# SDK result bridge path
+# Complete worker parameters (decision point + mapping + template)
 # --------------------------------------------------------------------------- #
 
 
-def _task(**overrides) -> SimpleNamespace:
-    fields = {
-        "primary_backend_name": "sglang",
-        "primary_system_name": "gb200",
-        "primary_backend_version": "0.5.16",
-        "primary_model_path": "Qwen/Qwen3-32B-FP8",
-        "prefix": 0,
-        "is_moe": False,
-        "nextn": 0,
-        "nextn_accepted": None,
-        "serving_mode": "agg",
-        "total_gpus": 0,
-        "system_name": "gb200",
-        "prefill_system_name": "gb200",
-        "decode_system_name": "gb200",
-        "isl": 1024,
-        "osl": 256,
-        "ttft": 2000.0,
-        "tpot": 50.0,
-        "attention_backend": None,
+def _dense_agg_params(backend: str, backend_version: str, *, tp: int, **context_parallel) -> dict:
+    """Generator parameters for one dense aggregated worker with validated CP knobs."""
+    worker = {
+        "tensor_parallel_size": tp,
+        "pipeline_parallel_size": 1,
+        "data_parallel_size": 1,
+        "moe_tensor_parallel_size": 1,
+        "moe_expert_parallel_size": 1,
+        "max_batch_size": 64,
+        "gpus_per_worker": tp,
     }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
+    worker.update(context_parallel_params(backend=backend, backend_version=backend_version, **context_parallel))
+    return {
+        "ServiceConfig": {
+            "model_path": "Qwen/Qwen3-32B-FP8",
+            "served_model_path": "Qwen/Qwen3-32B-FP8",
+            "served_model_name": "Qwen/Qwen3-32B-FP8",
+            "include_frontend": True,
+        },
+        "K8sConfig": {"name_prefix": "test", "k8s_namespace": "default"},
+        "DynConfig": {"mode": "agg"},
+        "WorkerConfig": {"agg_workers": 1, "agg_gpus_per_worker": tp},
+        "NodeConfig": {"num_gpus_per_node": 8},
+        "SlaConfig": {"isl": 1024, "osl": 256},
+        "ModelConfig": {"is_moe": False, "prefix": 0, "nextn": 0},
+        "BenchConfig": {},
+        "params": {"agg": worker},
+    }
 
 
-def test_bridge_reads_prefill_cp_from_result_row():
-    row = pd.Series({"workers": 1, "tp": 2, "pp": 1, "dp": 1, "cp": 4, "bs": 64})
-
-    result = task_config_to_generator_config(_task(), row, num_gpus_per_node=8)
-    agg = result["params"]["agg"]
-    assert agg["context_parallel_size"] == 4
-    assert agg["cp_strategy"] == "zigzag"
-    assert agg["gpus_per_worker"] == 8
-    assert "decode_context_parallel_size" not in agg
-
-    artifacts = generate_backend_artifacts(result, "sglang", backend_version="0.5.16", deployment_target="dynamo-j2")
-    cli = artifacts["cli_args_agg"]
-    assert _cli_flag_value(cli, "--tensor-parallel-size") == "8"
-    assert _cli_flag_value(cli, "--attn-cp-size") == "4"
-    assert "--enable-prefill-cp" in _flags(cli)
-
-
-def test_bridge_reads_decode_cp_from_task():
-    row = pd.Series({"workers": 1, "tp": 4, "pp": 1, "dp": 1, "bs": 64})
-
-    task = _task(primary_backend_version="0.5.17", dcp_size=4, dcp_comm="a2a")
-    result = task_config_to_generator_config(task, row, num_gpus_per_node=8)
-    agg = result["params"]["agg"]
+def test_sglang_decode_cp_comm_backend_renders_from_worker_params():
+    # The Sweeper candidate carries no DCP communication backend, so the complete
+    # path for that knob starts from worker parameters.
+    params = _dense_agg_params(
+        "sglang",
+        "0.5.17",
+        tp=4,
+        decode_context_parallel_size=4,
+        dcp_comm_backend="a2a",
+        architecture="Qwen3ForCausalLM",
+    )
+    agg = params["params"]["agg"]
     assert agg["decode_context_parallel_size"] == 4
     assert agg["dcp_comm_backend"] == "a2a"
-    assert agg["gpus_per_worker"] == 4
     assert "context_parallel_size" not in agg
 
-    artifacts = generate_backend_artifacts(result, "sglang", backend_version="0.5.17", deployment_target="dynamo-j2")
+    artifacts = generate_backend_artifacts(params, "sglang", backend_version="0.5.17", deployment_target="dynamo-j2")
     cli = artifacts["cli_args_agg"]
     assert _cli_flag_value(cli, "--tensor-parallel-size") == "4"
     assert _cli_flag_value(cli, "--dcp-size") == "4"
     assert _cli_flag_value(cli, "--dcp-comm-backend") == "a2a"
 
 
-def test_vllm_bridge_renders_dcp_comm_backend_at_its_minimum_version():
+def test_vllm_renders_dcp_comm_backend_at_its_minimum_version():
     """Complete path at the floor: the accepted minimum for ``dcp_comm_backend``
     must select a template that renders it. 0.18.0 has the flag upstream but
     floor-matches cli_args.0.16.0.j2, which has no line for it, so the floor is
     0.19.0 and an 0.18.0 request is rejected rather than silently launched on
     the backend-default merge."""
-    row = pd.Series({"workers": 1, "tp": 8, "pp": 1, "dp": 1, "bs": 64})
-
-    task = _task(primary_backend_name="vllm", primary_backend_version="0.19.0", dcp_size=4, dcp_comm="a2a")
-    result = task_config_to_generator_config(task, row, num_gpus_per_node=8)
-    assert result["params"]["agg"]["dcp_comm_backend"] == "a2a"
-    cli = generate_backend_artifacts(result, "vllm", backend_version="0.19.0", deployment_target="dynamo-j2")[
+    params = _dense_agg_params("vllm", "0.19.0", tp=8, decode_context_parallel_size=4, dcp_comm_backend="a2a")
+    assert params["params"]["agg"]["dcp_comm_backend"] == "a2a"
+    cli = generate_backend_artifacts(params, "vllm", backend_version="0.19.0", deployment_target="dynamo-j2")[
         "cli_args_agg"
     ]
+    assert _cli_flag_value(cli, "--tensor-parallel-size") == "8"
     assert _cli_flag_value(cli, "--decode-context-parallel-size") == "4"
     assert _cli_flag_value(cli, "--dcp-comm-backend") == "a2a"
 
     with pytest.raises(ContextParallelUnsupportedError, match=">= 0.19.0"):
-        task_config_to_generator_config(
-            _task(primary_backend_name="vllm", primary_backend_version="0.18.0", dcp_size=4, dcp_comm="a2a"),
-            row,
-            num_gpus_per_node=8,
-        )
-
-
-def test_bridge_disagg_uses_per_role_decode_cp_and_prefill_cp_column():
-    row = pd.Series(
-        {
-            "(p)workers": 1,
-            "(p)tp": 1,
-            "(p)pp": 1,
-            "(p)dp": 1,
-            "(p)cp": 2,
-            "(p)bs": 8,
-            "(d)workers": 1,
-            "(d)tp": 4,
-            "(d)pp": 1,
-            "(d)dp": 1,
-            "(d)bs": 64,
-        }
-    )
-    task = _task(
-        primary_backend_name="vllm",
-        primary_backend_version="0.20.1",
-        serving_mode="disagg",
-        prefill_dcp_size=1,
-        decode_dcp_size=4,
-    )
-
-    result = task_config_to_generator_config(task, row, num_gpus_per_node=8)
-    prefill = result["params"]["prefill"]
-    decode = result["params"]["decode"]
-    assert prefill["context_parallel_size"] == 2
-    assert prefill["gpus_per_worker"] == 2
-    assert "decode_context_parallel_size" not in prefill
-    assert decode["decode_context_parallel_size"] == 4
-    assert decode["gpus_per_worker"] == 4
-    assert "context_parallel_size" not in decode
-
-
-def test_bridge_without_cp_is_unchanged():
-    row = pd.Series({"workers": 1, "tp": 2, "pp": 1, "dp": 1, "bs": 64})
-    agg = task_config_to_generator_config(_task(), row, num_gpus_per_node=8)["params"]["agg"]
-    assert agg["gpus_per_worker"] == 2
-    for key in ("context_parallel_size", "decode_context_parallel_size", "cp_strategy", "dcp_comm_backend"):
-        assert key not in agg
-
-
-def test_bridge_revalidates_context_parallel_overrides_and_resizes_the_worker():
-    row = pd.Series({"workers": 1, "tp": 4, "pp": 1, "dp": 1, "bs": 64})
-    task = _task(primary_backend_version="0.5.17")
-
-    # A Workers.<role> override introducing decode CP is validated and does not
-    # change the GPU count; one introducing prefill CP grows the worker.
-    striped = task_config_to_generator_config(
-        task, row, generator_overrides={"Workers": {"agg": {"decode_context_parallel_size": 4}}}, num_gpus_per_node=8
-    )["params"]["agg"]
-    assert striped["decode_context_parallel_size"] == 4
-    assert striped["gpus_per_worker"] == 4
-
-    wider = task_config_to_generator_config(
-        task, row, generator_overrides={"Workers": {"agg": {"context_parallel_size": 2}}}, num_gpus_per_node=8
-    )["params"]["agg"]
-    assert (wider["context_parallel_size"], wider["cp_strategy"]) == (2, "zigzag")
-    assert wider["gpus_per_worker"] == 8
-
-    # Overrides cannot bypass the decision point: a comm backend without DCP,
-    # or a knob a too-old backend cannot launch, still fail loud.
-    with pytest.raises(ContextParallelUnsupportedError, match="needs decode_context_parallel_size > 1"):
-        task_config_to_generator_config(
-            task, row, generator_overrides={"Workers": {"agg": {"dcp_comm_backend": "a2a"}}}, num_gpus_per_node=8
-        )
-    with pytest.raises(ContextParallelUnsupportedError, match=">= 0.5.15"):
-        task_config_to_generator_config(
-            _task(primary_backend_version="0.5.11"),
-            row,
-            generator_overrides={"Workers": {"agg": {"decode_context_parallel_size": 4}}},
-            num_gpus_per_node=8,
-        )
-    # cp_strategy is model-derived: an override may restate it but not contradict it.
-    restated = task_config_to_generator_config(
-        task,
-        row,
-        generator_overrides={"Workers": {"agg": {"context_parallel_size": 2, "cp_strategy": "zigzag"}}},
-        num_gpus_per_node=8,
-    )["params"]["agg"]
-    assert restated["cp_strategy"] == "zigzag"
-    with pytest.raises(ContextParallelUnsupportedError, match="cp_strategy='interleave' does not match"):
-        task_config_to_generator_config(
-            task,
-            row,
-            generator_overrides={"Workers": {"agg": {"context_parallel_size": 2, "cp_strategy": "interleave"}}},
-            num_gpus_per_node=8,
-        )
-    # Malformed override values are rejected, never coerced into another topology.
-    for bad in ("invalid", 2.5, True, 0):
-        with pytest.raises(ContextParallelUnsupportedError, match="must be a positive integer"):
-            task_config_to_generator_config(
-                task,
-                row,
-                generator_overrides={"Workers": {"agg": {"decode_context_parallel_size": bad}}},
-                num_gpus_per_node=8,
-            )
-
-
-def test_bridge_rejects_cp_on_trtllm():
-    row = pd.Series({"workers": 1, "tp": 2, "pp": 1, "dp": 1, "bs": 64})
-    task = _task(primary_backend_name="trtllm", primary_backend_version="1.3.0rc14", dcp_size=2)
-    with pytest.raises(ContextParallelUnsupportedError, match="Helix"):
-        task_config_to_generator_config(task, row, num_gpus_per_node=8)
+        _dense_agg_params("vllm", "0.18.0", tp=8, decode_context_parallel_size=4, dcp_comm_backend="a2a")
 
 
 # --------------------------------------------------------------------------- #

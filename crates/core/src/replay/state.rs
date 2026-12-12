@@ -11,18 +11,6 @@ use crate::replay::handoff::{
 use crate::replay::loadgen::{ReplayRequestHashes, ReplayRequestPayload};
 use crate::replay::protocol::DirectRequest;
 
-/// Hash the authored ID once, before the engine takes the request payload.
-fn authored_detokenizer_hash(request: &ReplayRequestPayload) -> Option<u64> {
-    let context = request.metadata().replay_context.as_ref()?;
-    // Agentic replay already assigns deterministic runtime UUIDs. Snapshot
-    // lanes may share an authored source ID, so keep their instance placement.
-    if context.agentic.is_some() {
-        return None;
-    }
-    let id = context.authored_id.trim();
-    (!id.is_empty()).then(|| xxhash_rust::xxh3::xxh3_64(id.as_bytes()))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AggRequestPhase {
     QueuedAtRouter,
@@ -30,7 +18,6 @@ pub(crate) enum AggRequestPhase {
 }
 
 pub(crate) struct AggRequestState {
-    pub(crate) authored_detokenizer_hash: Option<u64>,
     request: Option<ReplayRequestPayload>,
     pub(crate) phase: AggRequestPhase,
     scheduler_id: Option<usize>,
@@ -38,6 +25,8 @@ pub(crate) struct AggRequestState {
     pub(crate) prefill_completed: bool,
     pub(crate) input_tokens: usize,
     pub(crate) output_tokens: usize,
+    /// Detokenizer server of the request's worker that returns its outputs.
+    pub(crate) detokenizer: u32,
 }
 
 impl AggRequestState {
@@ -45,7 +34,6 @@ impl AggRequestState {
         let input_tokens = request.input_length();
         let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
-            authored_detokenizer_hash: authored_detokenizer_hash(&request),
             request: Some(request),
             phase: AggRequestPhase::QueuedAtRouter,
             scheduler_id: None,
@@ -53,14 +41,16 @@ impl AggRequestState {
             prefill_completed: false,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
         }
     }
 
-    pub(crate) fn new_running(request: &ReplayRequestPayload, scheduler_id: usize) -> Self {
-        let input_tokens = request.input_length();
-        let output_tokens = request.metadata().effective_max_output_tokens();
+    pub(crate) fn new_running(
+        input_tokens: usize,
+        output_tokens: usize,
+        scheduler_id: usize,
+    ) -> Self {
         Self {
-            authored_detokenizer_hash: authored_detokenizer_hash(request),
             request: None,
             phase: AggRequestPhase::Running,
             scheduler_id: Some(scheduler_id),
@@ -68,6 +58,7 @@ impl AggRequestState {
             prefill_completed: false,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
         }
     }
 
@@ -106,11 +97,12 @@ pub(crate) enum DisaggPhase {
 }
 
 pub(crate) struct DisaggRequestState {
-    pub(crate) authored_detokenizer_hash: Option<u64>,
     original: Option<ReplayRequestPayload>,
     order: HandoffOrder,
     pub(crate) input_tokens: usize,
     pub(crate) output_tokens: usize,
+    /// Detokenizer server of the request's decode worker that returns its outputs.
+    pub(crate) detokenizer: u32,
     session_id: Option<String>,
     #[cfg(test)]
     arrival_ms: f64,
@@ -161,11 +153,11 @@ impl DisaggRequestState {
         let input_tokens = request.input_length();
         let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
-            authored_detokenizer_hash: authored_detokenizer_hash(&request),
             original: Some(request),
             order,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
             session_id,
             #[cfg(test)]
             arrival_ms,

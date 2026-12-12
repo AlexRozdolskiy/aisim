@@ -23,6 +23,8 @@ from collector.model_cases import (
     load_yaml_file,
 )
 
+from tests.private_configs import require_private_configs
+
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1317,6 +1319,8 @@ def test_vllm_dsa_reference_covers_native_full_and_reuse_without_duplicate_artif
 
 def test_vllm_mla_module_artifacts_have_local_configs():
     from collector.case_generator import get_mla_module_model_specs
+
+    require_private_configs()
 
     config_root = REPO_ROOT / "src" / "aisim_core" / "model_configs"
     for spec in get_mla_module_model_specs(backend="vllm", apply_model_filter=False):

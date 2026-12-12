@@ -215,7 +215,7 @@ fn glm53_tables(op: &Op, tables: &mut std::collections::BTreeSet<&'static str>) 
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `EngineHandle`, `InferenceSession`, CLI) in every database mode: applies
+/// `EngineHandle`, CLI) in every database mode: applies
 /// the SM90 GLM-5.3-Flash sparse-KV rule to every attention op, including
 /// ops nested in token-scale, overlap, fallback, FPM (`sol_ops`) and DSV4.1
 /// stage wrappers. No table is read.
@@ -247,7 +247,7 @@ pub(super) fn validate_glm53_kv<'a>(
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `InferenceSession`, CLI): a SILICON engine containing GLM-5.3-Flash ops
+/// `EngineHandle`, CLI): a SILICON engine containing GLM-5.3-Flash ops
 /// must not load any of their tables from a borrowed source. Other models
 /// and other modes are untouched.
 pub(super) fn validate_glm53_sources<'a>(
@@ -802,7 +802,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_)
+            | HostEmbedding(_) => Ok(()),
         }
     }
 }
@@ -1098,7 +1099,7 @@ mod tests {
 
     #[test]
     fn glm53_fp8_sparse_kv_is_rejected_by_every_engine_build_on_sm90() {
-        // Engine::build is shared by EngineHandle, InferenceSession and the
+        // Engine::build is shared by EngineHandle and the
         // forward-pass model, so the rule holds without readiness validation.
         let root = systems();
         for (sm, rejected) in [(Some(90), true), (Some(100), false), (None, false)] {
@@ -1402,7 +1403,7 @@ mod tests {
         let error = validate(&exact, [&op].into_iter()).unwrap_err();
         assert!(error.to_string().contains("for role pre"), "{error}");
         assert!(pre.query(&exact, &c).is_err());
-        // Every public entry point (forward-pass model, InferenceSession, CLI)
+        // Every public entry point (forward-pass model, EngineHandle, CLI)
         // builds its engine through Engine::build, which enforces the same
         // restriction before any query.
         let build = |db: PerfDatabase| {

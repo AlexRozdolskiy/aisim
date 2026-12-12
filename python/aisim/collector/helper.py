@@ -21,6 +21,7 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import re
 import shutil
 import signal
 import stat
@@ -4470,6 +4471,86 @@ _AIC_MODEL_CONFIG_DIR = os.path.join(
     "model_configs",
 )
 
+# AISim distributes no model configuration, so the directory above holds a file only where one was restored
+# into the checkout. `aisim data fetch --category model-config` downloads the configurations from Hugging Face into the
+# AISim data cache, which aisim_core.sdk.hf_model_files.ModelFileCache lays out as
+# <cache>/model-configs/<owner>/<name>/<commit>/<file>, with the commit that `main` resolved to in
+# <owner>/<name>/refs/main. The collector reads that layout itself and opens no connection: a framework image
+# need not hold the SDK's dependencies, and a plan must not depend on the network.
+# tests/unit/collector/test_helper_resolve_model_path.py reads a cache the SDK wrote, so the two cannot drift.
+_MODEL_CONFIG_FETCH_COMMAND = "aisim data fetch --category model-config"
+MODEL_CONFIG_FETCH_HINT = (
+    f"AISim distributes no model configuration: while online, run `{_MODEL_CONFIG_FETCH_COMMAND}`, then run this again."
+)
+_HF_MODEL_ID = re.compile(r"(?:[A-Za-z0-9][\w.-]*/)?[A-Za-z0-9][\w.-]*")
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def _model_config_cache_root() -> Path:
+    """Where the SDK caches model configs: ``<AISIM_DATA_CACHE or the user cache>/model-configs``."""
+    try:
+        from aisim_core.sdk.hf_model_files import default_cache_root
+
+        return default_cache_root()
+    except ImportError:  # an image without the SDK or its dependencies: the same rule, spelled out
+        data_cache = os.environ.get("AISIM_DATA_CACHE") or os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "aisim", "data"
+        )
+        return Path(data_cache) / "model-configs"
+
+
+def _fetched_model_config_dir(model_id: str) -> Path | None:
+    """The directory holding the files `aisim data fetch` downloaded for ``model_id``, or None."""
+    if not _HF_MODEL_ID.fullmatch(model_id):
+        return None  # a local path, not a Hugging Face ID
+    owner, _, name = model_id.rpartition("/")
+    repository = _model_config_cache_root() / (owner or "_") / name
+    try:
+        commit = (repository / "refs" / "main").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    directory = repository / commit
+    return directory if _FULL_COMMIT.fullmatch(commit) and (directory / "config.json").is_file() else None
+
+
+def model_config_path(model_id: str, kind: str = "config", *, directory: str | os.PathLike | None = None) -> str:
+    """Where the model's ``config.json`` (``kind`` "config") or ``hf_quant_config.json`` is read from.
+
+    The copy in ``directory`` (the checkout's model_configs by default) comes first, then the copy
+    `aisim data fetch` downloaded. Every file of one model comes from one place: a model whose config.json
+    is in ``directory`` never takes a side-car from the download. With neither copy the result is the path in
+    ``directory``, which does not exist, so a caller's existence check and its message keep working.
+
+    A download that does not say whether the model has the side-car raises: reading that as "no side-car"
+    would give a quantized checkpoint the identity of an unquantized one.
+    """
+    directory = os.fspath(directory if directory is not None else _AIC_MODEL_CONFIG_DIR)
+    slug = model_id.replace("/", "--")
+    packaged = os.path.join(directory, f"{slug}_{kind}.json")
+    if os.path.exists(os.path.join(directory, f"{slug}_config.json")):
+        return packaged
+    fetched = _fetched_model_config_dir(model_id)
+    if fetched is None:
+        return packaged
+    path = fetched / f"{kind}.json"
+    if path.is_file():
+        return str(path)
+    if kind != "config" and not (fetched / f"{kind}.json.absent").is_file():
+        raise FileNotFoundError(
+            f"The download of {model_id} in {fetched} does not say whether the model has {kind}.json. "
+            f"While online, run `{_MODEL_CONFIG_FETCH_COMMAND} --model {model_id}`."
+        )
+    return packaged
+
+
+def missing_model_configs(models: Iterable[str], directory: str | os.PathLike | None = None) -> FileNotFoundError:
+    """The error for configurations that are neither in ``directory`` nor downloaded; it names the download."""
+    directory = os.fspath(directory if directory is not None else _AIC_MODEL_CONFIG_DIR)
+    return FileNotFoundError(
+        f"No config.json for {', '.join(sorted(models))} in {directory} or in the AISim data cache "
+        f"({_model_config_cache_root()}). {MODEL_CONFIG_FETCH_HINT}"
+    )
+
 
 def _materialize_aic_cached_config(model_id: str, slug: str, cached_config: str) -> str:
     """Materialize a bundled AIC config as an immutable per-content snapshot.
@@ -4499,7 +4580,7 @@ def _materialize_aic_cached_config(model_id: str, slug: str, cached_config: str)
     config.pop("auto_map", None)
     desired = json.dumps(config).encode()
 
-    quant_side_car = os.path.join(_AIC_MODEL_CONFIG_DIR, f"{slug}_hf_quant_config.json")
+    quant_side_car = model_config_path(model_id, "hf_quant_config")
     quant_desired = None
     if os.path.exists(quant_side_car):
         with open(quant_side_car, "rb") as f:
@@ -4567,7 +4648,9 @@ def _resolve_local_model_path(model_id: str) -> str:
            raises rather than silently falling through to HF download.
         2. AIC's bundled configs in ``src/aisim_core/model_configs/``
            (``<owner>--<name>_config.json``, with an optional
-           ``..._hf_quant_config.json`` side-car).
+           ``..._hf_quant_config.json`` side-car), then the copy that
+           ``aisim data fetch --category model-config`` downloaded
+           (:func:`model_config_path`).
         3. HuggingFace ``hf_hub_download``: ``config.json`` is required
            and downloaded first; tokenizer files are best-effort.
 
@@ -4591,9 +4674,9 @@ def _resolve_local_model_path(model_id: str) -> str:
             raise FileNotFoundError(f"model_id '{model_id}' is a directory but does not contain config.json")
         return model_id
 
-    # Step 2: AIC bundled cache.
+    # Step 2: AIC bundled cache, then the downloaded copy.
     slug = model_id.replace("/", "--")
-    cached_config = os.path.join(_AIC_MODEL_CONFIG_DIR, f"{slug}_config.json")
+    cached_config = model_config_path(model_id)
     if os.path.exists(cached_config):
         return _materialize_aic_cached_config(model_id, slug, cached_config)
 

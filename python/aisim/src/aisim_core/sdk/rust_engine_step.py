@@ -1235,10 +1235,10 @@ def validate_engine_step_backend(value: Any) -> str | None:
     """Normalize + validate an ``engine_step_backend`` request.
 
     Returns the lowered token (``"rust"``) or ``None`` when nothing was
-    requested; any other value raises. Shared by the step routing gate AND
-    the task/config entry points (``Task.__post_init__``) so a programmatic
-    caller cannot smuggle the retired ``"python"`` token (or any typo) into
-    a path — like the AFD session — that never reaches the routing gate.
+    requested; any other value raises. The step routing gate uses it, and a
+    task/config entry point can call it too, so a programmatic caller cannot
+    smuggle the retired ``"python"`` token (or any typo) into a path — like
+    the AFD session — that never reaches the routing gate.
     """
     requested = None if value is None else str(value).lower()
     if requested is not None and requested != "rust":
@@ -1321,7 +1321,7 @@ def _scale_or_one(value: Any) -> float:
 # aic_to_py — the uniform-ValueError contract). But the perf-DB miss class
 # ("not collected" / out-of-domain / no cell match / interp miss) is
 # semantically Python's PerfDataNotAvailableError, and callers above this
-# layer branch on that TYPE: sweep.py marks such points unanswerable and
+# layer branch on that TYPE: a sweep marks such points unanswerable and
 # skips them, where a genuine ValueError aborts the parallel config. All
 # `AicError::PerfDatabase` messages carry this display prefix; re-raise them
 # as the class the Python route raises for the same conditions, so both
@@ -2103,7 +2103,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
                         "attention_backend": getattr(model_config, "attention_backend", None),
                         "moe_kernel_source": getattr(model_config, "moe_kernel_source", None),
                         # enable_wideep is gone from the identity: the deprecated
-                        # flag is constant False on every Task-built ModelConfig;
+                        # flag is ignored (see ModelConfig.enable_wideep);
                         # moe_comm_backend + num_gpus_per_node below carry the
                         # large-EP regime.
                         "enable_eplb": bool(getattr(model_config, "enable_eplb", False)),

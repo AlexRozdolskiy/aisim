@@ -317,6 +317,17 @@ jobs:
         env:
           AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
         run: python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/simulation-op-latency-data/simulation-op-latency-data.tar"
+      - name: Restore model configurations that are not distributed
+        # AISim distributes no model configuration and the callback check below runs offline. The files go into
+        # this checkout, never into `source`, which the wheel is built from.
+        if: hashFiles('scripts/ci/private_test_configs.py') != ''
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+          REQUIRE_PAYLOAD: ${{ github.repository == 'ai-dynamo/aisim' && '--require' || '' }}
+        run: python scripts/ci/private_test_configs.py restore --github-env ${REQUIRE_PAYLOAD}
       - name: Build exact revision
         env:
           SOURCE_SHA: ${{ matrix.sha }}
@@ -497,6 +508,18 @@ jobs:
             "${venv}/bin/python" -m pip freeze > "${RESULTS_DIR}/provenance/${side}-packages.txt"
           done
           echo "$(( $(date +%s) - started ))" > "${RESULTS_DIR}/provenance/install-seconds.txt"
+
+      - name: Restore model configurations that are not distributed
+        # AISim distributes no model configuration and this job runs offline: both revisions read the restored
+        # copies from this checkout.
+        if: hashFiles('scripts/ci/private_test_configs.py') != ''
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+          REQUIRE_PAYLOAD: ${{ github.repository == 'ai-dynamo/aisim' && '--require' || '' }}
+        run: python scripts/ci/private_test_configs.py restore --github-env ${REQUIRE_PAYLOAD}
 
       - name: Run paired benchmark
         env:

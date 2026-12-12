@@ -3,7 +3,7 @@
 # Includes changes adapted from:
 # https://github.com/ai-dynamo/aiconfigurator/blob/6290c161a354da5250c391bd43372b2e9c6f4a51/tests/cross_package/test_import_contract.py
 
-"""Module identity between the application SDK and estimator SDK."""
+"""Module map, shared types and public surface of the estimator SDK."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import importlib.resources
 import inspect
 import json
 import pickle
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -172,60 +171,48 @@ def _discover_python_leaves(root: object, prefix: str = "") -> set[str]:
 
 
 def test_import_contract_covers_every_core_sdk_leaf() -> None:
-    """A new core SDK module must add a legacy wrapper and contract case."""
+    """A new core SDK module must be added to the frozen module map above."""
     core_sdk_root = importlib.resources.files("aisim_core.sdk")
 
     assert set(CORE_SDK_LEAF_MODULES) == _discover_python_leaves(core_sdk_root)
 
 
 @pytest.mark.parametrize("module_suffix", CORE_SDK_LEAF_MODULES)
-def test_legacy_leaf_module_is_canonical_module(module_suffix: str) -> None:
-    """Every compatibility leaf must share caches and private module state."""
-    legacy_name = f"aisim.sdk.{module_suffix}"
-    canonical_name = f"aisim_core.sdk.{module_suffix}"
+def test_core_sdk_leaf_module_imports(module_suffix: str) -> None:
+    """Every module of the frozen map imports by its ``aisim_core.sdk`` path."""
+    name = f"aisim_core.sdk.{module_suffix}"
 
-    legacy_module = importlib.import_module(legacy_name)
-    canonical_module = importlib.import_module(canonical_name)
-
-    assert legacy_module is canonical_module
-    assert sys.modules[legacy_name] is sys.modules[canonical_name]
+    assert importlib.import_module(name).__name__ == name
 
 
-@pytest.mark.parametrize("namespace", ["aisim.sdk", "aisim_core.sdk"])
-def test_fpm_profile_alias_preserves_module_and_type_identity(namespace: str) -> None:
+def test_fpm_profile_imports_share_types_and_pickles() -> None:
     """All public profile imports must share the canonical classes and state."""
-    alias_name = f"{namespace}.fpm_profile"
-    alias = importlib.import_module(alias_name)
     canonical = importlib.import_module("aisim_core.sdk.fpm_profile")
     lightweight = importlib.import_module("aisim.fpm_profile")
     core_types = importlib.import_module("aisim_core.fpm_profile")
 
-    assert alias is canonical
-    assert sys.modules[alias_name] is canonical
     for name in ("FpmModelProfile", "FpmDeploymentProfile", "FpmResourceProfile"):
-        assert getattr(alias, name) is getattr(canonical, name)
         assert getattr(canonical, name) is getattr(lightweight, name)
         assert getattr(canonical, name) is getattr(core_types, name)
-        legacy_global = f"c{namespace}.fpm_profile\n{name}\n.".encode()
-        assert pickle.loads(legacy_global) is getattr(lightweight, name)
+        sdk_global = f"caisim_core.sdk.fpm_profile\n{name}\n.".encode()
+        assert pickle.loads(sdk_global) is getattr(lightweight, name)
         assert pickle.loads(f"caisim.fpm_profile\n{name}\n.".encode()) is getattr(core_types, name)
-    assert alias.load_fpm_profile is lightweight.load_fpm_profile
+    assert canonical.load_fpm_profile is lightweight.load_fpm_profile
 
 
-@pytest.mark.parametrize("namespace", ["aisim.sdk", "aisim_core.sdk"])
 @pytest.mark.parametrize(
     "name", ["GEMMQuantMode", "MoEQuantMode", "FMHAQuantMode", "KVCacheQuantMode", "CommQuantMode", "QuantMapping"]
 )
-def test_quantization_exports_preserve_shared_types_and_pickles(namespace: str, name: str) -> None:
+def test_quantization_exports_preserve_shared_types_and_pickles(name: str) -> None:
     from aisim import quantization
     from aisim_core import quantization as core_quantization
+    from aisim_core.sdk import common
 
-    alias = importlib.import_module(f"{namespace}.common")
     shared = getattr(quantization, name)
-    assert getattr(alias, name) is shared
+    assert getattr(common, name) is shared
     assert getattr(core_quantization, name) is shared
-    # Historic pickle GLOBAL references resolve through the SDK re-exports.
-    assert pickle.loads(f"c{namespace}.common\n{name}\n.".encode()) is shared
+    # Pickle GLOBAL references resolve through the SDK re-exports.
+    assert pickle.loads(f"caisim_core.sdk.common\n{name}\n.".encode()) is shared
     assert pickle.loads(f"caisim.quantization\n{name}\n.".encode()) is shared
     if name != "QuantMapping":
         for member in shared:
@@ -235,17 +222,15 @@ def test_quantization_exports_preserve_shared_types_and_pickles(namespace: str, 
             assert value == member.value
 
 
-@pytest.mark.parametrize("namespace", ["aisim.sdk", "aisim_core.sdk"])
-def test_fpm_profile_alias_instances_load_and_compile(namespace: str, tmp_path: Path) -> None:
-    """Profiles created through either facade must reach native compilation."""
+def test_fpm_profile_instances_load_and_compile(tmp_path: Path) -> None:
+    """Profiles created through the SDK module must reach native compilation."""
     from aisim_core.sdk import engine
     from aisim_core.sdk.fpm_profile import FpmModelProfile, load_fpm_profile
 
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     (checkpoint / "config.json").write_text(json.dumps({"architectures": ["ImportContractDecoderForCausalLM"]}))
-    alias = importlib.import_module(f"{namespace}.fpm_profile")
-    profile = alias.FpmModelProfile.model_validate(
+    profile = FpmModelProfile.model_validate(
         {
             "schema_version": 1,
             "model": str(checkpoint),
@@ -319,93 +304,11 @@ def test_fpm_profile_alias_instances_load_and_compile(namespace: str, tmp_path: 
     assert compiled
 
 
-@pytest.mark.parametrize("package_suffix", ["memory", "models", "operations", "speculation"])
-def test_legacy_package_reexports_canonical_public_surface(package_suffix: str) -> None:
-    """Package facades preserve child wrappers and export canonical objects."""
-    legacy_package = importlib.import_module(f"aisim.sdk.{package_suffix}")
-    canonical_package = importlib.import_module(f"aisim_core.sdk.{package_suffix}")
-
-    assert legacy_package.__all__ == canonical_package.__all__
-    for public_name in canonical_package.__all__:
-        assert getattr(legacy_package, public_name) is getattr(canonical_package, public_name)
-
-
-def test_models_package_delegates_private_registry() -> None:
-    """Private registry access sees the canonical registry, not a copied one."""
-    legacy_models = importlib.import_module("aisim.sdk.models")
-    canonical_models = importlib.import_module("aisim_core.sdk.models")
-
-    assert legacy_models._MODEL_REGISTRY is canonical_models._MODEL_REGISTRY
-
-
-@pytest.mark.parametrize(
-    ("package_suffix", "attribute"),
-    [
-        ("models", "_get_model_info"),
-        ("operations", "clear_all_op_caches"),
-    ],
-)
-def test_legacy_package_patch_updates_canonical_package(package_suffix: str, attribute: str) -> None:
-    """Patching a legacy package attribute must affect canonical code."""
-    canonical_package = importlib.import_module(f"aisim_core.sdk.{package_suffix}")
-
-    with patch(f"aisim.sdk.{package_suffix}.{attribute}") as mocked:
-        assert getattr(canonical_package, attribute) is mocked
-
-    assert getattr(canonical_package, attribute) is not mocked
-
-
-@pytest.mark.parametrize(
-    ("package_suffix", "attribute"),
-    [
-        ("memory", "estimate_state_cache"),
-        ("models", "get_model"),
-        ("models.blocks", "MoEBlockShape"),
-        ("operations", "clear_all_op_caches"),
-        ("speculation", "NullScheme"),
-        ("work_delta", "solve_cell"),
-    ],
-)
-def test_legacy_package_monkeypatch_restores_canonical_attribute(package_suffix: str, attribute: str) -> None:
-    """Patch teardown must preserve the API for subsequent SDK consumers."""
-    legacy = importlib.import_module(f"aisim.sdk.{package_suffix}")
-    canonical = importlib.import_module(f"aisim_core.sdk.{package_suffix}")
-    original = getattr(canonical, attribute)
-    assert vars(legacy)[attribute] is original
-    assert vars(legacy)["__name__"] == legacy.__name__
-    assert legacy.__name__ != canonical.__name__
-    assert vars(legacy)["__path__"] == legacy.__path__
-
-    # Introspection returns a detached snapshot, with local metadata winning.
-    namespace = vars(legacy)
-    namespace[attribute] = object()
-    namespace["__name__"] = "snapshot_only"
-    assert getattr(legacy, attribute) is original
-    assert getattr(canonical, attribute) is original
-    assert vars(legacy)["__name__"] == legacy.__name__
-
-    replacement = object()
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(legacy, attribute, replacement)
-        assert getattr(canonical, attribute) is replacement
-        assert vars(legacy)[attribute] is replacement
-    assert getattr(canonical, attribute) is original
-    assert getattr(legacy, attribute) is original
-
-    # Changes made through the canonical namespace must also be visible.
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(canonical, attribute, replacement)
-        assert getattr(legacy, attribute) is replacement
-        assert vars(legacy)[attribute] is replacement
-    assert vars(legacy)[attribute] is original
-
-
-@pytest.mark.parametrize("namespace", ["aisim.sdk", "aisim_core.sdk"])
-def test_memory_package_patch_reaches_kv_cache(namespace: str) -> None:
+def test_memory_package_patch_reaches_kv_cache() -> None:
     """Patching a KV-capacity name on the package must reach kv_cache's callers."""
     kv_cache = importlib.import_module("aisim_core.sdk.memory.kv_cache")
 
-    with patch(f"{namespace}.memory.get_model") as mocked:
+    with patch("aisim_core.sdk.memory.get_model") as mocked:
         assert kv_cache.get_model is mocked
 
     assert kv_cache.get_model is not mocked
@@ -414,12 +317,10 @@ def test_memory_package_patch_reaches_kv_cache(namespace: str) -> None:
 def test_operations_baseline_exports_survive() -> None:
     """Frozen baseline of the public ``operations`` surface.
 
-    The facade tests above compare the two LIVE facades to each other, so
-    they stay green even when a previously exported name disappears from
-    both at once. This literal list pins the surface as of the Python
-    engine-step retirement (#1521): removing a name from it is a public-SDK
-    break and must be a deliberate, reviewed edit here — after a deprecation
-    window — never a side effect.
+    This literal list pins the surface as of the Python engine-step
+    retirement (#1521): removing a name from it is a public-SDK break and
+    must be a deliberate, reviewed edit here — after a deprecation window —
+    never a side effect.
     """
     baseline = {
         # (Mamba2 removed deliberately: the deprecated composite's window
@@ -442,7 +343,7 @@ def test_operations_baseline_exports_survive() -> None:
         "ElementWise",
         "P2P",
     }
-    operations = importlib.import_module("aisim.sdk.operations")
+    operations = importlib.import_module("aisim_core.sdk.operations")
     exported = set(operations.__all__)
     missing = baseline - exported
     assert not missing, f"public operations exports removed without a deprecation window: {sorted(missing)}"
@@ -461,7 +362,7 @@ def test_fpm_forward_op_keeps_legacy_constructor_layout() -> None:
     """
     import inspect
 
-    from aisim.sdk.operations import FPMForwardOp
+    from aisim_core.sdk.operations import FPMForwardOp
 
     signature = inspect.signature(FPMForwardOp.__init__)
     positional = [name for name, param in signature.parameters.items() if param.kind != inspect.Parameter.KEYWORD_ONLY]
@@ -469,30 +370,8 @@ def test_fpm_forward_op_keeps_legacy_constructor_layout() -> None:
     assert signature.parameters["execution"].kind == inspect.Parameter.KEYWORD_ONLY
 
 
-def test_representative_from_imports_return_canonical_objects() -> None:
-    """The user-facing from-import form remains backward compatible."""
-    from aisim.sdk.config import ModelConfig as LegacyModelConfig
-    from aisim.sdk.models import GPTModel as LegacyGPTModel
-    from aisim.sdk.operations import GEMM as LEGACY_GEMM
-    from aisim_core.sdk.config import ModelConfig
-    from aisim_core.sdk.models import GPTModel
-    from aisim_core.sdk.operations import GEMM
+def test_speculation_package_resolves_the_scheme_class_of_its_leaf_module() -> None:
+    speculation = importlib.import_module("aisim_core.sdk.speculation")
+    mtp = importlib.import_module("aisim_core.sdk.speculation.mtp")
 
-    assert LegacyModelConfig is ModelConfig
-    assert LegacyGPTModel is GPTModel
-    assert LEGACY_GEMM is GEMM
-
-
-@pytest.mark.parametrize("module_suffix", [name for name in CORE_SDK_LEAF_MODULES if name.startswith("speculation.")])
-def test_aisim_speculation_leaf_preserves_identity(module_suffix: str) -> None:
-    preferred = importlib.import_module(f"aisim_core.sdk.{module_suffix}")
-    canonical = importlib.import_module(f"aisim_core.sdk.{module_suffix}")
-    assert preferred is canonical
-
-
-def test_aisim_speculation_package_preserves_registry() -> None:
-    preferred = importlib.import_module("aisim.sdk.speculation")
-    canonical = importlib.import_module("aisim_core.sdk.speculation")
-    for name in canonical.__all__:
-        assert getattr(preferred, name) is getattr(canonical, name)
-    assert preferred.get_spec_scheme_cls("mtp") is importlib.import_module("aisim_core.sdk.speculation.mtp").MTPScheme
+    assert speculation.get_spec_scheme_cls("mtp") is mtp.MTPScheme

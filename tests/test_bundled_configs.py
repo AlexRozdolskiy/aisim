@@ -398,26 +398,21 @@ def test_paths_are_unambiguous_and_relative(path):
         checker.relative_path(path)
 
 
-def test_current_inventory_is_complete_and_does_not_relabel_unknowns():
+def test_no_model_configuration_is_distributed():
+    # The source tree holds none, and the inventory lists none: a file added to either fails this check.
     entries, _ = checker.validate(checker.ROOT, checker.ROOT / checker.INVENTORY)
-    for entry in entries:
-        if entry["origin"] == "legacy_unresolved":
-            assert entry["license"] == "UNKNOWN"
-    qwen_max = [e for e in entries if "Qwen3.8-2.4T" in e["path"]]
-    qwen_next = [e for e in entries if "Qwen3.8-Flash-Next" in e["path"]]
-    llama = [e for e in entries if "Llama-4-" in e["path"]]
-    assert len(qwen_max) == len(qwen_next) == len(llama) == 2
-    assert {e["license"] for e in qwen_max} == {"LicenseRef-Qwen3.8-Max"}
-    assert {e["license"] for e in qwen_next} == {"LicenseRef-Qwen-Community-1.0"}
-    assert {e["license"] for e in llama} == {"LicenseRef-Llama-4-Community"}
+    assert entries == []
+    inventory = json.loads((checker.ROOT / checker.INVENTORY).read_text())
+    assert inventory["files"] == [] and inventory["licenses"] == {}
+    assert not list((checker.ROOT / "python/aisim/src/aisim_core/model_configs").glob("*"))
 
 
 def test_packaged_deepseek_v3_notice_preserves_unresolved_scope(tmp_path):
-    entries = checker.inventory_entries(checker.ROOT / checker.INVENTORY)
-    name = "aisim_core/model_configs/deepseek-ai--DeepSeek-V3_config.json"
-    entry = entries[name]
-    assert entry["origin"] == "legacy_unresolved"
-    assert entry["license"] == "UNKNOWN"
+    # The configuration is no longer distributed; its retained notice still records the unresolved scope.
+    entry = {
+        "source": {"revision": "e815299b0bcbac849fa540c768ef21845365c9eb"},
+        "notice": {"section": "DeepSeek V3 configuration license scope unresolved"},
+    }
     canonical = (checker.ROOT / "THIRD_PARTY_NOTICES.md").read_bytes()
     packaged = checker.ROOT / "python/aisim/THIRD_PARTY_NOTICES.md"
     assert packaged.read_bytes() == canonical
@@ -439,8 +434,18 @@ def test_packaged_deepseek_v3_notice_preserves_unresolved_scope(tmp_path):
 
 @pytest.mark.parametrize("missing_license", ["GLM-5.3 License", "NVIDIA Open Model Agreement"])
 def test_nvfp4_notice_requires_both_license_texts(tmp_path, missing_license):
-    name = "aisim_core/model_configs/nvidia--GLM-5.3-NVFP4_config.json"
-    entry = checker.inventory_entries(checker.ROOT / checker.INVENTORY)[name]
+    # The configuration is no longer distributed; its retained notice still has to carry both license texts.
+    entry = {
+        "path": "aisim_core/model_configs/nvidia--GLM-5.3-NVFP4_config.json",
+        "source": {"revision": "e3b8f9f2fad29727dfa95e766c5cac18ea1414bf"},
+        "copyright_owner": "NVIDIA CORPORATION & AFFILIATES",
+        "notice": {
+            "file": "THIRD_PARTY_NOTICES.md",
+            "section": "NVIDIA GLM-5.3-NVFP4 model configuration files",
+            "license_text_sha256": "799db03d1d23633b94d4984ac08aed81e72d34ff8c83bba33124825388bf1ea5",
+            "required_attribution": ["NVIDIA CORPORATION & AFFILIATES", "Z.AI"],
+        },
+    }
     canonical = (checker.ROOT / "THIRD_PARTY_NOTICES.md").read_text()
     section = entry["notice"]["section"]
     pattern = r"^## " + re.escape(section) + r"\s*\n(.*?)(?=^## |\Z)"

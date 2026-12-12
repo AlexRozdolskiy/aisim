@@ -107,7 +107,7 @@ Field tables on these pages use the following columns:
 | `engine.hardware` | Required | `auto` allowed | System identifier, such as `h200_sxm`. `auto` is recommendation-only and resolves from `optimization.hardware`. |
 | `engine.backend` | `vllm` | `{choices: [vllm, sglang]}` | `vllm`, `sglang`, or `trtllm`. Selects both the scheduler semantics and the performance data. |
 | `engine.backend_version` | `current` without an FPM profile | fixed | Selects performance data. Without an FPM profile, use a queryable alias or its version for the hardware and backend. An FPM profile requires the literal version of a matching deployment. A grouped cache with prefix caching enabled or with prefill and decode ranks requires `0.31.0`, `0.32.0` or `0.33.0`. Replay passes this release to the rank as `vllm_version` for its prefix and transfer rules. See [backend versions](#backend-versions) and [grouped caches](kv-cache.md#other-cache-modes). |
-| `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. |
+| `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. For fixed synthetic AFD traffic, omission reserves the workload length while retaining the model ceiling and default prefill budget; explicit `max` reserves the model window. See [AFD memory and capacity](analytical.md#memory-and-capacity). |
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
@@ -302,19 +302,12 @@ output of the job when it ends.
   for it.
 - With more workers, the outputs of a pass are split over the servers and
   each server handles fewer of them.
-- Native trace replay hashes the explicit request ID to select a detokenizer.
-  Replaying a Mooncake trace with the same IDs and server count gives the same
-  assignments, including when the trace specifies only output lengths. Repeated
-  IDs share a server and each row still runs as a separate request. Without an
-  explicit ID, native trace loading selects the server using the runtime request
-  UUID.
-- The static Python runner gives Mooncake rows without a source ID a generated
-  request `id` in the `ReplaySpec`, such as `trace-1`. Detokenizer placement
-  hashes that generated ID.
-- Agentic replay uses its deterministic runtime request UUID. Snapshot lanes
-  can replay the same source request concurrently; their shared authored ID
-  remains source correlation, while their distinct runtime UUIDs preserve
-  independent detokenizer assignments.
+- Replay hashes the request ID supplied by an agentic trace, a Mooncake row or
+  a static replay request to select its detokenizer. Repeated Mooncake IDs
+  share a server and each row completes independently. In native Mooncake
+  replay, a missing or blank ID uses the request's position among unnamed
+  arrivals. The static Python runner supplies a generated ID for unnamed
+  rows. Replaying identical input keeps the same assignments.
 - A job's outputs reach the client together. vLLM hands a pass's outputs to
   the connections in chunks of `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` (128 by
   default), so with more than 128 outputs per server in one pass, replay

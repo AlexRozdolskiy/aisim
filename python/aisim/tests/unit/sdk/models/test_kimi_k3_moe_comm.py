@@ -7,9 +7,9 @@ import json
 
 import pytest
 
-from aisim.sdk import config
-from aisim.sdk.models import get_model
-from aisim.sdk.operations import CustomAllReduce
+from aisim_core.sdk import config
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.operations import CustomAllReduce
 
 pytestmark = pytest.mark.unit
 

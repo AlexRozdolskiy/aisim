@@ -101,8 +101,8 @@ Anonymous downloads are rate limited (HTTP 429), and the op-latency database is 
 download without a token can stall for minutes. AISim retries a rate limit with backoff, but a token avoids it. When no token is found, `init` says so on stderr and, in a
 terminal, offers a hidden prompt: paste a free read-only token from <https://huggingface.co/settings/tokens>, or
 press Enter to continue anonymously. A pasted token is validated and saved by Hugging Face's own login, so every
-Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model it does not
-bundle; it is never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
+Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model; it is
+never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
 `HUGGING_FACE_HUB_TOKEN`, then the saved login (`$HF_HOME/token`), then anonymous requests;
 `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` skips all three. Without a
 terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` skips the step, and so does
@@ -120,13 +120,19 @@ init config after asking for confirmation. The next prediction downloads the dat
 
 ### Hugging Face model configs
 
-AISim bundles the `config.json` of a fixed set of models. For any other model ID, such as `Qwen/Qwen3-32B` when it
-is not bundled, AISim reads the model's small JSON files from its Hugging Face repository: `config.json`, the
-optional `hf_quant_config.json`, and the processor files (`preprocessor_config.json`,
+AISim distributes no model configuration file: the repository and the wheel hold none. For a model ID, such as
+`Qwen/Qwen3-32B`, AISim reads the model's small JSON files from its Hugging Face repository:
+`config.json`, the optional `hf_quant_config.json`, and the processor files (`preprocessor_config.json`,
 `video_preprocessor_config.json`) of the multimodal families that use them (Llama 4, Kimi and Qwen3-VL). They are
 cached on your machine under `model-configs/` in the data cache (`$AISIM_DATA_CACHE`, default
 `~/.cache/aisim/data`). AISim never ships or copies these files; each user downloads them from Hugging Face with
 their own token.
+
+A local model directory is read instead of Hugging Face and must contain the checkpoint's `config.json`.
+The supported IDs `Qwen/Qwen3-32B-FP8-Static-PerTensor` and
+`nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8` have no public Hugging Face repository, so pass a local
+directory for them. For Nemotron Ultra FP8, also include the checkpoint's `hf_quant_config.json`:
+it declares FP8 weights and KV cache, and omitting it can select BF16 defaults.
 
 | Behavior | Detail |
 |---|---|
@@ -158,7 +164,7 @@ AISIM_DATA_OFFLINE=1 aisim predict ...                    # later, with no netwo
 
 | Status | Meaning | Effect on exit status |
 |---|---|---|
-| `bundled` | AISim ships this model's config; nothing to fetch. | none |
+| `bundled` | A file for this model was placed in the package's `model_configs` directory (CI restores reviewed copies there); nothing to fetch. | none |
 | `cached` | Everything AISim reads for the model is already cached. | none |
 | `fetched` | Downloaded now. | none |
 | `skipped` | Gated, denied (HTTP 401 or 403) or missing `config.json` (HTTP 404). A warning on stderr names the model and the fix. | none |
@@ -479,8 +485,8 @@ state that reason. Native AFD exports operation-energy evidence; numeric power
 depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 `power_coverage` in native Replay and unified prediction and publish `power_w`
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
-numeric. The SDK applies the same coverage gate to supported static, aggregate,
-and disaggregated schema-8 FPM results. `aisim predict` does not
+numeric. The SDK applies the same coverage gate to supported static and aggregate
+schema-8 FPM results. `aisim predict` does not
 support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 

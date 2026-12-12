@@ -17,10 +17,8 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 import yaml
 
@@ -30,7 +28,6 @@ from aisim.generator.api import (
     generate_from_request,
 )
 from aisim.generator.builders.slurm_runtime import Supervisor
-from aisim.generator.module_bridge import task_config_to_generator_config
 from aisim.generator.naive import build_naive_generator_params
 from aisim.generator.request import (
     ModelFacts,
@@ -305,9 +302,8 @@ def test_typed_request_preserves_cluster_overrides(tmp_path):
     assert "benchmark.sbatch" in generate_from_request(req, output_dir=str(tmp_path))
 
 
-@pytest.mark.parametrize("source", ["sdk", "sweeper"])
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-def test_sdk_and_sweeper_inputs_reach_persisted_slurm_bundle(source, mode, tmp_path):
+def test_sweeper_inputs_reach_persisted_slurm_bundle(mode, tmp_path):
     overrides = {
         "generator_dynamo_version": "1.2.0",
         "rule": "benchmark",
@@ -328,70 +324,40 @@ def test_sdk_and_sweeper_inputs_reach_persisted_slurm_bundle(source, mode, tmp_p
     }
     original_overrides = copy.deepcopy(overrides)
     roles = {"agg": (2, 8)} if mode == "agg" else {"prefill": (1, 8), "decode": (2, 16)}
-    if source == "sdk":
-        task = SimpleNamespace(
-            primary_backend_name="vllm",
-            primary_system_name="h200_sxm",
-            primary_backend_version="0.20.1",
-            primary_model_path="/models/Qwen3",
-            prefix=0,
-            is_moe=False,
-            nextn=0,
-            nextn_accepted=None,
-            serving_mode=mode,
-            total_gpus=0,
-            prefill_system_name="h200_sxm",
-            decode_system_name="h200_sxm",
-            isl=512,
-            osl=128,
-            ttft=2000.0,
-            tpot=50.0,
+    config = {
+        "deployment_mode": mode,
+        "model_name": "/models/Qwen3",
+        "backend": "vllm",
+        "backend_version": "0.20.1",
+        "hardware_sku": "h200_sxm",
+        "context_length": 8192,
+        "used_gpus": 4 if mode == "agg" else 6,
+    }
+    for role, (count, batch_size) in roles.items():
+        prefix = "" if role == "agg" else f"{role}_"
+        config.update(
+            {
+                f"{prefix}tp": 2,
+                f"{prefix}pp": 1,
+                f"{prefix}attention_dp": 1,
+                f"{prefix}moe_tp": 1,
+                f"{prefix}moe_ep": 1,
+                f"{prefix}replicas": count,
+                f"{role}_max_num_seqs": batch_size,
+                f"{role}_max_num_batched_tokens": 4096,
+                f"{role}_block_size": 16,
+                f"{role}_gpu_memory_utilization": 0.9,
+            }
         )
-        row = {}
-        for role, (count, batch_size) in roles.items():
-            prefix = {"agg": "", "prefill": "(p)", "decode": "(d)"}[role]
-            row.update(
-                {f"{prefix}{key}": value for key, value in {"tp": 2, "workers": count, "bs": batch_size}.items()}
-            )
-        params = task_config_to_generator_config(task, pd.Series(row), overrides, num_gpus_per_node=8)
-        generate_backend_artifacts(
-            params, "vllm", backend_version="0.20.1", deployment_target="slurm", output_dir=str(tmp_path)
-        )
-    else:
-        config = {
-            "deployment_mode": mode,
-            "model_name": "/models/Qwen3",
-            "backend": "vllm",
-            "backend_version": "0.20.1",
-            "hardware_sku": "h200_sxm",
-            "context_length": 8192,
-            "used_gpus": 4 if mode == "agg" else 6,
-        }
-        for role, (count, batch_size) in roles.items():
-            prefix = "" if role == "agg" else f"{role}_"
-            config.update(
-                {
-                    f"{prefix}tp": 2,
-                    f"{prefix}pp": 1,
-                    f"{prefix}attention_dp": 1,
-                    f"{prefix}moe_tp": 1,
-                    f"{prefix}moe_ep": 1,
-                    f"{prefix}replicas": count,
-                    f"{role}_max_num_seqs": batch_size,
-                    f"{role}_max_num_batched_tokens": 4096,
-                    f"{role}_block_size": 16,
-                    f"{role}_gpu_memory_utilization": 0.9,
-                }
-            )
-        request = from_sweeper_candidate(
-            {"config": config, "used_gpus": config["used_gpus"]},
-            workload={"isl": 512, "osl": 128},
-            deployment_target="slurm",
-            output_dir=str(tmp_path),
-            generator_overrides=overrides,
-            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-        )
-        generate_from_request(request)
+    request = from_sweeper_candidate(
+        {"config": config, "used_gpus": config["used_gpus"]},
+        workload={"isl": 512, "osl": 128},
+        deployment_target="slurm",
+        output_dir=str(tmp_path),
+        generator_overrides=overrides,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+    )
+    generate_from_request(request)
 
     assert overrides == original_overrides
     spec = json.loads((tmp_path / "deployment.json").read_text())
@@ -422,9 +388,8 @@ def test_sdk_and_sweeper_inputs_reach_persisted_slurm_bundle(source, mode, tmp_p
             assert argv[argv.index("--disaggregation-mode") + 1] == name.split("-")[0]
         else:
             assert "--disaggregation-mode" not in argv
-        if source == "sweeper":
-            assert argv[argv.index("--max-num-batched-tokens") + 1] == "4096"
-            assert argv[argv.index("--max-model-len") + 1] == "8192"
+        assert argv[argv.index("--max-num-batched-tokens") + 1] == "4096"
+        assert argv[argv.index("--max-model-len") + 1] == "8192"
 
     for operation, filename in (("serve", "deploy.sbatch"), ("benchmark", "benchmark.sbatch")):
         job = (tmp_path / filename).read_text()

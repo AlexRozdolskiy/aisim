@@ -2714,6 +2714,64 @@ def measured_profile_roots(profile_dict, tmp_path, monkeypatch):
     return make_root
 
 
+def test_profile_resolved_cache_dtype_survives_sweeper_launch_artifacts(
+    profile_dict, checkpoint_configs, measured_profile_roots
+):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+
+    model_name = "Qwen/Qwen3-8B"
+    checkpoint_configs[model_name] = utils._load_pre_downloaded_hf_config(model_name)
+    profile_dict.update(model=model_name, architecture="Qwen3ForCausalLM", num_experts=0)
+    profile_dict["deployments"][0].update(gemm_quant_mode="bfloat16", moe_quant_mode="bfloat16")
+    config = _request(profile_dict, "direct", systems_paths=[measured_profile_roots("sweeper-launch", "genuine")])
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        diagnostics = model.diagnostics()
+        assert diagnostics["readiness"] == "ready"
+        resolved = diagnostics["provenance"]["config"]
+        assert resolved["kvcache_quant_mode"] == "fp8"
+    finally:
+        model.close()
+
+    # This is the saved public candidate shape: profile defaults live in each
+    # role's resolved estimator, while the user's top-level dtype is still unset.
+    candidate = json.loads(
+        json.dumps(
+            {
+                "config": {
+                    "deployment_mode": "agg",
+                    "model_name": model_name,
+                    "backend": "vllm",
+                    "backend_version": "0.25.1",
+                    "hardware_sku": "h200_sxm",
+                    "context_length": 4096,
+                    "tp": 2,
+                    "pp": 1,
+                    "attention_dp": 1,
+                    "moe_tp": 2,
+                    "moe_ep": 1,
+                    "replicas": 1,
+                    "used_gpus": 2,
+                    "agg_max_num_batched_tokens": 8192,
+                    "agg_max_num_seqs": 256,
+                    "agg_block_size": 64,
+                    "kvcache_quant_mode": None,
+                    "forward_pass_estimators": {"agg": {"config": resolved, "diagnostics": diagnostics}},
+                }
+            }
+        )
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+    )
+    artifacts = generate_from_request(request)
+    for name in ("run_0.sh", "k8s_deploy.yaml"):
+        assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?fp8\b", artifacts[name])
+
+
 @pytest.mark.parametrize("memory_state", ["pending", "runtime"])
 def test_direct_timings_work_without_declared_memory(profile_dict, measured_profile_roots, memory_state):
     resources = profile_dict["deployments"][0]["resources"]

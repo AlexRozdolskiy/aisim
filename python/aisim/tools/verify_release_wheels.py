@@ -33,6 +33,19 @@ LEGAL_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 OP_LATENCY_PIN = "aisim_core/data/op_latency_pin.json"
 OP_DATA_PREFIX = "aisim_core/systems/data/"
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+RETIRED_AIC_FILES = {
+    "aisim/generator/module_bridge.py",
+    "aisim/sdk/inference_session.py",
+    "aisim/sdk/moe_comm_resolver.py",
+    "aisim/sdk/pareto_analysis.py",
+    "aisim/sdk/picking.py",
+    "aisim/sdk/predict.py",
+    "aisim/sdk/predictor.py",
+    "aisim/sdk/speculative.py",
+    "aisim/sdk/sweep.py",
+    "aisim/sdk/task_v1_compat.py",
+    "aisim/sdk/task_v2.py",
+}
 
 
 def _wheel_files(wheel: Path) -> tuple[set[str], Message]:
@@ -137,7 +150,8 @@ def _source_payloads() -> set[str]:
     expected: set[str] = set()
     for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
         _add_source_tree(expected, source_root / package, package)
-    expected.discard("aisim/sdk/config_adapter/README.md")
+    # A model configuration restored into the checkout for the tests is never part of the wheel.
+    expected = {name for name in expected if "/model_configs/" not in name}
     collector_root = Path(__file__).resolve().parents[1] / "collector"
     expected.update({"collector/__init__.py", "collector/model_cases.py", "collector/skips.py"})
     for pattern in ("cases/**/*.yaml", "fpm_forward/**/*.py", "fpm_forward/runtime/fpm_exec.sh"):
@@ -184,7 +198,16 @@ def _requirement_name(requirement: str) -> str:
 def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     names, metadata = _wheel_files(wheel)
     payload = _payload_files(names)
-    legacy = sorted(name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/")))
+    # Checked before the alias package, so a retired AIC file is reported as one.
+    retired = sorted(
+        name for name in names if name in RETIRED_AIC_FILES or name.startswith("aisim/sdk/config_adapter/")
+    )
+    if retired:
+        raise RuntimeError(f"{wheel.name}: retired AIC payload is still present: {retired}")
+    # AISim 0.15.0 is the last release that ships ``aisim/sdk/``, the aliases of the core SDK.
+    legacy = sorted(
+        name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/", "aisim/sdk/"))
+    )
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
     removed = _spica_entries(names)
@@ -194,14 +217,17 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     if infra:
         raise RuntimeError(f"{wheel.name}: infra-only payload must not be packaged: {infra}")
 
+    # AISim distributes no model configuration. A file restored into a checkout for the tests must never be packaged.
+    configs = sorted(name for name in names if "/model_configs/" in name)
+    if configs:
+        raise RuntimeError(f"{wheel.name}: model configuration files must not be packaged: {configs}")
+
     required = {
         "aisim/__init__.py",
         "aisim_core/__init__.py",
         "aisim/generator/api.py",
-        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
         "aisim_core/_native.py",
         "aisim_core/_native.pyi",
-        "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
         "aisim_core/sdk/engine.py",
         "aisim_core/systems/h100_sxm.yaml",
     }

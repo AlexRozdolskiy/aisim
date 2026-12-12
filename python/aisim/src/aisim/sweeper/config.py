@@ -13,8 +13,7 @@ These Pydantic models are the single source of truth for the search inputs. See 
 - :class:`SmartSearchConfig`  — top-level bundle; one YAML maps to this
 - :class:`Candidate`          — one evaluated configuration + its replay metrics
 
-Field names are snake_case to match AIConfigurator's ``Task`` convention so the
-eventual merge into an AIC sweep task is mechanical.
+Field names are snake_case.
 """
 
 from __future__ import annotations

@@ -211,9 +211,9 @@ def test_xop_transfer_is_refused_for_an_architecture_it_was_not_calibrated_on():
     its silicon miss and EMPIRICAL reaches it directly. Both must surface the
     typed ``EmpiricalNotImplementedError`` naming the calibrated architecture.
     """
-    from aisim.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
-    from aisim.sdk.perf_database import get_database_view
     from aisim_core.sdk.errors import EmpiricalNotImplementedError
+    from aisim_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
+    from aisim_core.sdk.perf_database import get_database_view
 
     def build(cls):
         return cls(
