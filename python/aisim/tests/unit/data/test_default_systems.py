@@ -117,6 +117,99 @@ def test_a_branch_revision_is_resolved_through_the_dataset(published, monkeypatc
     assert root.name.startswith(f"o__n-{SHA}-")  # named by the commit, not by the branch
 
 
+@pytest.mark.parametrize("repo", ["nvidia/aisimulate-fpm-dataset", "ai-dynamo/aisim-data"])
+@pytest.mark.parametrize("counter", [False, True])
+def test_default_fleet_selects_operation_transport_before_counting(published, monkeypatch, repo, counter):
+    class Buffered(DirTransport):
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            for chunk in super().open_file(repo, sha, path):
+                self.received_bytes += len(chunk)
+                yield chunk
+
+    transport = Buffered(published) if counter else DirTransport(published)
+    monkeypatch.setenv(ds.DATASET_ENV, f"{repo}@main")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    with data_download_budget():
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        root = Path(ds.default_systems_path())
+        assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+        ledger = json.loads(Path(shared_data_download_budget()).read_text())
+        assert sum(ledger.values()) == sum((published / p).stat().st_size for p in transport.opened)
+    assert all(not p.startswith("data/fpm/") for p in transport.opened)
+
+
+@pytest.mark.parametrize("hit", [False, True])
+def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatch, hit):
+    class Moving(DirTransport):
+        revision = SHA
+
+        def resolve_revision(self, repo, revision):
+            return self.revision
+
+    transport = Moving(published)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    if hit:
+        ds.default_systems_path(transport=transport)
+
+    class Interleaved(dict):
+        armed = True
+
+        def replace_from_another_request(self):
+            if self.armed:
+                self.armed = False
+                transport.revision = "c" * 40
+                ds.default_systems_path(transport=transport)
+
+        def get(self, key):
+            captured = super().get(key)
+            if hit:
+                self.replace_from_another_request()
+            return captured
+
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if not hit:
+                self.replace_from_another_request()
+
+    # Deterministically interleave another complete request after A captures
+    # its hit, or publishes its newly composed root, but before A returns.
+    monkeypatch.setattr(ds, "_resolved", Interleaved(ds._resolved))
+    root = Path(ds.default_systems_path(transport=transport))
+    assert json.loads((root / ds.MARKER).read_text())["revision"] == SHA
+    assert next(iter(ds._resolved.values()))[0] == "c" * 40
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_buffered_fleet_metadata_is_charged_before_the_next_admission(published, tmp_path, interrupted):
+    from aisim_core.data.fetch import BudgetExceededError, Cache
+
+    catalog = "catalog/dataset.json"
+    index = json.loads((published / catalog).read_bytes())["categories"]["op-latency"]["index"]
+    cap = (published / catalog).stat().st_size + index["bytes"]
+
+    class Buffered(DirTransport):
+        received_bytes = 0
+
+        def file_size(self, repo, sha, path):
+            return (self.root / path).stat().st_size
+
+        def open_file(self, repo, sha, path):
+            self.opened.append(path)
+            self.received_bytes += (self.root / path).stat().st_size + (index["bytes"] - 1 if path == catalog else 0)
+            if interrupted:
+                raise ConnectionError("interrupted fleet metadata")
+            yield (self.root / path).read_bytes()
+
+    transport = Buffered(published)
+    counted = ds._FleetCountingTransport(transport)
+    with pytest.raises(ConnectionError if interrupted else BudgetExceededError):
+        ds._fetch_all("o/n", SHA, Cache(tmp_path / "fleet"), offline=False, max_bytes=cap, transport=counted)
+    assert transport.opened == [catalog]
+    assert counted.downloaded_bytes == cap - 1
+
+
 def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, published, tmp_path, monkeypatch):
     import pyarrow.parquet as pq
 

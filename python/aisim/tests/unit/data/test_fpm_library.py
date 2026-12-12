@@ -42,6 +42,7 @@ from aisim_core.data.loaders import FpmLoader, LoaderError, _resolve_library_res
 from aisim_core.data.schemas import SCHEMA_MODELS, check_snapshots, render_snapshot
 from aisim_core.sdk import RustForwardPassPerfModel, engine, memory
 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory, load_fpm_profile
+from tests.unit.data.test_op_publish import tree as operation_tree  # noqa: F401
 from tests.unit.sdk.test_fpm_profile import (  # noqa: F401
     PROFILE_REVISION,
     _fail_graph,
@@ -136,7 +137,16 @@ def profile(profile_dict, monkeypatch):  # noqa: F811
     return profile_dict
 
 
-def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=False, sidecar_extra=None, version=6):
+def make_entry(
+    root: Path,
+    profile: dict,
+    *,
+    resources=None,
+    with_measurements=False,
+    sidecar_extra=None,
+    version=6,
+    model="MiniMaxAI/MiniMax-M2.7",
+):
     """Write one published-shaped entry. Measurement files exist only on request, to prove they are never needed."""
     directory = root / ENTRY / "fpm"
     directory.mkdir(parents=True, exist_ok=True)
@@ -212,7 +222,7 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
         framework="vllm",
         framework_version="0.25.1",
         operation_family=None,
-        model="MiniMaxAI/MiniMax-M2.7",
+        model=model,
         effective_settings={"parallelism_label": "tp4"},
         unresolved_identity=None,
         parallelism={"aggregated": {"tp": 4, "moe_tp": 4}},
@@ -3391,6 +3401,115 @@ def _write_entry_catalog(root):
             }
         )
     )
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
+    root,
+    operation_tree,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    shared,
+):
+    from contextlib import contextmanager
+
+    from aisim_core.data import default_systems as ds
+    from aisim_core.data import ensure as ensure_mod
+    from aisim_core.data.ensure import DataPin, data_download_budget, ensure_data, shared_data_download_budget
+    from aisim_core.sdk import perf_database
+    from tests.unit.data.test_fetch import FakeTransport
+    from tests.unit.data.test_op_publish import _build
+
+    # A complete synthetic profile avoids private checkpoint fixtures while
+    # still exercising the real FPM loader, staging, and default-fleet lookup.
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"architectures": ["SyntheticStagingForCausalLM"]}))
+    resources = {
+        **RESOURCES,
+        "weights_bytes": 100,
+        "activations_bytes": 20,
+        "runtime_overhead_bytes": 30,
+        "comm_overhead_bytes": 50,
+    }
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": PROFILE_REVISION,
+        "architecture": "SyntheticStagingForCausalLM",
+        "context_length": 4096,
+        "num_experts": 64,
+        "provenance": "Synthetic staging fixture; not silicon data.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 4,
+                "dp": 1,
+                "moe_tp": 4,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8_block",
+                "moe_quant_mode": "fp8_block",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "resources": resources,
+            }
+        ],
+    }
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    make_entry(root, profile, resources=resources, model=str(checkpoint))
+    _write_entry_catalog(root)
+    operations = tmp_path / "published-operations"
+    _build(operation_tree, operations)
+    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    dataset = json.loads(files["catalog/dataset.json"])
+    files.update({p.relative_to(operations).as_posix(): p.read_bytes() for p in operations.rglob("*") if p.is_file()})
+    dataset["categories"].update(json.loads(files["catalog/dataset.json"])["categories"])
+    files["catalog/dataset.json"] = json.dumps(dataset).encode()
+    transport = FakeTransport(files)
+    cache = tmp_path / "cold-cache"
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
+    monkeypatch.setenv(ds.DATASET_ENV, f"{REPO}@{SHA}")
+    for name in (ds.LOCAL_ENV, "AISIM_DATA_OFFLINE", "AICONFIGURATOR_SYSTEMS_PATH", "AISIM_DATA_MAX_BYTES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(ds, "_resolved", {})
+
+    real_lock = ensure_mod._budget_lock
+    held = set()
+
+    @contextmanager
+    def nonrecursive_lock(path):
+        # Fail at the second acquisition rather than waiting for SQLite's
+        # hour-long timeout; every first acquisition still takes the OS lock.
+        assert path not in held, "staging reacquired its active pin lock"
+        held.add(path)
+        try:
+            with real_lock(path):
+                yield
+        finally:
+            held.remove(path)
+
+    monkeypatch.setattr(ensure_mod, "_budget_lock", nonrecursive_lock)
+    with data_download_budget():
+        if shared:
+            shared_data_download_budget()
+        pin = DataPin(repo=REPO, revision=SHA, categories=("fpm",), cache_dir=cache)
+        result = ensure_data(user_config(profile), pin)
+        staged = Path(result.config["systems_paths"][0])
+        assert (staged / "h200_sxm.yaml").is_file() and (staged / ".staged.json").is_file()
+        assert ds.resolved_default_systems_path() is not None
+        actual = sum(len(files[p]) for p in transport.opened)
+        ledger = json.loads(Path(shared_data_download_budget()).read_text())
+        assert sum(ledger.values()) == result.downloaded_bytes == actual
+        # Reentrant preparation must not reset an earlier stage's spend, and
+        # subsequent warm uses remain free under the same allowance.
+        before = list(transport.opened)
+        assert ensure_data(user_config(profile), pin).downloaded_bytes == 0
+        assert transport.opened == before
 
 
 @pytest.mark.parametrize("setting", [["bad"], "bad", 1])

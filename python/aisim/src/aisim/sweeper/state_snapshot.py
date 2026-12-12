@@ -741,9 +741,16 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
+    if current is not None and not isinstance(current, str):
+        raise ValueError("engine.backend_version must be a string or backend-to-version mapping")
+    if current is not None:
+        current = current.strip()
     # Reloaded spaces retain the original alias beside the sizing literal.
     # Revalidate it under every role's current policy just as on first input.
-    requested_alias = value.get("snapshot_version_alias") or (current if current in aliases else None)
+    retained_alias = value.get("snapshot_version_alias")
+    if current in aliases and retained_alias is not None and current != retained_alias:
+        raise ValueError(f"engine.backend_version={current!r} conflicts with snapshot_version_alias={retained_alias!r}")
+    requested_alias = retained_alias or (current if current in aliases else None)
     if version != UNKNOWN:
         if requested_alias is not None:
             value["snapshot_version_alias"] = requested_alias

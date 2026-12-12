@@ -2544,6 +2544,30 @@ def test_reloaded_search_revalidates_the_saved_alias_on_every_snapshot(tmp_path,
     assert literal.snapshot_version_alias is None
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("explicit", ["previous", " current ", "1.0", ["current"]])
+def test_reloaded_search_rejects_explicit_version_conflicting_with_retained_alias(tmp_path, mapped, explicit):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    policy = _policy_root(tmp_path / "policy", current="1.0", previous="0.9")
+    for role in ("prefill", "decode"):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "1.0", backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    saved = _compile_alias_request(raw, "recommend").model_dump(mode="json")
+    assert saved["backend_version"] == "1.0" and saved["snapshot_version_alias"] == "current"
+    saved["backend_version"] = {"vllm": explicit} if mapped else explicit
+    if explicit == "previous" or isinstance(explicit, list):
+        with pytest.raises(ValidationError, match="backend_version"):
+            SearchSpace.model_validate(saved)
+    else:
+        restored = SearchSpace.model_validate(saved)
+        assert restored.backend_version == "1.0" and restored.snapshot_version_alias == "current"
+
+
 def test_shared_g2_pool_uses_concrete_snapshot_release(tmp_path):
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)

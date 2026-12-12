@@ -108,6 +108,9 @@ class _RequestData:
 _download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.ContextVar(
     "aisim_download_budgets", default=None
 )
+_active_pin_budgets: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "aisim_active_pin_budgets", default=None
+)
 
 
 @contextmanager
@@ -212,6 +215,28 @@ def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
 def _pin_download_budget(out, pin):
     budgets = _download_budgets.get()
     key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
+    # FPM staging may compose the default fleet for this same pin. Reuse the
+    # current execution's reservation, while other threads/processes still
+    # acquire the pin lock. A fork must not inherit its parent's active owner.
+    active = _active_pin_budgets.get() or {}
+    owner_key = (os.getpid(), id(budgets), key)
+    owner = active.get(owner_key)
+    if owner is not None:
+        parent, reserved, save = owner
+        previous = parent.downloaded_bytes
+        out.downloaded_bytes = previous
+        if save is not None and pin.max_bytes > reserved:
+            # A nested caller may allow more bytes. Persist its reservation
+            # before any transfer, so termination still fails closed.
+            save(max(previous, pin.max_bytes))
+        token = _active_pin_budgets.set({**active, owner_key: (out, max(reserved, pin.max_bytes), save)})
+        try:
+            yield
+        finally:
+            parent.downloaded_bytes += out.downloaded_bytes - previous
+            out.downloaded_bytes -= previous
+            _active_pin_budgets.reset(token)
+        return
     shared = (
         _shared_pin_budget(budgets.shared_path, key, pin.max_bytes)
         if budgets is not None and budgets.shared_path is not None
@@ -219,15 +244,19 @@ def _pin_download_budget(out, pin):
     )
     with shared as (previous, save):
         out.downloaded_bytes = previous
+        token = _active_pin_budgets.set({**active, owner_key: (out, pin.max_bytes, save)})
         try:
             yield
         finally:
-            if save is not None:
-                save(out.downloaded_bytes)
-            elif budgets is not None:
-                budgets.downloaded_bytes[key] = out.downloaded_bytes
-            # Provenance still reports only what this ensure call downloaded.
-            out.downloaded_bytes -= previous
+            try:
+                if save is not None:
+                    save(out.downloaded_bytes)
+                elif budgets is not None:
+                    budgets.downloaded_bytes[key] = out.downloaded_bytes
+            finally:
+                # Provenance still reports only what this ensure call downloaded.
+                out.downloaded_bytes -= previous
+                _active_pin_budgets.reset(token)
 
 
 # --------------------------------------------------------------------------- errors

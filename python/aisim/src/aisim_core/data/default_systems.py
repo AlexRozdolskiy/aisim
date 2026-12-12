@@ -58,6 +58,7 @@ from aisim_core.data.fetch import (
     Selection,
     SelectionError,
     Transport,
+    _resolve_source,
     fetch,
     plan,
     resolve_revision,
@@ -111,32 +112,34 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     key = (*settings, id(transport) if transport is not None else None)
     pin, transport = _resolved_pin(_default_pin(settings), transport)
     cached = _resolved.get(key)
-    if cached is None or cached[0] != pin.revision:
-        out = EnsuredData(config={})
-        counted = _FleetCountingTransport(transport) if transport is not None else None
-        with _pin_download_budget(out, pin):
-            try:
-                root = _compose(
-                    pin.repo,
-                    pin.revision,
-                    settings[2],
-                    pin.offline,
-                    settings[4],
-                    max(pin.max_bytes - out.downloaded_bytes, 0),
-                    transport=counted,
-                )
-            except DataTooLargeError as exc:
-                raise DataTooLargeError(
-                    out.downloaded_bytes + exc.uncached_bytes,
-                    pin.max_bytes,
-                    exc.command,
-                    already_downloaded=out.downloaded_bytes + (counted.downloaded_bytes if counted else 0),
-                ) from exc
-            finally:
-                if counted is not None:
-                    out.downloaded_bytes += counted.downloaded_bytes
-        _resolved[key] = pin.revision, str(root)
-    return _resolved[key][1]
+    if cached is not None and cached[0] == pin.revision:
+        return cached[1]
+    out = EnsuredData(config={})
+    _, _, transport = _resolve_source(pin.repo, pin.revision, transport, "op-latency")
+    counted = _FleetCountingTransport(transport) if transport is not None else None
+    with _pin_download_budget(out, pin):
+        try:
+            root = _compose(
+                pin.repo,
+                pin.revision,
+                settings[2],
+                pin.offline,
+                settings[4],
+                max(pin.max_bytes - out.downloaded_bytes, 0),
+                transport=counted,
+            )
+        except DataTooLargeError as exc:
+            raise DataTooLargeError(
+                out.downloaded_bytes + exc.uncached_bytes,
+                pin.max_bytes,
+                exc.command,
+                already_downloaded=out.downloaded_bytes + (counted.downloaded_bytes if counted else 0),
+            ) from exc
+        finally:
+            if counted is not None:
+                out.downloaded_bytes += counted.downloaded_bytes
+    _resolved[key] = pin.revision, str(root)
+    return str(root)
 
 
 def _default_pin(settings: tuple) -> DataPin:

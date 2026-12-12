@@ -607,16 +607,31 @@ class _Planner:
             self._add(ref)
             raise BudgetExceededError(plan, self.budget)
         chunks: list[bytes] = []
-        received = 0
-        for chunk in self.transport.open_file(plan.repo, plan.revision, ref.path):
-            received += len(chunk)
-            if received > limit:
-                raise IntegrityError(ref.path, f"metadata transfer exceeds {limit} bytes")
-            if self.budget is not None and plan.metadata_bytes + received > self.budget:
-                plan.metadata_bytes += received  # what had arrived when the allowance ran out
-                raise BudgetExceededError(plan, self.budget)
-            chunks.append(chunk)
-        plan.metadata_bytes += received
+        before = getattr(self.transport, "received_bytes", None)
+        yielded = charged = 0
+
+        def charge():
+            nonlocal charged
+            received = yielded if before is None else max(yielded, self.transport.received_bytes - before)
+            plan.metadata_bytes += received - charged
+            charged = received
+
+        try:
+            for chunk in self.transport.open_file(plan.repo, plan.revision, ref.path):
+                yielded += len(chunk)
+                charge()
+                if yielded > limit:
+                    raise IntegrityError(ref.path, f"metadata transfer exceeds {limit} bytes")
+                if self.budget is not None and plan.metadata_bytes > self.budget:
+                    raise BudgetExceededError(plan, self.budget)
+                chunks.append(chunk)
+        finally:
+            # Buffered transports can receive more than they yield, including
+            # transfers interrupted before their first chunk. Charge now so
+            # every subsequent metadata/support/artifact admission sees it.
+            charge()
+        if self.budget is not None and plan.metadata_bytes > self.budget:
+            raise BudgetExceededError(plan, self.budget)
         if validate is not None:
             validate(b"".join(chunks))
         # ``store`` verifies a temporary file and atomically replaces the destination, so an existing entry

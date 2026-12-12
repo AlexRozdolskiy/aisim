@@ -459,7 +459,8 @@ print(json.dumps({'reason': reason, 'bytes': sum(len(files[p]) for p in transpor
     assert not Path(ledger).exists()
 
 
-def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path, files):
+@pytest.mark.parametrize("nested_cap", [None, 100, 200])
+def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path, files, nested_cap):
     import subprocess
     import sys
 
@@ -475,23 +476,29 @@ def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path
                 "-c",
                 """
 import os, sys
+from dataclasses import replace
 from pathlib import Path
 from aisim_core.data.ensure import DataPin, EnsuredData, _pin_download_budget, data_download_budget
 with data_download_budget(shared_path=sys.argv[1]):
     pin = DataPin(repo=sys.argv[2], revision=sys.argv[3], cache_dir=Path(sys.argv[4]),
                   categories=('fpm',), max_bytes=100)
     with _pin_download_budget(EnsuredData(config={}), pin):
+        if sys.argv[5] != 'None':
+            with _pin_download_budget(EnsuredData(config={}), replace(pin, max_bytes=int(sys.argv[5]))):
+                os._exit(17)
         os._exit(17)
 """,
                 ledger,
                 limited.repo,
                 limited.revision,
                 str(limited.cache_dir),
+                str(nested_cap),
             ],
             timeout=60,
         )
         assert child.returncode == 17
-        with pytest.raises(DataTooLargeError, match="100 bytes of this pin were already charged"):
+        reserved = max(100, nested_cap or 0)
+        with pytest.raises(DataTooLargeError, match=f"{reserved} bytes of this pin were already charged"):
             ensure_data(CONFIG, limited, transport=FakeTransport(files))
 
 

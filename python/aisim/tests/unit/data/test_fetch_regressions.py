@@ -174,6 +174,53 @@ class SizedTransport(FakeTransport):
         return len(self.files[path])
 
 
+@pytest.mark.parametrize("reader", ["plan", "support", "preselection"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_buffered_metadata_is_charged_before_the_next_admission(tmp_path, reader, interrupted):
+    from aisim_core.data.ensure import DataPin, DataTooLargeError, EnsuredData, _fetch_preselection
+
+    files = build_repo(tmp_path)
+    category = "fpm"
+    catalog = "catalog/dataset.json"
+    index_bytes = len(files["catalog/fpm.json"])
+    cap = len(files[catalog]) + index_bytes
+
+    class Buffered(SizedTransport):
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            self.opened.append(path)
+            # Reconstruction yields the catalog's bytes; the network has
+            # already received another index-sized block minus one byte.
+            self.received_bytes += len(files[path]) + index_bytes - 1
+            if interrupted:
+                raise ConnectionError("interrupted buffered metadata")
+            yield files[path]
+
+    transport = Buffered(files)
+    cache = Cache(tmp_path / "cache")
+    out = EnsuredData(config={})
+    error = ConnectionError if interrupted else (DataTooLargeError if reader == "preselection" else BudgetExceededError)
+    with pytest.raises(error) as raised:
+        if reader == "preselection":
+            _fetch_preselection(
+                fetch_support,
+                category,
+                DataPin(repo=REPO, revision=SHA, cache_dir=cache.root, max_bytes=cap),
+                transport,
+                out,
+            )
+        elif reader == "support":
+            fetch_support(category, repo=REPO, revision=SHA, transport=transport, cache=cache, max_bytes=cap)
+        else:
+            plan(SEL, repo=REPO, revision=SHA, transport=transport, cache=cache, max_bytes=cap)
+    assert transport.opened == [catalog]
+    if reader == "preselection":
+        assert out.downloaded_bytes == transport.received_bytes == cap - 1
+    elif not interrupted:
+        assert raised.value.plan.metadata_bytes == cap - 1
+
+
 def test_a_file_without_a_declared_size_is_budgeted_before_the_transfer_starts(tmp_path):
     files = build_repo(tmp_path)
     catalog = "catalog/dataset.json"  # the root catalog declares no size
