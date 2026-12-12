@@ -44,24 +44,31 @@ def resolve_systems_paths(
     )
 
     if dataset_config is not None:
-        from aisim_core.data.ensure import pin_from_environment
+        from aisim_core.data.ensure import ensure_data, pin_from_environment
 
         pin = pin_from_environment()
         # Hardware/version/capacity preflight precedes topology enumeration. An operation-data pin is already
         # fully specified at that point; FPM pins need the complete candidate identity at best_available().
         if pin is not None and "op-latency" in pin.categories:
+            request = {**dataset_config, "systems_paths": request_systems_paths(configured)}
             if _carries_state_snapshot(dataset_config.get("estimator_config")):
+                from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
                 # Snapshot restoration skips dataset selection, but preflight
-                # still needs hardware for every worker in the deployment.
-                dataset_config = {
-                    **dataset_config,
-                    "estimation_mode": "fpm_learned",
-                    "fallback_policy": "deny",
-                    "estimator_config": {},
-                }
-            ensured = _ensure_dataset(
-                {**dataset_config, "systems_paths": request_systems_paths(configured)}, pin, op_latency_only=True
-            )
+                # still needs hardware. Use the loader's hardware-only mode
+                # directly: the SDK intentionally skips saved sources for FPM
+                # construction. Explicit roots continue to outrank that source.
+                ensured = (
+                    None
+                    if pin.saved_source and _names_systems_paths(request)
+                    else ensure_data(
+                        {**request, "estimation_mode": "fpm_learned", "fallback_policy": "deny"},
+                        pin,
+                        op_latency_only=True,
+                    )
+                )
+            else:
+                ensured = _ensure_dataset(request, pin, op_latency_only=True)
             if ensured is not None:
                 configured = ensured.config["systems_paths"]
 
@@ -128,6 +135,21 @@ def resolve_afd_backend_version(
 _DEFAULT_BLOCK_SIZE = {"vllm": 64, "sglang": 1, "trtllm": 32}
 
 
+def resolve_afd_estimator_roots(config: dict[str, Any]) -> None:
+    """Expand explicit default tokens before native AFD construction."""
+    from aisim_core.data.default_systems import default_systems_path
+
+    roots = config.get("systems_paths")
+    if any(isinstance(root, str) and root.strip().lower() == "default" for root in roots or ()):
+        # Native AFD consumes roots verbatim. Preserve their order and explicit
+        # default choice even when an environment root is also configured.
+        config["systems_paths"] = list(
+            dict.fromkeys(
+                default_systems_path() if root == "default" else root for root in request_systems_paths(roots)
+            )
+        )
+
+
 def resolve_afd_pool_version(model, backend, requested, hardware, topology, metadata, *, cache=None):
     """Resolve the original alias through each pool's canonical constructor.
 
@@ -173,6 +195,7 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
         # verbatim, so both probes must do the same.
         if isinstance(config.get("transfer_policy"), str):
             config["transfer_policy"] = [config["transfer_policy"]]
+        resolve_afd_estimator_roots(config)
         key = json.dumps(config, sort_keys=True)
         if cache is not None and key in cache:
             versions.add(cache[key])

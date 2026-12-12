@@ -681,6 +681,9 @@ def _materialize_afd_engine_role(
     }
     estimator_raw = metadata.get("estimator") if isinstance(metadata.get("estimator"), dict) else {}
     estimator_config: dict[str, JSONValue] = dict(estimator_raw)
+    from .sweeper.forward_pass_estimator import resolve_afd_estimator_roots
+
+    resolve_afd_estimator_roots(estimator_config)
     if isinstance(estimator_config.get("transfer_policy"), str):
         estimator_config["transfer_policy"] = [estimator_config["transfer_policy"]]
     raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
@@ -876,18 +879,44 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         return _materialize_afd_engine_role(deployment, spec, role)
     from aisim_core.sdk.rust_engine_step import _names_systems_paths
 
-    identities = []
-    for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
+    identities = {}
+    hardware = {}
+    for other_role, args in (
+        ("aggregated", deployment.agg_engine_args),
+        ("prefill", deployment.prefill_engine_args),
+        ("decode", deployment.decode_engine_args),
+    ):
         rank = (args or {}).get("rank") or args or {}
         timing = rank.get("timing_model") if isinstance(rank, Mapping) else None
         if isinstance(timing, Mapping) and timing.get("provider") == "aic":
             identity = timing.get("config")
             if isinstance(identity, Mapping):
-                identities.append(identity)
+                identities[other_role] = identity
+                hardware[other_role] = (args or {}).get("aic_system")
+    backend_version = deployment.backend_version
+    if (
+        backend_version in {"current", "previous", "next"}
+        and identities.get(role, {}).get("backend_version") == UNKNOWN_IDENTITY
+    ):
+        from .sweeper.forward_pass_estimator import require_agreed_backend_versions, resolve_estimator_policy_alias
+
+        # The versioned roles establish the deployment release. An unknown
+        # timing identity contributes no release policy, in either role order.
+        versions = {}
+        for other_role, identity in identities.items():
+            if identity.get("backend_version") in {None, UNKNOWN_IDENTITY}:
+                continue
+            policy = {**identity, "backend_version": backend_version}
+            if policy.get("system") == UNKNOWN_IDENTITY:
+                policy["system"] = hardware[other_role]
+            resolve_estimator_policy_alias(policy, other_role)
+            versions[other_role] = policy["backend_version"]
+        require_agreed_backend_versions(versions)
+        backend_version = next(iter(versions.values()), backend_version)
     authored_version = (
         bool(identities)
         and not deployment.afd_roles
-        and len({identity.get("system") for identity in identities}) == 1
+        and len({identity.get("system") for identity in identities.values()}) == 1
         and all(
             identity.get("estimation_mode") == "fpm_learned"
             and identity.get("system") not in {None, UNKNOWN_IDENTITY}
@@ -895,12 +924,12 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             and not _names_systems_paths(identity)
             and not identity.get("estimator_config", {}).get("state_snapshot")
             and identity.get("backend_version") == deployment.backend_version
-            for identity in identities
+            for identity in identities.values()
         )
     )
     return _materialize_engine_role(
         deployment.backend,
-        deployment.backend_version,
+        backend_version,
         deployment.parallel_config,
         raw,
         role,

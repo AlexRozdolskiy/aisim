@@ -49,6 +49,78 @@ def test_no_pin_does_not_touch_config(monkeypatch):
     assert res._ensure_dataset({"system": "h200"}, None) is None
 
 
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("explicit_roots", [False, True])
+def test_saved_source_snapshot_preflight_needs_only_hardware_and_policy(
+    native_dataset,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    command,
+    explicit_roots,
+):
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _compile_alias_request,
+        _planner_run,
+        _policy_root,
+        _replay,
+        _request,
+        _synthetic_alias_snapshot,
+    )
+
+    published, _, config = native_dataset
+    raw = _request(None, mode="disaggregated")
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="current", context_length=128)
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=4)
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = _synthetic_alias_snapshot(tmp_path, config.model, role, "1.0", backend="vllm")
+        worker["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        worker["parallelism"] = {"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+        if explicit_roots:
+            policy = _policy_root(tmp_path / f"{role}-policy", current="1.0")
+            worker["timing"]["systems_paths"] = [str(policy)]
+    transport = FakeTransport(_tree(published))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    pin = ensure_mod.pin_from_environment()
+    assert pin.saved_source
+    if not explicit_roots:
+        # Cache only the saved source's policy/catalog. Operation tables and
+        # the composed default fleet remain cold, including during replay.
+        ensure_mod.ensure_data(
+            {
+                "model": config.model,
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "current",
+                "estimation_mode": "fpm_learned",
+            },
+            pin,
+            transport=transport,
+            op_latency_only=True,
+        )
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    policy_tables = {"query_versions.parquet", "perf_data_reuse_manifest.parquet"}
+    assert all(path.name in policy_tables for path in Path(os.environ["AISIM_DATA_CACHE"]).rglob("*.parquet"))
+
+    def no_default(*args, **kwargs):
+        pytest.fail("snapshot preflight must not compose the default operation fleet")
+
+    monkeypatch.setattr(default_systems, "_compose", no_default)
+    deployment = _compile_alias_request(raw, command)
+    assert deployment.backend_version == "1.0"
+    if command == "predict":
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+    assert all(not path.endswith(".parquet") or Path(path).name in policy_tables for path in transport.opened)
+    if explicit_roots:
+        assert transport.opened == []
+
+
 def test_pin_from_environment_reaches_ensure(monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path))
     with pytest.raises(ensure_mod.MissingDataError):  # empty local root: precise error, no fallback

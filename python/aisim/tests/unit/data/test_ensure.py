@@ -386,14 +386,15 @@ def test_replay_processes_share_preparation_download_allowance(tmp_path, files, 
     import pickle
     import subprocess
     import sys
+    from dataclasses import replace
 
-    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+    from aisim_core.data.ensure import data_download_budget, resolved_data_revisions, shared_data_download_budget
 
     measured = pin(tmp_path / "measure")
     first = ensure_data(CONFIG, measured, transport=FakeTransport(files)).downloaded_bytes
     extra = ensure_data({**CONFIG, "model": "m2"}, measured, transport=FakeTransport(files)).downloaded_bytes
     assert first > 0 and extra > 0
-    limited = pin(tmp_path / "limited", max_bytes=first + extra - int(not enough))
+    limited = replace(pin(tmp_path / "limited", max_bytes=first + extra - int(not enough)), revision="main")
     payload = tmp_path / "worker.pkl"
     # The child exercises the actual Sweeper worker entry point. Its runner
     # deliberately discovers another model's artifact after preparation.
@@ -401,22 +402,27 @@ def test_replay_processes_share_preparation_download_allowance(tmp_path, files, 
 import json, pickle, sys
 from types import SimpleNamespace
 from aisim.sweeper.search import _init_worker, _worker_eval
-from aisim_core.data.ensure import EnsuredData, _fetch_pinned, _pin_download_budget
+from aisim_core.data.ensure import EnsuredData, _fetch_pinned, _pin_download_budget, _resolved_pin
 from aisim_core.data.fetch import Selection
 from tests.unit.data.test_fetch import FakeTransport
 
-pin, files, ledger = pickle.loads(open(sys.argv[1], 'rb').read())
+pin, files, ledger, revisions = pickle.loads(open(sys.argv[1], 'rb').read())
 transport = FakeTransport(files)
+# The symbolic ref has advanced since the coordinator prepared the request.
+transport.resolve_revision = lambda *args: 'b' * 40
+observed = []
 class Runner:
     def close(self): pass
     def prepare(self):
         out = EnsuredData(config={})
-        with _pin_download_budget(out, pin):
+        resolved, _ = _resolved_pin(pin, transport)
+        observed.append(resolved.revision)
+        with _pin_download_budget(out, resolved):
             selection = Selection(category='fpm', model='m2', hardware='h200',
                                   framework='vllm', framework_version='0.1')
-            _fetch_pinned(selection, pin, transport, out)
+            _fetch_pinned(selection, resolved, transport, out)
     def run(self, spec):
-        if sys.argv[2] == 'replay': self.prepare()
+        self.prepare()
         raise RuntimeError('artifact prepared')
 class Factory:
     def create(self, worker_id):
@@ -424,17 +430,19 @@ class Factory:
         if sys.argv[2] == 'init': runner.prepare()
         return runner
 try:
-    _init_worker(Factory(), data_budget=ledger)
-    reason = _worker_eval(SimpleNamespace(data_revisions=None)).reason
+    _init_worker(Factory(), data_budget=ledger, data_revisions=revisions)
+    reason = _worker_eval(SimpleNamespace(data_revisions=revisions)).reason
 except Exception as exc:
     reason = str(exc)
-print(json.dumps({'reason': reason, 'bytes': sum(len(files[p]) for p in transport.opened),
+print(json.dumps({'reason': reason, 'revisions': observed, 'bytes': sum(len(files[p]) for p in transport.opened),
                   'artifacts': [p for p in transport.opened if p.endswith('data.parquet')]}))
 """
     with data_download_budget():
         ensure_data(CONFIG, limited, transport=FakeTransport(files))
         ledger = shared_data_download_budget()
-        payload.write_bytes(pickle.dumps((limited, files, ledger)))
+        revisions = resolved_data_revisions()
+        assert revisions == ((REPO, "main", SHA),)
+        payload.write_bytes(pickle.dumps((limited, files, ledger, revisions)))
         workers = [
             subprocess.Popen(
                 [sys.executable, "-c", script, str(payload), stage],
@@ -451,6 +459,7 @@ print(json.dumps({'reason': reason, 'bytes': sum(len(files[p]) for p in transpor
             results.append(json.loads(stdout))
         assert first + sum(result["bytes"] for result in results) <= limited.max_bytes
         if enough:
+            assert all(result["revisions"] == [SHA] * (2 if stage == "init" else 1) for result in results)
             assert all(result["reason"].endswith("RuntimeError: artifact prepared") for result in results), results
             assert sum(result["bytes"] for result in results) == extra
         else:

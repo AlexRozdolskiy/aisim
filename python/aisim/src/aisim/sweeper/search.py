@@ -1261,10 +1261,11 @@ def _init_worker(
     *,
     output_requirements: ReplayOutputRequirements | None = None,
     data_budget: str | None = None,
+    data_revisions: tuple[tuple[str, str, str], ...] | None = None,
 ) -> None:
     identity = getattr(mp.current_process(), "_identity", ())
     worker_id = int(identity[0]) if identity else 0
-    with data_download_budget(shared_path=data_budget):
+    with data_download_budget(revisions=data_revisions, shared_path=data_budget):
         runner = runner_factory.create(worker_id)
     # multiprocessing runs Finalize callbacks during a normal child-process
     # shutdown.  Unlike a plain atexit handler, this matches the ProcessPool
@@ -1480,12 +1481,13 @@ class Sweeper:
             or (sweep.parallel_evals > 1 and per_round > 1)
             or (sweep.max_trials is not None and sweep.max_eval_seconds is not None)
         )
-        from aisim_core.data.ensure import shared_data_download_budget
+        from aisim_core.data.ensure import resolved_data_revisions, shared_data_download_budget
 
         worker_initializer = partial(
             _init_worker,
             output_requirements=output_requirements,
             data_budget=shared_data_download_budget() if use_pool else None,
+            data_revisions=resolved_data_revisions(),
         )
         max_eval_seconds = sweep.max_eval_seconds
         worker_count = min(sweep.parallel_evals, per_round)
@@ -1595,6 +1597,9 @@ class Sweeper:
             infeasible ("exceed runtime") and the wave's workers are force-killed (a shared
             pool can't cancel a running task), then a fresh pool handles later waves.
             """
+            # Candidate preparation can resolve more pins after the pool was
+            # configured. Spawn sends this partial only when workers start.
+            worker_initializer.keywords["data_revisions"] = resolved_data_revisions()
             if resource_aware:
                 from ..resource_scheduler import InterruptedEvaluation, evaluate_waves
 

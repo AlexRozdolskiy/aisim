@@ -2997,3 +2997,106 @@ def test_predict_replays_unknown_snapshot_at_the_known_roles_release(tmp_path):
     literal = _replay(_alias_prediction(raw).model_dump(mode="json"))
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert replayed.metrics[metric] == literal.metrics[metric]
+
+
+@pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
+def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(tmp_path, unknown_role):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm", backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        policy = _policy_root(tmp_path / f"{role}-policy", current="1.0")
+        if role == unknown_role:
+            (policy / "query_versions.yaml").unlink()
+            snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "unknown", backend="vllm")
+            timing = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        else:
+            timing = {
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                },
+            }
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={**timing, "systems_paths": [str(policy)]},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    expected = {role: "unknown" if role == unknown_role else "current" for role in ("prefill", "decode")}
+    known_role = "decode" if unknown_role == "prefill" else "prefill"
+    compiled = prediction_to_replay_spec(_alias_prediction(raw)).backend_deployment
+    config = compiled.performance_model_metadata[known_role]["config"]
+    artifact = tmp_path / f"{known_role}.json"
+    bound = json.loads(artifact.read_text())
+    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    artifact.write_text(json.dumps(bound))
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "current"
+    assert {
+        role: estimator["config"]["backend_version"]
+        for role, estimator in candidate.config["forward_pass_estimators"].items()
+    } == expected
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "1.0"
+    literal_spec = spec
+    # Public ReplaySpecs may still carry the authored deployment alias. Resolve
+    # it through the known role even when the unknown role materializes first.
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="current"))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        literal = runner.run(literal_spec)
+        replayed = runner.run(spec)
+    finally:
+        runner.close()
+    assert replayed.metrics["completed_requests"] == 8
+    for role, version in expected.items():
+        assert (
+            getattr(spec.backend_deployment, f"{role}_engine_args")["timing_model"]["config"]["backend_version"]
+            == version
+        )
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert replayed.metrics[metric] == literal.metrics[metric]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_afd_default_token_uses_the_same_root_for_pool_probes_and_replay(tmp_path, monkeypatch, command):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, version = _snapshot_with_afd_companion(tmp_path)
+    composed = default_systems_path()
+    other = _policy_root(tmp_path / "environment", current="unrelated")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other))
+    raw["engine"]["workers"]["decode"]["timing"] = {"systems_paths": ["default"]}
+    if command == "recommend":
+        raw["optimization"]["constraints"]["max_candidate_gpus"] = 32
+        raw["engine"]["workers"]["decode"]["afd"].pop("n_a_nodes")
+        raw["engine"]["workers"]["decode"]["afd"].pop("n_f_nodes")
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+    else:
+        prediction = _alias_prediction(raw)
+    spec = prediction_to_replay_spec(prediction)
+    assert spec.backend_deployment.backend_version == version
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+    assert wire["spec"]["engine"]["decode"]["rank"]["timing_model"]["config"]["estimator"]["systems_paths"] == [
+        composed
+    ]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        replayed = runner.run(spec)
+    finally:
+        runner.close()
+    assert replayed.metrics["completed_requests"] == 8
+    literal = prediction.model_dump(mode="json")
+    literal["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [composed]
+    reference = _replay(literal)
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert replayed.metrics[metric] == reference.metrics[metric]
