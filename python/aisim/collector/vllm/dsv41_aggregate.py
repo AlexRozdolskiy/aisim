@@ -23,6 +23,8 @@ Two properties of the runner's records shape the rules:
   (a split prefill, a re-run), and the runner numbers steps by counting, so every key of such a request would
   carry the wrong coordinates. When ``decode_steps`` is given, a request whose attention records show another
   number of steps is excluded as a whole under ``unexpected_step_count`` (every record of it, all ranks).
+  When the runner also wrote its per-step scheduler log (``schedule-rank-N.jsonl``), each excluded request
+  is explained from it: which request was first scheduled in which step, and how many tokens each step held.
 """
 
 from __future__ import annotations
@@ -46,6 +48,11 @@ SIGNATURE_FIELDS = (
 IDENTITY_FIELDS = tuple(f for f in SIGNATURE_FIELDS if f != "kernel_source")
 EXCLUDE_ENGRAM_PARTIAL = "engram_partial_witness"
 EXCLUDE_STEP_COUNT = "unexpected_step_count"
+DIAGNOSIS_NO_LOG = "no_schedule_log"
+DIAGNOSIS_STAGGER = "arrival_stagger"
+DIAGNOSIS_REPREFILL = "request_prefilled_again"
+DIAGNOSIS_CHUNKED = "prefill_in_several_steps"
+DIAGNOSIS_OTHER = "other"
 
 
 def _witness_parts(row: dict) -> frozenset:
@@ -53,12 +60,18 @@ def _witness_parts(row: dict) -> frozenset:
 
 
 def aggregate_rank_records(
-    paths: list[Path], tp_size: int, accounting: dict | None = None, decode_steps: int | None = None
+    paths: list[Path],
+    tp_size: int,
+    accounting: dict | None = None,
+    decode_steps: int | None = None,
+    schedule_paths: list[Path] | None = None,
 ) -> list[dict]:
     """Reduce repeated executions to the median over samples of the maximum over TP ranks.
 
     ``accounting`` (a dict, filled in place) receives ``raw`` (records read), ``used`` (records that
     contributed), ``excluded`` ({reason: records}) and ``rows`` (rows produced); used + excluded == raw.
+    With ``schedule_paths`` (the runner's per-step scheduler logs) it also receives ``stagger``: one diagnosis
+    per request excluded for its step count, and ``schedule_log`` ("present" or "absent").
     """
     if {path.name for path in paths} != {f"rank-{rank}.jsonl" for rank in range(tp_size)}:
         raise ValueError("missing or unexpected TP rank files")
@@ -75,6 +88,9 @@ def aggregate_rank_records(
             groups[tuple(row[k] for k in KEY_FIELDS)].append((order, row))
     excluded: dict = defaultdict(int)
     bad_requests = _requests_with_other_step_counts(steps, decode_steps) if decode_steps is not None else set()
+    if accounting is not None and decode_steps is not None:
+        accounting["schedule_log"] = "present" if schedule_paths else "absent"
+        accounting["stagger"] = diagnose_excluded_requests(schedule_paths, bad_requests, decode_steps)
     if bad_requests:
         for key in list(groups):
             kept_members = [m for m in groups[key] if (m[1]["sample"], m[1]["invocation"]) not in bad_requests]
@@ -128,6 +144,57 @@ def _requests_with_other_step_counts(steps: dict, decode_steps: int) -> set:
         if count != (1 if is_context else decode_steps):
             bad.add((sample, invocation))
     return bad
+
+
+def diagnose_excluded_requests(schedule_paths: list[Path] | None, bad_requests: set, decode_steps: int) -> list[dict]:
+    """Explain each excluded request from the scheduler log of the first rank that wrote one.
+
+    Per request: the number of engine steps, the tokens per step, the step in which each request of the
+    batch was first scheduled (an arrival stagger shows a request first scheduled after step 0), and a
+    ``diagnosis``. A request whose scheduler log shows another step count than planned but that the
+    attention records did not flag is reported under ``schedule_only`` (it would be a gap in detection).
+    """
+    logs: dict = {}
+    for path in sorted(schedule_paths or []):
+        for line in path.read_text().splitlines():
+            entry = json.loads(line)
+            logs.setdefault((entry["sample"], entry["invocation"]), entry["forwards"])
+    out = []
+    for request in sorted(bad_requests, key=lambda r: (r[1], r[0])):
+        item: dict = {"sample": request[0], "invocation": request[1]}
+        forwards = logs.get(request)
+        if forwards is None:
+            item["diagnosis"] = DIAGNOSIS_NO_LOG
+            out.append(item)
+            continue
+        first: dict = {}
+        prefill_steps: dict = defaultdict(int)
+        chunked = False
+        for step, forward in enumerate(forwards):
+            for rid, _tokens, kind in forward["requests"]:
+                first.setdefault(rid, step)
+                prefill_steps[rid] += kind == "prefill"
+                chunked = chunked or kind == "continue"
+        item["steps"] = len(forwards)
+        item["tokens_per_step"] = [forward["tokens"] for forward in forwards]
+        item["requests_per_step"] = [len(forward["requests"]) for forward in forwards]
+        item["first_step_of_each_request"] = sorted(first.values())
+        if any(count > 1 for count in prefill_steps.values()):
+            item["diagnosis"] = DIAGNOSIS_REPREFILL
+        elif chunked:
+            item["diagnosis"] = DIAGNOSIS_CHUNKED
+        elif any(step > 0 for step in first.values()):
+            item["diagnosis"] = DIAGNOSIS_STAGGER
+        else:
+            item["diagnosis"] = DIAGNOSIS_OTHER
+        out.append(item)
+    unflagged = sorted(
+        (r for r, forwards in logs.items() if r not in bad_requests and len(forwards) != 1 + decode_steps),
+        key=lambda r: (r[1], r[0]),
+    )
+    if unflagged:
+        out.append({"schedule_only": [{"sample": r[0], "invocation": r[1]} for r in unflagged]})
+    return out
 
 
 def _drop_partial_engram(members: list, excluded: dict) -> list:

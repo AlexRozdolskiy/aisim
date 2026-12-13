@@ -124,7 +124,13 @@ def run_dsv41_module_worker(
         raise RuntimeError("fresh native attempt did not produce completion receipt")
     check_bounded_replay_log((output / "native.log").read_text(), execution_profile)
     accounting: dict = {}
-    rows = aggregate_rank_records(sorted(output.glob("rank-*.jsonl")), tp_size, accounting, sweep["decode_steps"])
+    rows = aggregate_rank_records(
+        sorted(output.glob("rank-*.jsonl")),
+        tp_size,
+        accounting,
+        sweep["decode_steps"],
+        sorted(output.glob("schedule-rank-*.jsonl")),
+    )
     print(accounting_line(accounting), flush=True)
     (output / "aggregation.json").write_text(json.dumps(accounting, sort_keys=True))
     for row in rows:

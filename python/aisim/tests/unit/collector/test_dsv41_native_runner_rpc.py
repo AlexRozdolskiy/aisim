@@ -28,7 +28,9 @@ distributed = types.ModuleType("vllm.distributed")
 distributed.get_tensor_model_parallel_rank = lambda: 3
 sys.modules["vllm"] = types.ModuleType("vllm")
 sys.modules["vllm.distributed"] = distributed
-worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: object()))
+worker = SimpleNamespace(
+    model_runner=SimpleNamespace(get_model=lambda: object()), execute_model=lambda scheduler_output: "ran"
+)
 while True:
     message = conn.recv()
     if message is None:
@@ -48,6 +50,7 @@ class _FakeRecorder:
         self.history = []
         self._active = False
         self.forward = -1
+        self.schedule = []
 
     @property
     def active(self):
@@ -60,6 +63,10 @@ class _FakeRecorder:
 
     def drain(self, batch, query, prefix):
         return list(self.history)
+
+    def drain_schedule(self):
+        schedule, self.schedule = self.schedule, []
+        return schedule
 
 
 def _runner_module(runner: Path = RUNNER):

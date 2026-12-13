@@ -39,6 +39,7 @@ from collector.sglang.dsv41_workloads import coordinates
 
 MODEL_PATH = "deepseek-ai/DeepSeek-V4.1-Flash"
 DECODER_LAYER = "DeepseekV4DecoderLayer"
+ENGINE_READY_LOG = "dsv41: engine ready"
 MHC_FUNCTIONS = ("mhc_pre_delayed_tilelang", "mhc_pre_delayed_overlap", "mhc_shifted_post_pre", "mhc_post_tilelang")
 SOURCE_FILES = ("nvidia/model.py", "attention.py", "common/engram.py")
 # The recipes of the three measured cells (INFERENCEX flags of the V4.1 decision): H200 uses the
@@ -160,6 +161,7 @@ class ComponentRecorder:
         self.forward = -1  # index of the engine step inside the current request: 0 prefill, k decode
         self.layer_id = None
         self.events: list = []
+        self.schedule: list = []  # scheduler view of each recorded engine step (observation only, never timed)
         layers = [m for m in model.modules() if type(m).__name__ == DECODER_LAYER]
         if len(layers) != 40:
             raise RuntimeError(f"expected 40 actual text decoder layers, got {len(layers)}")
@@ -256,6 +258,30 @@ class ComponentRecorder:
         kernel = engram_module._fused_engram_post_wkv_kernel
         engram_module._fused_engram_post_wkv_kernel = _TimedKernel(self, kernel, lambda: self.layer_id, "engram")
 
+    def note_schedule(self, scheduler_output):
+        """One entry per engine step of the recorded request: the token count the scheduler gave each request.
+
+        Called from the worker's ``execute_model`` before the step runs, outside every timed interval. A request
+        scheduled for the first time is a prefill; a cached one is a decode (one token) or a prefill chunk.
+        """
+        counts = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+        if not counts:
+            return
+        new = {request.req_id for request in (getattr(scheduler_output, "scheduled_new_reqs", None) or ())}
+        self.schedule.append(
+            {
+                "tokens": sum(int(n) for n in counts.values()),
+                "requests": [
+                    [str(rid), int(n), "prefill" if rid in new else "decode" if int(n) == 1 else "continue"]
+                    for rid, n in counts.items()
+                ],
+            }
+        )
+
+    def drain_schedule(self):
+        schedule, self.schedule = self.schedule, []
+        return schedule
+
     def drain(self, batch, query, prefix):
         """Rows of the recorded request: step 0 is the prefill, step k the k-th decode forward."""
         self.torch.cuda.synchronize()
@@ -288,6 +314,14 @@ def install_recorder(worker, manifest_json: str) -> int:
 
     recorder = ComponentRecorder(worker.model_runner.get_model(), json.loads(manifest_json))
     worker._dsv41_recorder = recorder
+    original = worker.execute_model  # the engine calls it by name on this object, so an instance attribute wins
+
+    def execute_model(scheduler_output, *args, **kwargs):
+        if recorder.active:
+            recorder.note_schedule(scheduler_output)
+        return original(scheduler_output, *args, **kwargs)
+
+    worker.execute_model = execute_model
     return get_tensor_model_parallel_rank()
 
 
@@ -297,6 +331,8 @@ def set_recording(worker, active: bool) -> None:
         raise RuntimeError("no recorder on this worker: install_recorder has not run in this process")
     recorder.active = active
     recorder.forward = -1
+    if active:
+        recorder.schedule.clear()
 
 
 def drain_rows(worker, batch: int, query: int, prefix: int) -> dict:
@@ -305,7 +341,8 @@ def drain_rows(worker, batch: int, query: int, prefix: int) -> dict:
     recorder = getattr(worker, "_dsv41_recorder", None)
     if recorder is None:
         raise RuntimeError("no recorder on this worker: install_recorder has not run in this process")
-    return {"tp_rank": get_tensor_model_parallel_rank(), "rows": recorder.drain(batch, query, prefix)}
+    rows = recorder.drain(batch, query, prefix)
+    return {"tp_rank": get_tensor_model_parallel_rank(), "rows": rows, "schedule": recorder.drain_schedule()}
 
 
 def build_engine(options, flags: dict, replay: bool):
@@ -339,6 +376,7 @@ def run(options) -> None:
     ranks = llm.collective_rpc(install_recorder, args=(json.dumps(manifest),))
     if sorted(ranks) != list(range(options.tp_size)):
         raise RuntimeError("recorder did not install on every TP rank")
+    print(ENGINE_READY_LOG, flush=True)  # watched by the collector (autotune miss limit); no engine effect
     tokens = [int(t) for t in json.loads(Path(options.prompt_file).read_text())]
     provenance = {
         "source_sha256": source_sha256(Path(vllm.__file__).parent),
@@ -348,6 +386,13 @@ def run(options) -> None:
     }
     output = Path(options.output)
     handles = {rank: (output / f"rank-{rank}.jsonl").open("w") for rank in range(options.tp_size)}
+    # The scheduler's view of each recorded request (token count per request per engine step); read by the
+    # aggregator only to explain excluded requests. Observational: nothing here reaches the engine.
+    schedules = (
+        {}
+        if options.no_schedule_log
+        else {rank: (output / f"schedule-rank-{rank}.jsonl").open("w") for rank in range(options.tp_size)}
+    )
     invocation = 0
     generate = {"temperature": 0.0, "ignore_eos": True}
     for batch in options.batches:
@@ -379,7 +424,11 @@ def run(options) -> None:
                         for row in result["rows"]:
                             row.update(provenance, sample=sample, invocation=invocation, tp_rank=result["tp_rank"])
                             handles[result["tp_rank"]].write(json.dumps(row, sort_keys=True) + "\n")
-    for handle in handles.values():
+                        if result["tp_rank"] in schedules:
+                            entry = {"sample": sample, "invocation": invocation, "tp_rank": result["tp_rank"]}
+                            entry["forwards"] = result["schedule"]
+                            schedules[result["tp_rank"]].write(json.dumps(entry, sort_keys=True) + "\n")
+    for handle in [*handles.values(), *schedules.values()]:
         handle.close()
     (output / "COMPLETE").write_text("ok\n")
 
@@ -399,6 +448,7 @@ def main() -> None:
     parser.add_argument("--decode-steps", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--no-schedule-log", action="store_true", help="do not write the per-step scheduler log")
     options = parser.parse_args()
     if options.warmup < 0 or options.iterations < 1 or options.decode_steps < 0:
         raise ValueError("warmup/decode steps must be nonnegative and iterations positive")
