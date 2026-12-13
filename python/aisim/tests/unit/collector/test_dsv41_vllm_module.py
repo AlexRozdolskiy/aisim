@@ -36,9 +36,15 @@ def test_vllm_plan_leaves_other_sms_out_and_sglang_keeps_its_tp_sweep():
     assert len(plan("dsv41_module", "sglang", 90).rows) == 8
 
 
-def test_registry_entry_is_unverified_and_ranged_like_the_sibling_modules():
+def test_registry_entry_is_selectable_and_ranged_like_the_sibling_modules():
     entry = next(e for e in VLLM_REGISTRY if e.op == "dsv41_module")
-    assert entry.module == "collector.vllm.collect_dsv41_module" and entry.unverified
+    assert entry.module == "collector.vllm.collect_dsv41_module"
+    # collect_ops skips an op marked unverified; the first silicon run must be able to collect it.
+    assert not entry.unverified and not entry.unverified_sms
+    from collector.version_resolver import build_collections
+
+    (collection,) = build_collections(VLLM_REGISTRY, "vllm", "0.33.0", ["dsv41_module"])
+    assert not collection["unverified"] and not collection["unverified_sms"]
     assert collector.__compat__ == "vllm>=0.32.0,<=0.33.0"
 
 

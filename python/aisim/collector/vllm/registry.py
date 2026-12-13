@@ -164,8 +164,8 @@ REGISTRY: list[OpEntry] = [
         get_func="get_dsv41_module_test_cases",
         run_func="run_dsv41_module_worker",
         perf_filename=PerfFile.DSV41_MODULE,
-        # No vLLM V4.1 table has been collected on silicon; the first run qualifies it.
-        unverified=True,
+        # No vLLM V4.1 table exists yet. Not marked unverified: collect_ops skips a marked op
+        # with no way to select it, so the first run, which qualifies it, could not collect it.
     ),
     OpEntry(
         op="mhc_module",
