@@ -62,7 +62,7 @@ quantized-weight preparation, and selected-kernel reporting.
 # Helpers with identical bodies: scaled_fp4_quant (_custom_ops.py:1513-1588),
 #   per_block_cast_to_fp8 (utils/deep_gemm.py:984-1003).
 # One release per file; earlier code is `git log -- <this file>` away.
-__compat__ = "vllm==0.32.0"
+__compat__ = "vllm>=0.32.0,<=0.33.0"
 
 import contextlib
 from types import SimpleNamespace

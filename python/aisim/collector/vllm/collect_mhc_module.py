@@ -28,7 +28,7 @@ from collector.version_resolver import _check_compat
 # ``_ARCHITECTURE_COMPAT`` below; an architecture that is not audited on the
 # installed release raises instead of running.
 # One release per file; earlier code is `git log -- <this file>` away.
-__compat__ = "vllm==0.32.0"
+__compat__ = "vllm>=0.32.0,<=0.33.0"
 
 # vLLM imports stay lazy in this module so that a mismatched install fails
 # inside collect.py's per-op error handling (after the __compat__ gate can

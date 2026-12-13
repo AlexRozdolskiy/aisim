@@ -54,6 +54,19 @@ def test_manifest_exposes_pinned_vllm_xpu_runtime_identity():
     assert runtime.image().startswith("vllm/vllm-openai-xpu:v0.28.0@sha256:")
 
 
+# Modules the DeepSeek-V4.1 cells collect with on the per-SKU runtime overrides
+# (collector/runtime_overrides/): they accept the manifest default release and the two override
+# runtimes, and nothing older. Moving the default pin itself is an owner step; until then these
+# are the only vLLM modules allowed a range, and the range is this exact one.
+_OVERRIDE_PORTED_VLLM_MODULES = {
+    "collector.vllm.collect_moe",
+    "collector.vllm.collect_gemm",
+    "collector.vllm.collect_mhc_module",
+    "collector.vllm.collect_dsv4_attn",
+}
+_OVERRIDE_PORT_COMPAT = '__compat__ = "vllm>=0.32.0,<=0.33.0"'
+
+
 def test_active_cuda_vllm_collectors_are_exactly_pinned_to_manifest_version():
     assert all(not entry.versions for entry in VLLM_REGISTRY)
 
@@ -70,7 +83,11 @@ def test_active_cuda_vllm_collectors_are_exactly_pinned_to_manifest_version():
         source = (REPO_ROOT / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8")
         declarations = [line.strip() for line in source.splitlines() if line.startswith("__compat__")]
         assert len(declarations) == 1, module
-        assert declarations[0] == f'__compat__ = "vllm=={resolved_version}"', (module, declarations[0])
+        if module in _OVERRIDE_PORTED_VLLM_MODULES:
+            assert resolved_version == "0.32.0", (module, resolved_version)
+            assert declarations[0] == _OVERRIDE_PORT_COMPAT, (module, declarations[0])
+        else:
+            assert declarations[0] == f'__compat__ = "vllm=={resolved_version}"', (module, declarations[0])
 
 
 # Known exception, not a pattern: collect_dsv41_module carries the pre-existing

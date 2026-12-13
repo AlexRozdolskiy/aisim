@@ -67,7 +67,7 @@ and are not part of these rows.
 #   process_weights_after_loading, outside timing. The MoE path calls no
 #   QuantFP8 custom op, so the VllmConfig quant_config / +quant_fp8 setting
 #   (config/vllm.py:1733-1748) does not change what these rows time.
-__compat__ = "vllm==0.32.0"
+__compat__ = "vllm>=0.32.0,<=0.33.0"
 
 import contextlib
 import json

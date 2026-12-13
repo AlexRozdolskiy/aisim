@@ -69,7 +69,7 @@ from vllm.version import __version__ as vllm_version
 # targets the manifest pin; prior-version code is `git log -- <this file>`
 # away and prior-version DATA stays permanent under its version key. Serving
 # citations are @v0.32.0 unless stated otherwise.
-__compat__ = "vllm==0.32.0"
+__compat__ = "vllm>=0.32.0,<=0.33.0"
 
 
 DEFAULT_MODEL = _DSV4_DEFAULT_MODELS[0]
