@@ -15,8 +15,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -33,6 +35,12 @@ __compat__ = "vllm>=0.32.0,<=0.33.0"
 MODEL_PATH = "deepseek-ai/DeepSeek-V4.1-Flash"
 BOUNDED_REPLAY_LOG = "Decoder SWA bounded replay: in eager prefill steps"
 BOUNDED_REPLAY_OFF_LOG = "Decoder SWA bounded replay is off"
+# A run that starts from a saved FlashInfer autotune cache must not tune again: with this limit (seconds) set,
+# the runner is stopped when the engine logs that tuning started and is not ready that long after. Unset, the
+# runner is waited for without a limit, as before.
+AUTOTUNE_MISS_LIMIT_ENV = "AISIM_DSV41_AUTOTUNE_MISS_LIMIT_SEC"
+AUTOTUNE_MISS_MARKERS = ("Running FlashInfer autotune with", "[AutoTuner]: Tuning ")
+ENGINE_READY_LOG = "dsv41: engine ready"  # printed by the native runner once the engine and recorder are up
 REQUIRED_ENV = ("DSV41_CHECKPOINT", "DSV41_RUNTIME_DIGEST", "DSV41_PROMPT_FILE")
 
 
@@ -79,6 +87,80 @@ def runner_environment(execution_profile: str) -> dict[str, str]:
     return env
 
 
+class AutotuneMiss(RuntimeError):
+    """The engine started tuning although a saved autotune cache was expected to cover the run."""
+
+
+def _descendants(pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                parent = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(parent, []).append(int(entry.name))
+    found, stack = [], [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            found.append(child)
+            stack.append(child)
+    return found
+
+
+def _stop_tree(process: subprocess.Popen) -> None:
+    pids = [process.pid, *_descendants(process.pid)]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    process.wait()
+
+
+def run_native_runner(
+    command: list[str], env: dict, log_path: Path, miss_limit: float | None = None, poll: float = 1.0
+) -> None:
+    """Run the native runner with its output in ``log_path``; with ``miss_limit``, fail fast on an autotune miss."""
+    with log_path.open("w") as log:
+        if not miss_limit:
+            subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT, env=env)
+            return
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        started, ready, offset, carry = None, False, 0, ""
+        try:
+            while process.poll() is None:
+                time.sleep(poll)
+                with log_path.open("rb") as reader:
+                    reader.seek(offset)
+                    chunk = reader.read()
+                offset += len(chunk)
+                text = carry + chunk.decode(errors="replace")
+                carry = text[-200:]
+                ready = ready or ENGINE_READY_LOG in text
+                if started is None and not ready and any(marker in text for marker in AUTOTUNE_MISS_MARKERS):
+                    started = time.monotonic()
+                if started is not None and not ready and time.monotonic() - started > miss_limit:
+                    raise AutotuneMiss(
+                        f"autotune miss: the engine started tuning and was not ready {miss_limit:g} s later; "
+                        "the saved autotune cache did not cover this run"
+                    )
+        finally:
+            if process.poll() is None:
+                _stop_tree(process)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+
+
 def check_bounded_replay_log(log_text: str, execution_profile: str) -> None:
     """The run must show what the profile label claims: replay on for decoder_bounded, absent for full."""
     on, off = BOUNDED_REPLAY_LOG in log_text, BOUNDED_REPLAY_OFF_LOG in log_text
@@ -116,10 +198,8 @@ def run_dsv41_module_worker(
     with (Path(perf_filename).parent / ".dsv41-native-gpus.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         bind_output_profile(perf_filename, execution_profile)
-        with (output / "native.log").open("w") as log:
-            subprocess.run(
-                command, check=True, stdout=log, stderr=subprocess.STDOUT, env=runner_environment(execution_profile)
-            )
+        limit = float(os.environ.get(AUTOTUNE_MISS_LIMIT_ENV) or 0)
+        run_native_runner(command, runner_environment(execution_profile), output / "native.log", limit or None)
     if not (output / "COMPLETE").is_file():
         raise RuntimeError("fresh native attempt did not produce completion receipt")
     check_bounded_replay_log((output / "native.log").read_text(), execution_profile)
