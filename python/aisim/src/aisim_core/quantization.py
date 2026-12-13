@@ -69,6 +69,9 @@ class MoEQuantMode(Enum):
     # Scale-aware NVFP4 weights dequantized into the BF16 MoE compute lane.
     w4a16_mxfp4_humming = QuantMapping(0.5, 1, "w4a16_mxfp4_humming", "bfloat16")
     # Native Humming E2M1/E8M0 block-32 experts with unquantized BF16 inputs.
+    w4a8_mxfp4_fp8_humming = QuantMapping(0.5, 2, "w4a8_mxfp4_fp8_humming", "fp8")
+    # Native Humming MXFP4 experts with block-FP8 (group 128) activations: the
+    # lane vLLM picks on Hopper when a checkpoint declares MXFP8 MoE activations.
 
 
 class FMHAQuantMode(Enum):

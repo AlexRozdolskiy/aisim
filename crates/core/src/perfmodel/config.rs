@@ -378,6 +378,8 @@ pub enum DataType {
     W4a16Nvfp4,
     #[serde(rename = "w4a16_mxfp4_humming")]
     W4a16Mxfp4Humming,
+    #[serde(rename = "w4a8_mxfp4_fp8_humming")]
+    W4a8Mxfp4Fp8Humming,
 }
 
 #[cfg(test)]
