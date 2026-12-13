@@ -1344,4 +1344,219 @@ mod tests {
             Source::Sol
         );
     }
+
+    // Replays a committed key set (one row per key the model build asks for,
+    // geometry and latency copied from a collector output) through the real
+    // reader: load, exact query, midpoint query, and table corruptions.
+    const KEYS: &str = include_str!("testdata/dsv41_module_keys.json");
+
+    struct KeyRow {
+        component: &'static str,
+        geometry: &'static str,
+        batch: i64,
+        prefix: i64,
+        x: i64,
+        latency: f64,
+        kernel_source: &'static str,
+        regime: &'static str,
+        samples: i64,
+    }
+
+    fn leak(s: &str) -> &'static str {
+        Box::leak(s.to_owned().into_boxed_str())
+    }
+
+    fn key_rows() -> Vec<KeyRow> {
+        let doc: serde_json::Value = serde_json::from_str(KEYS).unwrap();
+        let strings = |name: &str| -> Vec<&'static str> {
+            doc[name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| leak(v.as_str().unwrap()))
+                .collect()
+        };
+        let geometries = strings("geometries");
+        let sources = strings("kernel_sources");
+        doc["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| KeyRow {
+                component: leak(r[0].as_str().unwrap()),
+                geometry: geometries[r[1].as_u64().unwrap() as usize],
+                batch: r[2].as_i64().unwrap(),
+                prefix: r[3].as_i64().unwrap(),
+                x: r[4].as_i64().unwrap(),
+                latency: r[5].as_f64().unwrap(),
+                kernel_source: sources[r[6].as_u64().unwrap() as usize],
+                regime: leak(r[7].as_str().unwrap()),
+                samples: r[8].as_i64().unwrap(),
+            })
+            .collect()
+    }
+
+    fn key_columns(rows: &[KeyRow]) -> Vec<Col> {
+        let n = rows.len();
+        vec![
+            Col::Str("component", rows.iter().map(|r| r.component).collect()),
+            Col::Str("geometry", rows.iter().map(|r| r.geometry).collect()),
+            Col::I64("batch_size", rows.iter().map(|r| r.batch).collect()),
+            Col::I64("prefix", rows.iter().map(|r| r.prefix).collect()),
+            Col::I64("x", rows.iter().map(|r| r.x).collect()),
+            Col::F64("latency", rows.iter().map(|r| r.latency).collect()),
+            Col::Str(
+                "kernel_source",
+                rows.iter().map(|r| r.kernel_source).collect(),
+            ),
+            Col::Str("measurement_scope", vec!["local_compute"; n]),
+            Col::Str("source_sha256", vec![SHA; n]),
+            Col::Str("config_sha256", vec![SHA; n]),
+            Col::Str("runtime_digest", vec![DIGEST; n]),
+            Col::Bool("used_cuda_graph", vec![false; n]),
+            Col::I64("sample_count", rows.iter().map(|r| r.samples).collect()),
+            Col::Str("kv_seed_regime", rows.iter().map(|r| r.regime).collect()),
+            Col::Str("execution_profile", vec!["full"; n]),
+        ]
+    }
+
+    fn query_key(table: &Dsv41Table, row: &KeyRow, x: i64) -> Result<Option<LeafValue>, AicError> {
+        let geometry: serde_json::Value = serde_json::from_str(row.geometry).unwrap();
+        table.query(
+            row.component,
+            &geometry,
+            row.batch as u32,
+            row.prefix as u32,
+            x as u32,
+            &|v| Ok(v),
+        )
+    }
+
+    #[test]
+    fn real_reader_check_loads_and_queries_every_key() {
+        let rows = key_rows();
+        let (_root, table) = table(&key_columns(&rows));
+        let grids = table.loaded_grids().unwrap();
+        assert_eq!(grids.curves.len(), 53);
+
+        for row in &rows {
+            let hit = query_key(&table, row, row.x).unwrap().expect("row key");
+            assert!(hit.latency.is_finite() && hit.latency > 0.0);
+            assert!(
+                (hit.latency - row.latency).abs() <= 1e-12 * row.latency.abs().max(1.0),
+                "{} x={}: {} != {}",
+                row.component,
+                row.x,
+                hit.latency,
+                row.latency,
+            );
+        }
+
+        // Midpoint between neighbouring x of each curve.
+        type CurveId = (&'static str, &'static str, i64, i64);
+        let mut curves: std::collections::BTreeMap<CurveId, Vec<&KeyRow>> = Default::default();
+        for row in &rows {
+            curves
+                .entry((row.component, row.geometry, row.batch, row.prefix))
+                .or_default()
+                .push(row);
+        }
+        let mut midpoints = 0;
+        for points in curves.values_mut() {
+            points.sort_by_key(|r| r.x);
+            for pair in points.windows(2) {
+                if pair[1].x - pair[0].x < 2 {
+                    continue;
+                }
+                let mid = (pair[0].x + pair[1].x) / 2;
+                let hit = query_key(&table, pair[0], mid).unwrap().expect("midpoint");
+                assert!(hit.latency.is_finite() && hit.latency > 0.0);
+                midpoints += 1;
+            }
+        }
+        assert_eq!(midpoints, 323);
+    }
+
+    #[test]
+    fn real_reader_check_rejects_corrupted_key_tables() {
+        let rows = key_rows();
+        let n = rows.len();
+        let load_error = |columns: Vec<Col>| -> bool {
+            let (_root, table) = table(&columns);
+            table.loaded_grids().is_err()
+        };
+        let replace = |name: &str, with: Col| -> Vec<Col> {
+            let mut columns = key_columns(&rows);
+            let slot = columns
+                .iter()
+                .position(|c| match c {
+                    Col::Str(n, _) | Col::I64(n, _) | Col::F64(n, _) | Col::Bool(n, _) => {
+                        *n == name
+                    }
+                })
+                .unwrap();
+            columns[slot] = with;
+            columns
+        };
+        assert!(!load_error(key_columns(&rows)));
+
+        // NaN latency.
+        let mut latency: Vec<f64> = rows.iter().map(|r| r.latency).collect();
+        latency[0] = f64::NAN;
+        assert!(load_error(replace("latency", Col::F64("latency", latency))));
+
+        // Non-positive latency.
+        let mut latency: Vec<f64> = rows.iter().map(|r| r.latency).collect();
+        latency[0] = 0.0;
+        assert!(load_error(replace("latency", Col::F64("latency", latency))));
+
+        // Scope other than local_compute.
+        let mut scope = vec!["local_compute"; n];
+        scope[0] = "end_to_end";
+        assert!(load_error(replace(
+            "measurement_scope",
+            Col::Str("measurement_scope", scope)
+        )));
+
+        // Mixed runtime identity.
+        let mut digest = vec![DIGEST; n];
+        digest[0] = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(load_error(replace(
+            "runtime_digest",
+            Col::Str("runtime_digest", digest)
+        )));
+
+        // Unknown geometry field.
+        let bad = leak(&rows[0].geometry.replacen('{', "{\"unexpected\":1,", 1));
+        let mut geometry: Vec<&'static str> = rows.iter().map(|r| r.geometry).collect();
+        geometry[0] = bad;
+        assert!(load_error(replace(
+            "geometry",
+            Col::Str("geometry", geometry)
+        )));
+
+        // Duplicate key.
+        let mut doubled = key_columns(&rows);
+        for col in &mut doubled {
+            match col {
+                Col::Str(_, v) => v.push(v[0]),
+                Col::I64(_, v) => v.push(v[0]),
+                Col::F64(_, v) => v.push(v[0]),
+                Col::Bool(_, v) => v.push(v[0]),
+            }
+        }
+        assert!(load_error(doubled));
+
+        // Non-attention row with batch other than 1.
+        let slot = rows
+            .iter()
+            .position(|r| r.component != "attention")
+            .unwrap();
+        let mut batch: Vec<i64> = rows.iter().map(|r| r.batch).collect();
+        batch[slot] = 2;
+        assert!(load_error(replace(
+            "batch_size",
+            Col::I64("batch_size", batch)
+        )));
+    }
 }
