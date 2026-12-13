@@ -1038,7 +1038,7 @@ pub(crate) mod tests {
                     shared_exposed_ms: 0.0,
                 }],
             }),
-            // Appended AFTER KimiK31FusedMoe (schema 33): Qwen3.8-Flash-Next modules.
+            // Appended AFTER KimiK31FusedMoe (schema 34): Qwen3.8-Flash-Next modules.
             OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
             OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
             OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
@@ -1055,9 +1055,9 @@ pub(crate) mod tests {
                 nextn: 3,
                 fallback_kernels: 26,
             }),
-            // Appended AFTER Qwen38MtpGraph (schema 33): the token-count switch.
+            // Appended AFTER Qwen38MtpGraph (schema 34): the token-count switch.
             OpSpec::TokenSwitch(token_switch()),
-            // Appended AFTER TokenSwitch (schema 33): the MTP decode iteration term.
+            // Appended AFTER TokenSwitch (schema 34): the MTP decode iteration term.
             OpSpec::Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp {
                 name: "iteration_verify_post_sampling".into(),
                 part: "sampling".into(),
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
             52,
             "Kimi fused MoE index moved"
         );
-        // Qwen3.8-Flash-Next modules append after the Kimi variants (schema 33).
+        // Qwen3.8-Flash-Next modules append after the Kimi variants (schema 34).
         assert_eq!(
             all_op_variants()
                 .iter()
@@ -1296,14 +1296,14 @@ pub(crate) mod tests {
             vec![53, 54, 55, 56, 57],
             "Qwen3.8 appended indices moved"
         );
-        // The token-count switch appends after them, in the same schema 33.
+        // The token-count switch appends after them, in the same schema 34.
         assert_eq!(
             index_of(&all_op_variants()[58]),
             58,
             "TokenSwitch index moved"
         );
         assert!(matches!(all_op_variants()[58], OpSpec::TokenSwitch(_)));
-        // The MTP decode-iteration term appends after it, in the same schema 33.
+        // The MTP decode-iteration term appends after it, in the same schema 34.
         assert_eq!(
             index_of(&all_op_variants()[59]),
             59,
@@ -1855,7 +1855,7 @@ pub(crate) mod tests {
     fn from_bincode_rejects_v13_gdn_producer_at_the_version_gate() {
         let mut legacy_gdn = gdn();
         legacy_gdn.mamba_ssm_dtype.clear();
-        // The schema-33 lane and verify fields are later tail fields; their
+        // The schema-34 lane and verify fields are later tail fields; their
         // defaults keep the payload ending in zero bytes.
         legacy_gdn.linear_attention_backend = None;
         legacy_gdn.draft_tokens = 0;

@@ -238,7 +238,7 @@ pub enum Op {
     /// Tag 52 preserves existing v32 encodings. Older v32 readers reject this new tag on decode.
     KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
     /// Qwen3.8-Flash-Next QSA full-attention layer (`self_attention` module,
-    /// excluding the TP all-reduce). Appended; schema 33.
+    /// excluding the TP all-reduce). Appended; schema 34.
     Qwen38Qsa(crate::operators::qwen38::Qwen38QsaOp),
     /// Qwen3.8-Flash-Next PLE forward on gathered n-gram rows. Appended.
     Qwen38Ple(crate::operators::qwen38::Qwen38PleOp),
@@ -252,11 +252,11 @@ pub enum Op {
     Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp),
     /// One unit of work whose runtime implementation depends on the forward's
     /// token count: `at_most` up to `max_tokens` tokens, the sequential `above`
-    /// ops past it. Appended in the unreleased schema 33.
+    /// ops past it. Appended in the unreleased schema 34.
     TokenSwitch(TokenSwitchOp),
     /// Qwen3.8-Flash-Next MTP decode iteration's GPU work between the phase
     /// timers and its host idle (measured per-SKU op constants). Appended in
-    /// the unreleased schema 33.
+    /// the unreleased schema 34.
     Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp),
 }
 
