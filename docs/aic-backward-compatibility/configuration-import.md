@@ -218,8 +218,8 @@ All actual worker counts must be positive. MTP rows require explicit `nextn` and
 `nextn_accepted` overrides.
 
 DeepSeek-V4.1-Flash on vLLM (H200 and B300, DSpark or speculation off) is mapped
-by `config_adapter/dsv41_vllm.py` from the record's `recipe` block: scheduler
-limits, `max-num-active-seqs`, prefill schedule interval, Engram offload, KV
+by `config_adapter/dsv41_vllm.py` from an explicit launch recipe (`InferenceXSource.recipe`, or a JSON or YAML
+file; InferenceX records carry no launch flags): scheduler limits, `max-num-active-seqs`, prefill schedule interval, Engram offload, KV
 block size and the DSpark settings. The DSpark `synthetic_acceptance_length`
 includes the bonus token, so `expected_accepted_tokens` is that length minus
 one (3.51 becomes 2.51). The effective active-sequence cap is
