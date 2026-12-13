@@ -65,7 +65,10 @@ from aisim_core.sdk.speculation.dense_draft import (
 
 # V4-family drafts derive geometry from the target model; dense-family
 # drafts carry their own geometry (draft_geometry is not None).
-_V4_FAMILIES = ("DEEPSEEKV4",)
+_V4_FAMILIES = ("DEEPSEEKV4", "DEEPSEEKV41")
+# The V4.1 draft is priced from native V4.1 ops and has a vLLM source contract only
+# (vllm/models/deepseek_v41/nvidia/dspark.py at v0.33.0 4ba787ec and a2bcb565).
+_V41_BACKENDS = ("vllm",)
 _DENSE_FAMILIES = ("LLAMA",)
 _SUPPORTED_BACKENDS = ("vllm", "sglang")
 # Ratio-0 (pure SWA) draft layers are approximated with the HCA module,
@@ -85,6 +88,8 @@ class DSparkScheme(SpecSchemeBase):
         target_layer_ids: tuple[int, ...],
         markov_rank: int,
         draft_geometry: DenseDraftGeometry | None = None,
+        draft_num_experts: int | None = None,
+        draft_topk: int | None = None,
     ) -> None:
         self.num_draft_tokens = positive_integer(num_draft_tokens, "num_draft_tokens")
         self.num_draft_layers = positive_integer(num_draft_layers, "num_draft_layers")
@@ -93,6 +98,12 @@ class DSparkScheme(SpecSchemeBase):
         # None = V4-family draft (geometry derived from the target model);
         # set = dense-family draft with its own stack geometry.
         self.draft_geometry = draft_geometry
+        # V4.1 drafts carry their own routed expert count and top-k
+        # (dspark_n_routed_experts, dspark_num_experts_per_tok); None = the target's.
+        self.draft_num_experts = (
+            None if draft_num_experts is None else positive_integer(draft_num_experts, "draft_num_experts")
+        )
+        self.draft_topk = None if draft_topk is None else positive_integer(draft_topk, "draft_topk")
         if draft_geometry is not None and self.num_draft_layers > draft_geometry.num_layers:
             raise ValueError("num_draft_layers cannot exceed the draft checkpoint's num_hidden_layers")
 
@@ -143,6 +154,8 @@ class DSparkScheme(SpecSchemeBase):
             target_layer_ids=target_layer_ids,
             markov_rank=markov_rank,
             draft_geometry=geometry,
+            draft_num_experts=draft_config.get("dspark_n_routed_experts") if geometry is None else None,
+            draft_topk=draft_config.get("dspark_num_experts_per_tok") if geometry is None else None,
         )
 
     def verify_attention_sequence_basis(self) -> bool:
@@ -162,6 +175,11 @@ class DSparkScheme(SpecSchemeBase):
             )
         if backend_name not in _SUPPORTED_BACKENDS:
             raise ValueError(f"DSpark modeling supports backends {_SUPPORTED_BACKENDS}, got {backend_name!r}.")
+        if family == "DEEPSEEKV41" and backend_name not in _V41_BACKENDS:
+            raise ValueError(
+                f"DeepSeek-V4.1 DSpark modeling supports backends {_V41_BACKENDS}, got {backend_name!r}: "
+                "the draft contract is verified against vLLM source only."
+            )
         if self.draft_geometry is not None and self.draft_geometry.vocab_size != model._vocab_size:
             raise ValueError("dense DSpark draft vocab_size must match the target vocabulary")
         if self.draft_geometry is not None and self.draft_geometry.hidden_size != model._hidden_size:
@@ -189,7 +207,33 @@ class DSparkScheme(SpecSchemeBase):
 
             geom = dataclasses.replace(self.draft_geometry, num_layers=self.num_draft_layers)
             return dense_block_ops(geom, model, "dspark", is_context=is_context)
+        if getattr(model, "model_family", None) == "DEEPSEEKV41":
+            return self._v41_block_ops(model, is_context=is_context)
         return self._v4_block_ops(model, is_context=is_context)
+
+    def _v41_block_ops(self, model, *, is_context: bool) -> list:
+        """Native V4.1 ops for the draft layers: pure sliding-window attention.
+
+        vLLM DSparkDeepseekV4Model builds ``n_mtp_layers`` (3) DeepseekV4DecoderLayer
+        at indices num_hidden_layers + i; their compress ratio is 0 (the last three
+        entries of the packaged ``compress_ratios``) and none is an Engram layer,
+        so each is the backbone's SWA layer with the draft's own routed experts.
+        Native V4.1 ops carry no repetition count, so each layer is its own copy.
+        """
+        phase = "context" if is_context else "generation"
+        block = []
+        for layer in range(self.num_draft_layers):
+            name = f"dspark_l{layer}_{phase}"
+            attention = model.swa_attention(f"{name}_attention", is_context)
+            for child in model.layer_children(
+                name,
+                is_context,
+                attention,
+                num_experts=self.draft_num_experts or model._num_experts,
+                topk=self.draft_topk or model._topk,
+            ):
+                block.append(child)
+        return block
 
     def _v4_block_ops(self, model, *, is_context: bool) -> list:
         import aisim_core.sdk.operations as ops
@@ -389,7 +433,18 @@ class DSparkScheme(SpecSchemeBase):
                     common.GEMMQuantMode.bfloat16,
                 )
             )
-        return float(sum(op.get_weights() for op in weight_ops))
+        total = float(sum(op.get_weights() for op in weight_ops))
+        if getattr(model, "model_family", None) == "DEEPSEEKV41":
+            # The generic MoE op stores packed MXFP4 values only; add the UE8M0 scales
+            # (one byte per 32 weights), as the backbone does.
+            cfg = model.config
+            if cfg.moe_quant_mode.name.startswith("w4") and "mxfp4" in cfg.moe_quant_mode.name:
+                mtp, ep = cfg.resolve_moe_parallelism()
+                experts = self.draft_num_experts or model._num_experts
+                total += (
+                    self.num_draft_layers * 3 * model._hidden_size * model._moe_inter_size * experts / (mtp * ep) / 32
+                )
+        return total
 
     def draft_kv_bytes_per_sequence(self, model, seq_len: int) -> float:
         if self.draft_geometry is not None:
@@ -401,5 +456,9 @@ class DSparkScheme(SpecSchemeBase):
         # Mirrors DeepSeekV4Model.get_kvcache_bytes_per_sequence's ratio-0
         # (pure SWA) branch: window-capped entries, no compressed stream.
         window = self._sliding_window(model)
+        if getattr(model, "model_family", None) == "DEEPSEEKV41":
+            # The physical window record of the target's layout (584 or 528 bytes).
+            entry_bytes = model.extra_params.kv_entry_bytes(model.kv_cache_layout)[0]
+            return float(self.num_draft_layers * min(max(seq_len, 0), window) * entry_bytes)
         entry_bytes = model.extra_params.head_dim * model.config.kvcache_quant_mode.value.memory
         return float(self.num_draft_layers * min(max(seq_len, 0), window) * entry_bytes)

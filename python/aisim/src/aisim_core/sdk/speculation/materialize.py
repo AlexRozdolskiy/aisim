@@ -68,7 +68,8 @@ from aisim_core.sdk.speculation.base import NullScheme, SpecSchemeBase, positive
 from aisim_core.sdk.speculation.mtp import MTPScheme
 
 
-def _fold_width(op, tokens_per_request: int, verify_width: int) -> None:
+def _fold_width(op, tokens_per_request: int, verify_width: int):
+    """Fold the draft width into ``op``; returns the op to append (a copy for native ops)."""
     tokens_per_request = positive_integer(tokens_per_request, "tokens_per_request")
     verify_width = positive_integer(verify_width, "verify_width")
     if isinstance(op, GenerationAttention):
@@ -78,11 +79,31 @@ def _fold_width(op, tokens_per_request: int, verify_width: int) -> None:
         # carried separately for the engine's roofline guard.
         op._scale_num_tokens = (op._scale_num_tokens or 1) * verify_width
         op._verify_query_tokens = max(int(tokens_per_request), 1)
-        return
+        return op
     # The engine adapter serializes this marker as a typed query wrapper;
     # keeping the original Python op preserves its metadata and copy protocol.
     # Unsupported native graphs still fail at the standard conversion gate.
-    op._draft_token_width = (tokens_per_request, verify_width)
+    try:
+        op._draft_token_width = (tokens_per_request, verify_width)
+    except AttributeError:
+        # Native engine ops (the V4.1 family) cannot carry a Python marker; wrap
+        # them in the same typed query wrapper the adapter would emit.
+        import json
+
+        import aisim_core._native as core
+
+        return core.op_from_spec_json(
+            json.dumps(
+                {
+                    "TokenScale": {
+                        "op": json.loads(op._spec_json()),
+                        "numerator": tokens_per_request,
+                        "denominator": verify_width,
+                    }
+                }
+            )
+        )
+    return op
 
 
 def materialize_spec_scheme(model) -> None:
@@ -118,8 +139,7 @@ def materialize_spec_scheme(model) -> None:
     for spec in generation_specs:
         op = copy.copy(spec.op)
         op._name = f"draft_{op._name}"
-        _fold_width(op, spec.tokens_per_request, verify_width)
-        model.generation_ops.append(op)
+        model.generation_ops.append(_fold_width(op, spec.tokens_per_request, verify_width))
 
     for spec in context_specs:
         op = copy.copy(spec.op)
