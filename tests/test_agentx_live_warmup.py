@@ -694,21 +694,11 @@ def run_warmup_cli(tmp_path, monkeypatch, command, stack, policy):
 
 @pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(tmp_path, monkeypatch, capsys, command, policy):
+def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(
+    tmp_path, monkeypatch, capsys, supervised_child_budget, command, policy
+):
     # Call the CLI as the supervisor's child: agentic profiles have no static memory bound.
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     status, log = run_warmup_cli(tmp_path, monkeypatch, command, "advertising", policy)
     assert status == 0
     assert set(log.read_text().split()) == {policy}

@@ -9,7 +9,6 @@ import csv
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 from copy import deepcopy
@@ -7845,22 +7844,12 @@ def _glm_shaped_profile(profile, version):
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
-def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(grouped_case, tmp_path, monkeypatch, version):
+def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
+    grouped_case, tmp_path, monkeypatch, supervised_child_budget, version
+):
     # A trace has no known host memory peak, so the CLI replays it only in a supervised child. Model the
     # supervisor context of that child, as test_unified_cli.py does.
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     profile, root = grouped_case
     profile = _glm_shaped_profile(profile, version)
     (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [profile["architecture"]]}))

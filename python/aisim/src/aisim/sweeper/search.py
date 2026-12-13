@@ -1693,16 +1693,21 @@ class Sweeper:
                     "study_id": f"sweeper_{branch.deployment_mode}_{run_nonce}",
                     "objectives": sampler_objectives,
                 }
-                if sweep.max_trials is not None:
+                branch_budget = branch_budgets[branch_index]
+                if branch_budget is not None:
                     sampler_kwargs.update(
                         algorithm=sweep.algorithm,
                         seed=_branch_sampler_seed(sweep.seed, branch.deployment_mode),
                     )
+                    if sampler_factory is make_branch_sampler:
+                        # Fix sampler selection from the initial allocation;
+                        # later budget redistribution does not replace a study.
+                        sampler_kwargs["first_batch_size"] = min(per_round, branch_budget)
                 branch_states.append(
                     _BranchSearchState(
                         branch=branch,
                         sampler=sampler_factory(branch, **sampler_kwargs),
-                        budget=branch_budgets[branch_index],
+                        budget=branch_budget,
                     )
                 )
 

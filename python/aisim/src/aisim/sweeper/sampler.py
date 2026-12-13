@@ -30,7 +30,7 @@ import os
 import random
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import product
@@ -450,9 +450,18 @@ class RandomBranchSampler:
                 continue
             # JSON identity preserves distinct bool/int/float and structured choices.
             values = list({canonical_json(value): value for value in choices}.values())
-            if name in branch.log_discrete_choices:
+            # Adapters can retain a log flag on pinned or categorical choices.
+            # Numeric aliases such as 0 and 0.0 remain distinct JSON choices.
+            logarithmic = (
+                name in branch.log_discrete_choices
+                and len(values) > 1
+                and all(
+                    isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 for value in values
+                )
+            )
+            if logarithmic:
                 values.sort(key=float)
-            self._domains.append((name, values, len(values), name in branch.log_discrete_choices))
+            self._domains.append((name, values, len(values), logarithmic))
         for name, bounds in branch.integer_ranges.items():
             values = bounds if isinstance(bounds, IntegerRangeUnion) else range(bounds[0], bounds[1] + 1)
             self._domains.append((name, values, len(values), name in branch.log_integer_ranges))
@@ -580,6 +589,20 @@ class RandomBranchSampler:
 
     def observe_infeasible(self, suggestion: Suggestion, reason: str) -> None:
         del suggestion, reason
+
+
+class _FiniteBayesianBranchSampler(RandomBranchSampler):
+    """Exhaust a first-batch finite space with at most one transient retry per point."""
+
+    def __init__(self, branch: BranchSpace, *, seed: int) -> None:
+        super().__init__(branch, seed=seed)
+        self._retried: set[tuple[Any, str]] = set()
+
+    def retry(self, suggestion: Suggestion) -> None:
+        key = (suggestion.parallel_config, canonical_json(suggestion.selection))
+        if key not in self._retried:
+            self._retried.add(key)
+            super().retry(suggestion)
 
 
 class _QualifyingBound:
@@ -896,8 +919,12 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
         return arms
 
     selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
+    selector_choices = (
+        list({canonical_json(value): value for value in branch.knob_choices[selector]}.values())
+        for selector in selectors
+    )
     arms: list[tuple[str, BranchSpace]] = []
-    for raw_values in product(*(branch.knob_choices[selector] for selector in selectors)):
+    for raw_values in product(*selector_choices):
         assignments = dict(zip(selectors, raw_values, strict=True))
         choices = {name: list(values) for name, values in branch.knob_choices.items()}
         for selector, value in assignments.items():
@@ -944,13 +971,14 @@ class ConditionalBranchSampler:
         sampler_factory: Callable[[BranchSpace, str, int], BranchSampler],
         study_id: str,
         seed: int,
+        arms: list[tuple[str, BranchSpace]] | None = None,
     ) -> None:
         self.branch = branch
         self._cursor = 0
         self._samplers: list[BranchSampler] = []
         self._fixed_arms: set[int] = set()
         self._used_fixed_arms: set[int] = set()
-        for arm_id, arm in _expand_conditional_arms(branch):
+        for arm_id, arm in arms if arms is not None else _expand_conditional_arms(branch):
             if (
                 arm.parallel_pinned
                 and all(len(values) == 1 for values in arm.knob_choices.values())
@@ -967,49 +995,51 @@ class ConditionalBranchSampler:
         if count <= 0:
             return []
         size = len(self._samplers)
-        active = deque(
-            index
-            for offset in range(size)
-            if (index := (self._cursor + offset) % size) not in self._used_fixed_arms
-            and not getattr(self._samplers[index], "exhausted", False)
-        )
-        arm_order = []
-        while active and len(arm_order) < count:
-            index = active.popleft()
-            arm_order.append(index)
-            if index not in self._fixed_arms:
-                active.append(index)
-        # If a random arm finds only duplicates, try each other eligible arm once
-        # before returning an empty batch to the search driver.
-        fallback_order = list(dict.fromkeys(index for index in active if index not in arm_order))
-        if arm_order:
-            self._cursor = (arm_order[-1] + 1) % size
-        counts = [arm_order.count(index) for index in range(len(self._samplers))]
-        batches = [
-            iter(sampler.suggest(counts[index]) if counts[index] else [])
-            for index, sampler in enumerate(self._samplers)
-        ]
         suggestions: list[Suggestion] = []
-        for position, arm_index in enumerate(arm_order + fallback_order):
-            if position >= len(arm_order):
-                if suggestions:
-                    break
-                self._cursor = (arm_index + 1) % size
-                batches[arm_index] = iter(self._samplers[arm_index].suggest(1))
-            inner = next(batches[arm_index], None)
-            if inner is None:
-                continue
-            if arm_index in self._fixed_arms:
-                self._used_fixed_arms.add(arm_index)
-            suggestions.append(
-                Suggestion(
-                    selection=inner.selection,
-                    parallel_config=inner.parallel_config,
-                    handle=_ConditionalSuggestionHandle(arm_index, inner),
-                    projection=inner.projection,
-                    infeasible_reason=inner.infeasible_reason,
-                )
+        stalled: set[int] = set()
+        while len(suggestions) < count:
+            active = deque(
+                index
+                for offset in range(size)
+                if (index := (self._cursor + offset) % size) not in self._used_fixed_arms
+                and index not in stalled
+                and not getattr(self._samplers[index], "exhausted", False)
             )
+            arm_order = []
+            while active and len(arm_order) < count - len(suggestions):
+                index = active.popleft()
+                arm_order.append(index)
+                if index not in self._fixed_arms:
+                    active.append(index)
+            if not arm_order:
+                break
+            self._cursor = (arm_order[-1] + 1) % size
+            counts = [arm_order.count(index) for index in range(size)]
+            batches = {}
+            for index, requested in enumerate(counts):
+                if requested:
+                    batch = self._samplers[index].suggest(requested)
+                    if not batch:
+                        # Try other arms, but never spin on an empty continuous arm.
+                        stalled.add(index)
+                    batches[index] = iter(batch)
+            for arm_index in arm_order:
+                inner = next(batches[arm_index], None)
+                if inner is None:
+                    continue
+                if arm_index in self._fixed_arms:
+                    self._used_fixed_arms.add(arm_index)
+                suggestions.append(
+                    Suggestion(
+                        selection=inner.selection,
+                        parallel_config=inner.parallel_config,
+                        handle=_ConditionalSuggestionHandle(arm_index, inner),
+                        projection=inner.projection,
+                        infeasible_reason=inner.infeasible_reason,
+                    )
+                )
+            # Reallocate unused slots after short or exhausted arms. This must
+            # happen before observations can enqueue retries into the next ask.
         return suggestions
 
     @property
@@ -1042,6 +1072,28 @@ class ConditionalBranchSampler:
             retry(handle.inner_suggestion)
 
 
+def _fits_in_batch(arms: Iterable[BranchSpace], batch_size: int) -> bool:
+    """A conservative upper bound. Correlated or repeated choices can only reduce it."""
+    remaining = batch_size
+    for arm in arms:
+        if any(lo != hi for lo, hi in arm.float_ranges.values()):
+            return False
+        # Backend support is correlated with topology, so their full Cartesian
+        # product can overcount an otherwise exhaustive first batch.
+        pair_count = sum(
+            backend in arm.supported_backends.get(config, ())
+            for config in arm.parallel_configs
+            for backend in arm.knob_choices["backend"]
+        )
+        points = pair_count * math.prod(len(values) for knob, values in arm.knob_choices.items() if knob != "backend")
+        for bounds in arm.integer_ranges.values():
+            points *= len(bounds) if isinstance(bounds, IntegerRangeUnion) else bounds[1] - bounds[0] + 1
+        remaining -= points
+        if remaining < 0:
+            return False
+    return True
+
+
 def make_branch_sampler(
     branch: BranchSpace,
     *,
@@ -1049,6 +1101,7 @@ def make_branch_sampler(
     objectives: list[tuple[str, bool]] | None = None,
     algorithm: str | None = None,
     seed: int = 42,
+    first_batch_size: int | None = None,
 ) -> BranchSampler:
     """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
     pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
@@ -1056,7 +1109,19 @@ def make_branch_sampler(
     if branch.prefer_smallest:
         return SmallestFirstBranchSampler(branch, seed=seed)
 
+    conditional = branch.conditional_dimensions or branch.scheduler_domains
+    arms = _expand_conditional_arms(branch) if conditional else None
+    # With every legal point in the first ask, no observation can guide a
+    # later choice. The finite sampler visits each point once and signals exhaustion.
+    finite_fallback = (
+        algorithm == "bayesian"
+        and first_batch_size is not None
+        and _fits_in_batch((arm for _, arm in arms) if arms is not None else (branch,), first_batch_size)
+    )
+
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
+        if finite_fallback:
+            return _FiniteBayesianBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "random":
             return RandomBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "bayesian":
@@ -1073,10 +1138,11 @@ def make_branch_sampler(
             seed=flat_seed,
         )
 
-    if branch.conditional_dimensions or branch.scheduler_domains:
+    if arms is not None:
         return ConditionalBranchSampler(
             branch,
             sampler_factory=construct,
+            arms=arms,
             study_id=study_id,
             seed=seed,
         )

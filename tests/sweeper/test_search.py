@@ -1589,7 +1589,115 @@ def test_duplicate_failure_cache_preserves_transient_retries(monkeypatch, capsys
     assert "Search coverage: 4/4 suggestions" in captured.out
 
 
-def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
+def test_budgeted_bayesian_search_finishes_a_nine_point_space_in_one_round(monkeypatch):
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[2048, 4096, 8192], agg_max_num_seqs=[32, 64, 128])
+    _stub(monkeypatch, branch)
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
+        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian"),
+    )
+    assert runner.calls == result.counts.feasible == 9
+    assert result.counts.cache_hits == 0
+
+
+@pytest.mark.parametrize("max_trials", [16, 320])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_finite_bayesian_bounds_persistent_scheduler_timeouts(monkeypatch, max_trials, conditional):
+    from collections import Counter
+    from dataclasses import replace
+
+    from aisim.sweeper.result import ReasonCategory
+    from aisim.sweeper.search_space import ConditionalDimensionSpace
+
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[8192], agg_max_num_seqs=[32])
+    if conditional:
+        branch.knob_choices["agg_max_num_seqs"] = [32, 64]
+        branch = replace(
+            branch,
+            conditional_dimensions=(
+                ConditionalDimensionSpace(
+                    selector="agg_max_num_seqs", values=(32,), knob_choices={"agg_max_num_batched_tokens": [8192]}
+                ),
+            ),
+        )
+    _stub(monkeypatch, branch)
+    pools = []
+    attempted = []
+
+    class PendingPool:
+        def __init__(self, **kwargs):
+            self._processes = {}
+            self.shutdown_waits = []
+            pools.append(self)
+
+        def submit(self, function, spec):
+            attempted.append(spec.backend_deployment.agg_engine_args["max_num_seqs"])
+            return Future()
+
+        def shutdown(self, *, wait, cancel_futures):
+            self.shutdown_waits.append(wait)
+
+    monkeypatch.setattr(search_mod, "ProcessPoolExecutor", PendingPool)
+    monkeypatch.setattr(search_mod, "wait", lambda pending, **kwargs: (set(), set(pending)))
+    rounds = []
+    result = Sweeper(runner_factory=_FakeRunnerFactory(), show_progress=False).run(
+        _config(max_rounds=20, max_trials=max_trials, candidates_per_round=16, parallel_evals=16, algorithm="bayesian"),
+        on_round=lambda number, candidates: rounds.append(number),
+    )
+
+    assert Counter(attempted) == ({32: 2, 64: 2} if conditional else {32: 2})
+    assert result.counts.timed_out == len(attempted)
+    assert result.counts.feasible == result.counts.cache_hits == 0
+    assert result.selected_candidates == []
+    assert all(record.status is CandidateStatus.TIMED_OUT for record in result.candidates)
+    assert all(record.reason_category is ReasonCategory.RUNTIME_TIMEOUT for record in result.candidates)
+    assert rounds == [1]
+    assert all(pool.shutdown_waits == [True] for pool in pools[:-1])
+    assert pools[-1].shutdown_waits == [False]
+
+
+def test_budgeted_bayesian_search_finishes_mixed_backend_space_in_one_round(monkeypatch):
+    first, second, third = (_pc(tp=tp, replicas=1) for tp in (1, 2, 4))
+    branch = BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=(first, second, third),
+        supported_backends={
+            first: frozenset({"vllm"}),
+            second: frozenset({"vllm"}),
+            third: frozenset({"vllm", "trtllm"}),
+        },
+        knob_choices={
+            "backend": ["vllm", "trtllm"],
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [32, 64, 128],
+        },
+    )
+    _stub(monkeypatch, branch)
+    base = _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian")
+    config = SmartSearchConfig(
+        search_space={
+            **base.search_space.model_dump(),
+            "model_name": "Qwen/Qwen3-30B-A3B",
+            "hardware_sku": "h200_sxm",
+            "backend": ["vllm", "trtllm"],
+        },
+        workload=base.workload,
+        sweep=base.sweep,
+        goal=base.goal,
+    )
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(config)
+    assert runner.calls == result.counts.feasible == 12
+    assert result.counts.cache_hits == 0
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("vllm") == 9
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("trtllm") == 3
+
+
+@pytest.mark.parametrize("algorithm", ["bayesian", "random"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_finite_sampler_retries_transient_failure_before_exhausting_space(monkeypatch, algorithm, timed_out):
     from dataclasses import replace
 
     from aisim.sweeper.result import ReasonCategory
@@ -1608,9 +1716,9 @@ def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
                 result,
                 candidate=None,
                 observe_metrics=None,
-                outcome="resource_limited",
-                reason="temporary host pressure",
-                reason_category=ReasonCategory.RESOURCE_LIMIT,
+                outcome="infeasible" if timed_out else "resource_limited",
+                reason="exceed runtime" if timed_out else "temporary host pressure",
+                reason_category=ReasonCategory.RUNTIME_TIMEOUT if timed_out else ReasonCategory.RESOURCE_LIMIT,
             )
         return result
 
@@ -1618,10 +1726,12 @@ def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
     result = Sweeper(
         runner_factory=_FakeRunnerFactory(runner), sampler_factory=make_branch_sampler, show_progress=False
     ).run(
-        _config(max_rounds=3, max_trials=3, candidates_per_round=1, max_eval_seconds=None, algorithm="random"),
+        _config(max_rounds=3, max_trials=3, candidates_per_round=1, max_eval_seconds=None, algorithm=algorithm),
     )
     assert runner.calls == 2
-    assert result.counts.resource_limited == result.counts.feasible == 1
+    assert result.counts.feasible == 1
+    assert result.counts.resource_limited == (0 if timed_out else 1)
+    assert result.counts.timed_out == (1 if timed_out else 0)
     assert result.counts.cache_hits == 0
     assert len(result.selected_candidates) == 1
 

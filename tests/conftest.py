@@ -3,6 +3,8 @@
 
 """Collect AISim tests only where its standalone package is available."""
 
+import json
+import os
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -59,3 +61,30 @@ def raw_data_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
     compilation. Request it with ``pytest.mark.usefixtures``.
     """
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+
+
+@pytest.fixture
+def supervised_child_budget(tmp_path: Path) -> str:
+    """Return the ``_AISIM_SUPERVISED_BUDGET`` of an in-process CLI call.
+
+    For tests that call the CLI as the supervisor's child, which is the only
+    way it replays a workload with no known host memory peak. The test process
+    stands in for both the child and its supervisor, so admission charges its
+    memory twice. The limit therefore leaves the replay 4 GB beyond that
+    charge: a fixed limit refuses the replay as ``resource_limited`` once the
+    pytest worker itself has grown past about 1.6 GB. Set the value with
+    ``monkeypatch.setenv``.
+    """
+    import psutil
+
+    process_bytes = psutil.Process().memory_info().rss
+    return json.dumps(
+        {
+            "supervisor_pid": os.getpid(),
+            "memory_limit_bytes": 4_000_000_000 + 2 * process_bytes,
+            "cpu_limit": 1,
+            "reserved_host_memory_bytes": 1_000_000_000,
+            "events_path": str(tmp_path / "events.jsonl"),
+            "ready_path": str(tmp_path / "ready"),
+        }
+    )
