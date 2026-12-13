@@ -270,27 +270,33 @@ def batch_total(query: int, prefix: int) -> int:
     return query + prefix
 
 
-_RECORDER: ComponentRecorder | None = None
-
-
+# vLLM runs collective_rpc callables in spawned workers, and this file runs as __main__, so each shipped
+# function is pickled by value with its own copy of the module globals: a global set by one call is invisible
+# to the next. The recorder therefore lives on the worker object (``_dsv41_recorder``), which persists.
 def install_recorder(worker, manifest_json: str) -> int:
     """collective_rpc target: wrap the worker's model and return its TP rank."""
-    global _RECORDER
     from vllm.distributed import get_tensor_model_parallel_rank
 
-    _RECORDER = ComponentRecorder(worker.model_runner.get_model(), json.loads(manifest_json))
+    recorder = ComponentRecorder(worker.model_runner.get_model(), json.loads(manifest_json))
+    worker._dsv41_recorder = recorder
     return get_tensor_model_parallel_rank()
 
 
 def set_recording(worker, active: bool) -> None:
-    _RECORDER.active = active
-    _RECORDER.forward = -1
+    recorder = getattr(worker, "_dsv41_recorder", None)
+    if recorder is None:
+        raise RuntimeError("no recorder on this worker: install_recorder has not run in this process")
+    recorder.active = active
+    recorder.forward = -1
 
 
 def drain_rows(worker, batch: int, query: int, prefix: int) -> dict:
     from vllm.distributed import get_tensor_model_parallel_rank
 
-    return {"tp_rank": get_tensor_model_parallel_rank(), "rows": _RECORDER.drain(batch, query, prefix)}
+    recorder = getattr(worker, "_dsv41_recorder", None)
+    if recorder is None:
+        raise RuntimeError("no recorder on this worker: install_recorder has not run in this process")
+    return {"tp_rank": get_tensor_model_parallel_rank(), "rows": recorder.drain(batch, query, prefix)}
 
 
 def build_engine(options, flags: dict, replay: bool):
