@@ -102,3 +102,28 @@ def test_draft_accounting_uses_the_physical_window_record(draft_config):
 def test_v41_dspark_is_vllm_only(draft_config):
     with pytest.raises(ValueError, match="verified against vLLM source only"):
         _model(draft_config, backend="sglang")
+
+
+def test_golden_acceptance_length_convention(draft_config):
+    """Plan AL 3.51 (bonus included) is AISim's expected_accepted_tokens 2.51 (bonus excluded)."""
+    from aisim.config.engine import SchemeSpeculationConfig
+    from aisim.runner import _accept_rates_for_expected
+
+    # vLLM config/speculative.py _acceptance_length_to_rates: drafts = length - 1,
+    # minimum-variance schedule of unconditional rates over the k drafted positions.
+    length, k = 3.51, 5
+    drafts = length - 1
+    vllm_rates = ([1.0] * int(drafts) + [drafts - int(drafts)] + [0.0] * k)[:k]
+    # AISim lowers expected accepted draft tokens (range [0, k], bonus excluded) the same way.
+    lowered = [float(r) for r in _accept_rates_for_expected(k, round(drafts, 2), role="test").split(",")]
+    assert lowered == pytest.approx(vllm_rates)
+    assert 1.0 + sum(lowered) == pytest.approx(length)  # tokens per verify step incl. bonus
+    config = SchemeSpeculationConfig(
+        kind="dspark",
+        params={},
+        draft_config=draft_config,
+        expected_accepted_tokens=2.51,
+    )
+    assert config.num_speculative_tokens == 5
+    with pytest.raises(ValueError):
+        SchemeSpeculationConfig(kind="dspark", params={}, draft_config=draft_config, expected_accepted_tokens=5.01)

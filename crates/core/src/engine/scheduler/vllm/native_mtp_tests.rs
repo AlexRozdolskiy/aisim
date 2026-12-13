@@ -604,3 +604,33 @@ fn readmitted_query_reaches_fitted_timing_as_one_prefill() {
         "the readmitted request still emits"
     );
 }
+
+/// The golden DSpark acceptance length is a mean of tokens emitted per request per
+/// verify step INCLUDING the bonus token (vLLM `synthetic_acceptance_length`, range
+/// [1, k+1], config/speculative.py `_acceptance_length_to_rates`: drafts = length - 1).
+/// AISim's `expected_accepted_tokens` excludes the bonus, so 3.51 is 2.51 here, which
+/// lowers to the conditional rates below (runner `_accept_rates_for_expected`).
+#[test]
+fn dspark_golden_acceptance_length_is_emitted_per_verify_step() {
+    let mut config = args(5, 4096, false, false);
+    config.aic_nextn_accept_rates = Some("1,1,0.51,0,0".into());
+    config.num_gpu_blocks = 8_000;
+    let mut core = VllmCore::new(config);
+    let output = 12_000;
+    submit(&mut core, 7, 1, output);
+    let mut collector = crate::engine::trace::TraceCollector::default();
+    let prefill = core.execute_pass(&mut collector, 0.0);
+    let (mut now, mut emitted, mut steps) = (prefill.end_ms, 0usize, 0usize);
+    while !core.is_drained() {
+        let pass = core.execute_pass(&mut collector, now);
+        now = pass.end_ms;
+        emitted += pass.output_signals.len();
+        steps += 1;
+    }
+    // Drop the final, output-truncated step from the mean.
+    let mean = (emitted as f64 - 1.0) / steps as f64;
+    assert!(
+        (mean - 3.51).abs() < 0.05,
+        "mean tokens per verify step = {mean}"
+    );
+}
