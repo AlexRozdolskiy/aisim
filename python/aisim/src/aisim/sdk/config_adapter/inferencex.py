@@ -70,6 +70,7 @@ MODEL_PATHS = {
     ("llama70b", "fp4"): "meta-llama/Meta-Llama-3.1-70B",
     ("llama70b", "fp8"): "meta-llama/Meta-Llama-3.1-70B",
     ("gptoss120b", "fp4"): "openai/gpt-oss-120b",
+    ("dsv41", "fp4"): "deepseek-ai/DeepSeek-V4.1-Flash",
     ("dsv4", "fp4"): "deepseek-ai/DeepSeek-V4-Pro",
     ("dsv4", "fp8"): "sgl-project/DeepSeek-V4-Pro-FP8",
     ("glm5", "bf16"): "zai-org/GLM-5",
@@ -96,6 +97,7 @@ MOE_MODELS = frozenset(
         "qwen3.5",
         "gptoss120b",
         "dsv4",
+        "dsv41",
         "glm5",
         "glm5.1",
         "glm5.2",
@@ -113,6 +115,7 @@ NATIVE_QUANT_MODELS = frozenset(
         ("gptoss120b", "fp4"),
         ("dsv4", "fp4"),
         ("dsv4", "fp8"),
+        ("dsv41", "fp4"),
         ("minimaxm2.7", "fp4"),
         ("kimik2.6", "fp4"),
         ("kimik3", "fp4"),
@@ -270,6 +273,27 @@ def adapt_inferencex(source: InferenceXSource, overrides: AdapterOverrides) -> A
 
         spec_method = str(config.get("spec_method", "none")).lower()
         speculative = spec_method not in {"", "none", "false", "disabled", "no_spec"}
+        replay_controls = None
+        if model_alias == "dsv41":
+            if backend != "vllm":
+                raise ValueError("DeepSeek-V4.1 import is supported for vLLM only")
+            from .dsv41_vllm import map_dsv41_vllm_point
+
+            replay_controls = map_dsv41_vllm_point(config.get("recipe") or {}, concurrency, model_path)
+            if bool(replay_controls.get("speculation")) != speculative:
+                raise ValueError("recipe speculative-config disagrees with the record's spec_method")
+            if speculative:
+                # The recipe states depth and acceptance, so no override is needed.
+                depth = replay_controls["speculation"]["params"]["num_draft_tokens"]
+                accepted = replay_controls["speculation"]["expected_accepted_tokens"]
+                overrides = overrides.model_copy(
+                    update={
+                        "nextn": overrides.nextn if overrides.nextn is not None else depth,
+                        "nextn_accepted": overrides.nextn_accepted
+                        if overrides.nextn_accepted is not None
+                        else accepted,
+                    }
+                )
         if speculative and (overrides.nextn is None or overrides.nextn_accepted is None):
             raise ValueError("InferenceX speculative decoding requires explicit nextn and nextn_accepted overrides")
         nextn = overrides.nextn if overrides.nextn is not None else 0
@@ -413,6 +437,7 @@ def adapt_inferencex(source: InferenceXSource, overrides: AdapterOverrides) -> A
                 status="adapted",
                 request=request,
                 diagnostics=tuple(diagnostics),
+                replay_controls=replay_controls,
             ),
         )
     )

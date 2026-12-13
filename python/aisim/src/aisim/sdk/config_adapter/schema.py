@@ -253,6 +253,9 @@ class AdaptationOutcome(_StrictModel):
     status: Literal["adapted", "rejected"]
     request: EstimateRequestV1 | None = None
     diagnostics: tuple[AdaptationDiagnostic, ...] = ()
+    # Serving controls that the legacy estimate request cannot carry (scheduler, speculation,
+    # cache); set for DeepSeek-V4.1 on vLLM. Consumers build the replay engine config from it.
+    replay_controls: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _validate_status(self) -> AdaptationOutcome:

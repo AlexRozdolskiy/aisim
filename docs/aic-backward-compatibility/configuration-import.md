@@ -217,6 +217,15 @@ irrelevant sentinel; it is normalized to one replica before worker validation.
 All actual worker counts must be positive. MTP rows require explicit `nextn` and
 `nextn_accepted` overrides.
 
+DeepSeek-V4.1-Flash on vLLM (H200 and B300, DSpark or speculation off) is mapped
+by `config_adapter/dsv41_vllm.py` from the record's `recipe` block: scheduler
+limits, `max-num-active-seqs`, prefill schedule interval, Engram offload, KV
+block size and the DSpark settings. The DSpark `synthetic_acceptance_length`
+includes the bonus token, so `expected_accepted_tokens` is that length minus
+one (3.51 becomes 2.51). The effective active-sequence cap is
+`min(configured, max_num_seqs, max_num_batched_tokens // k)`, where the
+lookahead is `k` for anchor sampling (not `k + 1`).
+
 For aggregated MoE records explicitly marked `is_multinode=false` with one
 worker (including the zero-worker sentinel), TP describes the shared GPU group.
 EP reuses that group; it does not multiply the physical GPU count. When EP is
