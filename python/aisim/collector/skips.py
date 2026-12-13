@@ -468,7 +468,8 @@ SKIPS: list[dict] = [
     # verify): the Rust qwen38 loader reads and skips them (perf_database/qwen38.rs), so
     # a full collection would spend about 1 GPU-h per SM on rows no prediction uses.
     # Their two re-smokes also failed pass rules written before each run
-    # (benchmarks/evidence/qwen38-qsa-verify-smoke/README.md). Delete this entry only
+    # (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-qsa-verify-smoke/README.md).
+    # Delete this entry only
     # when both hold: a smoke, run from a branch commit without it, passes, and a
     # consumer reads verify rows.
     {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},

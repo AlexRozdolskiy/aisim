@@ -67,7 +67,8 @@ def test_zipf_routing_follows_the_expert_order_popularity():
     # 512 experts, top-10, 32 tokens) gives 71.8 distinct experts on rank 0 at EP2
     # and 36.4 on rank 0 at EP4 (experts 0..127); the fitted exponent 1.04 gives
     # 70.6 and 35.0 on a typical rank. The busiest rank sees more.
-    # benchmarks/evidence/qwen38-moe-zipf-routing/ ("Busiest rank") has the figures.
+    # aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/
+    # ("Busiest rank") has the figures.
     [(2, 75.0, 71.0), (4, 40.8, 35.5)],
 )
 def test_zipf_routing_reproduces_the_serving_fit(ep, busiest, typical):
@@ -101,7 +102,8 @@ def test_zipf_routing_rejects_layouts_it_cannot_shard(num_experts, topk, ep):
 # - a float64 uniform takes two outputs, (first << 32 | second) & (2**53 - 1), times 2**-53
 #   (CPUGeneratorImpl::random64, core/TransformationHelper.h uniform_real).
 # The rebuilt draws reproduce every per-draw count the GPU split run recorded from torch's
-# own draws (benchmarks/evidence/qwen38-moe-zipf-routing/split/split.json: EP2, all 18 token
+# own draws (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/
+# split/split.json: EP2, all 18 token
 # points; 32 tokens below), and test_zipf_topk_ids_reproduces_the_golden_draws checks them
 # against torch wherever torch is installed.
 #

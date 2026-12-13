@@ -90,8 +90,8 @@ common_case_values:
     # Zipf's largest per-expert load is already about twice serving's; the kernels
     # follow the distinct count at 4 to 64 tokens, but whether they still do at
     # 72 to 512 tokens, where that load would weigh, is not checked.
-    # benchmarks/evidence/qwen38-moe-zipf-routing/ holds the fit; docs/perf-model/collector/moe-sampling.md
-    # describes the draw.
+    # aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/
+    # holds the fit; docs/perf-model/collector/moe-sampling.md describes the draw.
     model_sweeps:
       zipf_verify:
         token_counts: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512]

@@ -375,7 +375,8 @@ REGISTRY: list[OpEntry] = [
     # which were written before each run. Every check against tracer-free FPM
     # steps with known contexts passed on both GPUs; the absolute level against
     # serving's nsys per-layer references is unresolved.
-    # benchmarks/evidence/qwen38-qsa-verify-smoke/README.md has the rows, the
+    # aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-qsa-verify-smoke/README.md
+    # has the rows, the
     # rules and the results. collector/skips.py leaves the verify cases out.
     # The QSA indexer kernel alone (component qsa_indexer) has run on B300 (TP 1,
     # fp8 KV label) and H200 (TP 2 and 4, bfloat16 KV label); those rows are

@@ -1,5 +1,0 @@
-framework,version,device,op_name,kernel_source,moe_dtype,num_tokens,hidden_size,inter_size,topk,num_experts,moe_tp_size,moe_ep_size,distribution,latency
-SGLang,0.5.23,NVIDIA H200,moe,sglang_fused_moe_triton,fp8_block,28,2560,640,10,512,1,2,power_law_1.2,0.16925439834594727
-SGLang,0.5.23,NVIDIA H200,moe,sglang_fused_moe_triton,fp8_block,28,2560,640,10,512,1,2,power_law_1.2,0.17023359537124633
-SGLang,0.5.23,NVIDIA H200,moe,sglang_fused_moe_triton,fp8_block,28,2560,640,10,512,1,2,power_law_1.2,0.17422080039978027
-SGLang,0.5.23,NVIDIA H200,moe,sglang_fused_moe_triton,fp8_block,28,2560,640,10,512,1,2,power_law_1.2,0.1694591999053955

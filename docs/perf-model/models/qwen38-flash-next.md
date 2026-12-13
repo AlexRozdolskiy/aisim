@@ -217,6 +217,11 @@ draft-QSA and MoE-routing items carry over to a vLLM port.
 
 ## SGLang execution
 
+Paths written `aisim-data-internal:evidence/...` in this section are in the
+internal dataset `ai-dynamo/aisim-data-internal` at revision
+`e3c3f8a68a02c4ff1ff64057063645151faad1d9`. They hold the derivations and
+scripts behind this section's constants.
+
 On SGLang, `Qwen4ExpForConditionalGeneration` (`qwen4_exp`) is priced by its
 own module operations (`Qwen4ExpSglangModel`), modeled for SGLang
 v0.5.23 ([`297e54fd105e974cdf401e5b4d20253a22c16f90`](https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90))
@@ -432,7 +437,7 @@ A cell is looked up by `nextn`, system and TP size only; the captures behind
 the table above ran SGLang v0.5.23 at `nextn` 3 with each cell's serving EP
 size, KV dtype and checkpoint, which the lookup does not check. The derivation
 and per-batch medians are in
-[`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/`.
 
 At `nextn` 2 the draft-decode graph runs one decode, which carries the
 graph's QSA metadata alone. Two deployments are measured there, with the same
@@ -471,7 +476,7 @@ draft QSA cell above (measured with two draft decodes per graph). Every
 QSA cell's depth comes from the op's `draft_nextn`; an op serialized without
 it reads the `nextn` 3 cell. The derivation, the per-batch terms and the
 script that prints these rows are in
-[`benchmarks/evidence/qwen38-mtp-iteration-nextn2/`](../../../benchmarks/evidence/qwen38-mtp-iteration-nextn2/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/`.
 
 The GB300 TP4 cells come from an nsys-free CUPTI capture (job 2514194): SGLang
 under nsys hangs at the capture-range start on GB300, so SGLang's
@@ -487,12 +492,12 @@ against 69.3 us derived) is framework-kernel time whose mechanism is not
 isolated. On the seed-7 pairs the measured cells move the draft extend MAPE
 from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias +5.65 %;
 a what-if on the earlier build's scored pairs,
-[`cupti/whatif_seed7.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/whatif_seed7.txt);
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/cupti/whatif_seed7.txt`;
 scoring the build with the measured cells gives 4.26 and 5.87 %,
-[`seed7/`](../../../benchmarks/evidence/qwen38-mtp-graph/seed7/c3340d4fb_vs_83a068333.md)):
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/seed7/c3340d4fb_vs_83a068333.md`):
 the derived cells scored better on the draft phase, and the measured cells
 are kept for the draft extend. The capture is in
-[`benchmarks/evidence/qwen38-mtp-graph/cupti/`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/cupti/`.
 
 Every GPU and TP not in the tables is unmeasured and counts its framework
 kernels. The graph terms are reported with source `estimated`.
@@ -510,7 +515,7 @@ no such term. The GDN gated RMSNorm is a GDN kernel, so the
 term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
 QSA block, which the module rows may already time: at most 55-135 us per
 verify on Blackwell and 510-540 us on H200. The derivation, the per-batch medians and that bound are in
-[`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/`.
 The agg estimator's composed mixed steps price the verify graph term and the
 two draft graph terms once per step that has decode requests, with the decode
 work; a prefill-only composed step prices none of them.
@@ -550,7 +555,7 @@ requests) that the BF16 capture does not; the lookup does not key on the
 KV-cache dtype. So the 100 us between 1 and 2 requests mixes a real step,
 the CUPTI step's error and the KV-cache dtype, which no capture separates. The derivation, the
 per-batch terms and the script that prints these rows are in
-[`benchmarks/evidence/qwen38-mtp-graph-by-batch/`](../../../benchmarks/evidence/qwen38-mtp-graph-by-batch/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph-by-batch/`.
 
 At `nextn` 2 the verify graph term is read from nsys only: CUPTI splits the
 verify graph's kernel and idle time differently from nsys (0.719x on GB300
@@ -727,7 +732,7 @@ requests and -2.8..+0.1 % at 23-26, and GB300 TP1 -2.0..+1.9 % at the
 measured requests of both points, -5.3..-0.5 % interpolated (13-31 requests
 of point 447621) and +1.8 % at 1 request. The per-bucket tables, the FPM
 tables, the nsys validation and the script that prints these rows are in
-[`benchmarks/evidence/qwen38-mtp-iteration-nextn2/`](../../../benchmarks/evidence/qwen38-mtp-iteration-nextn2/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/`.
 
 Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
 or `nextn` has no such term (0 ms), and the prediction provenance notes each
@@ -743,7 +748,7 @@ Under SOL the terms are 0. The agg estimator's composed mixed steps price
 them once per step that has decode requests, at its decode requests; a
 prefill-only composed step prices none. The derivation, the per-batch tables,
 the FPM comparison and the held-out step scores are in
-[`benchmarks/evidence/qwen38-mtp-iteration/`](../../../benchmarks/evidence/qwen38-mtp-iteration/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration/`.
 
 A step scorer that splits a decode iteration into its forward passes by
 operation name must count the `iteration_*` operations in the whole
@@ -782,7 +787,7 @@ decodes keep the power law. The NVFP4 checkpoints keep
 `power_law_1.2` for the MTP layer, unchecked: their MTP experts are FP8 or BF16,
 and no `zipf_1.04` rows exist in those quantizations. The fit, the swap test,
 the MTP-layer check and the H200 measurements are in
-[`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md);
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/`;
 [MoE workload sampling](../collector/moe-sampling.md#zipf-routing) describes the
 draw.
 
@@ -910,9 +915,9 @@ steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per forward at
   this shape at both 1024 and 1025 rows.
 
 These are one-request prefills at c3340d4fb on op data `257447fc`
-([`switch_step.py`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.py),
+(`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.py`,
 output in
-[`switch_step.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.txt)).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.txt`).
 The exact merged widths are in the collector's
 `Qwen4ExpForConditionalGeneration` GEMM row but not yet collected.
 
@@ -995,7 +1000,7 @@ cell and uses the same value.
 
 The per-shape measurements and the script that recomputes this table and
 the exposed share are in
-[`benchmarks/evidence/qwen38-prefill-host-floor/`](../../../benchmarks/evidence/qwen38-prefill-host-floor/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-prefill-host-floor/`.
 
 These launch counts were captured without `--cuda-graph-backend-prefill`,
 which SGLang v0.5.23 resolved to `breakable` for these deployments; nsys
@@ -1135,7 +1140,7 @@ are resident.
   decode costs AISim does not model at B200 with HiCache at concurrency 24, and
   B300 at concurrency 48 moves just past the TPOT gate.
 - Known MTP verify offsets the graph terms do not absorb
-  ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
+  (`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/mhc-offsets/`):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us
     per verify at TP2, -871 at TP4) and B300 (-243 at TP1, -194 at TP4), and
     above it on B200 and GB300 (+138 at B200 TP1, +218 at B200 TP2, +261 at

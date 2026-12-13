@@ -1,1 +1,0 @@
-verify|2         kept  118/ 118 window 6619.6 | qsa_attn  972.5 qsa_gemm 305.5 other  248.0 (127 k) idle  92.2 comm   0.0

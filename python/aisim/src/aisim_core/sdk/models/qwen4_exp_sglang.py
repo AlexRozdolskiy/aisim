@@ -54,7 +54,8 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 # Routing of the decoder layers' MoE in the MTP target-verify forward: Zipf
 # with s = 1.04, fitted to SGLang 0.5.23 serving's distinct experts per EP rank,
 # which no power-law exponent of the collector reaches
-# (benchmarks/evidence/qwen38-moe-zipf-routing/). Like the power-law rows, its
+# (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/).
+# Like the power-law rows, its
 # rows time the busiest EP rank (rank 0), the rank that bounds the layer, so no
 # imbalance factor applies on top. Prefill and plain decode keep the power
 # law. The MTP layer's MoE reads these rows in the draft extend on the FP8
@@ -286,7 +287,8 @@ class Qwen4ExpSglangModel(Qwen35Model):
         H200 (FP8 block experts, TP2/EP2 and TP4/EP4, batches 7-14) those rows are
         10 % below to 4 % above the nsys time of the MTP-layer MoE in the draft
         extend of SGLang v0.5.23 serving, and the power_law_1.2 rows 2-27 % above
-        (benchmarks/evidence/qwen38-moe-zipf-routing/mtp-layer/). Routing that
+        (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/mtp-layer/).
+        Routing that
         several tokens of one request share is what the zipf fit reproduces; for
         the single-token draft decodes the power_law_1.2 rows are 10 % below to
         11 % above nsys and zipf_1.04 11-23 % below, so they keep the power law. Checked where the

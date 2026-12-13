@@ -1,6 +1,0 @@
-gb300-tp4-ep4-c3             prefill            MAPE 9.02 ± 0.27 % (n=339/339)          bias -3.91 %  pass
-gb300-tp4-ep4-c3             verify             MAPE 1.12 ± 0.00 % (n=128213/128213)    bias +0.55 %  pass
-gb300-tp4-ep4-c3             draft              MAPE 5.52 ± 0.01 % (n=128213/128213)    bias -5.52 %  pass
-gb300-tp4-ep4-c3             draft_extend       MAPE 7.26 ± 0.01 % (n=128213/128213)    bias -7.26 %  fail
-gb300-tp4-ep4-c3             iteration prefill  MAPE 9.13 ± 0.29 % (n=339/339)          bias -4.29 %  measured, no threshold
-gb300-tp4-ep4-c3             iteration decode   MAPE 8.38 ± 0.01 % (n=128213/128213)    bias -8.38 %  measured, no threshold

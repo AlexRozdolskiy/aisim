@@ -1,5 +1,0 @@
-draft         bundle            MAPE  5.52 bias -5.52 n 128213
-draft         replace QSA only  MAPE  7.11 bias -7.11 n 128213
-draft         replace all       MAPE  5.86 bias +5.65 n 128213
-draft_extend  bundle            MAPE  7.26 bias -7.26 n 128213
-draft_extend  replace           MAPE  4.26 bias -4.20 n 128213

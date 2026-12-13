@@ -1,6 +1,0 @@
-verify|7         kept   14/  14 window 14782.6 | qsa_attn 2231.6 qsa_gemm 346.6 other  273.7 (200 k) idle 818.7 comm 155.2
-verify|8         kept   58/  58 window 15408.2 | qsa_attn 2292.7 qsa_gemm 348.0 other  270.6 (200 k) idle 812.2 comm 145.1
-verify|9         kept    6/   6 window 18936.3 | qsa_attn 4895.8 qsa_gemm 350.9 other  302.3 (200 k) idle 775.8 comm 168.3
-verify|10        kept    6/   6 window 18816.3 | qsa_attn 4918.7 qsa_gemm 348.7 other  306.8 (200 k) idle 776.0 comm 146.3
-verify|11        kept   35/  35 window 19291.7 | qsa_attn 4981.3 qsa_gemm 348.3 other  311.0 (200 k) idle 776.0 comm 159.6
-verify|14        kept   47/  47 window 19899.0 | qsa_attn 5148.5 qsa_gemm 338.0 other  312.1 (199 k) idle 771.1 comm 197.5

@@ -444,7 +444,7 @@ def _benchmark_mhc_kernel(
     TP4 (the one-call rows: 8-22 % above on B200, 13 % below on B300 TP4). The likely
     cause, not measured: independent calls on one input can overlap and stay in L2,
     while serving's calls depend on the kernels between them. It was reverted
-    (benchmarks/evidence/qwen38-mhc-graph-calls/). Retire by
+    (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mhc-graph-calls/). Retire by
     timing calls chained as serving's are, each on the previous call's output, and
     checking the rows against serving's per-verify mHC time.
     """
@@ -763,7 +763,8 @@ def _qwen4exp_kernel(attn, ffn, op: str, hyper_input, block_output):
     includes the wait for hc_combine_gate on the gate stream, which serving overlaps
     with the attention or MoE sublayer between mix and combine; the row reads high
     by at most that kernel's latency (3.08 us mean on B200 TP1 in serving,
-    benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/kernels_b200_tp1_bs4.txt), and
+    aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/mhc-offsets/
+    kernels_b200_tp1_bs4.txt), and
     the combine rows exclude it. Retire by
     timing the gate kernel as its own row once the consumer prices the overlap.
     """

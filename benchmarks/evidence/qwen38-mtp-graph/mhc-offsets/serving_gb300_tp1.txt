@@ -1,1 +1,0 @@
-verify|2 kept 112 mhc_excl 1208.7 mhc_ksum 1508.8 n_mhc_kernels 486.0

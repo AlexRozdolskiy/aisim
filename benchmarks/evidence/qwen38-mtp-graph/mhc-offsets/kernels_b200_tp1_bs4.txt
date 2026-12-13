@@ -1,5 +1,0 @@
-passes 20
-  kernel_cutlass_kernel_sglangkernelsopsgemmdense_bf16_gemm_sm count  194.0 total   1238.0 us  mean   6.38 us
-  void sglang::hc_combine_gate_kernel                          count   96.0 total    295.9 us  mean   3.08 us
-  void sglang::grouped_gemma_rmsnorm_kernel                    count  100.0 total    189.1 us  mean   1.89 us
-  void sglang::hc_combine_apply_kernel                         count   96.0 total    171.1 us  mean   1.78 us

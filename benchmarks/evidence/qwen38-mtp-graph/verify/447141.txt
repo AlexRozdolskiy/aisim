@@ -1,2 +1,0 @@
-verify|1         kept  432/ 432 window 5052.0 | qsa_attn  866.2 qsa_gemm 138.6 other  207.1 (175 k) idle 199.5 comm 121.5
-verify|2         kept   45/  45 window 5429.2 | qsa_attn  515.7 qsa_gemm 143.5 other  189.8 (175 k) idle 194.4 comm 586.7

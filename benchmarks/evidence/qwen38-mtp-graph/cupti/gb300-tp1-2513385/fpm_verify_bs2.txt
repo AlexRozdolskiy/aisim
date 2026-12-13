@@ -1,7 +1,0 @@
-| Tier | Shard sha256 | Bytes | Passes | Median, us | p25, us | p75, us | Median context per request |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| c1 | `12f9bc0793bcdbe10697426a28a4c42f4832da68eafea26bc9753f2c5a6de229` | 5977152 | 8600 | 6398.2 | 6299.9 | 6521.0 | 95074 |
-| c8 | `22d2f1c7261702dd1f3e19b767d7888499655b302e9f369311a3e05cd6c6637f` | 9308216 | 88459 | 6398.2 | 6303.6 | 6500.6 | 87468 |
-
-CUPTI verify window at batch 2 (job 2513385): 6619.6 us
-nsys verify window at batch 2 (capture 2484192): 6104.8 us

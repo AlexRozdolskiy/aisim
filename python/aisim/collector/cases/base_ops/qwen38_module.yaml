@@ -87,7 +87,7 @@ common_case_values:
     # B200/B300/GB300 (36 -> 40 rows). Every batch to 16 is declared, so the padded
     # verify graph batch of any deployment would be a measured row. These points are
     # not collected: collector/skips.py leaves them out until a GPU smoke passes
-    # (benchmarks/evidence/qwen38-qsa-verify-smoke/README.md).
+    # (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-qsa-verify-smoke/README.md).
     qsa_verify_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     qsa_verify_kv_lengths: [16384, 32768, 65536, 98304, 131072, 196608, 262144]
     qsa_verify_query_lengths: [4]

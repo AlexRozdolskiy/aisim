@@ -1,9 +1,0 @@
-passes 20
-  nvjet_sm100_tst_32x64_64x16_4x1_v_bz_splitK_TNN              count   97.0 total    454.3 us  mean   4.68 us
-  nvjet_sm100_tst_192x16_64x8_2x2_2cta_h_bz_TNT                count   97.0 total    426.9 us  mean   4.40 us
-  void sglang::hc_combine_gate_kernel                          count   96.0 total    361.8 us  mean   3.77 us
-  void cublasLt::splitKreduce_kernel                           count   97.0 total    309.8 us  mean   3.19 us
-  triton_poi_fused_mean_mul_sigmoid_view_1                     count   97.0 total    256.8 us  mean   2.65 us
-  void sglang::grouped_gemma_rmsnorm_kernel                    count  100.0 total    202.5 us  mean   2.03 us
-  void sglang::hc_combine_apply_kernel                         count   96.0 total    185.8 us  mean   1.94 us
-  triton_poi_fused_div_silu_0                                  count   97.0 total    132.3 us  mean   1.36 us

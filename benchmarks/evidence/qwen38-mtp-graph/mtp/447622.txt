@@ -1,2 +1,0 @@
-draft|2          kept  112/ 112 window  711.2 | qsa_attn   32.9 qsa_gemm  46.9 other   74.6 (44 k) idle  22.3 comm   0.0
-draft_extend|2   kept  112/ 112 window  454.9 | qsa_attn   48.3 qsa_gemm  26.8 other   56.4 (31 k) idle  19.4 comm   0.0

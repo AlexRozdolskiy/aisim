@@ -1,3 +1,0 @@
-verify|2 kept 26 mhc_excl 1254.3 mhc_ksum 1464.9 n_mhc_kernels 486.0
-verify|3 kept 44 mhc_excl 1551.2 mhc_ksum 1737.5 n_mhc_kernels 486.0
-verify|4 kept 45 mhc_excl 1582.9 mhc_ksum 1773.5 n_mhc_kernels 486

@@ -1,3 +1,0 @@
-verify|2         kept   26/  26 window 5741.5 | qsa_attn  629.0 qsa_gemm 212.8 other  213.0 (175 k) idle 218.9 comm 327.5
-verify|3         kept   44/  44 window 6539.8 | qsa_attn  676.0 qsa_gemm 236.6 other  215.4 (175 k) idle 223.9 comm 351.7
-verify|4         kept   45/  45 window 6884.5 | qsa_attn  757.1 qsa_gemm 238.9 other  214.5 (175 k) idle 231.3 comm 353.4

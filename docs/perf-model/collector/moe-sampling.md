@@ -99,7 +99,8 @@ in `collection_meta.yaml` covers.
 for the Qwen3.8-Flash-Next MTP target-verify forward. Serving's busiest rank
 matches the busiest-rank convention. The source, the method, the fit, serving's
 busiest-rank counts and an H200 smoke run are in
-[`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md).
+`aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-moe-zipf-routing/`
+(internal dataset `ai-dynamo/aisim-data-internal`, revision `e3c3f8a6`).
 
 The fit covers 4 to 56 tokens of serving's recorder (the 1- and 2-token points
 sit below it). The `zipf_verify` sweep runs to 256 tokens (the 64-request

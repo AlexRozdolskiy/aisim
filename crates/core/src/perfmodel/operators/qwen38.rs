@@ -3,6 +3,10 @@
 
 //! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`) module operators.
 //!
+//! Paths written `aisim-data-internal:evidence/...` are in the internal dataset
+//! `ai-dynamo/aisim-data-internal` at revision `e3c3f8a68a02c4ff1ff64057063645151faad1d9`;
+//! they hold the derivations and scripts behind this file's measured constants.
+//!
 //! Three model-specific boundaries, priced from measured SGLang tables:
 //!
 //! - [`Qwen38QsaOp`]: one full-attention layer's `self_attention` call —
@@ -593,7 +597,7 @@ impl Qwen38QsaOp {
 /// least-squares line through its per-batch medians weighted by kept passes
 /// (39.2-49.2 us per graph at 2-8 rows); it matches the nsys cell at 9 and 12 rows
 /// (50.7 against 48.3, 59.6 against 59.4 us per graph).
-/// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch values and the
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph-by-batch/` holds the per-batch values and the
 /// script that derives this row.
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
@@ -639,7 +643,7 @@ const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 0] = [];
 ///
 /// Every traced draft graph window lies within 5 % of the profiler-free FPM
 /// DeviceTimer median at every batch with 10 or more steps in both.
-/// `benchmarks/evidence/qwen38-mtp-iteration-nextn2/` holds the per-batch medians and
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/` holds the per-batch medians and
 /// the script that derives these rows.
 const DRAFT_QSA_ATTENTION_NEXTN2_US: [DraftQsaCell; 4] = [
     ("b200_sxm", 1, 1, 22, 17.38, 1.003),
@@ -704,7 +708,7 @@ pub struct Qwen38MtpGraphOp {
 /// 101.0 on B300 TP4/EP4 (nsys), although its FlashInfer RMSNorm kernel is shorter
 /// (92.9 against 151.1 us). On the seed-7 pairs the measured cells move the draft
 /// extend MAPE from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias
-/// +5.65 %; `benchmarks/evidence/qwen38-mtp-graph/cupti/whatif_seed7.txt`, and
+/// +5.65 %; `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph/cupti/whatif_seed7.txt`, and
 /// `seed7/` there for the rescored build): the derived cells scored better on the
 /// draft phase, and the measured cells are kept for the draft extend.
 ///
@@ -793,7 +797,7 @@ type GraphBatchRange = (&'static str, u32, u32, u32, f64, f64);
 ///   framework kernels (24 per verify at 9-12 requests, about 60 us: FP8 conversion and
 ///   elementwise kernels that the BF16 capture does not run).
 ///
-/// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch terms and the
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-graph-by-batch/` holds the per-batch terms and the
 /// script that derives these rows.
 const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 14] = [
     ("b200_sxm", 1, 3, 3, 277.4, 0.0),
@@ -863,7 +867,7 @@ type MtpGraphRange = (&'static str, u32, u32, u32, (f64, f64), (f64, f64));
 /// Each graph's traced window lies within 5 % of the profiler-free FPM DeviceTimer
 /// median at every batch with 10 or more steps in both, except one B200 draft-extend
 /// batch (2 requests, +5.6 %). Every other system and TP counts its framework kernels
-/// at `nextn` 2, as before. `benchmarks/evidence/qwen38-mtp-iteration-nextn2/` holds
+/// at `nextn` 2, as before. `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/` holds
 /// the per-batch terms and the script that derives these rows.
 const MTP_GRAPH_NEXTN2_US: [MtpGraphRange; 3] = [
     ("b200_sxm", 1, 1, 22, (85.3, 0.0), (54.7, 0.0)),
@@ -897,7 +901,7 @@ type VerifyGraphRange = (&'static str, u32, u32, u32, f64, bool);
 ///   term at 0.719x (see [`MTP_GRAPH_US`]); no nsys capture prices it at `nextn` 2.
 ///
 /// Every other deployment has no verify term at `nextn` 2, as before.
-/// `benchmarks/evidence/qwen38-mtp-iteration-nextn2/` holds the per-batch terms and
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/` holds the per-batch terms and
 /// the script that derives these rows.
 const VERIFY_GRAPH_NEXTN2_US: [VerifyGraphRange; 3] = [
     ("b200_sxm", 1, 3, 6, 291.3, true),
@@ -1236,7 +1240,7 @@ type MtpIterationLane = ((&'static str, u32, u32), GdnVerifyLane, &'static str);
 /// between batches 14 and 15 and between 16 and 17 (about +95 us each), a known
 /// non-linearity the per-request part averages over.
 ///
-/// `benchmarks/evidence/qwen38-mtp-iteration/` holds the per-bucket tables, the
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration/` holds the per-bucket tables, the
 /// FPM comparison and `recompute.py`, which prints these rows (a unit test keeps
 /// the two equal).
 const MTP_ITERATION_US: [MtpIterationCell; 8] = [
@@ -1406,7 +1410,7 @@ pub const MTP_ITERATION_LANE_NOT_MEASURED: &str =
 /// above 72. Against the profiler-free FPM (every batch with 10 or more steps) GB300
 /// TP1 prices -2.0..+1.9 % at the measured requests (both points), -5.3..-0.5 %
 /// interpolated (13-31 requests of point 447621) and +1.8 % at 1 request.
-/// `benchmarks/evidence/qwen38-mtp-iteration-nextn2/` holds the per-bucket tables,
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/` holds the per-bucket tables,
 /// the FPM tables and `recompute.py`, which prints these rows (a unit test keeps the
 /// two equal).
 const MTP_ITERATION_NEXTN2_US: [MtpIterationCell; 3] = [
@@ -2027,7 +2031,7 @@ pub struct Qwen38PrefillHostOp {
 /// 3117534), 0.185 on B300 (job 1772104) and 0.177 on GB300 (job 2505988), so
 /// one value fits all systems; 0.182 is the mean of the 12 shapes, recomputed
 /// with the launch table below by
-/// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py`. TP>1 cells are
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-prefill-host-floor/recompute.py`. TP>1 cells are
 /// left out: rank 0's GPU spins in collectives while it waits for the other
 /// ranks, so `G` is not its compute (GB300 TP4/EP4: `G` 87.8 ms against `W`
 /// 69.3 ms). H200 has no TP1 serving cell and uses the same value. Host-bound
@@ -2047,7 +2051,7 @@ type LaunchCost = (&'static str, u32, u32, u32, u32, f64);
 /// without `--cuda-graph-backend-prefill`, which SGLang v0.5.23 resolves to
 /// `breakable` on CUDA (`cuda_graph_config.py` `default_prefill_backend`);
 /// nsys shows graph launches in every prefill forward. Rows as printed by
-/// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py` from the
+/// `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-prefill-host-floor/recompute.py` from the
 /// per-shape table there (a unit test keeps the two equal). Launches: CUDA
 /// launch API calls per single-request prefill forward in nsys (exactly
 /// constant within a shape). Host us per launch: the FPM wall (the `extend`

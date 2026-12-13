@@ -1,6 +1,0 @@
-draft|2          kept   26/  26 window  560.3 | qsa_attn   32.4 qsa_gemm  31.5 other   80.1 (44 k) idle  24.3 comm  42.9
-draft|3          kept   44/  44 window  588.3 | qsa_attn   32.4 qsa_gemm  30.9 other   88.0 (44 k) idle  24.9 comm  44.7
-draft|4          kept   45/  45 window  598.5 | qsa_attn   33.1 qsa_gemm  31.2 other   85.7 (44 k) idle  24.5 comm  48.6
-draft_extend|2   kept   26/  26 window  388.4 | qsa_attn   56.6 qsa_gemm  18.0 other   54.6 (31 k) idle  20.9 comm  20.1
-draft_extend|3   kept   44/  44 window  426.5 | qsa_attn   59.9 qsa_gemm  21.5 other   56.4 (31 k) idle  20.2 comm  22.1
-draft_extend|4   kept   45/  45 window  442.5 | qsa_attn   65.2 qsa_gemm  20.4 other   56.6 (31 k) idle  19.5 comm  24.0
