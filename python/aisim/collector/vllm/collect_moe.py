@@ -121,6 +121,31 @@ def _load_checkpoint_quantization_config(model_name: str) -> dict:
         return json.load(config_file).get("quantization_config") or {}
 
 
+# DeepSeek-V4 family model types that share the V4 MoE module in vLLM (V4.1 builds its MoE from
+# the V4 base class: models/deepseek_v41/nvidia/model.py DeepseekV4MoE(DeepseekV4MoEBase)).
+# "deepseek_ref" is the sgl-project FP8 requant of V4; "deepseek_v41_text" is the V4.1 text config.
+_DSV4_MOE_MODEL_TYPES = ("deepseek_ref", "deepseek_v4", "deepseek_v41", "deepseek_v41_text")
+_DSV41_MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
+
+
+def _checkpoint_expert_dtype(model_name: str) -> str | None:
+    """The checkpoint's routed-expert dtype: the text config's, else the top-level quantization_config's.
+
+    V4 checkpoints declare it in the text config; V4.1 declares it only in the top-level
+    quantization_config, which is where the vLLM V4.1 quant config reads it from the checkpoint.
+    """
+    declared = _load_model_moe_config(model_name).get("expert_dtype")
+    if declared is None:
+        declared = _load_checkpoint_quantization_config(model_name).get("expert_dtype")
+    return declared
+
+
+def _checkpoint_quantization_block(model_name: str) -> list[int]:
+    """The checkpoint's weight_block_size, [128, 128] when it declares none (V4 checkpoints)."""
+    block = _load_checkpoint_quantization_config(model_name).get("weight_block_size")
+    return list(block) if block else [128, 128]
+
+
 def _uses_modelopt_nvfp4_checkpoint(model_name: str) -> bool:
     """True when serving loads this model's NVFP4 experts via ModelOptNvFp4Config.
 
@@ -177,7 +202,7 @@ def _resolve_moe_runtime_config(model_name: str, module_config: dict) -> dict:
     # fields below already carry that. Both V4 model_types share that model
     # code: "deepseek_ref" (the sgl-project FP8 requants) and "deepseek_v4"
     # (the native expert_dtype=fp4 checkpoints).
-    ungrouped_noaux_tc = model_type in ("deepseek_ref", "deepseek_v4")
+    ungrouped_noaux_tc = model_type in _DSV4_MOE_MODEL_TYPES
     if declares_grouped_routing and not use_grouped_topk and not ungrouped_noaux_tc:
         raise ValueError(
             f"vLLM MoE model {model_name!r} (model_type={model_type!r}) declares grouped/noaux_tc "
@@ -278,9 +303,7 @@ def _resolve_moe_runtime_config(model_name: str, module_config: dict) -> dict:
         # NVFP4 backends (oracle/nvfp4.py:215-230) and gates the TRT-LLM FP8
         # experts (trtllm_fp8_moe.py:86-112).
         "swiglu_limit": (
-            model_config.get("swiglu_limit")
-            if model_type in ("deepseek_v4", "deepseek_ref", "glm5_next_text")
-            else None
+            model_config.get("swiglu_limit") if model_type in (*_DSV4_MOE_MODEL_TYPES, "glm5_next_text") else None
         ),
         "use_grouped_topk": use_grouped_topk,
         "num_expert_group": num_expert_group,
@@ -520,19 +543,24 @@ def run_moe_torch(
         # backend selection then runs select_deepseek_v4_mxfp4_moe_backend
         # exactly as in serving. Constructor args mirror the checkpoints'
         # quantization_config (fp8-serialized, dynamic, 128x128 blocks).
-        from vllm.models.deepseek_v4.quant_config import DeepseekV4FP8Config
+        # V4.1 serves through its own copy of the config class (models/deepseek_v41/quant_config.py).
+        if str(_load_model_moe_config(model_name).get("model_type", "")) in _DSV41_MODEL_TYPES:
+            from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+        else:
+            from vllm.models.deepseek_v4.quant_config import DeepseekV4FP8Config
 
-        expert_dtype = _load_model_moe_config(model_name).get("expert_dtype")
+        expert_dtype = _checkpoint_expert_dtype(model_name)
         if expert_dtype != "fp4":
             raise ValueError(
                 f"vLLM MoE case {model_name!r} requests w4a8_mxfp4_mxfp8 but its packaged "
                 f"config declares expert_dtype={expert_dtype!r}; only the native fp4-expert "
                 "DeepSeek-V4 checkpoints run this path"
             )
+        # The linear block shape is the checkpoint's (V4.1: [32, 32]); only the routed experts are timed here.
         quant_config = DeepseekV4FP8Config(
             is_checkpoint_fp8_serialized=True,
             activation_scheme="dynamic",
-            weight_block_size=[128, 128],
+            weight_block_size=_checkpoint_quantization_block(model_name),
         )
     elif moe_type == "nvfp4" and _uses_modelopt_nvfp4_checkpoint(model_name):
         # Serving loads this checkpoint with ModelOptNvFp4Config
@@ -606,7 +634,11 @@ def run_moe_torch(
         # mirror the native checkpoint field so the RoutedExperts
         # dispatch resolves to the MXFP4 expert path deterministically.
         vllm_config.model_config.hf_config = SimpleNamespace(
-            model_type="deepseek_v4",
+            model_type=(
+                "deepseek_v41"
+                if str(_load_model_moe_config(model_name).get("model_type", "")) in _DSV41_MODEL_TYPES
+                else "deepseek_v4"
+            ),
             expert_dtype="fp4",
         )
     vllm_config.scheduler_config.max_num_batched_tokens = max(num_tokens_lists)
