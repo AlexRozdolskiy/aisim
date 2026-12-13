@@ -191,7 +191,19 @@ def run_fetch(args: argparse.Namespace) -> int:
     saved = load_config(config_path(cache_dir=args.cache_dir))
     repo, revision = resolve_source(args.repo, args.revision, config=saved)
     selection = build_selection(args)
-    payload = _download(selection, args, repo, revision)
+    args.offline = args.offline or hf_model_files.offline_requested()
+    # Xet can log to fd 1 from native code when it cannot open its log file.
+    # Keep those diagnostics out of the CLI's JSON stream, including on failure.
+    sys.stdout.flush()
+    with os.fdopen(os.dup(1), "wb") as result_stream:
+        os.dup2(2, 1)
+        try:
+            payload = _download(selection, args, repo, revision)
+        finally:
+            try:
+                sys.stdout.flush()
+            finally:
+                os.dup2(result_stream.fileno(), 1)
     _emit(payload)
     return 0
 
