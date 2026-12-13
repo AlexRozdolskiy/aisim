@@ -834,7 +834,8 @@ def test_cross_model_common_cases_expand_from_base_op_yaml_sweeps(monkeypatch):
     # is unaffected either way. Qwen3.8-Max contributes one 117-case base
     # row and one 117-case RadixArk NVFP4 row. GLM-5.3-Flash adds two 99-case
     # rows (zai-org FP8 and nvidia NVFP4 checkpoints, 288 experts x 4096/2048).
-    assert len(moe_cases) == 7152
+    # 7152 + the V4.1-Flash routed-expert geometry (5120 x 2304, 384 experts, top-6).
+    assert len(moe_cases) == 7266
 
     assert any(
         case.model_name == "nvidia/DeepSeek-V4-Flash-NVFP4"

@@ -311,8 +311,9 @@ def test_vllm_sm90_repository_moe_getter_excludes_unconsumable_dsv4_cases(monkey
     # Every row plans its checkpoint's quant modes on every backend; vLLM
     # leaves out tp>1 with ep>1 (collector/skips.py). The count moves only
     # with the model rows or the shared grid.
-    assert len(cases) == 2265
-    assert sum(len(case[1]) for case in cases) == 65685
+    # 2265 + the 39 V4.1-Flash routed-expert cases (TP/EP grid of one MXFP4 x MXFP8 geometry).
+    assert len(cases) == 2304
+    assert sum(len(case[1]) for case in cases) == 66816  # 65685 + 39 cases x 29 token counts
     # MiniMax-M3's declared MoE geometry must be present as its own rows —
     # a generator defect could drop it while unrelated cases preserve the
     # aggregate counts above. (case[:8] = moe_type, num_tokens, hidden,

@@ -97,7 +97,15 @@ SKIPS: list[dict] = [
     # FP4 tensor cores, which NVFP4 and MXFP8 x MXFP4 need, start at Blackwell (SM100).
     # Below it vLLM serves NVFP4 checkpoints weight-only (Marlin W4A16; Humming on
     # SM90, kernels/linear/nvfp4/humming.py), which is not an NVFP4 measurement.
-    {"dtype": ["nvfp4", "w4a8_mxfp4_mxfp8"], "sm": [80, 86, 89, 90]},
+    {"dtype": "nvfp4", "sm": [80, 86, 89, 90]},
+    {"dtype": "w4a8_mxfp4_mxfp8", "sm": [80, 86, 89]},
+    # The exception: vLLM serves the V4.1 MXFP4 experts on SM90 through Humming with block-FP8
+    # activations (oracle/mxfp4.py, SM90), a real MXFP8-activation measurement. The other
+    # backends have no V4.1 MoE case (below).
+    {"dtype": "w4a8_mxfp4_mxfp8", "sm": [90], "model_name": lambda name: name != "deepseek-ai/DeepSeek-V4.1-Flash"},
+    # SGLang and TRT-LLM take V4.1 MoE time from the native module run and the SDK baselines;
+    # the V4.1 MoE case is the vLLM routed-expert lane.
+    {"backend": ["sglang", "trtllm"], "op": "moe", "model_name": "deepseek-ai/DeepSeek-V4.1-Flash"},
     # SGLang: the MoE collector has no per-tensor fp8 path, so every case would
     # fail. Serving runs ModelOpt FP8 checkpoints through ModelOptFp8MoEMethod.
     {"backend": "sglang", "op": "moe", "dtype": "fp8", "sm": [89, 90, 100, 103, 120]},

@@ -4,6 +4,20 @@ schema_version: 1
 architecture: DeepseekV41ForCausalLM
 model_path: deepseek-ai/DeepSeek-V4.1-Flash
 include_base: false
+model_case_values:
+  moe:
+    # Routed experts of the checkpoint: MXFP4 weights served with MXFP8 activations. vLLM
+    # runs them on Humming (block-FP8 activations) on Hopper and on TRT-LLM-gen on
+    # Blackwell, both under this one label; the kernel source names the path.
+    - model_path: deepseek-ai/DeepSeek-V4.1-Flash
+      hidden_size: 5120
+      inter_size: 2304
+      topk: 6
+      num_experts: 384
+      quantization_modes: [w4a8_mxfp4_mxfp8]
+all_frameworks_op_cases:
+  moe:
+    cases: all
 framework_specific_model_case_values:
   sglang:
     dsv41_module:

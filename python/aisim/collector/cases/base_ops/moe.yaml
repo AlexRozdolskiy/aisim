@@ -99,6 +99,7 @@ common_case_values:
     - name: w4a8_mxfp4_mxfp8
       allowed_model_paths:
       - deepseek-ai/DeepSeek-V4-Flash
+      - deepseek-ai/DeepSeek-V4.1-Flash
       - deepseek-ai/DeepSeek-V4-Pro
       - moonshotai/Kimi-K3
       - openai/gpt-oss-20b
