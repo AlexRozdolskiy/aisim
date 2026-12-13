@@ -28,6 +28,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
+from .sweeper.forward_pass_estimator import request_systems_paths
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
 from .sweeper.result import SweepResult
@@ -1054,13 +1055,13 @@ def _candidate_prediction(
             }
             # Per-role roots can differ; preserve them next to the role's timing.
             # A packed snapshot's own root moves with the snapshot, which the
-            # timing already names. A regression or learned model reads no
-            # performance data, so its prediction names no root to relocate.
-            if (
-                resolved["systems_paths"]
-                and resolved["estimation_mode"] not in _FITTED_MODES
-                and packed_systems_root(resolved["estimator_config"]) is None
-            ):
+            # timing already names. Fitted models need only the hardware
+            # definitions the caller selected for deployment.
+            if resolved["estimation_mode"] in _FITTED_MODES:
+                configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                if configured:
+                    timing["systems_paths"] = list(request_systems_paths(configured))
+            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]

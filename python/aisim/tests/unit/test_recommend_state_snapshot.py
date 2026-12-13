@@ -716,6 +716,66 @@ def test_a_planner_regression_snapshot_times_its_role_in_its_explicit_shape(plan
     assert candidate.metrics["power_w"] is None
 
 
+def test_fitted_snapshot_export_preserves_explicit_hardware_root(tmp_path, monkeypatch):
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    # A fitted snapshot needs no operation tables. Seed the SDK with a warm
+    # hardware root, as the shared planner fixture does, before clearing it.
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(PACKAGED_SYSTEMS_DIR)])
+    model = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            model=_MODEL,
+            system="unknown",
+            backend="vllm",
+            backend_version="unknown",
+            worker_type="aggregated",
+            tp="unknown",
+            pp="unknown",
+            attention_dp="unknown",
+            kv_block_size=_BLOCK,
+            estimation_mode="fpm_regression",
+            deployment_limits=_LIMITS,
+        )
+    )
+    # A positive synthetic surface readies all three stores without consulting
+    # operation data; this test checks export and replay, not fitting accuracy.
+    iterations = []
+    for index in range(48):
+        prefill, decode = 128 * (1 + index % 8), 1 + index % 16
+        kv = decode * (128 + 37 * (index % 11))
+        for tokens, requests, kv_tokens in ((prefill, 0, 0), (0, decode, kv), (prefill, decode, kv)):
+            rank = _scheduled(int(tokens > 0), tokens, requests, kv_tokens)
+            rank["wall_time"] = (2.0 + 4e-4 * tokens + 1e-2 * requests + 2e-5 * kv_tokens) / 1000.0
+            iterations.append([rank])
+    model.tune_with_fpms(iterations)
+    snapshot = _moved(model, tmp_path, "regression", include_perf_db=False)
+    system_dir = tmp_path / "systems"
+    system_dir.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", system_dir)
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(system_dir)]
+    raw["engine"]["backend_version"] = "0.19.0"
+    [candidate] = _planner_run(raw).selected_candidates
+    timing = candidate.prediction_config["engine"]["workers"]["aggregated"]["timing"]
+    assert timing["systems_paths"] == [str(system_dir)]
+    # Replay must depend only on the exported root, as it would on a cold host.
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    with pytest.raises(MissingDataError, match="offline: op-latency data"):
+        default_systems_path()
+    assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+    without_root = deepcopy(candidate.prediction_config)
+    del without_root["engine"]["workers"]["aggregated"]["timing"]["systems_paths"]
+    with pytest.raises(MissingDataError, match="offline: op-latency data"):
+        _replay(without_root)
+
+
 def test_an_aggregated_planner_regression_prices_prefill_decode_and_mixed_passes(planner_snapshots, tmp_path):
     raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
     result = _planner_run(raw)
