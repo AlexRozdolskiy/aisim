@@ -90,7 +90,7 @@ def check_bounded_replay_log(log_text: str, execution_profile: str) -> None:
 def run_dsv41_module_worker(
     model_path: str, tp_size: int, execution_profile: str, sweep: dict, *, perf_filename: str, device: str = "cuda:0"
 ) -> None:
-    from importlib.metadata import version as get_version
+    from vllm.version import __version__ as version  # the string the runtime gate and the provenance use
 
     from collector.helper import log_perf
 
@@ -122,7 +122,6 @@ def run_dsv41_module_worker(
     if not (output / "COMPLETE").is_file():
         raise RuntimeError("fresh native attempt did not produce completion receipt")
     check_bounded_replay_log((output / "native.log").read_text(), execution_profile)
-    version = get_version("vllm")
     for row in aggregate_rank_records(sorted(output.glob("rank-*.jsonl")), tp_size):
         log_perf(
             [{k: v for k, v in row.items() if k != "kernel_source"}],

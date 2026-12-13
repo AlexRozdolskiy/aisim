@@ -142,3 +142,11 @@ def test_decode_rows_use_absolute_length_and_no_prefix(manifest):
     rows = runner.rows_from_events([(entries[0], 1.0, "w")], manifest, "generation", 2, 1, 1024 + 128 + 1, True)
     assert (rows[0]["batch_size"], rows[0]["prefix"], rows[0]["x"]) == (2, 0, 1 + 1024 + 128 + 1)
     assert rows[0]["kv_seed_regime"] == "real_kv"
+
+
+def test_rows_record_the_version_the_runtime_gate_checked():
+    # collect_vllm gates and records provenance with vllm.version.__version__; a distribution
+    # version can carry an extra local suffix (such as a CUDA tag) that the pinned manifest does not.
+    source = Path(collector.__file__).read_text()
+    assert "from vllm.version import __version__ as version" in source
+    assert "importlib.metadata" not in source
