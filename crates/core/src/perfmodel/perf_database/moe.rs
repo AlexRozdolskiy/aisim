@@ -686,8 +686,16 @@ impl MoeTable {
 /// single home shared by the query loader and the table view, so the next
 /// per-GPU-generation mxfp4-style remap lands once:
 /// - Blackwell trtllm-gen MXFP4xMXFP8 rows get their dedicated quant mode;
-/// - Hopper flashinfer-cutlass SM90 mixed-GEMM rows likewise.
+/// - Hopper flashinfer-cutlass SM90 mixed-GEMM rows likewise;
+/// - Humming MXFP4 rows, from SGLang and from vLLM, which label the kernel
+///   `vllm_<method>_<backend>_<experts class>` (lowercased) with the experts
+///   class carrying "humming".
 pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -> String {
+    if is_vllm_humming_source(kernel_source)
+        && matches!(raw_quant.as_str(), "w4a16_mxfp4" | "w4a8_mxfp4_mxfp8")
+    {
+        return "w4a16_mxfp4_humming".to_string();
+    }
     match (raw_quant.as_str(), kernel_source) {
         (
             "w4a8_mxfp4_mxfp8",
@@ -697,6 +705,10 @@ pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -
         ("w4a16_mxfp4", "sglang_mxfp4_humming_moe") => "w4a16_mxfp4_humming".to_string(),
         _ => raw_quant,
     }
+}
+
+fn is_vllm_humming_source(kernel_source: &str) -> bool {
+    kernel_source.starts_with("vllm_") && kernel_source.contains("humming")
 }
 
 /// Optional selection metadata shared by the query loader and coverage view.
@@ -914,6 +926,31 @@ mod tests {
 
     fn b200_vllm_data_root() -> PathBuf {
         crate::test_systems::path("data/b200_sxm/vllm/0.19.0")
+    }
+
+    #[test]
+    fn vllm_humming_sources_remap_to_the_humming_mode() {
+        let humming = "vllm_mxfp4_humming_hummingindexedexperts";
+        for raw in ["w4a16_mxfp4", "w4a8_mxfp4_mxfp8"] {
+            assert_eq!(
+                moe_kernel_quant_rewrite(raw.to_string(), humming),
+                "w4a16_mxfp4_humming"
+            );
+        }
+        // Existing SGLang rules are unchanged.
+        assert_eq!(
+            moe_kernel_quant_rewrite("w4a16_mxfp4".into(), "sglang_mxfp4_humming_moe"),
+            "w4a16_mxfp4_humming"
+        );
+        // Other vLLM kernels and other dtypes keep their raw mode.
+        assert_eq!(
+            moe_kernel_quant_rewrite("w4a16_mxfp4".into(), "vllm_mxfp4_marlin_marlinexperts"),
+            "w4a16_mxfp4"
+        );
+        assert_eq!(
+            moe_kernel_quant_rewrite("fp8_block".into(), humming),
+            "fp8_block"
+        );
     }
 
     #[test]
