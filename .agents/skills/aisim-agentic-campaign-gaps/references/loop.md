@@ -22,8 +22,8 @@ page adds what a campaign needs on top: targets, budgets, records and the decisi
 
 ## Kinds and budgets
 
-A campaign uses the experiment kinds of `aisim-gaps-with-gpu`, plus `rework`, `baseline` and
-`reeval`.
+A campaign uses the experiment kinds of `aisim-gaps-with-gpu`, plus `rework`, `baseline`,
+`reeval` and `pr_ladder`.
 
 | Kind | Use | Targets | Budget |
 | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ A campaign uses the experiment kinds of `aisim-gaps-with-gpu`, plus `rework`, `b
 | `rework` | a corrected implementation of an attempt's hypothesis, for example after a review asked for changes | the attempt's targets | free up to the plan's free reworks per attempt, then counts |
 | `baseline` | the first scores of a stage (S4, S5) | the gates it scores | none |
 | `reeval` | a re-score at another build, other data pins or new truth, with no new fix | the gates it scores | none |
+| `pr_ladder` | one step of a [PR ladder](../../aisim-agentic-campaign-onboard/references/stage-7-reports.md#accuracy-per-pr), scored with no new fix; it never defines the kept build or a verdict | the gates it scores | none |
 | `revert` | undoes an earlier kept change | the reverted experiment's targets | none |
 | `check` | a discriminating check that changes no code | optional: the targets its hypothesis is about | none |
 | `diagnostic` | a capture whose records are in-sample | optional | none |
@@ -169,6 +170,7 @@ say. In a campaign:
    [S3f](../../aisim-agentic-campaign-onboard/references/stage-3f-fpm.md#data-runs-for-s6)). Its
    `gpu_spend` names this experiment as the subject, and its data pin comes back for this change.
 4. Write `exp.change`: the code version (the full commit SHA, copied from command output), the
+   commit it branched from, the
    [data pins](../../aisim-agentic-campaign-onboard/references/records.md#pins), the source
    revisions and the PR. Records join this experiment only through its `exp.records`
    ([M6](#m6-score)), never because their code version and data pins match these.
@@ -243,6 +245,8 @@ of them uses budget. When the owner rules on a `held` experiment, the orchestrat
 7. Kept: hand the commit to the main PR writer by full SHA
    ([one writer per PR](../../aisim-agentic-campaign-onboard/references/conventions.md#one-writer-per-pr),
    [pending rulings](../../aisim-agentic-campaign-onboard/references/conventions.md#pending-rulings)).
+   The writer records the experiment's
+   [PR link](../../aisim-agentic-campaign-onboard/references/records.md#pr-links) after the push.
 
 A gap closes only through a kept experiment whose records put the target within its pass line;
 its closed state then follows from the verdicts.

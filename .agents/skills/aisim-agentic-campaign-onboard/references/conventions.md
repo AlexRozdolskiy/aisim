@@ -34,6 +34,9 @@ campaign, "the user" in those rules is the owner, and these rules add to them.
 - **Separate PRs** only for replay code, general tooling (scorers, importers, general bug fixes
   found on the way) and the close-out knowledge PR of S8. A separate PR the plan does not name
   needs an owner `decision` before it is opened.
+- **Where a change landed** is what its [PR links](records.md#pr-links) say, not the PR that
+  `exp.change` names. Kept changes can ship in several PRs, and a commit can reach its PR
+  cherry-picked, rebased or squashed.
 - **No evidence-only PRs.** Evidence becomes Findings and records.
 - **Duplicate model identity.** When another open PR adds the same model identity, the owner
   decides which PR owns it and in what order they land. Parts of the other PR that still apply
@@ -46,6 +49,8 @@ campaign, "the user" in those rules is the owner, and these rules add to them.
 - The writer checks each handed commit and refuses one that carries a pending-ruling marker.
 - The writer reports the head SHA after each push, read from the API. A head SHA relayed by
   another session is checked, not trusted.
+- After pushing a handed commit, the writer records the experiment's
+  [PR link](records.md#pr-links), checked by patch-id or commit range.
 - Never force-push any campaign branch, fix branches included: a commit handed over by full SHA
   must stay reachable at that SHA.
 

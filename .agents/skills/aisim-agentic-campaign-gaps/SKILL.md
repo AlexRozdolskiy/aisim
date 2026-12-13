@@ -215,7 +215,7 @@ in a campaign, the user who accepts a result is the owner.
   [`aisim-gaps-with-gpu`](../aisim-gaps-with-gpu/references/experiments.md#7-keep-or-revert):
   `mitigated`, `open`, `disproven` or `superseded`.
 - **`verified`** is never set in S6. It is set at close (S8), and only after the owner accepted
-  the result through an approval or final verdicts.
+  the result through an approval or final verdicts, on held-out evidence.
 - The catalog is not edited during S6. The
   [S8 card](../aisim-agentic-campaign-onboard/references/stage-8-close.md) harvests the
   campaign's supported and confirmed causes into it.

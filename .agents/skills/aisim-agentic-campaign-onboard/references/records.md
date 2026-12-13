@@ -110,9 +110,9 @@ a campaign, the rule file's `id` field holds that same record id.
 
 | Type | Holds |
 |---|---|
-| `exp.open` | kind (`baseline`, `attempt`, `rework`, `reeval`, `revert`, `check`, `collection`, `diagnostic`), targets (step gates with their phases, or E2E gates), linked gap and cause, the cells it is tuned on, a one-line hypothesis; for a `rework`, the attempt it corrects; for a `revert`, the experiment it undoes; the separate budget it counts against, when an owner `decision` created one |
+| `exp.open` | kind (`baseline`, `attempt`, `rework`, `reeval`, `revert`, `check`, `collection`, `diagnostic`, `pr_ladder`), targets (step gates with their phases, or E2E gates), linked gap and cause, the cells it is tuned on (an `attempt` or `rework` that lists none is tuned on every cell its targets cover), a one-line hypothesis; for a `rework`, the attempt it corrects; for a `revert`, the experiment it undoes; the separate budget it counts against, when an owner `decision` created one |
 | `exp.rule` | path and SHA-256 of the rule file: its pass rules, GPU-hour cap and stop rule |
-| `exp.change` | code version, data pins, source revisions and PR |
+| `exp.change` | code version, the commit it branched from (for a code change), data pins, source revisions and the PR the change is made for; the PR its commits land in is a [PR link](#pr-links) |
 | `exp.records` | the eval record ids it produced, or the reused ids it lists on a skip |
 | `exp.review` | reviewer session, scope (premise, mechanism, code), outcome (`approve`, `changes`, `refuted`) and reference |
 | `exp.decide` | status (`kept`, `not_kept`, `held`, `no_count`, `withdrawn`), the outcome of each linked cause with its Findings, and an override decision if one applies |
@@ -136,6 +136,32 @@ check:
 Attempt budgets, decision rules, and the `gap.triage` and `gap.state` records of S6 are in
 [`aisim-agentic-campaign-gaps`](../../aisim-agentic-campaign-gaps/SKILL.md).
 
+### PR links
+
+A PR link records the PR that an experiment's own commits landed in. Commits often reach a PR
+other than the one `exp.change` names, or in another form: cherry-picked, rebased, squashed, or
+split over several PRs. So a link can be written at any time after `exp.change`, even after the
+experiment is decided, its PR merged or the campaign closed.
+
+| Type | Holds |
+|---|---|
+| `pr.link` | subject `exp:<id>`; the commits it covers, as full SHAs: the experiment's own, from the commit it branched from to its code version (both on `exp.change`), and for a `rework` built on its attempt's commits, those too; the PR (repository and number) and the PR head SHA the link was checked at, or `none` with the reason (`not kept`, `reverted` or `data only`); the evidence: `patch-id` or `commit range`, with the command and the SHA-256 of its output, or `inferred`, with its source |
+
+- **Checked evidence.** `patch-id`: each commit's `git patch-id --stable` equals that of a commit
+  on the PR; a patch-id survives a cherry-pick or a rebase. `commit range`: each commit lies in
+  `<base>..<head>`, where `<base>` is the PR's merge base with its target branch before it merged.
+  Check against the PR's own commits (on GitHub, `refs/pull/<number>/head`); a squash merge leaves
+  them in place.
+- **Inferred evidence** comes from text, such as a change description or a PR body, when the
+  commits cannot be reached or neither check matches, for example after a cherry-pick with
+  resolved conflicts or a squash before the push. The link names the mismatch. Every use of it
+  says `inferred`, and a checked link supersedes it once the check can run.
+- An experiment whose commits landed in several PRs has one link per PR, each listing its commits.
+- A link never changes `exp.change`. A corrected link supersedes the one it corrects.
+- A link written after S7's exit makes no exited stage run `stale`.
+- The PR's writer records the link after pushing a handed commit
+  ([one writer per PR](conventions.md#one-writer-per-pr)); any session may add a later one.
+
 ### Jobs
 
 | Type | Holds |
@@ -156,7 +182,7 @@ A Finding keeps what a raw file showed after the file is deleted.
 
 | Type | Holds |
 |---|---|
-| `finding` | subject, a one-line summary, numbers (name, value and unit, each labelled with its statistic, held-out set, build, data pins and cell where they apply), the tool and command that produced the source, and the source file's path and SHA-256 |
+| `finding` | subject, a one-line summary, numbers (name, value and unit, each labelled with its statistic, held-out set or `in-sample`, build, data pins and cell where they apply), the tool and command that produced the source, and the source file's path and SHA-256 |
 
 - A Finding never says "see the log". Numbers are few and labelled.
 - A corrected Finding supersedes the old one; the old one stays.
@@ -282,8 +308,10 @@ as prose.
 | Effective values | the plan as the `plan` approval ratified it, then each later owner `decision` in order |
 | Stage status | `n/a` (does not apply), `todo`, `ready` (dependencies met), `entered`, `blocked`, `exited` (exit approvals pending), `done` (exited, and every exit approval granted on the current digest), `skipped`, `stale` (an input changed after exit) |
 | Next stages | every stage, in pipeline order, that is `ready` or `stale` |
-| Kept build | per gate, the code version and data pins on the `exp.change` of the latest `kept` experiment that scored it |
-| Verdict | per gate scope: the records that `kept` experiments at the kept build list in `exp.records`, scored as [`aisim-onboard-validate`](../../aisim-onboard-validate/SKILL.md) says, against the effective pass line |
+| Kept build | per gate, the code version and data pins on the `exp.change` of the latest `kept` experiment that scored it, never a `pr_ladder` experiment |
+| PRs | per PR, the experiments whose [links](#pr-links) name it, superseded links aside, with each link's evidence; per kept build, the PRs that hold the commits of the `kept` `attempt`, `rework` and `revert` experiments whose code versions are its ancestors, and any of their commits that no link covers |
+| In-sample points | every E2E point of each cell that an `attempt` or `rework` with an E2E target, kept or not, is tuned on or scores with its target rules ([experiments](#experiments)): the fixes were developed on or selected by those points. Only the other points can support a held-out claim |
+| Verdict | per gate scope: the records that `kept` experiments (never `pr_ladder` ones) at the kept build list in `exp.records`, scored as [`aisim-onboard-validate`](../../aisim-onboard-validate/SKILL.md) says, against the effective pass line |
 | GPU-hours | the sum over job records, per stage run, experiment and campaign |
 | Budget used and left | per target, by the rules of [`aisim-agentic-campaign-gaps`](../../aisim-agentic-campaign-gaps/SKILL.md) |
 | Open gaps | gate scopes whose verdict is `fail`; their states are in `aisim-agentic-campaign-gaps` |

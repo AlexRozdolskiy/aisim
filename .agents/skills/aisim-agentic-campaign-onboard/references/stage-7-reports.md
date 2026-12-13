@@ -32,7 +32,7 @@ loop around it: [the stage loop](../SKILL.md#the-stage-loop).
 4. **Write each report** for a three-minute read, tables first and caveats first. Numbers come
    from the verdicts derived after step 2, never from a file copied by hand.
 5. Store each report next to the campaign records and take its SHA-256.
-6. Evaluate S7-1 to S7-4, then write the exit record.
+6. Evaluate S7-1 to S7-6, then write the exit record.
 7. After the exit, request `report` for each report that exists and `pr_ready` for the main PR
    ("Take the main PR out of draft?"), all on the exit digest. Wait.
 
@@ -54,8 +54,44 @@ loop around it: [the stage loop](../SKILL.md#the-stage-loop).
 | Table | per point: each gate metric for TTFT and TPOT with its bootstrap standard error, the pass line and the verdict |
 | Counts | points within the pass line out of the total, per gate and metric; the worst points named |
 | Host cost | results with and without host cost; which points were in-sample for a host-cost coefficient |
+| In-sample | the points the fixes were developed on or selected by ([in-sample points](records.md#derived-views)): "none", their list, or "all points"; the table labels each `in-sample`, and each count says how many of its points are in-sample |
 | Labels | kept build, data pins, truth revision, replay configuration hash, timing boundary |
 | Review status and caveats | as in the step report |
+
+### Accuracy per PR
+
+Optional: when kept changes ship in several PRs and the owner asks what each PR did. Numbers of
+the combined kept build say nothing about any PR alone. A PR ladder scores the same points at one
+build per PR. That gives each PR the before/after numbers that
+[REVIEW.md](../../../../REVIEW.md#product-invariants) asks of a changed answer; its experiments'
+Findings and causes explain them.
+
+1. **Pin one base**: a commit of the target branch before the first PR. The branch moves, so
+   cherry-pick the PRs onto the base, or follow the branch's first-parent merges with unrelated
+   commits as a step of their own.
+2. **Add one PR per step**, in merge order (for open PRs, the order the owner sets), at the PR
+   head SHA the step records. The [PR links](records.md#pr-links) say which experiments' changes
+   each step carries. Then build the top step without each PR in turn (leave-one-out); without the
+   last PR, that is the step before the top. A PR whose in-order and leave-one-out shifts differ
+   interacts with another: show both.
+3. **Fix the truth and inputs.** Every code step scores the same cells and points, with the kept
+   build's data pins and the S5 baseline's truth revision and replay inputs. A truth correction, or
+   a change to the replay inputs, is a step of its own after the last code step, labelled as such
+   and credited to no PR.
+4. **Reproduce the report.** The final step (the truth or input step if there is one, else the top
+   code step) must reproduce this report's numbers at the kept build. Where it does not, the report
+   states each difference with its explanation.
+5. **Shifts, not counts.** Per point and statistic, report the change in signed error from the
+   step before, with a bootstrap standard error that resamples the same requests for both builds.
+   Near a pass line, a count of passing points can move on noise alone. A step that cannot replay
+   a point, such as a base without the model, reports it as not predicted.
+6. **Records.** Every step, leave-one-out builds and the truth or input step included, is a
+   `pr_ladder` experiment that names no gap and uses no budget: reported rules only, a GPU-hour cap
+   of 0, its build and sources on `exp.change` before any record, and its records on
+   `exp.records`. A step that repeats another's build and sources reuses that experiment. It is
+   decided `kept` when its results stand, and never defines the kept build or a verdict. Its
+   numbers keep the `in-sample` label of their points, and a step whose PR has only inferred links
+   says `inferred`.
 
 ## Report rules
 
@@ -68,6 +104,10 @@ loop around it: [the stage loop](../SKILL.md#the-stage-loop).
   their own pins ([pins](records.md#pins)).
 - Keep apart the separate claims that [`aisim-onboard`](../../aisim-onboard/SKILL.md) names: a
   number for one claim is not evidence for another.
+- **In-sample is never held-out.** The fixes, kept or not, were developed on or selected by the
+  [in-sample points](records.md#derived-views), so their scores are in-sample. Label each one
+  `in-sample` in the report and in every Finding that carries its numbers, and make no held-out
+  claim from it. When every point is in-sample, say so above the table.
 - Never edit a record to change a report. A record that fails its checks is written again, as
   [`aisim-onboard-validate`](../../aisim-onboard-validate/SKILL.md) says.
 
@@ -84,6 +124,12 @@ loop around it: [the stage loop](../SKILL.md#the-stage-loop).
   [GPU time](../../aisim-onboard/references/gpu-jobs.md#record-gpu-time-automatic-from-the-job-record)
   gives it, or says that the time is unknown and why; the record check reports no GPU-time error.
 - **S7-4** Every experiment a report includes has a finished review.
+- **S7-5** The end-to-end report labels `in-sample` every point that the
+  [in-sample points](records.md#derived-views) view derives from the records, and makes no
+  held-out claim from any of them.
+- **S7-6** When a report includes a PR ladder, its final step reproduces the report's numbers at
+  the kept build, or the report states each difference with its explanation; every step whose PR
+  has only inferred links says `inferred`. Without a ladder, `n/a`.
 
 ## Approvals
 

@@ -63,7 +63,8 @@ for S8.
      [cause catalog](../../aisim-gaps-no-gpu/references/gap-causes.md) of
      [`aisim-gaps-no-gpu`](../../aisim-gaps-no-gpu/SKILL.md), or takes the next free id, in the
      catalog's own entry format and status words, with no internal paths or ids. Its outcome is
-     `mitigated` for a kept fix; it becomes `verified` only after the owner accepted the result.
+     `mitigated` for a kept fix; it becomes `verified` only after the owner accepted the result on
+     held-out evidence, never on [in-sample points](records.md#derived-views) alone.
    - Each lesson (what went wrong, its cost, the rule or check that now prevents it) becomes a row
      in [lessons](lessons.md).
    - Open both as one draft AISim PR, the close-out knowledge PR the plan names. It is the only
