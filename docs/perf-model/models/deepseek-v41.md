@@ -7,9 +7,10 @@ SPDX-License-Identifier: Apache-2.0
 
 `deepseek-ai/DeepSeek-V4.1-Flash` uses the pinned checkpoint configuration
 `fb2764a5cf321eaa5070ca8f9e892818f477c16d`. The model covers the 40-layer text
-backbone with ordinary autoregressive decoding (`nextn=0`). The vision encoder,
-three DSpark layers, encoder replay, and host-resident Engram tables require
-separate execution contracts.
+backbone with ordinary autoregressive decoding (`nextn=0`). DSpark is a
+separate speculative scheme (see [DSpark on vLLM](#dspark-on-vllm)). The vision
+encoder, encoder replay, and host-resident Engram tables require separate
+execution contracts.
 
 The SOL graph can be constructed for SGLang, vLLM, and TensorRT-LLM. This is an
 analytical model capability; it does not certify that a released version of
@@ -22,14 +23,23 @@ implementations require measurements and explicit execution identities.
 ## Decoder replay
 
 `ModelConfig(decoder_replay=False)` and `compile_engine(..., decoder_replay=False)`
-select `full`: every actual extend token traverses all 40 layers. The SGLang-only
-`decoder_replay=True` selects `decoder_bounded`, matching the inspected source at
+select `full`: every actual extend token traverses all 40 layers.
+`decoder_replay=True` (SGLang and vLLM) selects `decoder_bounded`, matching the inspected SGLang source at
 [`1aa0e962b206102b7c439a4a0c4981cfec6e87bc`](https://github.com/sgl-project/sglang/tree/1aa0e962b206102b7c439a4a0c4981cfec6e87bc).
 Layers 0–20 process the complete actual extend; layers 21–39 process each
 request's last `min(extend_length, 128)` tokens. The absolute sequence endpoint
 and shared global KV remain unchanged. A three-token extend after a long cached
 prefix still has three late-layer query tokens. The bounded late-layer SWA
 window starts at that extend tail. Decode always traverses all layers.
+
+vLLM v0.33.0 and the nightly build implement the same bound as decoder-side SWA
+bounded replay (`models/deepseek_v41/decoder_replay_layers.py`,
+`cache_config.swa_bounded_replay`, on by default): the last KV-source layer writes
+every token's KV, and the layers after it run on each request's last window only,
+in eager prefill steps. The runtime turns it off for sequence parallelism,
+microbatching, an Engram layer at or after the last KV source, or a drafter whose
+window exceeds the target's. Whether replay is active in a given deployment is a
+launch-time fact (the runtime logs it); the profile does not check it.
 
 The native mixed path scopes explicitly grouped requests before combining their
 non-attention work with decode tokens. For bounded replay, the op-level FPM v1
@@ -90,9 +100,18 @@ capacity follows exact publication boundaries, and batch capacity reserves
 complete window/state buffers before applying the slope. The serialized
 `sglang_fp8_bf16` layout separates physical storage from attention precision.
 
+vLLM records are chosen by GPU generation when the system is known. SM90
+(`vllm_fp8_ds_mla`) stores 584-byte window and compressed records and a 132-byte
+FP8 indexer row; SM100 (`vllm_mxfp8_ds_mla_fp4_index`) stores 528-byte MXFP8
+records and a 68-byte MXFP4 indexer row (source:
+`models/deepseek_v41/attention.py` at v0.33.0 and the nightly build). The SM100
+layout is the MXFP4-indexer deployment; the default FP8 indexer on SM100 is not a
+separate layout. The indexer scores the FP8 cache with FP8 tensor cores and the
+MXFP4 cache with FP4 tensor cores.
+
 The `logical_fp4` layout (288-byte compressed main, 68-byte index, FP8 window,
-890-byte global slope) remains the explicit theoretical estimate for vLLM and
-TRT-LLM; their runtime storage is unqualified. Both inventories exclude allocator
+890-byte global slope) remains the explicit theoretical estimate for TRT-LLM and
+for vLLM without a known GPU generation; their runtime storage is unqualified. Both inventories exclude allocator
 page padding and spare pages. See [physical KV storage](#persistent-layout-and-ownership)
 for full-context scoring and cache read/write accounting.
 
@@ -187,8 +206,9 @@ these remain SOL lower bounds, not an exact kernel traffic trace.
 SM90 prefill's temporary BF16 K and per-head score materializations are likewise
 outside this ideal traffic model; SM90 decode unpacks K within its score kernel.
 
-Other backends retain the explicitly unqualified `logical_fp4` inventory and
-traffic, avoiding a guessed physical cache precision. The operator serializes
+TRT-LLM, and vLLM without a known GPU generation, retain the explicitly
+unqualified `logical_fp4` inventory and traffic, avoiding a guessed physical cache
+precision. The operator serializes
 `kv_cache_layout` independently of `fmha_quant_mode`. Legacy JSON without this
 field defaults to the theoretical layout; fresh SGLang graphs always name the
 physical layout.
@@ -230,6 +250,21 @@ explicit homogeneous static inputs retain their separate table-query path.
 This admission limit also applies to whole-forward FPM engines before lookup.
 Historical reports retain their original predictor identities and coverage;
 their supported counts do not describe this stricter current admission rule.
+
+## DSpark on vLLM
+
+`speculation.kind: dspark` accepts the V4.1 text config as its draft config on
+vLLM only. The draft is the three `n_mtp_layers` decoder layers that vLLM builds
+after the backbone (`models/deepseek_v41/nvidia/dspark.py`): each is a pure
+sliding-window layer (compress ratio 0, no Engram) with the draft's own routed
+experts (`dspark_n_routed_experts`, `dspark_num_experts_per_tok`), priced from the
+native V4.1 operators. A round runs one draft forward over the block of
+`dspark_block_size` (5) tokens and a verify forward of width six; the injection
+GEMM reads the target taps `dspark_target_layer_ids`, and the Markov head adds one
+small GEMM per drafted token. The mean accepted length is a workload input
+(`expected_accepted_tokens`), not derived from the graph. Target verify attention
+is priced at token basis: V4.1 attention has no width channel, so the sliding
+window and compressed KV are charged per query token rather than once per request.
 
 ## Collection boundary
 
