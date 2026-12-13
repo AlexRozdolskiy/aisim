@@ -296,9 +296,13 @@ output of the job when it ends.
   for it.
 - With more workers, the outputs of a pass are split over the servers and
   each server handles fewer of them.
-- A request is assigned to a server by a stable hash of its request ID. This
-  stands in for how the serving engine spreads connections over its server
-  processes.
+- A request is assigned to a server by a hash of the request ID an agentic
+  trace gives it, and otherwise of its ordinal among unnamed requests admitted
+  to language replay. When an encoder pool is supplied through the Rust API,
+  this happens after encoding, so a later arrival can receive an earlier ordinal.
+  This stands in for how the serving engine spreads connections over its
+  server processes, and repeated runs of a workload give every request the
+  same server.
 - A job's outputs reach the client together. vLLM hands a pass's outputs to
   the connections in chunks of `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` (128 by
   default), so with more than 128 outputs per server in one pass, replay

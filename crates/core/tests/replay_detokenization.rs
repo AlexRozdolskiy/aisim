@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use aisim_core::engine::{Backend, EngineConfig, SglangConfig, TimingModelConfig};
 use aisim_core::replay::loadgen::{
     AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope, AgenticMooncakeHeader,
-    AgenticMooncakeRow, AgenticSourceProvenance, ValidatedAgenticGraph, WorkloadDriver,
+    AgenticMooncakeRow, AgenticSourceProvenance, MooncakeRow, Trace, ValidatedAgenticGraph,
+    WorkloadDriver,
 };
 use aisim_core::replay::{
     CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord, ReplayEngineConfig,
@@ -360,6 +361,98 @@ fn attention_dp_ranks_of_a_worker_share_its_detokenizer_servers() {
         });
         delays.sort_by(f64::total_cmp);
         assert_eq!(delays, expected, "workers={workers}");
+    }
+}
+
+/// Eight single-request plays that start together. Each request carries the
+/// id the trace authored for it.
+fn agentic_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| AgenticMooncakeRow {
+            request_id: format!("r{row}"),
+            play_id: format!("p{row}"),
+            session_id: format!("s{row}"),
+            model: "synthetic-model".into(),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            not_before_ms: 0.0,
+            ..Default::default()
+        })
+        .collect();
+    let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
+        AgenticMooncakeHeader {
+            schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+            version: AGENTIC_MOONCAKE_VERSION,
+            block_size: 4,
+            hash_id_scope: AgenticHashIdScope::Local,
+            source: AgenticSourceProvenance {
+                format: "self-authored".into(),
+                digest: "detokenization-repeated-runs".into(),
+            },
+        },
+        rows,
+    )
+    .unwrap();
+    WorkloadDriver::new_agentic_trace_with_lanes(graph, 4, 8).unwrap()
+}
+
+/// Eight requests that arrive together. A Mooncake trace carries no request
+/// id to the engine.
+fn mooncake_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| MooncakeRow {
+            session_id: Some(format!("s{row}")),
+            timestamp: Some(0.0),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            ..Default::default()
+        })
+        .collect();
+    WorkloadDriver::new_trace(Trace::from_mooncake_rows(rows, 4).unwrap(), 4).unwrap()
+}
+
+#[test]
+fn repeated_trace_runs_give_each_request_the_same_client_times() {
+    // Requests with and without an authored id, on both topologies.
+    let cases: [(&str, fn() -> WorkloadDriver, bool); 4] = [
+        ("agentic", agentic_driver, false),
+        ("mooncake", mooncake_driver, false),
+        ("agentic", agentic_driver, true),
+        ("mooncake", mooncake_driver, true),
+    ];
+    for (trace, driver, disagg) in cases {
+        let client_times = || {
+            let report = Replayer::new(
+                spec(Backend::Vllm, disagg, None),
+                ReplayEngineFactory::new(),
+            )
+            .unwrap()
+            .with_runtime_input(ReplayRuntimeInput::Workload(driver()))
+            .with_detokenization(2, 1.0, 1.0)
+            .unwrap()
+            .run()
+            .unwrap();
+            let mut times: Vec<_> = report
+                .per_request
+                .iter()
+                .map(|record| {
+                    (
+                        record.session_id.clone().unwrap(),
+                        record.first_token_ms,
+                        record.terminal_time_ms,
+                    )
+                })
+                .collect();
+            times.sort_by(|left, right| left.0.cmp(&right.0));
+            times
+        };
+        let first = client_times();
+        assert_eq!(first.len(), 8);
+        for _ in 0..7 {
+            assert_eq!(client_times(), first, "trace={trace} disagg={disagg}");
+        }
     }
 }
 

@@ -28,8 +28,9 @@ use super::telemetry::{
 use super::{
     components::{
         AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-        EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
-        ReplayReadyArrival, TokenizationLatency, TokenizationStage, TrafficAccumulators,
+        EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata,
+        ReplayEngineObservation, ReplayReadyArrival, TokenizationLatency, TokenizationStage,
+        TrafficAccumulators,
     },
     state::AggRequestState,
 };
@@ -107,6 +108,11 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
+}
+
+/// The detokenizer server an active request was assigned at language replay admission.
+fn detokenizer_of(requests: &FxHashMap<Uuid, AggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -731,8 +737,9 @@ where
         self.traffic
             .on_accept_length_sample(accept_length_output_tokens, accept_length_decode_forwards);
         let receipt = self.receive_pass(rank_id, &output_signals)?;
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_output_signal(signal, received_ms)?;
         }
         Ok(())
@@ -760,9 +767,11 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -969,6 +978,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if let (Some(request_id), Some(play_id)) = (authored_request_id, play_id) {
             self.collector
                 .on_agentic_metadata(uuid, request_id, play_id, dispatched_at_ms);
