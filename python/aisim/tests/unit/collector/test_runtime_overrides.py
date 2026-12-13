@@ -26,7 +26,7 @@ CASES = [
     ("vllm_0.33.0_hopper.yaml", "0.33.0", "vllm/vllm-openai:v0.33.0@sha256:"),
     (
         "vllm_0.33.0rc1_nightly_blackwell.yaml",
-        "0.33.0rc1.dev806+ga2bcb5657",
+        "0.33.0rc1.dev806+ga2bcb5657.d20261105",
         "vllm/vllm-openai:cu134-nightly-a2bcb5657a881a002e79d0adab3c6b5e39436121@sha256:",
     ),
 ]
@@ -60,6 +60,9 @@ def test_nightly_override_pins_the_local_build(monkeypatch):
     _use(monkeypatch, CASES[1][0])
     with pytest.raises(RuntimeError, match="collector requires exactly"):
         require_collector_runtime("vllm", "0.33.0rc1.dev806+gdeadbeef0", requested_ops={"moe"})
+    # The same commit without the build-date suffix is a different local build.
+    with pytest.raises(RuntimeError, match="collector requires exactly"):
+        require_collector_runtime("vllm", "0.33.0rc1.dev806+ga2bcb5657", requested_ops={"moe"})
 
 
 def test_override_with_a_wrong_digest_is_refused(monkeypatch):
