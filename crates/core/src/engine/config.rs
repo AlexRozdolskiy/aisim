@@ -1348,9 +1348,20 @@ pub struct EngineConfig {
         serialize_with = "serialize_scheduler_limit"
     )]
     pub max_num_batched_tokens: usize,
+    /// vLLM `--max-num-active-seqs`: admission cap on running sequences,
+    /// separate from `max_num_seqs` (the model-runner slot count). None
+    /// admits up to `max_num_seqs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_num_active_seqs: Option<usize>,
     /// Admit vLLM prefills only once every N attention-DP group passes.
     #[serde(default = "default_prefill_schedule_interval")]
     pub prefill_schedule_interval: usize,
+    /// Apply `prefill_schedule_interval` without data parallelism, as vLLM
+    /// 0.33 does: prefill is held until the interval has passed since the
+    /// last step that carried prefill. Earlier versions apply the interval
+    /// only across attention-DP ranks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_prefill_cadence: bool,
     /// SGLang scheduler rounds without prefill after a globally synchronized EXTEND.
     /// Includes chunk continuation and idle rounds; zero disables the interval.
     #[serde(default)]
@@ -1500,8 +1511,12 @@ struct EngineConfigWire {
         deserialize_with = "deserialize_scheduler_limit"
     )]
     max_num_batched_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_num_active_seqs: Option<usize>,
     #[serde(default = "default_prefill_schedule_interval")]
     prefill_schedule_interval: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_prefill_cadence: bool,
     #[serde(default)]
     prefill_decode_interval: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1602,7 +1617,9 @@ impl<'de> Deserialize<'de> for EngineConfig {
             max_model_len: wire.max_model_len,
             max_num_seqs: wire.max_num_seqs,
             max_num_batched_tokens: wire.max_num_batched_tokens,
+            max_num_active_seqs: wire.max_num_active_seqs,
             prefill_schedule_interval: wire.prefill_schedule_interval,
+            local_prefill_cadence: wire.local_prefill_cadence,
             prefill_decode_interval: wire.prefill_decode_interval,
             async_scheduling: wire.async_scheduling,
             launch: wire.launch,
@@ -1656,7 +1673,9 @@ impl Default for EngineConfig {
             max_model_len: None,
             max_num_seqs: default_max_num_seqs(),
             max_num_batched_tokens: default_max_num_batched_tokens(),
+            max_num_active_seqs: None,
             prefill_schedule_interval: default_prefill_schedule_interval(),
+            local_prefill_cadence: false,
             prefill_decode_interval: 0,
             async_scheduling: None,
             launch: None,
@@ -2129,6 +2148,20 @@ impl EngineConfig {
         ensure!(
             self.prefill_schedule_interval > 0,
             "prefill_schedule_interval must be positive"
+        );
+        ensure!(
+            self.max_num_active_seqs.is_none_or(|cap| cap > 0),
+            "max_num_active_seqs must be positive"
+        );
+        ensure!(
+            self.max_num_active_seqs
+                .is_none_or(|cap| cap <= self.max_num_seqs),
+            "max_num_active_seqs cannot exceed max_num_seqs"
+        );
+        ensure!(
+            self.backend == Backend::Vllm
+                || (self.max_num_active_seqs.is_none() && !self.local_prefill_cadence),
+            "max_num_active_seqs and local_prefill_cadence are supported only for backend=vllm"
         );
         ensure!(
             self.backend == Backend::Vllm || self.prefill_schedule_interval == 1,
@@ -4833,6 +4866,46 @@ mod tests {
             parse("host_shared").unwrap_err(),
             "unknown host_offload.scope `host_shared`; expected `dp_rank_local` or `cluster_shared`"
         );
+    }
+
+    #[test]
+    fn vllm_admission_cap_and_local_cadence_round_trip_and_validate() {
+        let wire = serde_json::json!({
+            "backend": "vllm",
+            "max_num_seqs": 8,
+            "max_num_active_seqs": 2,
+            "prefill_schedule_interval": 96,
+            "local_prefill_cadence": true
+        });
+        let config: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(config.max_num_active_seqs, Some(2));
+        assert!(config.local_prefill_cadence);
+        config.validate().unwrap();
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(encoded["max_num_active_seqs"], 2);
+        assert_eq!(encoded["local_prefill_cadence"], true);
+        // The defaults stay off the wire.
+        let default = serde_json::to_value(EngineConfig::default()).unwrap();
+        assert!(default.get("max_num_active_seqs").is_none());
+        assert!(default.get("local_prefill_cadence").is_none());
+
+        let too_large = EngineConfig {
+            max_num_active_seqs: Some(9),
+            max_num_seqs: 8,
+            ..EngineConfig::default()
+        };
+        assert!(
+            too_large
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_num_active_seqs cannot exceed max_num_seqs")
+        );
+        let sglang = EngineConfig {
+            max_num_active_seqs: Some(1),
+            ..EngineConfig::for_backend(Backend::Sglang)
+        };
+        assert!(sglang.validate().is_err());
     }
 
     #[test]

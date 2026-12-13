@@ -167,8 +167,22 @@ class SchedulerPredictionConfig(StrictModel):
     scheduler_select_time_ms: NonNegativeFloat = Field(
         default=0.0, description="SGLang only: measured serial batch-selection cost per pass with model work."
     )
+    max_active_sequences: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "vLLM only: admission cap on running sequences (`--max-num-active-seqs`), separate from "
+            "max_sequences, the model-runner slot count. None admits up to max_sequences."
+        ),
+    )
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
+    )
+    local_prefill_cadence: StrictBool = Field(
+        default=False,
+        description=(
+            "vLLM 0.33 and later: apply prefill_schedule_interval without data parallelism, holding prefill until "
+            "the interval has passed since the last step that carried prefill."
+        ),
     )
     prefill_decode_interval: NonNegativeInt = Field(
         default=0,
@@ -2210,6 +2224,8 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             continue
         for field, backend, default in (
             ("prefill_schedule_interval", "vllm", 1),
+            ("max_active_sequences", "vllm", None),
+            ("local_prefill_cadence", "vllm", False),
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),

@@ -1030,6 +1030,10 @@ def _worker_engine_args(
         "enable_prefix_caching": cache.prefix_caching,
         "startup_time": worker.startup_seconds,
     }
+    if worker.scheduler.max_active_sequences is not None:
+        payload["max_num_active_seqs"] = worker.scheduler.max_active_sequences
+    if worker.scheduler.local_prefill_cadence:
+        payload["local_prefill_cadence"] = True
     if worker.wait_power_w is not None:
         payload["wait_power_w"] = worker.wait_power_w
     if backend == "sglang" and role == "decode" and cache.decode_radix_cache:

@@ -868,6 +868,10 @@ pub(crate) struct VllmCore {
     wave_step: u64,
     attention_dp_size: u32,
     prefill_capacity_bound: bool,
+    /// Steps that scheduled tokens, and the one that last carried prefill
+    /// (`-interval` before any): the local prefill cadence of vLLM 0.33.
+    executed_steps: u64,
+    last_prefill_step: i64,
     passes_executed: u64,
     belady_oracle: Option<BeladyOracle>,
     /// The boundary of the latest working pass for async scheduling or grouped decode lookups.
@@ -1380,6 +1384,8 @@ impl VllmCore {
         let mtp_restore_keeps_loaded_prefix = native_mtp_depth.is_some()
             || (native_host_offload.is_some() && uniform_mtp_depth.is_some());
         let grouped_retry_epoch = kv_manager.grouped().map(GroupedKvPool::retry_epoch);
+        let initial_prefill_step =
+            -i64::try_from(args.prefill_schedule_interval).unwrap_or(i64::MAX);
         Ok(Self {
             kv_manager,
             belady_oracle: None,
@@ -1416,6 +1422,8 @@ impl VllmCore {
             wave_step: 0,
             attention_dp_size: 1,
             prefill_capacity_bound: false,
+            executed_steps: 0,
+            last_prefill_step: initial_prefill_step,
             passes_executed: 0,
             last_pass_end_ms: None,
             pass_ran_work: false,
@@ -3523,11 +3531,26 @@ impl VllmCore {
                 .get(uuid)
                 .is_some_and(VllmRequestState::prompt_is_prebuilt)
         });
-        let defer_prefills = self.attention_dp_size > 1
+        let dp_defer = self.attention_dp_size > 1
             && self.args.engine_type == EngineType::Vllm
             && !cadence_step
             && !self.prefill_capacity_bound
             && has_running_decode;
+        // vLLM 0.33 without data parallelism: hold prefill until the interval
+        // has passed since the last prefill-carrying step (v0.33
+        // `sched/scheduler.py:396-425`, `:780-791`, `:1628-1630`). The step
+        // being scheduled becomes executed step `executed_steps + 1`.
+        let interval = i64::try_from(self.args.prefill_schedule_interval).unwrap_or(i64::MAX);
+        let local_cadence = self.args.local_prefill_cadence
+            && self.args.engine_type == EngineType::Vllm
+            && self.attention_dp_size <= 1
+            && interval > 1;
+        let local_defer = local_cadence
+            && !self.prefill_capacity_bound
+            && has_running_decode
+            && i64::try_from(self.executed_steps).unwrap_or(i64::MAX) + 1 - self.last_prefill_step
+                < interval;
+        let defer_prefills = dp_defer || local_defer;
         let waiting_capacity_hint = self
             .state
             .waiting_members
@@ -3632,7 +3655,13 @@ impl VllmCore {
             }
         }
 
-        let max_num_running = self.args.max_num_seqs.unwrap_or(usize::MAX);
+        // Admission into running is capped by `max_num_active_seqs` when set
+        // (vLLM `max_num_active_reqs`); `max_num_seqs` stays the slot count.
+        let max_num_running = self
+            .args
+            .max_num_seqs
+            .unwrap_or(usize::MAX)
+            .min(self.args.max_num_active_seqs.unwrap_or(usize::MAX));
         let scheduling_policy = self.args.scheduling_policy();
         let admission = AdmissionInvariant::new(self.pending_destinations.has_pending());
         let mut host_step_skipped = Vec::new();
@@ -4308,6 +4337,12 @@ impl VllmCore {
             self.store_pass_blocks(&scheduled, now_ms);
         }
 
+        if !scheduled.is_empty() {
+            self.executed_steps += 1;
+        }
+        if local_cadence && (batch_count > 0 || !admissions.is_empty()) {
+            self.last_prefill_step = i64::try_from(self.executed_steps).unwrap_or(i64::MAX);
+        }
         let prefill = priced_prefill(batch_count, batch_total_isl, batch_total_prefix);
         if let Some(oracle) = &self.belady_oracle
             && !admissions.is_empty()

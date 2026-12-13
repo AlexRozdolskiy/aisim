@@ -2651,6 +2651,99 @@ mod core_behavior {
         }
     }
 
+    fn local_cadence_core(max_num_seqs: usize, active_cap: Option<usize>) -> VllmCore {
+        VllmCore::new(
+            MockEngineArgs::builder()
+                .engine_type(EngineType::Vllm)
+                .block_size(4)
+                .num_gpu_blocks(64)
+                .max_num_batched_tokens(Some(8))
+                .max_num_seqs(Some(max_num_seqs))
+                .max_num_active_seqs(active_cap)
+                .prefill_schedule_interval(4)
+                .local_prefill_cadence(true)
+                .enable_chunked_prefill(true)
+                .enable_prefix_caching(true)
+                .speedup_ratio(0.0)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn local_cadence_holds_prefill_until_the_interval_since_the_last_prefill_step() {
+        let mut core = local_cadence_core(4, None);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+
+        // Executed step 1 carries the first prefill and starts the interval.
+        core.receive(cadence_request(1, 0, 4, 16));
+        let seed = core.execute_pass(&mut collector, 0.0).fpm.unwrap();
+        assert_eq!(seed.num_prefill_requests, 1);
+
+        // Steps 2-4 are within 4 steps of step 1: the arrival waits, decode runs.
+        core.receive(cadence_request(2, 100, 4, 2));
+        for step in 1..4 {
+            let held = core
+                .execute_pass(&mut collector, f64::from(step))
+                .fpm
+                .unwrap();
+            assert_eq!(held.num_prefill_requests, 0, "step {}", step + 1);
+            assert_eq!(held.num_decode_requests, 1, "step {}", step + 1);
+            assert_eq!(held.num_queued_prefill, 1, "step {}", step + 1);
+        }
+
+        // Step 5 is 4 steps after step 1: the held prefill is released.
+        let released = core.execute_pass(&mut collector, 4.0).fpm.unwrap();
+        assert_eq!(released.num_prefill_requests, 1);
+        assert_eq!(released.num_queued_prefill, 0);
+    }
+
+    #[test]
+    fn local_cadence_is_off_by_default_and_for_interval_one() {
+        for (local, interval) in [(false, 4), (true, 1)] {
+            let mut core = VllmCore::new(
+                MockEngineArgs::builder()
+                    .engine_type(EngineType::Vllm)
+                    .block_size(4)
+                    .num_gpu_blocks(64)
+                    .max_num_batched_tokens(Some(8))
+                    .max_num_seqs(Some(4))
+                    .prefill_schedule_interval(interval)
+                    .local_prefill_cadence(local)
+                    .enable_chunked_prefill(true)
+                    .enable_prefix_caching(true)
+                    .speedup_ratio(0.0)
+                    .build()
+                    .unwrap(),
+            );
+            let mut collector = crate::engine::trace::TraceCollector::default();
+            core.receive(cadence_request(1, 0, 4, 16));
+            core.execute_pass(&mut collector, 0.0);
+            core.receive(cadence_request(2, 100, 4, 2));
+            let next = core.execute_pass(&mut collector, 1.0).fpm.unwrap();
+            assert_eq!(
+                next.num_prefill_requests, 1,
+                "local={local} interval={interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_sequence_cap_queues_arrivals_below_max_num_seqs() {
+        let mut core = local_cadence_core(4, Some(1));
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        core.receive(cadence_request(1, 0, 4, 8));
+        core.receive(cadence_request(2, 100, 4, 2));
+        let first = core.execute_pass(&mut collector, 0.0).fpm.unwrap();
+        assert_eq!(first.num_prefill_requests, 1);
+        assert_eq!(first.num_queued_prefill, 1);
+        // The cap holds the second request while the first is running.
+        let second = core.execute_pass(&mut collector, 1.0).fpm.unwrap();
+        assert_eq!(second.num_prefill_requests, 0);
+        assert_eq!(second.num_queued_prefill, 1);
+        assert_eq!(core.state.running.len(), 1);
+    }
+
     #[test]
     fn attention_dp_cadence_defers_waiting_and_chunked_prefills() {
         let mut core = cadence_core(4);

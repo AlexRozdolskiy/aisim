@@ -57,6 +57,8 @@ engine:
 | `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.local_prefill_cadence` | `false` | predict only | vLLM 0.33 and later only. Applies `prefill_schedule_interval` without data parallelism. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.max_active_sequences` | Unset (`max_sequences`) | predict only | vLLM only. Admission cap on running sequences (`--max-num-active-seqs`), at most `max_sequences`. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
@@ -425,13 +427,21 @@ keeps decode steps balanced across DP ranks. It has an effect only when
 data parallelism, and it gives a dense DP rank its own cadence; see vLLM
 v0.33.0 [`scheduler.py:396-425`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L396-L425)
 and [`:780-791`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L780-L791).
-Replay does not model that. A grouped FPM cache on vLLM 0.33.0 refuses an
+Set `local_prefill_cadence: true` to model it for `attention_data` 1: prefill
+is held until `N` executed steps have passed since the last step that carried
+prefill (a new admission or a running chunk), except while the previous release
+left requests waiting for capacity or no request is decoding. Without the
+flag replay applies the interval only for `attention_data` above 1.
+`max_active_sequences` mirrors vLLM's `--max-num-active-seqs`: waiting requests
+are admitted into the running set only while it holds fewer sequences than this
+cap, which is separate from the slot count `max_sequences`. A grouped FPM cache on vLLM 0.33.0 refuses an
 interval above 1 with prefix caching. A grouped prefill or decode rank on vLLM
-0.33.0 refuses it with prefix caching on or off. Both refusals also apply with
+0.33.0 refuses it with prefix caching on or off, because the grouped paths do not
+yet have a golden test of the local cadence. Both refusals also apply with
 `attention_data` above 1, where vLLM 0.33.0 leaves the cadence of a MoE model
 to its DP engine core, as replay models it. The validation of a rank does not
-see the attention DP size. Where replay accepts the interval, it applies it
-only for `attention_data` above 1.
+see the attention DP size. Where replay accepts the interval without
+`local_prefill_cadence`, it applies it only for `attention_data` above 1.
 
 ```yaml
 engine:

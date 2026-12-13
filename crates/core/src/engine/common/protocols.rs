@@ -210,6 +210,12 @@ pub(crate) struct MockEngineArgs {
     pub max_num_batched_tokens: Option<usize>,
     #[builder(default = "1")]
     pub prefill_schedule_interval: usize,
+    /// `EngineConfig::max_num_active_seqs`.
+    #[builder(default = "None")]
+    pub max_num_active_seqs: Option<usize>,
+    /// `EngineConfig::local_prefill_cadence`.
+    #[builder(default = "false")]
+    pub local_prefill_cadence: bool,
     #[builder(default = "0")]
     pub prefill_decode_interval: usize,
     /// Batches the engine keeps committed while busy; see

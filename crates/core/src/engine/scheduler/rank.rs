@@ -758,6 +758,8 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             .then_some(config.max_num_seqs),
         max_num_batched_tokens: Some(config.max_num_batched_tokens),
         prefill_schedule_interval: config.prefill_schedule_interval,
+        max_num_active_seqs: config.max_num_active_seqs,
+        local_prefill_cadence: config.local_prefill_cadence,
         prefill_decode_interval: config.prefill_decode_interval,
         max_concurrent_batches: config.max_concurrent_batches(),
         launch: config.launch,
