@@ -126,12 +126,10 @@ def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
                 for child in children:
                     kind, body = next(iter(child.items()))
                     if kind in COMPONENTS:
-                        if kind == "Dsv41Attention":
-                            # Match the measured-module key in the native reader:
-                            # SOL's payload layout is not a measurement dimension.
-                            body = {
-                                key: value for key, value in body.items() if key not in {"kv_cache_layout", "residency"}
-                            }
+                        # Match the measured-module key in the native reader: SOL's
+                        # payload layout and table residency are not measurement dimensions.
+                        dropped = {"Dsv41Attention": {"kv_cache_layout"}, "Dsv41Engram": {"residency"}}.get(kind, set())
+                        body = {key: value for key, value in body.items() if key not in dropped}
                         rows.append(
                             {
                                 "layer": layer,
