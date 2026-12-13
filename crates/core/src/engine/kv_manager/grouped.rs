@@ -19,6 +19,7 @@ use crate::engine::cache::vllm_block_pool::{
 use crate::engine::common::hashing::SequenceHash;
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +42,12 @@ pub(crate) struct GroupedLease {
     /// their recompute chunks must allocate from their actual compute position.
     /// Released with the lease on preemption or termination.
     pub(crate) loaded_tokens: usize,
+    /// In byte mode, the token counts inside which a forward holds the same
+    /// blocks of every group as the allocation that wrote this lease, so
+    /// that `GroupedKvPool::allocate` can keep the lease without projecting
+    /// the forward. Empty until byte mode allocates, and after
+    /// `GroupedKvPool::release_skipped`.
+    quiet: Range<usize>,
 }
 
 impl GroupedLease {
@@ -467,7 +474,27 @@ impl GroupedKvPool {
         computed_after: usize,
     ) -> bool {
         self.debug_assert_byte_mode();
-        let Some(projected) = self.project(computed_before, computed_after) else {
+        // Most decode steps stay inside the blocks that the request holds.
+        // Their projection is the lease itself, which fits where it is and
+        // changes no count of the pool.
+        if let Some(held) = lease
+            && held.quiet.start <= computed_before
+            && computed_before <= computed_after
+            && computed_after < held.quiet.end
+        {
+            debug_assert!(
+                self.project(computed_before, computed_after)
+                    .is_some_and(|projected| (projected.blocks, projected.bytes)
+                        == (held.blocks, held.bytes))
+                    && self.quiet(computed_before, computed_after) == held.quiet,
+                "a quiet forward projects the held lease"
+            );
+            // As the projection would replace them.
+            held.first_pass_need = 0;
+            held.loaded_tokens = 0;
+            return true;
+        }
+        let Some(mut projected) = self.project(computed_before, computed_after) else {
             return false;
         };
         let previous_bytes = lease.as_ref().map_or(0, |lease| lease.bytes);
@@ -480,8 +507,37 @@ impl GroupedKvPool {
             + projected.blocks();
         // Window blocks that leave the window free bytes.
         self.retry_epoch += u64::from(projected.bytes < previous_bytes);
+        projected.quiet = self.quiet(computed_before, computed_after);
         *lease = Some(projected);
         true
+    }
+
+    /// The token counts inside which a forward keeps the blocks of every
+    /// group of one over `computed_before..computed_after`: a group's last
+    /// block while the target stays inside it, and a window's first block
+    /// while the window start, the processed count less `window - 1`, stays
+    /// inside it. It starts at 1, since the state groups hold nothing for an
+    /// empty target, and it is empty for an empty target.
+    fn quiet(&self, computed_before: usize, computed_after: usize) -> Range<usize> {
+        if computed_after == 0 {
+            return 0..0;
+        }
+        let mut quiet = 1..usize::MAX;
+        for group in &self.groups {
+            let block = group.block_size_tokens as usize;
+            let last = (computed_after - 1) / block * block;
+            quiet.start = quiet.start.max(last + 1);
+            quiet.end = quiet.end.min(last.saturating_add(block + 1));
+            if let Some(window) = group.sliding_window {
+                let lag = window as usize - 1;
+                let first = computed_before.saturating_sub(lag) / block * block;
+                if first > 0 {
+                    quiet.start = quiet.start.max(first + lag);
+                }
+                quiet.end = quiet.end.min((first + block).saturating_add(lag));
+            }
+        }
+        quiet
     }
 
     /// Drop expired pages before a source handoff or terminal cleanup. Activation
@@ -495,6 +551,7 @@ impl GroupedKvPool {
         let blocks = lease.blocks.saturating_sub(projected.blocks);
         lease.bytes -= bytes;
         lease.blocks -= blocks;
+        lease.quiet = 0..0;
         self.used_bytes -= bytes;
         self.active_blocks -= blocks;
         self.retry_epoch += u64::from(bytes > 0);
@@ -1089,5 +1146,81 @@ mod tests {
         // The block pool is untouched by the test.
         assert_eq!(blocks.active_blocks(), 0);
         assert_eq!(blocks.block_pool().unwrap().capacity_blocks(), 12);
+    }
+
+    /// Allocates one lease over forwards whose targets rise and fall at one
+    /// processed count, then whose processed counts fall at one target. A
+    /// reference pool projects every forward, so the two must agree on each
+    /// result, lease and count, also on the forwards that fail or step back.
+    /// Returns the forwards that kept the lease and those that failed.
+    fn walk_byte_mode_forwards(groups: Vec<FpmCacheGroup>, capacity: u64) -> (usize, usize) {
+        let mut pool = GroupedKvPool::new(groups.clone(), capacity);
+        let mut reference = GroupedKvPool::new(groups, capacity);
+        let (mut lease, mut projected) = (None::<GroupedLease>, None::<GroupedLease>);
+        let (mut kept, mut failed) = (0, 0);
+        let held =
+            |lease: &Option<GroupedLease>| lease.as_ref().map(|lease| (lease.blocks, lease.bytes));
+        let forwards = (0usize..32)
+            .flat_map(|before| {
+                (before.saturating_sub(2)..before + 10).map(move |after| (before, after))
+            })
+            .chain((0usize..32).flat_map(|after| {
+                (after.saturating_sub(10)..after + 2)
+                    .rev()
+                    .map(move |before| (before, after))
+            }));
+        for (before, after) in forwards {
+            kept += usize::from(lease.as_ref().is_some_and(|lease| {
+                lease.quiet.contains(&before) && lease.quiet.contains(&after) && before <= after
+            }));
+            if let Some(lease) = &mut projected {
+                lease.quiet = 0..0;
+            }
+            let fits = reference.allocate(&mut projected, before, after);
+            assert_eq!(pool.allocate(&mut lease, before, after), fits);
+            failed += usize::from(!fits);
+            assert_eq!(held(&lease), held(&projected), "{before}..{after}");
+            if fits {
+                assert_eq!(
+                    lease.as_ref().unwrap().quiet,
+                    projected.as_ref().unwrap().quiet
+                );
+            }
+            assert_eq!(pool.state(), reference.state(), "{before}..{after}");
+            assert_eq!(pool.retry_epoch(), reference.retry_epoch());
+        }
+        (kept, failed)
+    }
+
+    #[test]
+    fn byte_mode_keeps_a_lease_only_for_forwards_that_project_it() {
+        // Full attention in blocks of 8, a ring, and a window of 3 in blocks
+        // of 4.
+        let mut groups = three_groups();
+        groups.truncate(2);
+        groups[0].block_size_tokens = 8;
+        groups.push(FpmCacheGroup {
+            name: "window".into(),
+            block_size_tokens: 4,
+            page_size_bytes: 6,
+            sliding_window: Some(3),
+            ..groups[0].clone()
+        });
+        let (kept, failed) = walk_byte_mode_forwards(groups.clone(), 56);
+        assert!(kept > 20 && failed > 0, "kept {kept}, failed {failed}");
+
+        // State groups alone hold nothing for an empty target only.
+        let (kept, _) = walk_byte_mode_forwards(three_groups().split_off(1), 16);
+        assert!(kept > 0, "kept {kept}");
+
+        // A lease that `release_skipped` trimmed projects again: 5..5 holds
+        // the window block that the trim at 8 released.
+        let mut pool = GroupedKvPool::new(groups, 56);
+        let mut lease = None;
+        assert!(pool.allocate(&mut lease, 5, 8));
+        pool.release_skipped(lease.as_mut().unwrap(), 8);
+        assert!(pool.used_bytes() < pool.required_bytes(5, 5).unwrap());
+        assert!(pool.allocate(&mut lease, 5, 5));
+        assert_eq!(Some(pool.used_bytes()), pool.required_bytes(5, 5));
     }
 }
