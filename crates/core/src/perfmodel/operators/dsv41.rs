@@ -294,6 +294,13 @@ impl Dsv41AttentionOp {
                 rate,
             )
         };
+        // The grouped output projection (`wo_a`) is priced as BF16 whatever the linear
+        // quantization: SGLang runs it in BF16, and vLLM v0.33.0 on Hopper re-selects
+        // an emulation kernel for this batched layer after weight load (the batched
+        // MXFP8 kernel is SM100-only), which dequantizes the weight to BF16 once and
+        // runs a BF16 grouped `torch.bmm`. It is therefore the emulated path, not a
+        // Humming or FP8 one. A quantized `wo_a` (vLLM on Blackwell) is not modeled
+        // here; its measured module rows carry it.
         let mut result = mm(h, q, tokens, w8, gemm)
             .plus(mm(q, n * d, tokens, w8, gemm))
             .plus(mm(h, d, tokens, w8, gemm))
@@ -707,6 +714,33 @@ mod tests {
             assert_eq!(op.weight_bytes(), weights, "{role}, ratio={ratio}");
             assert_components(op.sol(&unit_spec(), 1.0, 4.0, 0.0).unwrap(), flops, bytes);
         }
+    }
+
+    #[test]
+    fn grouped_output_projection_stays_bf16_under_every_linear_quant_mode() {
+        // swa role: h=8, q=4, n=2, d=4, o=2, g=1. The projections that follow the linear
+        // quantization hold 8*4 + 4*8 + 8*4 + 1*2*8 = 112 weights; `wo_a` holds
+        // n*d*o = 16 weights at two bytes under every mode.
+        let mut op = attention("swa", 0);
+        let bf16_total = op.weight_bytes();
+        op.gemm_quant_mode = GemmQuantMode::Fp8;
+        let fp8_total = op.weight_bytes();
+        assert_eq!(bf16_total - fp8_total, 112.0);
+        assert_eq!(
+            fp8_total,
+            112.0 + 16.0 * 2.0 + 2.0 * 4.0 + (4.0 + 4.0) * 2.0
+        );
+        // The roofline reads the same BF16 projection weights: its bytes differ between
+        // the modes only by the quantized projections' weights (and their activations).
+        let spec = unit_spec();
+        let bf16_bytes = attention("swa", 0)
+            .sol(&spec, 1.0, 4.0, 0.0)
+            .unwrap()
+            .sol
+            .unwrap()
+            .mem_ms;
+        let fp8_bytes = op.sol(&spec, 1.0, 4.0, 0.0).unwrap().sol.unwrap().mem_ms;
+        assert!((bf16_bytes - fp8_bytes - 112.0 / 1e3).abs() < 1e-10);
     }
 
     #[test]
