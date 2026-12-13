@@ -576,3 +576,75 @@ fn disaggregated_pool_uses_native_bandwidth_validation_and_fixed_delay_fallback(
             .contains("kv_transfer_bandwidth requires kv_transfer_bytes_per_token")
     );
 }
+
+fn wan_pool(id: &str, model: &str) -> Value {
+    let mut pool = timed_pool(id, "dc-a");
+    pool["model"] = json!(model);
+    pool["decode_region"] = json!("dc-b");
+    pool["engine"]["mode"] = json!("disaggregated");
+    pool["engine"]["kv_transfer_bytes_per_token"] = json!(1_000_000);
+    pool
+}
+
+#[test]
+fn cross_dc_pools_share_the_wan_and_respond_from_decode() {
+    let mut second_request = request("second", "dc-a", 0.0, 1);
+    second_request["model"] = json!("other");
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 120.0,
+        "pools": [wan_pool("pd-1", "llama"), wan_pool("pd-2", "other")],
+        "requests": [request("first", "dc-a", 0.0, 1), second_request],
+        "links": [
+            { "from_region": "dc-a", "to_region": "dc-b", "rtt_ms": 20.0, "bandwidth_gbps": 8.0 },
+            { "from_region": "dc-b", "to_region": "dc-a", "rtt_ms": 4.0, "bandwidth_gbps": 800.0 }
+        ],
+        "capture": { "enabled": true }
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    assert_eq!(out.records.len(), 2);
+    let telemetry = out.telemetry.unwrap();
+    let first = &telemetry.pool_telemetry["pd-1"].requests[0].request;
+    let second = &telemetry.pool_telemetry["pd-2"].requests[0].request;
+    let duration = |row: &aisim_core::replay::PerRequestRecord| {
+        row.destination_activated_ms.unwrap() - row.source_held_ms.unwrap()
+    };
+    // Two 32 MB sends queue on the same 8 Gb/s link. The second waits
+    // for the first to serialize. One-way propagation is 10 ms.
+    assert!((duration(first) - 42.0).abs() < 1e-8);
+    assert!((duration(second) - 74.0).abs() < 1e-8);
+    for row in &out.records {
+        assert!(row.ok);
+        assert_eq!(row.egress_bytes, 32_000_260);
+        assert!((row.ttft_ms.unwrap() - row.first_token_at_ms.unwrap() - 2.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn dropped_cross_dc_kv_transfer_fails_the_handoff() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 40.0,
+        "pools": [wan_pool("pd", "llama")],
+        "requests": [request("dropped", "dc-a", 0.0, 1)],
+        "links": [
+            { "from_region": "dc-a", "to_region": "dc-b", "rtt_ms": 20.0, "loss_rate": 1.0 },
+            { "from_region": "dc-b", "to_region": "dc-a", "rtt_ms": 4.0 }
+        ],
+        "capture": { "enabled": true }
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    assert_eq!(out.records[0].status_code, Some(503));
+    assert_eq!(out.records[0].first_token_at_ms, None);
+    let capture = out.telemetry.unwrap();
+    let record = &capture.pool_telemetry["pd"].requests[0].request;
+    assert_eq!(
+        record.terminal_status,
+        aisim_core::replay::ReplayTerminalStatus::Failed
+    );
+    assert_eq!(record.destination_activated_ms, None);
+    assert_eq!(
+        record.terminal_time_ms,
+        record.source_held_ms.unwrap() + 10.0
+    );
+}

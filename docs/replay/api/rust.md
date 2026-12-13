@@ -295,6 +295,7 @@ generation, so earlier generations can finish draining independently.
 
 | Pool setting | Behavior |
 | --- | --- |
+| `decode_region` | Optional region for the decode stage of a disaggregated pool. Defaults to the pool region. |
 | `local_router` | `round_robin` (default) or `kv_router`. KV-aware placement requires a `FleetPoolRunner` adapter. |
 | `relay_report_window_ms` | Positive interval between load reports. Defaults to 1000 ms. |
 | `engine.rank` | Optional native `EngineConfig`, replacing the Fleet rank presets. This accepts grouped KV cache geometry. |
@@ -303,3 +304,65 @@ generation, so earlier generations can finish draining independently.
 
 The two transfer settings override the corresponding native rank values when
 provided. Replay validates the rank configuration and owns transfer timing.
+
+### Cross-region P/D
+
+Set `decode_region` on a disaggregated pool to place the decode workers in a
+different region. The pool's `region` hosts ingress and prefill. Responses
+leave from `decode_region`. With `decode_region` omitted or equal to `region`,
+Replay uses its native handoff timing.
+
+```json
+{
+  "duration_ms": 1000,
+  "pools": [
+    {
+      "id": "pd-a-b",
+      "region": "dc-a",
+      "decode_region": "dc-b",
+      "model": "example",
+      "engine": {
+        "mode": "disaggregated",
+        "kv_transfer_bytes_per_token": 131072,
+        "timing_model": { "type": "fixed", "prefill_ms": 2, "decode_ms": 2 }
+      }
+    }
+  ],
+  "links": [
+    { "from_region": "dc-a", "to_region": "dc-b", "rtt_ms": 20, "bandwidth_gbps": 100 }
+  ],
+  "requests": [
+    { "request_id": "example", "client_region": "dc-a", "arrival_ms": 0,
+      "model": "example", "input_tokens": 4096, "output_tokens": 8 }
+  ],
+  "capture": { "enabled": true }
+}
+```
+
+Pass the scenario to `aisim_core::fleet::run_simulation`. In this example a
+cold handoff serializes 512 MiB in about 42.95 ms and propagates in another
+10 ms. Compare `source_held_ms` and `destination_activated_ms` in the
+captured per-request Replay record to inspect the handoff.
+
+Replay calculates the bytes using the native transfer footprint. Fleet sends
+those bytes through the same directional FIFO serialization queue as other
+payloads on that link. The queue is shared across pool generations and pools.
+Leave `engine.kv_transfer_bandwidth` and `engine.handoff_latency_ms` unset
+for cross-region pools. The draft models one payload transfer and reports a
+dropped delivery as a failed handoff. It uses the link settings in effect at
+send time. Protocol setup exchanges, retries, and mid-transfer rate changes
+are outside this model.
+
+### Conditional disaggregation design
+
+A conditional pool would keep a single decode worker set. At admission, the
+Dynamo placement adapter would preview decode-side KV overlap and load and
+choose between the Replay P/D handoff above and local prefill on the selected
+decode worker. The local path would submit the full prompt to the same
+decode scheduler, which could reuse its existing prefix. Both paths would
+then compete for the same decode cache and pass capacity.
+
+The WAN prototype executes the remote path. A conditional implementation
+also needs a Replay admission hook for the topology decision and an engine
+path for local prefill on a decode worker. Test both paths on one decode rank
+so a bypassed request can affect the remote path's TTFT and ITL.

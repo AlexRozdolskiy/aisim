@@ -24,7 +24,7 @@ use crate::fleet::config::{
     EventCaptureConfig, FleetSimConfig, LocalRouter, PoolConfig, ScheduledEvent, SessionConfig,
     SlaTierConfig, TraceRequestConfig,
 };
-use crate::fleet::engine::PoolEngineConfig;
+use crate::fleet::engine::{EngineMode, PoolEngineConfig};
 use crate::fleet::network::{GIB, Network, Rng};
 use crate::fleet::output::{
     EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RequestRecord,
@@ -45,7 +45,8 @@ use crate::fleet::telemetry::{
 };
 use crate::fleet::trace::{TracePlaybackSummary, load_trace_requests};
 use crate::replay::{
-    DirectRequest, ReplayRequestContext, ReplayTelemetrySnapshot, ReplayTerminalStatus,
+    DirectRequest, ReplayKvDelivery, ReplayKvTransfer, ReplayRequestContext,
+    ReplayTelemetrySnapshot, ReplayTerminalStatus,
 };
 
 const BYTES_PER_TOKEN: u64 = 4;
@@ -80,10 +81,15 @@ where
 /// Collect all distinct regions referenced by `cfg`.
 pub fn collect_regions(cfg: &FleetSimConfig) -> Vec<String> {
     let mut regions = cfg.regions.clone();
-    for p in &cfg.pools {
-        if !regions.contains(&p.region) {
-            regions.push(p.region.clone());
+    fn add_pool_regions(regions: &mut Vec<String>, pool: &PoolConfig) {
+        for region in std::iter::once(&pool.region).chain(&pool.decode_region) {
+            if !regions.contains(region) {
+                regions.push(region.clone());
+            }
         }
+    }
+    for pool in &cfg.pools {
+        add_pool_regions(&mut regions, pool);
     }
     for s in &cfg.sessions {
         if !regions.contains(&s.client_region) {
@@ -108,17 +114,8 @@ pub fn collect_regions(cfg: &FleetSimConfig) -> Vec<String> {
         }
     }
     for ev in &cfg.events {
-        if let Some(p) = &ev.pool
-            && !regions.contains(&p.region)
-        {
-            regions.push(p.region.clone());
-        }
-        if let Some(pools) = &ev.pools {
-            for p in pools {
-                if !regions.contains(&p.region) {
-                    regions.push(p.region.clone());
-                }
-            }
+        for pool in ev.pool.iter().chain(ev.pools.iter().flatten()) {
+            add_pool_regions(&mut regions, pool);
         }
     }
     if regions.is_empty() {
@@ -162,6 +159,11 @@ enum EventKind {
     },
     ResponseArrives {
         client_id: u64,
+    },
+    KvSend(ReplayKvTransfer),
+    KvArrival {
+        request_id: Uuid,
+        delivery: ReplayKvDelivery,
     },
     RelayTick {
         pool_id: String,
@@ -210,6 +212,7 @@ struct DrainingGeneration {
 struct PoolState {
     id: String,
     region: String,
+    decode_region: Option<String>,
     model: String,
     engine: PoolEngineConfig,
     local_router: LocalRouter,
@@ -276,6 +279,7 @@ struct ActiveRequest {
     matched_rule_id: Option<String>,
     spilled_over: bool,
     pool_region: String,
+    decode_region: String,
     pool_generation: u64,
     egress_bytes: u64,
     first_token_at_ms: Option<f64>,
@@ -600,6 +604,34 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             "duplicate pool ID {}",
             cfg.id
         );
+        if let Some(decode_region) = &cfg.decode_region {
+            anyhow::ensure!(
+                cfg.engine.mode == EngineMode::Disaggregated && !decode_region.is_empty(),
+                "pool {}: decode_region requires a disaggregated pool and a nonempty region",
+                cfg.id
+            );
+        }
+        let external_kv_transport = cfg
+            .decode_region
+            .as_ref()
+            .is_some_and(|region| *region != cfg.region);
+        if external_kv_transport {
+            let rank = cfg.engine.rank_config();
+            anyhow::ensure!(
+                rank.kv_transfer_bandwidth
+                    .is_none_or(|bandwidth| bandwidth == 0.0)
+                    && cfg.engine.handoff_latency_ms == 0.0,
+                "pool {}: cross-DC KV uses Fleet link timing, leave engine handoff timing unset",
+                cfg.id
+            );
+            anyhow::ensure!(
+                rank.kv_transfer_bytes_per_token
+                    .is_some_and(|bytes| bytes > 0)
+                    || !rank.kv_cache_groups.is_empty(),
+                "pool {}: cross-DC KV requires kv_transfer_bytes_per_token or grouped cache geometry",
+                cfg.id
+            );
+        }
         let runtime_id = self.next_runtime_id;
         self.next_runtime_id += 1;
         let desc = FleetPoolDescriptor {
@@ -622,6 +654,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             now_ms,
             cfg.local_router,
             &cfg.engine,
+            external_kv_transport,
             capture,
             self.pool_runner.clone(),
         )?;
@@ -637,6 +670,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             region: cfg.region.clone(),
             model: cfg.model.clone(),
             engine: cfg.engine.clone(),
+            decode_region: cfg.decode_region.clone(),
             local_router: cfg.local_router,
             max_concurrency_override: cfg.max_concurrency,
             relay_window_ms: cfg.relay_report_window_ms,
@@ -1108,7 +1142,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             if pool.status != PoolStatus::Down
                 && (pool.replay.next_ms() == Some(at_ms)
                     || !pool.pending_arrivals.is_empty()
-                    || pool.replay.has_scale_target())
+                    || pool.replay.has_pending_commands())
             {
                 pool.replay
                     .advance(at_ms, mem::take(&mut pool.pending_arrivals))?;
@@ -1120,7 +1154,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         for (idx, drain) in self.draining.iter_mut().enumerate() {
             if drain.replay.next_ms() == Some(at_ms)
                 || !drain.pending_arrivals.is_empty()
-                || drain.replay.has_scale_target()
+                || drain.replay.has_pending_commands()
             {
                 drain
                     .replay
@@ -1143,6 +1177,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
 
         for (id, progress) in progresses {
+            self.schedule_kv_sends(progress.kv_transfers);
             if let Some(kv) = progress.kv
                 && let Some(pool) = self.pools.get_mut(&id)
             {
@@ -1160,6 +1195,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
 
         for (idx, progress) in draining_progresses {
+            self.schedule_kv_sends(progress.kv_transfers);
             let meta = PoolMetaSnapshot {
                 pool_id: self.draining[idx].meta.pool_id.clone(),
                 generation: self.draining[idx].meta.generation,
@@ -1201,6 +1237,53 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
 
         Ok(())
+    }
+
+    fn schedule_kv_sends(&mut self, transfers: Vec<ReplayKvTransfer>) {
+        for transfer in transfers {
+            self.schedule(transfer.ready_ms, EventKind::KvSend(transfer));
+        }
+    }
+
+    fn send_kv(&mut self, transfer: ReplayKvTransfer) {
+        let Some(request) = self.in_flight.get_mut(&transfer.request_id) else {
+            return;
+        };
+        let tx = self.net.transmit(
+            &request.pool_region,
+            &request.decode_region,
+            self.now_ms,
+            transfer.bytes,
+            &mut self.rng,
+        );
+        request.egress_bytes += transfer.bytes;
+        self.total_egress_bytes += transfer.bytes;
+        self.total_egress_cost += tx.cost_usd;
+        self.schedule(
+            self.now_ms + tx.delay_ms,
+            EventKind::KvArrival {
+                request_id: transfer.request_id,
+                delivery: ReplayKvDelivery {
+                    handoff_id: transfer.handoff_id,
+                    delivered: !tx.dropped,
+                },
+            },
+        );
+    }
+
+    fn deliver_kv(&mut self, request_id: Uuid, delivery: ReplayKvDelivery) {
+        let Some(request) = self.in_flight.get(&request_id) else {
+            return;
+        };
+        if let Some(pool) = self.pools.get_mut(&request.pool_id)
+            && pool.generation == request.pool_generation
+        {
+            pool.replay.queue_kv_delivery(delivery);
+        } else if let Some(pool) = self.draining.iter_mut().find(|pool| {
+            pool.meta.pool_id == request.pool_id && pool.meta.generation == request.pool_generation
+        }) {
+            pool.replay.queue_kv_delivery(delivery);
+        }
     }
 
     fn apply_pool_event(
@@ -1280,13 +1363,13 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 let resp_bytes =
                     (req.output_tokens as u64) * BYTES_PER_TOKEN + RESPONSE_HEADER_BYTES;
                 let tx = self.net.transmit(
-                    &req.pool_region,
+                    &req.decode_region,
                     &req.client_region,
                     event.at_ms,
                     resp_bytes,
                     &mut self.rng,
                 );
-                if req.pool_region != req.client_region {
+                if req.decode_region != req.client_region {
                     req.egress_bytes += resp_bytes;
                     self.total_egress_bytes += resp_bytes;
                     self.total_egress_cost += tx.cost_usd;
@@ -1307,6 +1390,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
     fn handle(&mut self, kind: EventKind) -> Result<()> {
         match kind {
+            EventKind::KvSend(transfer) => self.send_kv(transfer),
+            EventKind::KvArrival {
+                request_id,
+                delivery,
+            } => self.deliver_kv(request_id, delivery),
             EventKind::SessionTurn {
                 session_idx,
                 turn_idx,
@@ -1562,6 +1650,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             return Ok(());
         };
         let pool_region = pool_snapshot.region.clone();
+        let decode_region = pool_snapshot
+            .decode_region
+            .clone()
+            .unwrap_or_else(|| pool_region.clone());
         let pool_generation = pool_snapshot.generation;
         let dispatched_ms = sent_at_ms + decision.affinity_overhead_ms;
 
@@ -1694,6 +1786,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 matched_rule_id,
                 spilled_over,
                 pool_region,
+                decode_region,
                 pool_generation,
                 egress_bytes,
                 first_token_at_ms: None,
@@ -1767,7 +1860,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .first_token_at_ms
             .map(|t| (t - req.pool_arrival_ms).max(0.0))
             .unwrap_or(pool_e2e_ms);
-        let resp_first_token_net = self.net.one_way_ms(&req.pool_region, &req.client_region);
+        let resp_first_token_net = self.net.one_way_ms(&req.decode_region, &req.client_region);
         let ttft_ms =
             req.affinity_overhead_ms + req.net_req_ms + pool_ttft_ms + resp_first_token_net;
         let e2e_ms = self.now_ms - req.sent_at_ms;
@@ -2224,6 +2317,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 if let Some(existing) = self.pools.get(&target.id) {
                     let same_topology = existing.status == PoolStatus::Healthy
                         && existing.region == target.region
+                        && existing.decode_region == target.decode_region
                         && existing.model == target.model
                         && existing.local_router == target.local_router
                         && existing.relay_window_ms == target.relay_report_window_ms
@@ -2438,6 +2532,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let config = PoolConfig {
             id: pool.id.clone(),
             region: pool.region.clone(),
+            decode_region: pool.decode_region.clone(),
             model: pool.model.clone(),
             engine: pool.engine.clone(),
             local_router: pool.local_router,

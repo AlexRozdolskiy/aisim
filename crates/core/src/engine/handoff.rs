@@ -90,6 +90,14 @@ pub struct HandoffTransferTiming {
 }
 
 impl HandoffTransferTiming {
+    pub(crate) fn payload_bytes(self, destination_missing_tokens: usize) -> Option<f64> {
+        let tokens = match self.mode {
+            TransferTimingMode::FullPrompt => self.full_prompt_tokens,
+            TransferTimingMode::DestinationMissing => destination_missing_tokens,
+        };
+        Some(tokens as f64 * self.kv_bytes_per_token? as f64 + self.state_bytes as f64)
+    }
+
     /// Calculate transfer delay in milliseconds. The destination reports missing prompt tokens
     /// for linear KV and missing transfer bytes for grouped KV.
     ///
@@ -97,21 +105,13 @@ impl HandoffTransferTiming {
     /// or when bandwidth is non-positive. In that case the Replayer may apply
     /// its configured fallback delay.
     pub fn delay_ms(self, destination_missing_tokens: usize) -> Option<f64> {
-        let tokens = match self.mode {
-            TransferTimingMode::FullPrompt => self.full_prompt_tokens,
-            TransferTimingMode::DestinationMissing => destination_missing_tokens,
-        };
-        let (Some(bytes_per_token), Some(bandwidth_gb_s)) =
-            (self.kv_bytes_per_token, self.bandwidth_gb_s)
-        else {
-            return None;
-        };
+        let bandwidth_gb_s = self.bandwidth_gb_s?;
         if bandwidth_gb_s <= 0.0 {
             return None;
         }
 
         Some(transfer_delay_ms(
-            tokens as f64 * bytes_per_token as f64 + self.state_bytes as f64,
+            self.payload_bytes(destination_missing_tokens)?,
             bandwidth_gb_s,
         ))
     }

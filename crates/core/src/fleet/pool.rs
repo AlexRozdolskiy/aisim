@@ -19,9 +19,9 @@ use crate::fleet::engine::{
 };
 use crate::replay::{
     DirectRequest, OfflineRuntimeEvidence, PerRequestRecord, ReplayCaptureOptions,
-    ReplayClockCommand, ReplayDeterminism, ReplayEngineFactory, ReplayReport, ReplayScalingPolicy,
-    ReplaySpec, ReplayTelemetryObserver, ReplayTelemetrySnapshot, ReplayTerminalStatus,
-    ReplayWorkloadSource, Replayer,
+    ReplayClockCommand, ReplayDeterminism, ReplayEngineFactory, ReplayKvDelivery, ReplayKvTransfer,
+    ReplayReport, ReplayScalingPolicy, ReplaySpec, ReplayTelemetryObserver,
+    ReplayTelemetrySnapshot, ReplayTerminalStatus, ReplayWorkloadSource, Replayer,
 };
 
 /// Context handed to a pluggable [`FleetPoolRunner`] when starting one pool
@@ -66,8 +66,14 @@ pub(crate) struct PoolCaptureConfig {
 }
 
 enum Command {
-    Advance { at_ms: f64, arrivals: Vec<Arrival> },
-    Stop { at_ms: f64 },
+    Advance {
+        at_ms: f64,
+        arrivals: Vec<Arrival>,
+        kv_deliveries: Vec<ReplayKvDelivery>,
+    },
+    Stop {
+        at_ms: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,6 +105,7 @@ pub(crate) struct Progress {
     pub(crate) next_ms: Option<f64>,
     pub(crate) quiescent: bool,
     pub(crate) events: Vec<PoolEvent>,
+    pub(crate) kv_transfers: Vec<ReplayKvTransfer>,
     /// From the latest telemetry sample, if any yet.
     pub(crate) kv: Option<KvGauges>,
     /// Telemetry samples emitted since the previous advancement.
@@ -120,6 +127,7 @@ enum Message {
 #[derive(Default)]
 struct Shared {
     events: Vec<PoolEvent>,
+    kv_transfers: Vec<ReplayKvTransfer>,
     kv: Option<KvGauges>,
     samples: Vec<ReplayTelemetrySnapshot>,
 }
@@ -130,6 +138,7 @@ impl Shared {
             next_ms,
             quiescent,
             events: mem::take(&mut self.events),
+            kv_transfers: mem::take(&mut self.kv_transfers),
             kv: self.kv,
             samples: mem::take(&mut self.samples),
         }
@@ -143,6 +152,7 @@ struct FleetWorkloadSource {
     observations: RequestObservations,
     pending: VecDeque<Arrival>,
     origin_ms: f64,
+    external_kv_transport: bool,
     scale: Arc<ScaleTarget>,
     /// Requests that have emitted a token and not yet terminated.
     started: HashSet<Uuid>,
@@ -174,7 +184,11 @@ impl ReplayWorkloadSource for FleetWorkloadSource {
             return Ok(ReplayClockCommand::Stop { at_ms: now_ms });
         }
         Ok(match self.commands.recv() {
-            Ok(Command::Advance { at_ms, arrivals }) => {
+            Ok(Command::Advance {
+                at_ms,
+                arrivals,
+                kv_deliveries,
+            }) => {
                 if !arrivals.is_empty() {
                     self.pending.extend(arrivals);
                     self.pending
@@ -184,11 +198,21 @@ impl ReplayWorkloadSource for FleetWorkloadSource {
                 ReplayClockCommand::Advance {
                     at_ms,
                     scaling_ticks: self.scale.pending_count(),
+                    kv_deliveries,
                 }
             }
             Ok(Command::Stop { at_ms }) => ReplayClockCommand::Stop { at_ms },
             Err(_) => ReplayClockCommand::Stop { at_ms: now_ms },
         })
+    }
+
+    fn uses_external_kv_transport(&self) -> bool {
+        self.external_kv_transport
+    }
+
+    fn on_kv_transfer(&mut self, transfer: ReplayKvTransfer) -> Result<()> {
+        self.shared.lock().unwrap().kv_transfers.push(transfer);
+        Ok(())
     }
 
     fn next_wakeup_ms(&mut self) -> Option<f64> {
@@ -269,6 +293,7 @@ pub(crate) struct PoolReplay {
     label: String,
     next_ms: Option<f64>,
     quiescent: bool,
+    kv_deliveries: Vec<ReplayKvDelivery>,
 }
 
 impl PoolReplay {
@@ -280,6 +305,7 @@ impl PoolReplay {
         origin_ms: f64,
         local_router: LocalRouter,
         engine: &PoolEngineConfig,
+        external_kv_transport: bool,
         capture: PoolCaptureConfig,
         pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     ) -> Result<Self> {
@@ -307,6 +333,7 @@ impl PoolReplay {
                     thread_pool_id,
                     generation,
                     origin_ms,
+                    external_kv_transport,
                     local_router,
                     engine_cfg,
                     spec,
@@ -331,6 +358,7 @@ impl PoolReplay {
             label,
             next_ms: None,
             quiescent: false,
+            kv_deliveries: Vec::new(),
         };
         let initial = pool.progress()?;
         anyhow::ensure!(
@@ -349,15 +377,23 @@ impl PoolReplay {
         self.quiescent
     }
 
-    pub(crate) fn has_scale_target(&self) -> bool {
-        self.scale.pending_count() > 0
+    pub(crate) fn has_pending_commands(&self) -> bool {
+        self.scale.pending_count() > 0 || !self.kv_deliveries.is_empty()
     }
 
-    pub(crate) fn advance(&self, at_ms: f64, arrivals: Vec<Arrival>) -> Result<()> {
+    pub(crate) fn queue_kv_delivery(&mut self, delivery: ReplayKvDelivery) {
+        self.kv_deliveries.push(delivery);
+    }
+
+    pub(crate) fn advance(&mut self, at_ms: f64, arrivals: Vec<Arrival>) -> Result<()> {
         self.commands
             .as_ref()
             .context("pool replay already stopped")?
-            .send(Command::Advance { at_ms, arrivals })
+            .send(Command::Advance {
+                at_ms,
+                arrivals,
+                kv_deliveries: mem::take(&mut self.kv_deliveries),
+            })
             .map_err(|_| anyhow!("pool {}: replay stopped early", self.label))
     }
 
@@ -418,6 +454,7 @@ fn run_replay(
     pool_id: String,
     generation: u64,
     origin_ms: f64,
+    external_kv_transport: bool,
     local_router: LocalRouter,
     engine: PoolEngineConfig,
     spec: ReplaySpec,
@@ -436,6 +473,7 @@ fn run_replay(
         observations: Arc::clone(&observations),
         pending: VecDeque::new(),
         origin_ms,
+        external_kv_transport,
         scale: Arc::clone(&scale),
         started: Default::default(),
     };

@@ -129,7 +129,7 @@ pub use core::{
 };
 /// Cross-crate integration seam; see `docs/replay/api/rust.md`.
 #[doc(hidden)]
-pub use core::{ReplayClockCommand, ReplayWorkloadSource};
+pub use core::{ReplayClockCommand, ReplayKvDelivery, ReplayKvTransfer, ReplayWorkloadSource};
 #[doc(hidden)]
 pub use engine::ReplayRoleFactory;
 #[cfg(feature = "python")]

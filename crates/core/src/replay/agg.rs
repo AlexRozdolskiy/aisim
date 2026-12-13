@@ -1998,7 +1998,12 @@ where
             ControlledStep::Settle {
                 at_ms,
                 scaling_ticks,
+                kv_deliveries,
             } => {
+                anyhow::ensure!(
+                    kv_deliveries.is_empty(),
+                    "aggregated replay cannot receive P/D transfers"
+                );
                 self.advance_now_ms(at_ms);
                 anyhow::ensure!(
                     scaling_ticks == 0 || self.scaling_policy.is_some(),

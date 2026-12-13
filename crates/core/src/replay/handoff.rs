@@ -282,6 +282,12 @@ impl HandoffCoordinatorCore {
             .map_or(0.0, |timing| timing.pipeline_fill_ms)
     }
 
+    pub(crate) fn payload_bytes(&self) -> Option<f64> {
+        self.source
+            .transfer_timing?
+            .payload_bytes(self.destination.transferable_prompt_tokens?)
+    }
+
     pub fn new_with_fallback(
         handoff_id: HandoffId,
         order: HandoffOrder,

@@ -115,7 +115,12 @@ pub struct LinkConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
     pub id: String,
+    /// Pool ingress and prefill region.
     pub region: String,
+    /// For disaggregated pools, the region that hosts decode and sends responses.
+    /// Defaults to the prefill region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_region: Option<String>,
     pub model: String,
     #[serde(default)]
     pub engine: PoolEngineConfig,

@@ -12,7 +12,8 @@ use uuid::Uuid;
 use super::ReplayMode;
 use crate::replay::ReplayTerminalStatus;
 use crate::replay::core::{
-    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayClockCommand, ReplayWorkloadSource,
+    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayClockCommand, ReplayKvDelivery,
+    ReplayKvTransfer, ReplayWorkloadSource,
 };
 use crate::replay::error::{ReplayError, workload_source_boundary};
 use crate::replay::loadgen::{
@@ -375,7 +376,11 @@ pub(crate) enum ControlledStep {
     Stop(f64),
     Idle(f64),
     Sample(f64),
-    Settle { at_ms: f64, scaling_ticks: usize },
+    Settle {
+        at_ms: f64,
+        scaling_ticks: usize,
+        kv_deliveries: Vec<ReplayKvDelivery>,
+    },
 }
 
 pub(crate) struct AdmissionQueue<Metadata = NoReplayMetadata> {
@@ -445,6 +450,23 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         }
     }
 
+    pub(crate) fn uses_external_kv_transport(&self) -> bool {
+        match &self.source {
+            AdmissionSource::External(external) => external.source.uses_external_kv_transport(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn on_kv_transfer(&mut self, transfer: ReplayKvTransfer) -> Result<()> {
+        let AdmissionSource::External(external) = &mut self.source else {
+            anyhow::bail!("external KV transport requires an external workload");
+        };
+        external
+            .source
+            .on_kv_transfer(transfer)
+            .map_err(workload_source_boundary)
+    }
+
     pub(crate) fn coordinate_clock(
         &mut self,
         now_ms: f64,
@@ -459,7 +481,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             .source
             .coordinate_clock(now_ms, next_ms, quiescent)
             .map_err(workload_source_boundary)?;
-        let (at_ms, scaling_ticks) = match command {
+        let (at_ms, scaling_ticks, kv_deliveries) = match command {
             ReplayClockCommand::Stop { at_ms } => {
                 anyhow::ensure!(
                     at_ms.is_finite()
@@ -472,7 +494,8 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             ReplayClockCommand::Advance {
                 at_ms,
                 scaling_ticks,
-            } => (at_ms, scaling_ticks),
+                kv_deliveries,
+            } => (at_ms, scaling_ticks, kv_deliveries),
         };
         anyhow::ensure!(
             at_ms.is_finite() && at_ms >= now_ms && next_ms.is_none_or(|next| at_ms <= next),
@@ -485,10 +508,15 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
                 .is_none_or(|wakeup| wakeup.is_finite() && wakeup >= at_ms),
             "coordinated arrival precedes replay time {at_ms}"
         );
-        if scaling_ticks > 0 || canonical_ms == Some(at_ms) || external.wakeup_ms == Some(at_ms) {
+        if scaling_ticks > 0
+            || !kv_deliveries.is_empty()
+            || canonical_ms == Some(at_ms)
+            || external.wakeup_ms == Some(at_ms)
+        {
             Ok(ControlledStep::Settle {
                 at_ms,
                 scaling_ticks,
+                kv_deliveries,
             })
         } else if next_ms == Some(at_ms) {
             Ok(ControlledStep::Sample(at_ms))

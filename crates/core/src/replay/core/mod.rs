@@ -9,6 +9,7 @@
 use anyhow::Result;
 use uuid::Uuid;
 
+use crate::engine::HandoffId;
 use crate::replay::ReplayTerminalStatus;
 use crate::replay::protocol::{AuthoredKvHints, DirectRequest};
 
@@ -73,8 +74,32 @@ pub trait AdmissionSource {
 /// A command from a caller coordinating several Replay clocks.
 #[doc(hidden)]
 pub enum ReplayClockCommand {
-    Advance { at_ms: f64, scaling_ticks: usize },
-    Stop { at_ms: f64 },
+    Advance {
+        at_ms: f64,
+        scaling_ticks: usize,
+        kv_deliveries: Vec<ReplayKvDelivery>,
+    },
+    Stop {
+        at_ms: f64,
+    },
+}
+
+/// A P/D payload whose source is held and whose destination is reserved.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayKvTransfer {
+    pub handoff_id: HandoffId,
+    pub request_id: Uuid,
+    pub ready_ms: f64,
+    pub bytes: u64,
+}
+
+/// Outcome of a payload sent by an external virtual-time transport.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayKvDelivery {
+    pub handoff_id: HandoffId,
+    pub delivered: bool,
 }
 
 /// A reactive workload owned outside Replay and fed through the same
@@ -137,6 +162,18 @@ pub trait ReplayWorkloadSource {
         _quiescent: bool,
     ) -> Result<ReplayClockCommand> {
         anyhow::bail!("workload source does not coordinate the replay clock")
+    }
+
+    /// Whether this coordinated workload delivers P/D transfers on its clock.
+    #[doc(hidden)]
+    fn uses_external_kv_transport(&self) -> bool {
+        false
+    }
+
+    /// Send a P/D payload through the caller's virtual-time transport.
+    #[doc(hidden)]
+    fn on_kv_transfer(&mut self, _transfer: ReplayKvTransfer) -> Result<()> {
+        anyhow::bail!("workload source does not transport KV")
     }
 
     /// The instant at which the source next wants to be stepped, or `None`

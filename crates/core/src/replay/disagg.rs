@@ -31,7 +31,7 @@ use super::core::NoEngineEvents;
 use super::core::round_robin::PoolRoundRobinPlacement;
 use super::core::{
     AdmissionSource as CoreAdmissionSource, EngineEventBatch, Placement, PlacementDecision,
-    PlacementPolicy, ReadyArrival, WorkerTopology,
+    PlacementPolicy, ReadyArrival, ReplayKvDelivery, ReplayKvTransfer, WorkerTopology,
 };
 use super::events::{SimulationEvent, SimulationWorkerStage, WorkerCompletionPayload};
 use super::evidence::{
@@ -295,6 +295,8 @@ struct DisaggFlowState {
     stale_transfer_events: usize,
     /// Shared links for bandwidth-priced transfers; `None` keeps fixed delays.
     links: Option<TransferLinks>,
+    /// Boolean tracks whether the external delivery is still outstanding.
+    external_transfers: FxHashMap<HandoffId, bool>,
     conformance_capture: Option<HandoffConformanceCapture>,
 }
 
@@ -453,6 +455,7 @@ impl DisaggFlowState {
             logical_in_flight: 0,
             stale_transfer_events: 0,
             links,
+            external_transfers: FxHashMap::default(),
             conformance_capture: capture_conformance.then(HandoffConformanceCapture::default),
         }
     }
@@ -1033,7 +1036,7 @@ impl DisaggFlowState {
 
     #[inline(never)]
     fn prepare_logical_finish(&mut self, uuid: Uuid, remove_actions: bool) -> Result<()> {
-        let transfer_was_pending = {
+        let (transfer_was_pending, handoff_id) = {
             let state = self.state_mut(uuid)?;
             if !state.counted_in_flight || state.phase == DisaggPhase::Done {
                 bail!("offline disagg replay finalized request {uuid} more than once");
@@ -1041,7 +1044,7 @@ impl DisaggFlowState {
             let transfer_was_pending = state.phase == DisaggPhase::TransferPending;
             state.counted_in_flight = false;
             state.complete_decode();
-            transfer_was_pending
+            (transfer_was_pending, state.handoff_id)
         };
         self.logical_in_flight = self
             .logical_in_flight
@@ -1049,7 +1052,10 @@ impl DisaggFlowState {
             .expect("logical in-flight request count underflow");
         // With links, every priced transfer is linked and keeps moving until
         // its handoff retires; only heap completion events can go stale.
-        if transfer_was_pending && self.links.is_none() {
+        if transfer_was_pending
+            && self.links.is_none()
+            && !self.external_transfers.contains_key(&handoff_id)
+        {
             self.stale_transfer_events = self
                 .stale_transfer_events
                 .checked_add(1)
@@ -1079,6 +1085,7 @@ impl DisaggFlowState {
         if let Some(links) = &mut self.links {
             links.cancel(handoff_id, now_ms);
         }
+        self.external_transfers.remove(&handoff_id);
         let removed = self.requests_by_handoff.remove(&handoff_id);
         if removed != Some(uuid) {
             bail!("offline disagg replay handoff index is inconsistent for {uuid}");
@@ -1111,6 +1118,7 @@ where
     prefill_placement: PlacementPolicyImpl,
     decode_placement: PlacementPolicyImpl,
     flow: DisaggFlowState,
+    kv_deliveries: Vec<ReplayKvDelivery>,
     collector: TraceCollector,
     evidence: ReplayEvidenceCollector,
     events: BinaryHeap<SimulationEvent<Observation::Batch>>,
@@ -1274,6 +1282,7 @@ where
                 TransferLinks::new(prefill_bandwidth, decode_bandwidth),
                 capture_conformance,
             ),
+            kv_deliveries: Vec::new(),
             collector,
             evidence: ReplayEvidenceCollector::default(),
             events: BinaryHeap::new(),
@@ -1934,6 +1943,36 @@ where
         self.flow.action_queues.wake_deferred(stage, worker_idx);
     }
 
+    fn start_external_transfer(&mut self, uuid: Uuid, issued: IssuedHandoffAction) -> Result<bool> {
+        if !self.admission.uses_external_kv_transport() {
+            return Ok(false);
+        }
+        let state = self.state(uuid)?;
+        let bytes = state
+            .coordinator
+            .payload_bytes()
+            .context("external P/D transfer requires native KV payload geometry")?;
+        if bytes == 0.0 {
+            return Ok(false);
+        }
+        let ready_ms = self.now_ms + state.coordinator.pipeline_fill_ms();
+        anyhow::ensure!(
+            bytes.is_finite() && (0.0..u64::MAX as f64).contains(&bytes) && ready_ms.is_finite(),
+            "external P/D transfer has unrepresentable bytes or ready time"
+        );
+        let handoff_id = state.handoff_id;
+        self.acknowledge_action(uuid, issued, HandoffActionOutcome::Scheduled)?;
+        self.state_mut(uuid)?.transfer_pending();
+        self.flow.external_transfers.insert(handoff_id, true);
+        self.admission.on_kv_transfer(ReplayKvTransfer {
+            handoff_id,
+            request_id: uuid,
+            ready_ms,
+            bytes: bytes as u64,
+        })?;
+        Ok(true)
+    }
+
     fn execute_action(
         &mut self,
         uuid: Uuid,
@@ -1959,13 +1998,17 @@ where
                 self.route_destination(uuid, issued)?;
             }
             HandoffAction::StartTransfer { delay_ms, .. } => {
-                let start = self.flow.start_transfer(
-                    uuid,
-                    issued,
-                    delay_ms,
-                    self.now_ms,
-                    &mut self.collector,
-                )?;
+                let start = if self.start_external_transfer(uuid, issued)? {
+                    TransferStart::Linked
+                } else {
+                    self.flow.start_transfer(
+                        uuid,
+                        issued,
+                        delay_ms,
+                        self.now_ms,
+                        &mut self.collector,
+                    )?
+                };
                 if let TransferStart::Scheduled(transfer) = &start {
                     push_transfer_complete(
                         &mut self.events,
@@ -2354,15 +2397,16 @@ where
             .links
             .as_ref()
             .and_then(TransferLinks::next_event_ms);
+        let external_kv_ms = (!self.kv_deliveries.is_empty()).then_some(self.now_ms);
         let next_event_ms = self.events.peek().map(|event| event.at_ms);
         let next_canonical_event_ms = if self.telemetry.is_some() {
             next_non_telemetry_event_ms(&mut self.events)
         } else {
             next_event_ms
         };
-        let next_event_ms = choose_next_timestamp(next_event_ms, next_transfer_ms);
-        let next_canonical_event_ms =
-            choose_next_timestamp(next_canonical_event_ms, next_transfer_ms);
+        let transfers_ms = choose_next_timestamp(next_transfer_ms, external_kv_ms);
+        let next_event_ms = choose_next_timestamp(next_event_ms, transfers_ms);
+        let next_canonical_event_ms = choose_next_timestamp(next_canonical_event_ms, transfers_ms);
         // Host transfers and frontend deliveries are engine-internal deadlines
         // for either role; the encoder pool delivers embeddings on its own clock.
         let next_internal_deadline_ms = choose_next_timestamp(
@@ -2725,6 +2769,23 @@ where
     /// Drain transfer completions scheduled for the current logical timestamp.
     fn apply_transfer_completions(&mut self) -> Result<bool> {
         let mut changed = false;
+        for delivery in std::mem::take(&mut self.kv_deliveries) {
+            let handoff_id = delivery.handoff_id;
+            let Some(waiting) = self.flow.external_transfers.get_mut(&handoff_id) else {
+                continue;
+            };
+            if !std::mem::take(waiting) {
+                continue;
+            }
+            let uuid = self.flow.requests_by_handoff[&handoff_id];
+            let fact = if delivery.delivered {
+                HandoffFact::TransferCompleted { handoff_id }
+            } else {
+                HandoffFact::Failed { handoff_id }
+            };
+            self.apply_handoff_fact(uuid, fact)?;
+            changed = true;
+        }
         if let Some(links) = &mut self.flow.links {
             links.complete_due(self.now_ms);
             for handoff_id in std::mem::take(&mut links.completed) {
@@ -4274,7 +4335,13 @@ where
         };
         let quiescent = self.is_runtime_quiescent();
         anyhow::ensure!(
-            quiescent || canonical_ms.is_some(),
+            quiescent
+                || canonical_ms.is_some()
+                || self
+                    .flow
+                    .external_transfers
+                    .values()
+                    .any(|waiting| *waiting),
             "coordinated replay reached a dead end with {} in-flight requests remaining",
             self.cluster_in_flight()
         );
@@ -4294,8 +4361,10 @@ where
             ControlledStep::Settle {
                 at_ms,
                 scaling_ticks,
+                kv_deliveries,
             } => {
                 self.advance_now_ms(at_ms);
+                self.kv_deliveries = kv_deliveries;
                 anyhow::ensure!(
                     scaling_ticks == 0 || self.scaling_policy.is_some(),
                     "coordinated scaling requires a Replay scaling policy"
