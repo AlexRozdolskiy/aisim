@@ -5129,42 +5129,46 @@ impl VllmCore {
                     .kv_manager
                     .processed_tokens(&request.sequence.lease, effective_computed_before),
             };
-            if let Some(blocks) = pool.block_pool() {
-                let required = pool
-                    .projected_blocks(window_start, desired_computed_after)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("grouped KV forward block calculation overflowed")
-                    })?;
-                anyhow::ensure!(
-                    required <= blocks.capacity_blocks(),
-                    "request {uuid} grouped KV forward needs {required} blocks for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-block cache pool{}; {}",
-                    blocks.capacity_blocks(),
-                    match pool.fixed_request_blocks() {
-                        0 => String::new(),
-                        fixed => format!(
-                            "; the fixed state blocks of one request take {fixed} blocks of this pool"
-                        ),
-                    },
-                    grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
-                );
-            } else {
-                let required = pool
-                    .required_bytes(window_start, desired_computed_after)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("grouped KV forward byte calculation overflowed")
-                    })?;
-                anyhow::ensure!(
-                    required <= pool.capacity_bytes(),
-                    "request {uuid} grouped KV forward needs {required} bytes for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-byte cache pool{}; {}",
-                    pool.capacity_bytes(),
-                    match pool.fixed_request_bytes() {
-                        0 => String::new(),
-                        fixed => format!(
-                            "; the fixed state blocks of one request take {fixed} bytes of this pool"
-                        ),
-                    },
-                    grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
-                );
+            // The pool knows the largest target that fits it from an empty
+            // request. Only a forward outside that bound needs projecting.
+            if !pool.forward_fits(window_start, desired_computed_after) {
+                if let Some(blocks) = pool.block_pool() {
+                    let required = pool
+                        .projected_blocks(window_start, desired_computed_after)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("grouped KV forward block calculation overflowed")
+                        })?;
+                    anyhow::ensure!(
+                        required <= blocks.capacity_blocks(),
+                        "request {uuid} grouped KV forward needs {required} blocks for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-block cache pool{}; {}",
+                        blocks.capacity_blocks(),
+                        match pool.fixed_request_blocks() {
+                            0 => String::new(),
+                            fixed => format!(
+                                "; the fixed state blocks of one request take {fixed} blocks of this pool"
+                            ),
+                        },
+                        grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
+                    );
+                } else {
+                    let required = pool
+                        .required_bytes(window_start, desired_computed_after)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("grouped KV forward byte calculation overflowed")
+                        })?;
+                    anyhow::ensure!(
+                        required <= pool.capacity_bytes(),
+                        "request {uuid} grouped KV forward needs {required} bytes for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-byte cache pool{}; {}",
+                        pool.capacity_bytes(),
+                        match pool.fixed_request_bytes() {
+                            0 => String::new(),
+                            fixed => format!(
+                                "; the fixed state blocks of one request take {fixed} bytes of this pool"
+                            ),
+                        },
+                        grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
+                    );
+                }
             }
         }
         let mut actual_computed_after = desired_computed_after;
