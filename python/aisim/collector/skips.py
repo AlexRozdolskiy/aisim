@@ -74,6 +74,12 @@ SKIPS: list[dict] = [
     # Earlier tables timed the TP=1 module under the TP>1 label. Delete this entry when
     # the collector times one rank of a TP>1 module.
     {"backend": "sglang", "op": _DSV4_ATTENTION_OPS, "tp_size": lambda tp: int(tp) > 1},
+    # The shared V4.1 cases list SGLang's TP1/2/4/8; the vLLM recipes serve TP4 only
+    # (H200 and B300), and the native runner is audited for that layout alone.
+    {"backend": "vllm", "op": "dsv41_module", "tp_size": lambda tp: int(tp) != 4},
+    # vLLM's V4.1 sparse attention backends (FlashMLA sparse, FlashInfer sparse) run on
+    # Hopper and Blackwell datacenter parts.
+    {"backend": "vllm", "op": "dsv41_module", "sm_except": [90, 100, 103]},
     # The sparse-attention (DSA) modules and the DeepSeek-V4 and GLM-5 sparse
     # kernels (DeepGEMM fp8_mqa_logits, FlashMLA sparse, JIT top-k) need Hopper
     # (SM90) or newer.

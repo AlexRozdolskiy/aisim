@@ -63,6 +63,7 @@ _OVERRIDE_PORTED_VLLM_MODULES = {
     "collector.vllm.collect_gemm",
     "collector.vllm.collect_mhc_module",
     "collector.vllm.collect_dsv4_attn",
+    "collector.vllm.collect_dsv41_module",
 }
 _OVERRIDE_PORT_COMPAT = '__compat__ = "vllm>=0.32.0,<=0.33.0"'
 

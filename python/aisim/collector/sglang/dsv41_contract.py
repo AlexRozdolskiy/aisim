@@ -94,7 +94,7 @@ def validate_attention_manifest(layers, manifest: dict) -> None:
                     raise RuntimeError(f"native indexer {attribute} differs from graph at layer {layer_id}")
 
 
-def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
+def build_manifest(tp_size: int, decoder_replay: bool, backend: str = "sglang") -> dict:
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.deepseek_v41 import MODEL_PATH
     from aisim_core.sdk.models import get_model
@@ -110,7 +110,7 @@ def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
             moe_ep_size=1,
             decoder_replay=decoder_replay,
         ),
-        "sglang",
+        backend,
     )
     phases = {}
     for phase, ops in (("context", model.context_ops), ("generation", model.generation_ops)):

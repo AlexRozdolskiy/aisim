@@ -1979,7 +1979,7 @@ def _glm5_sparse_plan(kernel: str) -> OpPlan:
     )
 
 
-# --- DeepSeek-V4.1 native components: dsv41_module (SGLang) --------------------------
+# --- DeepSeek-V4.1 native components: dsv41_module (SGLang and vLLM) --------------------------
 
 
 class Dsv41Case(NamedTuple):
@@ -1997,13 +1997,15 @@ class Dsv41Case(NamedTuple):
 
 
 def _expand_dsv41() -> list[Dsv41Case]:
-    """Every TP and execution profile each declared checkpoint lists."""
-    return [
-        Dsv41Case(value["model_path"], tp_size, profile)
-        for value in _framework_specific_model_case_values("dsv41_module", "sglang")
+    """Every TP and execution profile each declared checkpoint lists, for either backend (the shared cases)."""
+    cases = {
+        Dsv41Case(value["model_path"], tp_size, profile): None
+        for backend in ("sglang", "vllm")
+        for value in _framework_specific_model_case_values("dsv41_module", backend)
         for tp_size in value["tensor_parallel_sizes"]
         for profile in value["execution_profiles"]
-    ]
+    }
+    return list(cases)
 
 
 def _sglang_dsv41_rows(case: Dsv41Case, sm_version: int | None, runner: str | None) -> list[dict]:
@@ -2477,7 +2479,7 @@ OP_PLANS: dict[str, OpPlan] = {
         _expand_dsv41,
         dtype_field="execution_profile",
         group_fields=Dsv41Case._fields,
-        rows={"sglang": _sglang_dsv41_rows},
+        rows={"sglang": _sglang_dsv41_rows, "vllm": _sglang_dsv41_rows},
     ),
     "glm5_mqa_logits_module": _glm5_sparse_plan("mqa"),
     "glm5_topk_module": _glm5_sparse_plan("topk"),

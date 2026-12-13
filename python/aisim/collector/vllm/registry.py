@@ -159,6 +159,15 @@ REGISTRY: list[OpEntry] = [
         perf_filename=PerfFile.DSV4_PAGED_MQA_LOGITS_MODULE,
     ),
     OpEntry(
+        op="dsv41_module",
+        module="collector.vllm.collect_dsv41_module",
+        get_func="get_dsv41_module_test_cases",
+        run_func="run_dsv41_module_worker",
+        perf_filename=PerfFile.DSV41_MODULE,
+        # No vLLM V4.1 table has been collected on silicon; the first run qualifies it.
+        unverified=True,
+    ),
+    OpEntry(
         op="mhc_module",
         module="collector.vllm.collect_mhc_module",
         get_func="get_mhc_module_test_cases",

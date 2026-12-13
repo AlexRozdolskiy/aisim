@@ -162,6 +162,9 @@ frameworks:
       sparse_attention: *vllm_0320_runtime
       msa: *vllm_0320_runtime
       mhc: *vllm_0320_runtime
+      # V4.1 module rows: collected on the per-SKU runtime overrides like the other
+      # override-ported modules; the manifest release is only their common default.
+      dsv41: *vllm_0320_runtime
     # kda family pin RETIRED: the family ran on the
     # kimi-k3 preview image (0.1.dev19262) while the consumer's fused-decode
     # pricing did not match 0.27's packed-decode serving path.
