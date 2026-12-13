@@ -688,13 +688,14 @@ impl MoeTable {
 /// - Blackwell trtllm-gen MXFP4xMXFP8 rows get their dedicated quant mode;
 /// - Hopper flashinfer-cutlass SM90 mixed-GEMM rows likewise;
 /// - vLLM rows, labelled `vllm_<method>_<backend>_<experts class>` (lowercased):
-///   Humming MXFP4 with BF16 activations, Humming MXFP4 with block-FP8
-///   activations, and the TRT-LLM MXFP4xMXFP8 kernel each get their own mode.
+///   Humming MXFP4 with BF16 activations and Humming MXFP4 with block-FP8
+///   activations each get their own mode. The TRT-LLM MXFP4xMXFP8 lane keeps its
+///   raw `w4a8_mxfp4_mxfp8` mode, which is what vLLM models request.
 pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -> String {
     // vLLM rows: the kernel decides the activation precision, not the raw dtype.
     // Humming on Hopper runs MXFP4 weights with block-FP8 activations when the
-    // checkpoint declares MXFP8 MoE activations; the TRT-LLM MXFP4xMXFP8 kernel
-    // is the Blackwell lane.
+    // checkpoint declares MXFP8 MoE activations. The Blackwell TRT-LLM kernel keeps
+    // the raw mode: vLLM models request it unremapped.
     if kernel_source.starts_with("vllm_") {
         match (raw_quant.as_str(), kernel_source) {
             ("w4a16_mxfp4", s) if s.contains("humming") => {
@@ -702,9 +703,6 @@ pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -
             }
             ("w4a8_mxfp4_mxfp8", s) if s.contains("humming") => {
                 return "w4a8_mxfp4_fp8_humming".to_string();
-            }
-            ("w4a8_mxfp4_mxfp8", s) if s.contains("trtllm") => {
-                return "w4a8_mxfp4_mxfp8_trtllm".to_string();
             }
             _ => {}
         }
@@ -948,11 +946,8 @@ mod tests {
             rewrite("w4a8_mxfp4_mxfp8", humming),
             "w4a8_mxfp4_fp8_humming"
         );
-        // Blackwell TRT-LLM MXFP4xMXFP8 gets the dedicated lane.
-        assert_eq!(
-            rewrite("w4a8_mxfp4_mxfp8", trtllm),
-            "w4a8_mxfp4_mxfp8_trtllm"
-        );
+        // Blackwell TRT-LLM MXFP4xMXFP8 keeps the raw mode vLLM models request.
+        assert_eq!(rewrite("w4a8_mxfp4_mxfp8", trtllm), "w4a8_mxfp4_mxfp8");
         // Existing SGLang rules are unchanged.
         assert_eq!(
             rewrite("w4a16_mxfp4", "sglang_mxfp4_humming_moe"),

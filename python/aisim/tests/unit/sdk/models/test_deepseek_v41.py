@@ -669,3 +669,12 @@ def test_vllm_model_carries_the_physical_layout_into_every_attention_op(sm_versi
     assert model.get_kvcache_bytes_per_sequence(4096) == model.extra_params.kvcache_bytes(
         4096, DeepSeekV41KVCacheLayout(layout)
     )
+
+
+def test_vllm_hopper_v41_experts_select_the_humming_lane():
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch_mode
+
+    assert resolve_dsv4_moe_arch_mode(MODEL_PATH, "h200_sxm", "vllm") == common.MoEQuantMode.w4a8_mxfp4_fp8_humming
+    assert resolve_dsv4_moe_arch_mode(MODEL_PATH, "h200_sxm", "vllm", "megamoe") is None
+    assert resolve_dsv4_moe_arch_mode(MODEL_PATH, "b300_sxm", "vllm") is None
+    assert resolve_dsv4_moe_arch_mode("deepseek-ai/DeepSeek-V4-Flash", "h200_sxm", "vllm") is None

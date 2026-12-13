@@ -1178,7 +1178,7 @@ def resolve_dsv4_moe_arch_mode(
     backend_name: str | None,
     moe_backend: str | None = None,
 ) -> common.MoEQuantMode | None:
-    """Arch-specific MoE quant mode for FP4-expert DeepSeek-V4 checkpoints on sglang.
+    """Arch-specific MoE quant mode for FP4-expert DeepSeek-V4 checkpoints on sglang (and V4.1 on vLLM Hopper).
 
     SGLang serves FP4-expert V4 checkpoints through arch-specific MoE kernels,
     and the perf DB files those rows under dedicated quant modes (loader
@@ -1190,11 +1190,22 @@ def resolve_dsv4_moe_arch_mode(
     must win, so callers only apply this when moe_quant_mode was not explicitly
     set.
     """
-    if backend_name != "sglang" or moe_backend == "megamoe":
+    if moe_backend == "megamoe" or backend_name not in ("sglang", "vllm"):
         return None
     if not _is_dsv4_fp4_expert_model(model_path):
         return None
     from aisim_core.sdk.perf_database import is_blackwell_system, is_hopper_system
+
+    if backend_name == "vllm":
+        # vLLM serves the V4.1 MXFP4 experts on Hopper through Humming with block-FP8
+        # activations (oracle/mxfp4.py _humming_input_schema, SM90), filed under its own
+        # mode by the loader's kernel-source rule. Blackwell keeps the plain
+        # w4a8_mxfp4_mxfp8 label, and other V4 checkpoints keep the inferred mode.
+        from aisim_core.sdk.deepseek_v41 import MODEL_PATH as DEEPSEEK_V41_MODEL_PATH
+
+        if model_path == DEEPSEEK_V41_MODEL_PATH and is_hopper_system(system_name):
+            return common.MoEQuantMode.w4a8_mxfp4_fp8_humming
+        return None
 
     if is_blackwell_system(system_name):
         return common.MoEQuantMode.w4a8_mxfp4_mxfp8_trtllm
