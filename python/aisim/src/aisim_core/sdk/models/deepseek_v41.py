@@ -64,7 +64,7 @@ class DeepSeekV41Model(BaseModel):
             raise TypeError("DeepSeekV41Model requires the shared DeepSeekV41Config descriptor")
         if self._nextn:
             raise NotImplementedError(
-                "DeepSeek-V4.1 text AR requires nextn=0; DSpark has a separate execution contract"
+                "DeepSeek-V4.1 text AR requires nextn=0; DSpark uses speculation kind 'dspark', not nextn"
             )
         if self._num_layers != d.num_hidden_layers:
             raise ValueError("DeepSeek-V4.1 layer overrides cannot preserve cross-layer KV ownership")
@@ -86,17 +86,15 @@ class DeepSeekV41Model(BaseModel):
         self._topk, self._num_experts, self._moe_inter_size = info["topk"], info["num_experts"], info["moe_inter_size"]
         self.raw_config = info["raw_config"]
         self.text_config = self.raw_config["text_config"]
+        self._backend_name = backend_name
         self.execution_profile = resolve_execution_profile(model_config.decoder_replay, backend_name).value
-        self.kv_cache_layout = resolve_kv_cache_layout(backend_name)
+        database = info.get("database")
+        sm_version = database.system_spec.get("gpu", {}).get("sm_version") if database is not None else None
+        self.kv_cache_layout = resolve_kv_cache_layout(backend_name, sm_version)
         # Validate physical dimensions before constructing any native operators.
         d.kv_entry_bytes(self.kv_cache_layout)
         self.engram_residency = "hbm_tp_sharded"
         h = self._hidden_size
-        distribution = (
-            "power_law_1.01"
-            if model_config.workload_distribution == "power_law"
-            else model_config.workload_distribution
-        )
 
         def attention(layer: int, context: bool):
             return _native(
@@ -157,88 +155,14 @@ class DeepSeekV41Model(BaseModel):
                     )
                 )
             children.extend(
-                [
-                    _native(
-                        "Dsv41Mhc",
-                        name=f"{phase}_mhc",
-                        hidden_size=h,
-                        hc_mult=d.hc_mult,
-                        sinkhorn_iters=d.hc_sinkhorn_iters,
-                    ),
-                    ops.ElementWise(f"{phase}_attn_norm", 1, h, h, 0.8),
+                self.layer_children(
+                    phase,
+                    context,
                     attention(layer, context),
-                    ops.NCCL(f"{phase}_attention_allreduce", 1, "all_reduce", h, tp, common.CommQuantMode.half),
-                    ops.ElementWise(f"{phase}_ffn_norm", 1, h, h, 0.8),
-                ]
+                    num_experts=self._num_experts,
+                    topk=self._topk,
+                )
             )
-            local_inter = self._moe_inter_size * d.n_shared_experts // tp
-            shared = [
-                _native(
-                    "Dsv41Linear",
-                    name=f"{phase}_shared_gate_up_gemm",
-                    n=2 * local_inter,
-                    k=h,
-                    quant_mode=model_config.gemm_quant_mode.name,
-                ),
-                ops.ElementWise(f"{phase}_shared_act_gate", 1, 2 * local_inter, local_inter, 0.8),
-                _native(
-                    "Dsv41Linear",
-                    name=f"{phase}_shared_ffn2_gemm",
-                    n=h,
-                    k=local_inter,
-                    quant_mode=model_config.gemm_quant_mode.name,
-                ),
-            ]
-            # DP=CP=1 is required above and the attention output was already
-            # reduced. Omit this model's redundant pre-MLP dispatch; retain
-            # the legacy backend-specific semantics for all other models.
-            routed = [
-                ops.GEMM(f"{phase}_router_gemm", 1, self._num_experts, h, common.GEMMQuantMode.bfloat16),
-                ops.MoE(
-                    f"{phase}_moe",
-                    1,
-                    h,
-                    self._moe_inter_size,
-                    self._topk,
-                    self._num_experts,
-                    mtp,
-                    ep,
-                    model_config.moe_quant_mode,
-                    distribution,
-                    model_config.attention_dp_size,
-                    moe_kernel_source=model_config.moe_kernel_source,
-                ),
-            ]
-            # The post-expert reduction consumes both routed and shared
-            # partials, and therefore follows both compute groups.
-            combine = ops.MoEDispatch(
-                f"{phase}_moe_post_dispatch",
-                1,
-                h,
-                self._topk,
-                self._num_experts,
-                mtp,
-                ep,
-                model_config.attention_dp_size,
-                False,
-                quant_mode=model_config.moe_quant_mode,
-                backend=backend_name,
-                is_context=context,
-                attn_ar_modeled=True,
-            )
-            if ep == 1:
-                # The text TP baseline uses an explicit NCCL collective,
-                # consistently with attention/Engram and its measured comm
-                # table. Serving validation disables custom all-reduce.
-                combine = ops.NCCL(f"{phase}_moe_post_dispatch", 1, "all_reduce", h, mtp, common.CommQuantMode.half)
-
-            # SGLang's qualified TP eager path executes forward_normal on
-            # one stream. Dual-stream shared/routed work requires capture or
-            # graph/SBO dispatch (sglang@1aa0e962 deepseek_v2.py:885-960,
-            # 1107-1126,1191-1222). Keep all backend/EP modes sequential until
-            # their concurrent execution has a qualified runtime contract.
-            children.extend(shared + routed)
-            children.append(combine)
             return _native(
                 "Dsv41Stage",
                 name=f"{phase}_v41_layer_{layer}",
@@ -268,6 +192,138 @@ class DeepSeekV41Model(BaseModel):
         if model_config.moe_quant_mode.name.startswith("w4") and "mxfp4" in model_config.moe_quant_mode.name:
             expert_elements = d.num_hidden_layers * 3 * h * self._moe_inter_size * self._num_experts / (mtp * ep)
             self._resident_weight_bytes += expert_elements / 32
+
+    def swa_attention(self, name: str, context: bool):
+        """A pure sliding-window attention layer (a speculative draft layer)."""
+        d = self.extra_params
+        tp = self.config.tp_size
+        return _native(
+            "Dsv41Attention",
+            name=name,
+            is_context=context,
+            role="swa",
+            compress_ratio=0,
+            hidden_size=self._hidden_size,
+            num_heads=d.num_attention_heads // tp,
+            head_dim=d.head_dim,
+            q_lora_rank=d.q_lora_rank,
+            o_lora_rank=d.o_lora_rank,
+            o_groups=max(1, d.o_groups // tp),
+            index_n_heads=d.index_n_heads,
+            index_head_dim=d.index_head_dim,
+            index_topk=d.index_topk,
+            window_size=d.sliding_window,
+            candidate_limit=0,
+            is_candidate_source=False,
+            bounded_prefill=False,
+            gemm_quant_mode=self.config.gemm_quant_mode.name,
+            fmha_quant_mode=self.config.fmha_quant_mode.name,
+            kv_cache_layout=self.kv_cache_layout.value,
+        )
+
+    def layer_children(self, phase: str, context: bool, attention, *, num_experts: int, topk: int) -> list:
+        """mHC, norms, attention, shared and routed experts, and the combine for one layer.
+
+        The routed width is a parameter so a speculative draft block can use its own
+        expert count and top-k; Engram children, which only the backbone has, are
+        prepended by the caller.
+        """
+        model_config = self.config
+        d = self.extra_params
+        h = self._hidden_size
+        tp = model_config.tp_size
+        mtp, ep = model_config.resolve_moe_parallelism()
+        backend_name = self._backend_name
+        distribution = (
+            "power_law_1.01"
+            if model_config.workload_distribution == "power_law"
+            else model_config.workload_distribution
+        )
+        children = []
+        children.extend(
+            [
+                _native(
+                    "Dsv41Mhc",
+                    name=f"{phase}_mhc",
+                    hidden_size=h,
+                    hc_mult=d.hc_mult,
+                    sinkhorn_iters=d.hc_sinkhorn_iters,
+                ),
+                ops.ElementWise(f"{phase}_attn_norm", 1, h, h, 0.8),
+                attention,
+                ops.NCCL(f"{phase}_attention_allreduce", 1, "all_reduce", h, tp, common.CommQuantMode.half),
+                ops.ElementWise(f"{phase}_ffn_norm", 1, h, h, 0.8),
+            ]
+        )
+        local_inter = self._moe_inter_size * d.n_shared_experts // tp
+        shared = [
+            _native(
+                "Dsv41Linear",
+                name=f"{phase}_shared_gate_up_gemm",
+                n=2 * local_inter,
+                k=h,
+                quant_mode=model_config.gemm_quant_mode.name,
+            ),
+            ops.ElementWise(f"{phase}_shared_act_gate", 1, 2 * local_inter, local_inter, 0.8),
+            _native(
+                "Dsv41Linear",
+                name=f"{phase}_shared_ffn2_gemm",
+                n=h,
+                k=local_inter,
+                quant_mode=model_config.gemm_quant_mode.name,
+            ),
+        ]
+        # DP=CP=1 is required above and the attention output was already
+        # reduced. Omit this model's redundant pre-MLP dispatch; retain
+        # the legacy backend-specific semantics for all other models.
+        routed = [
+            ops.GEMM(f"{phase}_router_gemm", 1, num_experts, h, common.GEMMQuantMode.bfloat16),
+            ops.MoE(
+                f"{phase}_moe",
+                1,
+                h,
+                self._moe_inter_size,
+                topk,
+                num_experts,
+                mtp,
+                ep,
+                model_config.moe_quant_mode,
+                distribution,
+                model_config.attention_dp_size,
+                moe_kernel_source=model_config.moe_kernel_source,
+            ),
+        ]
+        # The post-expert reduction consumes both routed and shared
+        # partials, and therefore follows both compute groups.
+        combine = ops.MoEDispatch(
+            f"{phase}_moe_post_dispatch",
+            1,
+            h,
+            topk,
+            num_experts,
+            mtp,
+            ep,
+            model_config.attention_dp_size,
+            False,
+            quant_mode=model_config.moe_quant_mode,
+            backend=backend_name,
+            is_context=context,
+            attn_ar_modeled=True,
+        )
+        if ep == 1:
+            # The text TP baseline uses an explicit NCCL collective,
+            # consistently with attention/Engram and its measured comm
+            # table. Serving validation disables custom all-reduce.
+            combine = ops.NCCL(f"{phase}_moe_post_dispatch", 1, "all_reduce", h, mtp, common.CommQuantMode.half)
+
+        # SGLang's qualified TP eager path executes forward_normal on
+        # one stream. Dual-stream shared/routed work requires capture or
+        # graph/SBO dispatch (sglang@1aa0e962 deepseek_v2.py:885-960,
+        # 1107-1126,1191-1222). Keep all backend/EP modes sequential until
+        # their concurrent execution has a qualified runtime contract.
+        children.extend(shared + routed)
+        children.append(combine)
+        return children
 
     def get_additional_activation_bytes(self, num_tokens: int) -> float:
         d = self.extra_params

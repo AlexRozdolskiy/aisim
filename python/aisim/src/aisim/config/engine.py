@@ -1358,8 +1358,10 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
             # requested, rather than importing aisim_core for every CLI.
             from aisim_core.sdk.deepseek_v41 import MODEL_PATH as DEEPSEEK_V41_MODEL_PATH
 
-            if self.model != DEEPSEEK_V41_MODEL_PATH or self.backend != "sglang":
-                raise ValueError(f"decoder_replay requires model={DEEPSEEK_V41_MODEL_PATH!r} and backend='sglang'")
+            if self.model != DEEPSEEK_V41_MODEL_PATH or self.backend not in ("sglang", "vllm"):
+                raise ValueError(
+                    f"decoder_replay requires model={DEEPSEEK_V41_MODEL_PATH!r} and backend 'sglang' or 'vllm'"
+                )
         _validate_worker_hardware(modes={self.mode}, workers=self.workers)
         if self.tokenization is not None and (has_afd(self.workers) or self.workers.encoder is not None):
             raise ValueError("engine.tokenization requires token replay; AFD and analytical EPD are unsupported")

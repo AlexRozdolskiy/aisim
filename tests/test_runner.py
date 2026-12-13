@@ -2914,7 +2914,7 @@ def test_public_replay_keeps_decoder_profile_and_database_policy(replay, worker_
 
 @pytest.mark.parametrize(
     ("model", "backend"),
-    [("example/model", "sglang"), (DEEPSEEK_V41_MODEL_PATH, "vllm")],
+    [("example/model", "sglang"), (DEEPSEEK_V41_MODEL_PATH, "trtllm")],
 )
 def test_public_replay_rejects_unsupported_model_or_backend(model, backend):
     with pytest.raises(ValueError, match="decoder_replay requires"):

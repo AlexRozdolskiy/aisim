@@ -120,7 +120,7 @@ def test_replay_tail_is_bounded_per_actual_request(descriptor):
     assert stage_workloads(descriptor, "decoder_bounded", requests, 20) == full
 
 
-@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+@pytest.mark.parametrize("backend", ["trtllm"])
 def test_unverified_replay_backend_fails(backend):
     assert resolve_execution_profile(False, backend) == "full"
     with pytest.raises(NotImplementedError, match="not verified"):
@@ -613,3 +613,59 @@ def test_native_attention_rejects_unknown_role_before_zero_work(is_context, batc
     db = get_database_view("gb300", "sglang", "current", allow_missing_data=True, database_mode=database_mode)
     with pytest.raises(ValueError, match="attention role must be"):
         _evaluate_single_op(db, op, is_context=is_context, batch_size=batch, s=seq, prefix=0, x=batch * seq)
+
+
+def test_vllm_physical_layouts_follow_the_gpu_generation(descriptor):
+    sm90 = resolve_kv_cache_layout("vllm", 90)
+    sm100 = resolve_kv_cache_layout("vllm", 100)
+    assert (sm90, sm100) == (
+        DeepSeekV41KVCacheLayout.VLLM_FP8_DS_MLA,
+        DeepSeekV41KVCacheLayout.VLLM_MXFP8_DS_MLA_FP4_INDEX,
+    )
+    # Without a known GPU generation, and for TRT-LLM, the theoretical inventory stays.
+    assert resolve_kv_cache_layout("vllm") == DeepSeekV41KVCacheLayout.LOGICAL_FP4
+    assert resolve_kv_cache_layout("trtllm", 100) == DeepSeekV41KVCacheLayout.LOGICAL_FP4
+    assert resolve_kv_cache_layout("sglang", 90) == DeepSeekV41KVCacheLayout.SGLANG_FP8_BF16
+    assert descriptor.kv_entry_bytes(sm90) == (584, 584, 132)
+    assert descriptor.kv_entry_bytes(sm100) == (528, 528, 68)
+    # The SM100 record is narrower in every pool, so it stores less per token.
+    assert descriptor.kvcache_bytes(131072, sm100) < descriptor.kvcache_bytes(131072, sm90)
+    for invalid in (replace(descriptor, head_dim=256), replace(descriptor, index_head_dim=64)):
+        with pytest.raises(ValueError, match="vLLM V4.1 KV storage"):
+            invalid.kv_entry_bytes(sm90)
+
+
+def test_vllm_has_a_bounded_decoder_profile_and_trtllm_does_not():
+    assert resolve_execution_profile(True, "vllm").value == "decoder_bounded"
+    assert resolve_execution_profile(False, "vllm").value == "full"
+    with pytest.raises(NotImplementedError, match="not verified for trtllm"):
+        resolve_execution_profile(True, "trtllm")
+
+
+@pytest.mark.parametrize(("sm_version", "layout"), [(90, "vllm_fp8_ds_mla"), (100, "vllm_mxfp8_ds_mla_fp4_index")])
+def test_vllm_model_carries_the_physical_layout_into_every_attention_op(sm_version, layout):
+    import json
+    from types import SimpleNamespace
+
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model
+
+    database = SimpleNamespace(backend="vllm", version="0.33.0", system_spec={"gpu": {"sm_version": sm_version}})
+    model = get_model(
+        MODEL_PATH,
+        ModelConfig(tp_size=4, moe_tp_size=1, moe_ep_size=4, decoder_replay=True),
+        "vllm",
+        database=database,
+    )
+    assert model.execution_profile == "decoder_bounded"
+    attention = [
+        child["Dsv41Attention"]
+        for op in (*model.context_ops, *model.generation_ops)
+        for child in json.loads(op._spec_json()).get("Dsv41Stage", {}).get("children", [])
+        if "Dsv41Attention" in child
+    ]
+    assert len(attention) == 80
+    assert {op["kv_cache_layout"] for op in attention} == {layout}
+    assert model.get_kvcache_bytes_per_sequence(4096) == model.extra_params.kvcache_bytes(
+        4096, DeepSeekV41KVCacheLayout(layout)
+    )

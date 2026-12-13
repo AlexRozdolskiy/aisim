@@ -590,9 +590,9 @@ def compile_engine(
         raise InvalidEngineConfigurationError("decoder_replay must be a boolean")
     if encoder_parallel not in (None, "tp", "dp"):
         raise InvalidEngineConfigurationError("encoder_parallel must be 'tp', 'dp', or None")
-    if decoder_replay and (model_path != DEEPSEEK_V41_MODEL_PATH or backend != "sglang"):
+    if decoder_replay and (model_path != DEEPSEEK_V41_MODEL_PATH or backend not in ("sglang", "vllm")):
         raise InvalidEngineConfigurationError(
-            f"decoder_replay requires model={DEEPSEEK_V41_MODEL_PATH!r} and backend='sglang'"
+            f"decoder_replay requires model={DEEPSEEK_V41_MODEL_PATH!r} and backend 'sglang' or 'vllm'"
         )
     # Before any model construction: the profile and op-level paths both read it.
     validate_parallel_size("cp_size", cp_size)

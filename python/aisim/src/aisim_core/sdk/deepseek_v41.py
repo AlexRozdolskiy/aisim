@@ -33,22 +33,43 @@ class DeepSeekV41KVCacheLayout(StrEnum):
 
     LOGICAL_FP4 = "logical_fp4"
     SGLANG_FP8_BF16 = "sglang_fp8_bf16"
+    # vLLM v0.33.0 (4ba787ec) and nightly a2bcb565, models/deepseek_v41/attention.py:
+    # SM90 writes the 584-byte fp8_ds_mla record and an FP8 indexer row of
+    # 128 + 4 bytes (:105-108, :522, :1285); SM100 writes the 528-byte MXFP8
+    # record (:131-139, :522) and, with indexer_kv_dtype mxfp4, a 68-byte row.
+    VLLM_FP8_DS_MLA = "vllm_fp8_ds_mla"
+    VLLM_MXFP8_DS_MLA_FP4_INDEX = "vllm_mxfp8_ds_mla_fp4_index"
 
 
-def resolve_kv_cache_layout(backend_name: str) -> DeepSeekV41KVCacheLayout:
-    """Only the pinned SGLang backend has a physical storage contract here."""
+def resolve_kv_cache_layout(backend_name: str, sm_version: int | None = None) -> DeepSeekV41KVCacheLayout:
+    """SGLang and vLLM (by GPU generation) have physical storage contracts here.
+
+    vLLM without a known GPU generation keeps the theoretical inventory. The
+    SM100 contract is the MXFP4-indexer deployment; the default FP8 indexer on
+    SM100 is not a separate layout (see the known limits).
+    """
     if backend_name == "sglang":
         return DeepSeekV41KVCacheLayout.SGLANG_FP8_BF16
+    if backend_name == "vllm" and sm_version is not None:
+        if sm_version == 90:
+            return DeepSeekV41KVCacheLayout.VLLM_FP8_DS_MLA
+        if sm_version >= 100:
+            return DeepSeekV41KVCacheLayout.VLLM_MXFP8_DS_MLA_FP4_INDEX
     if backend_name in ("vllm", "trtllm"):
         return DeepSeekV41KVCacheLayout.LOGICAL_FP4
     raise ValueError(f"unknown DeepSeek-V4.1 KV backend: {backend_name}")
 
 
 def resolve_execution_profile(decoder_replay: bool, backend_name: str) -> DeepSeekV41ExecutionProfile:
-    """Only SGLang has a verified bounded-decoder execution contract."""
+    """SGLang and vLLM have a bounded-decoder execution contract.
+
+    vLLM: models/deepseek_v41/decoder_replay_layers.py and the SWA bounded
+    replay in attention.py (v0.33.0 4ba787ec and a2bcb565) bound the prefill
+    of every layer after the last KV owner to the sliding window.
+    """
     if not isinstance(decoder_replay, bool):
         raise ValueError("decoder_replay must be a boolean")
-    if decoder_replay and backend_name != "sglang":
+    if decoder_replay and backend_name not in ("sglang", "vllm"):
         raise NotImplementedError(f"DeepSeek-V4.1 decoder replay is not verified for {backend_name}")
     return DeepSeekV41ExecutionProfile.DECODER_BOUNDED if decoder_replay else DeepSeekV41ExecutionProfile.FULL
 
@@ -163,6 +184,15 @@ class DeepSeekV41Config:
             if (self.head_dim, self.qk_rope_head_dim, self.index_head_dim) != (512, 64, 128):
                 raise ValueError("pinned SGLang V4.1 KV storage requires head_dim=512, RoPE=64, index=128")
             return 584.0, 584.0, 68.0
+        if layout in (
+            DeepSeekV41KVCacheLayout.VLLM_FP8_DS_MLA,
+            DeepSeekV41KVCacheLayout.VLLM_MXFP8_DS_MLA_FP4_INDEX,
+        ):
+            if (self.head_dim, self.qk_rope_head_dim, self.index_head_dim) != (512, 64, 128):
+                raise ValueError("vLLM V4.1 KV storage requires head_dim=512, RoPE=64, index=128")
+            if layout == DeepSeekV41KVCacheLayout.VLLM_FP8_DS_MLA:
+                return 584.0, 584.0, 132.0
+            return 528.0, 528.0, 68.0
         if layout == DeepSeekV41KVCacheLayout.LOGICAL_FP4:
             return float(self.head_dim), self.compressed_entry_bytes, self.index_entry_bytes
         raise ValueError(f"unknown DeepSeek-V4.1 KV storage layout: {layout}")

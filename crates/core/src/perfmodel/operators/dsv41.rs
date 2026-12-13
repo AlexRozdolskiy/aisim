@@ -162,6 +162,37 @@ pub enum Dsv41KvCacheLayout {
     #[default]
     LogicalFp4,
     SglangFp8Bf16,
+    /// vLLM `fp8_ds_mla` on SM90: 584-byte window and compressed records
+    /// (448 FP8 + 64 BF16 + 7 UE8M0 scales + pad) and an FP8 indexer row
+    /// (128 FP8 + one FP32 scale = 132 bytes).
+    VllmFp8DsMla,
+    /// vLLM V4.1 MXFP8 record on SM100: 528-byte window and compressed records
+    /// (512 FP8 + 16 UE8M0 scales) and an MXFP4 indexer row (64 + 4 = 68 bytes).
+    VllmMxfp8DsMlaFp4Index,
+}
+
+impl Dsv41KvCacheLayout {
+    /// Persisted physical records (any layout but the theoretical inventory).
+    fn is_physical(self) -> bool {
+        self != Self::LogicalFp4
+    }
+
+    /// Window and compressed-main bytes per token, when the layout fixes them.
+    fn physical_row_bytes(self) -> Option<f64> {
+        match self {
+            Self::LogicalFp4 => None,
+            Self::SglangFp8Bf16 | Self::VllmFp8DsMla => Some(584.0),
+            Self::VllmMxfp8DsMlaFp4Index => Some(528.0),
+        }
+    }
+
+    /// Persisted indexer-key bytes per compressed position.
+    fn index_entry_bytes(self, index_head_dim: f64) -> f64 {
+        match self {
+            Self::VllmFp8DsMla => index_head_dim + index_head_dim / 128.0 * 4.0,
+            _ => index_head_dim * 0.53125,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -264,15 +295,16 @@ impl Dsv41AttentionOp {
         );
         let (window_entry_bytes, main_entry_bytes) = match self.kv_cache_layout {
             Dsv41KvCacheLayout::LogicalFp4 => (d, d * 0.5625),
-            Dsv41KvCacheLayout::SglangFp8Bf16 => {
+            layout => {
                 // Only the pinned V4.1 low-ratio, 512-wide FlashMLA contract.
                 if self.head_dim != 512 || self.index_head_dim != 128 || self.compress_ratio > 2 {
                     return Err(AicError::ModelConfig(
-                        "SGLang V4.1 KV layout requires head_dim=512, index=128, ratio=0/1/2"
+                        "physical V4.1 KV layout requires head_dim=512, index=128, ratio=0/1/2"
                             .into(),
                     ));
                 }
-                (584.0, 584.0)
+                let row = layout.physical_row_bytes().unwrap_or(584.0);
+                (row, row)
             }
         };
         let tokens = if self.is_context { batch * s } else { batch };
@@ -311,7 +343,7 @@ impl Dsv41AttentionOp {
                 bf16,
             ))
             .plus(mm(g * o, h, tokens, w8, gemm));
-        if self.kv_cache_layout == Dsv41KvCacheLayout::SglangFp8Bf16 {
+        if self.kv_cache_layout.is_physical() {
             // Fused norm/RoPE/store reads the BF16 projection output and writes
             // one physical SWA row. Projection's own BF16 output write is above.
             result = result.plus(term(
@@ -340,7 +372,7 @@ impl Dsv41AttentionOp {
             result = result.plus(mm(d, ihd, batch * produced, 2.0, bf16));
             // Main FP4 rounding is temporary: SGLang persists only the 584-byte
             // FlashMLA row, not an additional packed main cache. Index stays FP4.
-            let packed = main_entry_bytes + ihd * 0.53125;
+            let packed = main_entry_bytes + self.kv_cache_layout.index_entry_bytes(ihd);
             result = result.plus(term(spec, 0.0, batch * produced * (d * 2.0 + packed), bf16));
         }
         if self.role == "full" || self.role == "reindex" {
@@ -355,21 +387,25 @@ impl Dsv41AttentionOp {
             // Pinned SGLang SM90 prefill uses BF16 einsum; decode unpacks
             // the same FP4 K payload inside a BF16 tl.dot kernel. Storage
             // precision does not imply native FP4 tensor-core arithmetic.
-            let (index_rate, query_bytes) = if self.kv_cache_layout
-                == Dsv41KvCacheLayout::SglangFp8Bf16
-                && spec.gpu.sm_version == Some(90)
-            {
-                (bf16, 2.0)
-            } else {
-                (
-                    quant_tc_flops(spec, GemmQuantMode::Nvfp4.mapping())?,
-                    0.53125,
-                )
-            };
+            // vLLM scores the FP8 indexer cache with FP8 tensor cores on SM90
+            // (quantized queries) and the MXFP4 cache with FP4 on SM100.
+            let (index_rate, query_bytes) =
+                if self.kv_cache_layout == Dsv41KvCacheLayout::VllmFp8DsMla {
+                    (fp8, 1.0)
+                } else if self.kv_cache_layout == Dsv41KvCacheLayout::SglangFp8Bf16
+                    && spec.gpu.sm_version == Some(90)
+                {
+                    (bf16, 2.0)
+                } else {
+                    (
+                        quant_tc_flops(spec, GemmQuantMode::Nvfp4.mapping())?,
+                        0.53125,
+                    )
+                };
             result = result.plus(term(
                 spec,
                 2.0 * tokens * inh * ihd * index_len,
-                batch * index_len * ihd * 0.53125
+                batch * index_len * self.kv_cache_layout.index_entry_bytes(ihd)
                     + tokens * inh * ihd * query_bytes
                     + tokens * index_len * 4.0,
                 index_rate,
@@ -963,6 +999,55 @@ mod tests {
         // Per query: BF16 projection write1024, store read1024/write584,
         // attention read584 =3216 bytes. No persistent packed FP4 record.
         assert_components(op.sol(&spec, 1.0, 4096.0, 0.0).unwrap(), 0.0, 13_172_736.0);
+    }
+
+    #[test]
+    fn vllm_layouts_price_their_own_row_widths_and_indexer_cache() {
+        let spec = unit_spec();
+        // Pure SWA prefill, per query: BF16 projection write 1024, store read 1024
+        // and write one record, attention read one record. SM90 and SGLang share the
+        // 584-byte record; the SM100 MXFP8 record is 528 bytes.
+        let mut swa = attention("swa", 0);
+        swa.head_dim = 512;
+        swa.index_head_dim = 128;
+        swa.hidden_size = 0;
+        swa.q_lora_rank = 0;
+        swa.o_lora_rank = 0;
+        swa.num_heads = 0;
+        swa.o_groups = 0;
+        let mut sol = |layout| {
+            swa.kv_cache_layout = layout;
+            swa.sol(&spec, 1.0, 4096.0, 0.0).unwrap()
+        };
+        assert_components(sol(Dsv41KvCacheLayout::VllmFp8DsMla), 0.0, 13_172_736.0);
+        assert_components(
+            sol(Dsv41KvCacheLayout::VllmMxfp8DsMlaFp4Index),
+            0.0,
+            4096.0 * (1024.0 + 1024.0 + 528.0 + 528.0),
+        );
+        // Decode re-indexer over 128 compressed positions: the FP8 indexer cache
+        // reads 132 bytes per key (SGLang and MXFP4 read 68) and quantizes queries
+        // to one byte; FP4 and FP8 tensor-core rates are equal in the unit spec.
+        let mut index = attention("reindex", 2);
+        index.is_context = false;
+        index.head_dim = 512;
+        index.index_head_dim = 128;
+        index.kv_cache_layout = Dsv41KvCacheLayout::SglangFp8Bf16;
+        let sglang = index.sol(&spec, 1.0, 256.0, 0.0).unwrap().sol.unwrap();
+        index.kv_cache_layout = Dsv41KvCacheLayout::VllmFp8DsMla;
+        let fp8 = index.sol(&spec, 1.0, 256.0, 0.0).unwrap().sol.unwrap();
+        assert_eq!(fp8.math_ms, sglang.math_ms);
+        let added = 128.0 * 64.0 + 4.0 * 128.0 * (1.0 - 0.53125);
+        assert!((fp8.mem_ms - sglang.mem_ms - added / 1e3).abs() < 1e-10);
+        index.kv_cache_layout = Dsv41KvCacheLayout::VllmMxfp8DsMlaFp4Index;
+        let fp4 = index.sol(&spec, 1.0, 256.0, 0.0).unwrap().sol.unwrap();
+        // Same 68-byte keys and FP4 queries as the SGLang path off SM90, but the
+        // window and compressed rows are 528 instead of 584 bytes.
+        let rows = 584.0 - 528.0;
+        let compressed_selected = 3.0;
+        let window = 128.0;
+        let expected = (window + compressed_selected) * rows + rows;
+        assert!((sglang.mem_ms - fp4.mem_ms - expected / 1e3).abs() < 1e-10);
     }
 
     #[test]

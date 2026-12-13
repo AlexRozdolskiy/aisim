@@ -35,8 +35,11 @@ def test_v41_config_and_execution_cannot_borrow_a_table():
         == off
     )
     assert raw == config()
-    with pytest.raises(NotImplementedError, match="not verified for vllm"):
-        execution_identity(raw, decoder_replay=True, engram_cpu_offload=False, input_modality="text")
+    # vLLM has a bounded-decoder execution contract (SWA bounded replay); TRT-LLM does not.
+    vllm = execution_identity(raw, decoder_replay=True, engram_cpu_offload=False, input_modality="text")
+    assert vllm[0] == on[0] and vllm[1] == "decoder_bounded"
+    with pytest.raises(NotImplementedError, match="not verified for trtllm"):
+        execution_identity(raw, decoder_replay=True, backend="trtllm", engram_cpu_offload=False, input_modality="text")
 
 
 def test_existing_model_identity_stays_legacy():
