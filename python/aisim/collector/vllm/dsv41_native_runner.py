@@ -170,36 +170,44 @@ class ComponentRecorder:
 
     @property
     def phase(self):
-        return "context" if self.forward == 0 else "generation"
+        return self.phase_of(self.forward)
 
-    def entries(self, layer_id, component, selector=None):
-        selected = self.selected[self.phase]
+    @staticmethod
+    def phase_of(forward):
+        return "context" if forward == 0 else "generation"
+
+    def entries(self, layer_id, component, selector=None, forward=None):
+        phase = self.phase_of(self.forward if forward is None else forward)
+        selected = self.selected[phase]
         return [
             entry
-            for entry in self.manifest["phases"][self.phase]
+            for entry in self.manifest["phases"][phase]
             if entry["layer"] == layer_id
             and entry["component"] == component
             and (selector is None or selector in entry["name"])
             and selected.get((component, entry["geometry"])) == layer_id
         ]
 
-    def timed(self, layer_id, component, witness, call, args, kwargs, selector=None):
-        entries = self.entries(layer_id, component, selector) if self.active else []
+    def timed(self, layer_id, component, witness, call, args, kwargs, selector=None, ahead=False):
+        # ``ahead``: the call runs before the decoder layers of its step, while ``forward`` still counts the
+        # previous step (layer 0 advances it), so the event belongs to the step that follows.
+        forward = self.forward + 1 if ahead else self.forward
+        entries = self.entries(layer_id, component, selector, forward) if self.active else []
         if not entries:
             return call(*args, **kwargs)
         start, end = self.torch.cuda.Event(enable_timing=True), self.torch.cuda.Event(enable_timing=True)
         start.record()
         result = call(*args, **kwargs)
         end.record()
-        self.events.append((self.forward, entries[0], start, end, witness))
+        self.events.append((forward, entries[0], start, end, witness))
         return result
 
-    def _wrap_method(self, module, method, layer_id, component, selector=None):
+    def _wrap_method(self, module, method, layer_id, component, selector=None, ahead=False):
         original = getattr(module, method)
         witness = dispatch_label(module, method)
 
         def wrapped(*args, **kwargs):
-            return self.timed(layer_id, component, witness, original, args, kwargs, selector)
+            return self.timed(layer_id, component, witness, original, args, kwargs, selector, ahead)
 
         setattr(module, method, wrapped)
 
@@ -226,7 +234,8 @@ class ComponentRecorder:
             embed = engram.embed_tokens
             if not getattr(embed, "cpu_offload", False):
                 raise RuntimeError("Engram tables must be host-offloaded for the vLLM recipes")
-            self._wrap_method(embed, "lookup", layer_id, "engram")
+            # The lookup runs before the decoder layers of its step (the model stages every Engram layer's rows first).
+            self._wrap_method(embed, "lookup", layer_id, "engram", ahead=True)
             # Only the local GEMM; ColumnParallelLinear's gather_output all-gather stays outside.
             self._wrap_method(engram.wkv.quant_method, "apply", layer_id, "engram")
 

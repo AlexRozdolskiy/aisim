@@ -22,8 +22,9 @@ from pathlib import Path
 
 from collector.helper import TRACE_CHILD_DIR_ENV, get_sm_version
 from collector.op_plans import plan_cases
-from collector.sglang.collect_dsv41_module import aggregate_rank_records, bind_output_profile
+from collector.sglang.collect_dsv41_module import bind_output_profile
 from collector.sglang.dsv41_contract import build_manifest
+from collector.vllm.dsv41_aggregate import accounting_line, aggregate_rank_records
 
 # Same range as the other vLLM modules of this release family; the installed-version gate cannot
 # take a per-SKU version (H200 runs v0.33.0, B300 the pinned nightly).
@@ -122,7 +123,11 @@ def run_dsv41_module_worker(
     if not (output / "COMPLETE").is_file():
         raise RuntimeError("fresh native attempt did not produce completion receipt")
     check_bounded_replay_log((output / "native.log").read_text(), execution_profile)
-    for row in aggregate_rank_records(sorted(output.glob("rank-*.jsonl")), tp_size):
+    accounting: dict = {}
+    rows = aggregate_rank_records(sorted(output.glob("rank-*.jsonl")), tp_size, accounting, sweep["decode_steps"])
+    print(accounting_line(accounting), flush=True)
+    (output / "aggregation.json").write_text(json.dumps(accounting, sort_keys=True))
+    for row in rows:
         log_perf(
             [{k: v for k, v in row.items() if k != "kernel_source"}],
             "vllm", version, "cuda", "dsv41_module", row["kernel_source"], perf_filename,
