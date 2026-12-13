@@ -154,6 +154,10 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    # DeepSeek-V4.1 Engram table residency. None follows the runtime default: vLLM
+    # offloads the FP8 tables to pinned host memory (EngramConfig.cpu_offload=True),
+    # SGLang keeps them in HBM.
+    engram_cpu_offload: bool | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks

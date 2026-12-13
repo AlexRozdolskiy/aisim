@@ -129,7 +129,9 @@ def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
                         if kind == "Dsv41Attention":
                             # Match the measured-module key in the native reader:
                             # SOL's payload layout is not a measurement dimension.
-                            body = {key: value for key, value in body.items() if key != "kv_cache_layout"}
+                            body = {
+                                key: value for key, value in body.items() if key not in {"kv_cache_layout", "residency"}
+                            }
                         rows.append(
                             {
                                 "layer": layer,

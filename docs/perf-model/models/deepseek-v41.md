@@ -9,8 +9,9 @@ SPDX-License-Identifier: Apache-2.0
 `fb2764a5cf321eaa5070ca8f9e892818f477c16d`. The model covers the 40-layer text
 backbone with ordinary autoregressive decoding (`nextn=0`). DSpark is a
 separate speculative scheme (see [DSpark on vLLM](#dspark-on-vllm)). The vision
-encoder, encoder replay, and host-resident Engram tables require separate
-execution contracts.
+encoder and encoder replay require separate execution contracts.
+Host-resident Engram tables are priced on vLLM (see
+[Engram host offload](#engram-host-offload)).
 
 The SOL graph can be constructed for SGLang, vLLM, and TensorRT-LLM. This is an
 analytical model capability; it does not certify that a released version of
@@ -284,3 +285,20 @@ instrumentation, or passing a SOL check alone does not qualify timing.
 The [self-service guide](../fpm-self-service/implementation.md) owns campaign,
 transport, validation, and publication steps. Experimental evidence is kept
 outside user guides in [accuracy evidence](../../../benchmarks/evidence/accuracy/).
+
+## Engram host offload
+
+vLLM keeps the Engram tables in pinned host memory by default
+(`EngramConfig.cpu_offload`). The gather kernel reads each rank's own hash
+heads over UVA and dequantizes them to BF16, so the table is sharded by heads,
+not rows. `Dsv41EngramOp.residency` selects the pricing:
+
+- `hbm_row_sharded` (default, SGLang): rows in HBM, TP row sharding, all-reduce.
+- `host_uva_head_sharded` (vLLM default): `ceil(hash_columns / tp)` local heads,
+  bytes over `pcie_bw` (FP8 plus one scale per 32), the BF16 write over HBM,
+  then a BF16 all-gather across TP. Table rows leave the HBM weight budget.
+
+`ModelConfig.engram_cpu_offload` overrides the runtime default. Host offload on
+SGLang is rejected. The prefetch side-stream overlap is not modeled; the gather
+is priced as exposed. Adding the field bumped `ENGINE_SPEC_SCHEMA_VERSION` from
+32 to 33.

@@ -144,7 +144,9 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   engine::spec::tests::legacy_v32_engine_spec_matches_frozen_bytes pins a pre-tag-51 encoding.
 //   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
 //   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
+// - 33 (V4.1 Engram residency): Dsv41EngramOp appends `residency` (HBM row-sharded
+//   or host-UVA head-sharded). v32 bincode is rejected; legacy JSON defaults to HBM.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

@@ -192,6 +192,7 @@ impl MeasuredGeometry for Dsv41EngramOp {
             hidden_size,
             hc_mult,
             tp_size,
+            residency: _,
         } = self;
         Some(GeometryKey::Engram {
             num_embeddings: *num_embeddings,
@@ -248,6 +249,9 @@ pub fn geometry<T: Serialize>(op: &T) -> Result<String, AicError> {
     // to the stored descriptor, so an explicit layout field (or any unknown
     // field) in a table remains noncanonical and is rejected.
     object.remove("kv_cache_layout");
+    // Residency is a property of the runtime serving the op, like the layout: the tables
+    // of one runtime hold one residency, so it is not part of the stored identity.
+    object.remove("residency");
     let sorted: BTreeMap<_, _> = object.iter().collect();
     serde_json::to_string(&sorted).map_err(|e| invalid(e.to_string()))
 }
@@ -710,13 +714,14 @@ mod tests {
                         "name" => "another-layer",
                         "role" => "reindex",
                         "kv_cache_layout" => "sglang_fp8_bf16",
+                        "residency" => "host_uva_head_sharded",
                         "quant_mode" | "gemm_quant_mode" | "fmha_quant_mode" => "bfloat16",
                         _ => panic!("uncovered string field {field}"),
                     }),
                     _ => panic!("uncovered field {field}"),
                 };
                 let altered: T = serde_json::from_value(changed).unwrap();
-                let excluded = matches!(field.as_str(), "name" | "kv_cache_layout");
+                let excluded = matches!(field.as_str(), "name" | "kv_cache_layout" | "residency");
                 assert_eq!(
                     geometry(&altered).unwrap() == reference,
                     excluded,
@@ -740,6 +745,7 @@ mod tests {
             hidden_size: 5120,
             hc_mult: 4,
             tp_size: 4,
+            residency: Default::default(),
         });
         check(linear());
     }

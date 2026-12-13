@@ -862,6 +862,7 @@ pub(crate) mod tests {
                 hidden_size: 5120,
                 hc_mult: 4,
                 tp_size: 4,
+                residency: Default::default(),
             }),
             OpSpec::Dsv41Stage(Dsv41StageOp {
                 name: "v41_stage".into(),
@@ -1228,7 +1229,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn legacy_v32_engine_spec_matches_frozen_bytes() {
+    fn v32_engine_spec_bytes_are_frozen_and_rejected_by_the_v33_reader() {
         use sha2::{Digest, Sha256};
 
         let spec: EngineSpec = serde_json::from_value(serde_json::json!({
@@ -1247,7 +1248,16 @@ pub(crate) mod tests {
             format!("{:x}", Sha256::digest(&bytes)),
             "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
         );
-        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
+        // The Engram residency field bumped the schema to 33: the unchanged v32 bytes
+        // are still produced for a v32 spec, and the v33 reader refuses them.
+        assert!(matches!(
+            EngineSpec::from_bincode(&bytes),
+            Err(AicError::UnsupportedSchemaVersion {
+                kind: "EngineSpec",
+                got: 32,
+                expected: 33
+            })
+        ));
     }
 
     #[test]

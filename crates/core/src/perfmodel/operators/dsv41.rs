@@ -531,6 +531,22 @@ impl Dsv41MhcOp {
     }
 }
 
+/// Where the Engram tables live and how a lookup reaches them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dsv41EngramResidency {
+    /// GPU-resident FP8 tables, row-sharded across TP; partial rows are all-reduced.
+    #[default]
+    HbmRowSharded,
+    /// vLLM `EngramConfig.cpu_offload` (default True): FP8 tables and scales in pinned
+    /// host memory, read through UVA by a gather kernel that dequantizes to BF16 and
+    /// only reads this rank's hash heads (common/engram.py gather kernel at :665-668,
+    /// UVA views at :879-880, `ParallelEngramEmbedding` head sharding at :1028-1034,
+    /// v0.33.0 4ba787ec and a2bcb565); the BF16 head slices are then all-gathered
+    /// across TP (:1252, :1747).
+    HostUvaHeadSharded,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dsv41EngramOp {
     pub name: String,
@@ -540,10 +556,23 @@ pub struct Dsv41EngramOp {
     pub hidden_size: u32,
     pub hc_mult: u32,
     pub tp_size: u32,
+    // Appended in schema 33. The default accepts older JSON; bincode is positional.
+    #[serde(default)]
+    pub residency: Dsv41EngramResidency,
 }
 impl Dsv41EngramOp {
+    /// Hash heads one rank reads: `part_n_hash_cols = cdiv(n_hash_cols, num_shards)`.
+    fn local_hash_columns(&self) -> f64 {
+        f64::from(self.hash_columns.div_ceil(self.tp_size))
+    }
+
     pub fn weight_bytes(&self) -> f64 {
-        let rows = self.num_embeddings.div_ceil(self.tp_size as u64) as f64;
+        // Host-resident tables take no HBM.
+        let rows = if self.residency == Dsv41EngramResidency::HostUvaHeadSharded {
+            0.0
+        } else {
+            self.num_embeddings.div_ceil(self.tp_size as u64) as f64
+        };
         let d = self.head_dim as f64;
         let projection =
             self.hash_columns as f64 * d * self.hidden_size as f64 * (self.hc_mult + 1) as f64;
@@ -558,12 +587,29 @@ impl Dsv41EngramOp {
         let input = self.hash_columns as f64 * self.head_dim as f64;
         let output = self.hidden_size as f64 * (self.hc_mult + 1) as f64;
         let fp8 = quant_tc_flops(spec, GemmQuantMode::Fp8.mapping())?;
-        let lookup = leaf(
-            spec,
-            0.0,
-            tokens * input * ((1.0 + 1.0 / 32.0) / self.tp_size as f64 + 2.0),
-            fp8,
-        );
+        let lookup = match self.residency {
+            Dsv41EngramResidency::HbmRowSharded => leaf(
+                spec,
+                0.0,
+                tokens * input * ((1.0 + 1.0 / 32.0) / self.tp_size as f64 + 2.0),
+                fp8,
+            ),
+            Dsv41EngramResidency::HostUvaHeadSharded => {
+                // One FP8 row plus one scale byte per 32 values per local head crosses
+                // the host link; the BF16 result is written to HBM. The gather streams
+                // both at once, so the slower side bounds it. The all-gather over TP is
+                // a separate NCCL op in the graph.
+                let pcie = spec.node.pcie_bw.ok_or_else(|| {
+                    AicError::ModelConfig(
+                        "host-offloaded Engram needs node.pcie_bw in the system spec".into(),
+                    )
+                })?;
+                let local = tokens * self.local_hash_columns() * self.head_dim as f64;
+                let host_ms = local * (1.0 + 1.0 / 32.0) / pcie * 1e3;
+                let hbm_ms = local * 2.0 / spec.gpu.mem_bw * 1e3;
+                SolTerm::leaf(SolComponents::new(0.0, host_ms.max(hbm_ms))).into()
+            }
+        };
         let projection = leaf(
             spec,
             2.0 * tokens * input * output,
@@ -1113,6 +1159,7 @@ mod tests {
                         hidden_size: 5120,
                         hc_mult: 4,
                         tp_size,
+                        residency: Default::default(),
                     }
                     .weight_bytes()
                 })
@@ -1127,10 +1174,46 @@ mod tests {
             hidden_size: 8,
             hc_mult: 4,
             tp_size: 4,
+            residency: Default::default(),
         };
         assert_eq!(op.weight_bytes(), 3218.5);
         // Lookup 289 bytes + projection 2978.5 bytes + gate 512 bytes.
         assert_components(op.sol(&unit_spec(), 2.0).unwrap(), 10240.0, 3779.5);
+    }
+
+    #[test]
+    fn host_offloaded_engram_reads_local_heads_over_the_host_link() {
+        let mut op = Dsv41EngramOp {
+            name: "small".into(),
+            num_embeddings: 64,
+            head_dim: 32,
+            hash_columns: 2,
+            hidden_size: 8,
+            hc_mult: 4,
+            tp_size: 4,
+            residency: Dsv41EngramResidency::HostUvaHeadSharded,
+        };
+        // Host tables take no HBM: the 16 row-sharded rows of 33 bytes drop out.
+        assert_eq!(op.weight_bytes(), 3218.5 - 16.0 * 33.0);
+        let mut spec = unit_spec();
+        // Missing host link bandwidth is an error, not a silent HBM price.
+        spec.node.pcie_bw = None;
+        assert!(op.sol(&spec, 2.0).is_err());
+        // Two tokens, ceil(2 hash heads / 4 ranks) = 1 local head of 32 values:
+        // 64 values plus 2 scale bytes per row = 66 bytes cross the host link; the
+        // BF16 result is 128 HBM bytes.
+        spec.node.pcie_bw = Some(1e5);
+        let host = op.sol(&spec, 2.0).unwrap().sol.unwrap();
+        op.residency = Dsv41EngramResidency::HbmRowSharded;
+        let hbm = op.sol(&spec, 2.0).unwrap().sol.unwrap();
+        assert_eq!(host.math_ms, hbm.math_ms);
+        // Host link bound: 66 / 1e5 s versus the HBM row-sharded lookup of 289 bytes.
+        assert!((host.mem_ms - hbm.mem_ms - (66.0 / 1e5 * 1e3 - 289.0 / 1e6 * 1e3)).abs() < 1e-9);
+        // A fast host link leaves the HBM write as the bound (128 bytes).
+        spec.node.pcie_bw = Some(1e9);
+        op.residency = Dsv41EngramResidency::HostUvaHeadSharded;
+        let fast = op.sol(&spec, 2.0).unwrap().sol.unwrap();
+        assert!((fast.mem_ms - hbm.mem_ms - (128.0 / 1e6 * 1e3 - 289.0 / 1e6 * 1e3)).abs() < 1e-9);
     }
 
     #[test]
@@ -1162,6 +1245,7 @@ mod tests {
             hidden_size: 8,
             hc_mult: 4,
             tp_size: 4,
+            residency: Default::default(),
         };
         let linear = Dsv41LinearOp {
             name: "linear".into(),

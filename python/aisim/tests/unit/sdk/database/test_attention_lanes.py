@@ -247,7 +247,7 @@ def test_engine_spec_schema_version_includes_kda_recurrent_dtype():
     """KDA recurrent dtype extends the positional op payload (schema 32)."""
     from aisim.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():

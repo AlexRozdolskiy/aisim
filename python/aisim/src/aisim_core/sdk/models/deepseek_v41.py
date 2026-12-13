@@ -93,7 +93,11 @@ class DeepSeekV41Model(BaseModel):
         self.kv_cache_layout = resolve_kv_cache_layout(backend_name, sm_version)
         # Validate physical dimensions before constructing any native operators.
         d.kv_entry_bytes(self.kv_cache_layout)
-        self.engram_residency = "hbm_tp_sharded"
+        offload = model_config.engram_cpu_offload
+        self.engram_host_offload = backend_name == "vllm" if offload is None else bool(offload)
+        if self.engram_host_offload and backend_name != "vllm":
+            raise NotImplementedError("DeepSeek-V4.1 host-offloaded Engram is modeled for vLLM only")
+        self.engram_residency = "host_uva_head_sharded" if self.engram_host_offload else "hbm_tp_sharded"
         h = self._hidden_size
 
         def attention(layer: int, context: bool):
@@ -142,18 +146,36 @@ class DeepSeekV41Model(BaseModel):
                         hidden_size=h,
                         hc_mult=d.hc_mult,
                         tp_size=tp,
+                        residency="host_uva_head_sharded" if self.engram_host_offload else "hbm_row_sharded",
                     )
                 )
-                children.append(
-                    ops.NCCL(
-                        f"{phase}_engram_allreduce",
-                        1,
-                        "all_reduce",
-                        (d.engram_max_ngram_size - 1) * d.engram_n_heads * d.engram_head_dim,
-                        tp,
-                        common.CommQuantMode.half,
+                hash_columns = (d.engram_max_ngram_size - 1) * d.engram_n_heads
+                if self.engram_host_offload:
+                    # vLLM all-gathers the per-rank BF16 head slices over TP
+                    # (common/engram.py:1252 and :1747); the NCCL table is keyed by the
+                    # whole receive buffer, which pads heads to a multiple of TP.
+                    gathered_columns = -(-hash_columns // tp) * tp
+                    children.append(
+                        ops.NCCL(
+                            f"{phase}_engram_allgather",
+                            1,
+                            "all_gather",
+                            gathered_columns * d.engram_head_dim,
+                            tp,
+                            common.CommQuantMode.half,
+                        )
                     )
-                )
+                else:
+                    children.append(
+                        ops.NCCL(
+                            f"{phase}_engram_allreduce",
+                            1,
+                            "all_reduce",
+                            hash_columns * d.engram_head_dim,
+                            tp,
+                            common.CommQuantMode.half,
+                        )
+                    )
             children.extend(
                 self.layer_children(
                     phase,

@@ -239,7 +239,9 @@ def test_model_geometries_hit_packaged_silicon_measurements(replay):
         for kind, body in measured_ops([json.loads(op._spec_json()) for op in phase]):
             # Independent reference: the original measured JSON contract excludes
             # only the display name and analytical KV layout.
-            geometry = {key: value for key, value in body.items() if key not in {"name", "kv_cache_layout"}}
+            geometry = {
+                key: value for key, value in body.items() if key not in {"name", "kv_cache_layout", "residency"}
+            }
             key = (components[kind], json.dumps(geometry, sort_keys=True, separators=(",", ":")))
             emitted[key] = {kind: body}
     assert {component for component, _ in emitted} == set(components.values())
@@ -678,3 +680,65 @@ def test_vllm_hopper_v41_experts_select_the_humming_lane():
     assert resolve_dsv4_moe_arch_mode(MODEL_PATH, "h200_sxm", "vllm", "megamoe") is None
     assert resolve_dsv4_moe_arch_mode(MODEL_PATH, "b300_sxm", "vllm") is None
     assert resolve_dsv4_moe_arch_mode("deepseek-ai/DeepSeek-V4-Flash", "h200_sxm", "vllm") is None
+
+
+def _engram_children(model):
+    import json
+
+    found = []
+    for op in model.generation_ops:
+        for child in json.loads(op._spec_json()).get("Dsv41Stage", {}).get("children", []):
+            if "Dsv41Engram" in child or ("Nccl" in child and "engram" in child["Nccl"]["name"]):
+                found.append(child)
+    return found
+
+
+@pytest.mark.parametrize(
+    ("backend", "offload", "residency", "collective"),
+    [
+        ("vllm", None, "host_uva_head_sharded", "all_gather"),
+        ("vllm", False, "hbm_row_sharded", "all_reduce"),
+        ("sglang", None, "hbm_row_sharded", "all_reduce"),
+    ],
+)
+def test_engram_residency_follows_the_runtime_default(backend, offload, residency, collective):
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model
+
+    model = get_model(
+        MODEL_PATH,
+        ModelConfig(tp_size=4, moe_tp_size=1, moe_ep_size=4, engram_cpu_offload=offload),
+        backend,
+    )
+    children = _engram_children(model)
+    engrams = [c["Dsv41Engram"] for c in children if "Dsv41Engram" in c]
+    comms = [c["Nccl"] for c in children if "Nccl" in c]
+    assert len(engrams) == len(comms) == 2  # layers 1 and 14
+    assert {e["residency"] for e in engrams} == {residency}
+    assert {c["operation"] for c in comms} == {collective}
+    if residency == "host_uva_head_sharded":
+        # Host tables take no HBM; ceil(24 heads / 4) = 6 local heads of 256 values.
+        assert model.get_resident_weights_bytes() < model_with_hbm_weights(backend)
+
+
+def model_with_hbm_weights(backend):
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model
+
+    return get_model(
+        MODEL_PATH,
+        ModelConfig(tp_size=4, moe_tp_size=1, moe_ep_size=4, engram_cpu_offload=False),
+        backend,
+    ).get_resident_weights_bytes()
+
+
+def test_host_offloaded_engram_is_vllm_only():
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model
+
+    with pytest.raises(NotImplementedError, match="vLLM only"):
+        get_model(
+            MODEL_PATH,
+            ModelConfig(tp_size=4, moe_tp_size=1, moe_ep_size=4, engram_cpu_offload=True),
+            "sglang",
+        )
