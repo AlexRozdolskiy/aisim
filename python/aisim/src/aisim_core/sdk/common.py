@@ -21,6 +21,7 @@ from aisim_core.quantization import QuantMapping as QuantMapping
 from aisim_core.sdk.deepseek_v41 import DeepSeekV41Config as DeepSeekV41Config
 from aisim_core.sdk.errors import MissingSystemFlopsError
 from aisim_core.sdk.glm53flash import Glm53FlashConfig as Glm53FlashConfig
+from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig as NemotronShortcutConfig
 
 
 def parse_support_matrix_version(version: str | None) -> Version | None:
@@ -970,6 +971,7 @@ ModelFamily = {
     "KIMIK3",
     "NEMOTRONNAS",
     "NEMOTRONH",
+    "NEMOTRONSHORTCUT",
     "HYBRIDMOE",
     "QWEN35",
     "QWEN4EXP",
@@ -999,6 +1001,7 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     "KimiK3ForConditionalGeneration": "KIMIK3",
     "KimiK31ForConditionalGeneration": "KIMIK3",
     "NemotronForCausalLM": "NEMOTRONNAS",
+    "Nemotron4ForConditionalGeneration": "NEMOTRONSHORTCUT",
     "DeciLMForCausalLM": "NEMOTRONNAS",
     "NemotronHForCausalLM": "NEMOTRONH",
     "NemotronH_Omni_Reasoning_V3": "NEMOTRONH",

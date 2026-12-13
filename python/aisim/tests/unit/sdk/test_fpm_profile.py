@@ -3173,6 +3173,18 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
             entry_point(request)
 
 
+def test_nemotron_shortcut_profile_has_no_sol_roofline(profile_dict, checkpoint_configs):
+    # The shortcut family is registered for fitted estimators only; it has no
+    # op graph, so auto must keep the profile on direct interpolation.
+    profile_dict["architecture"] = "Nemotron4ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    request = _request(profile_dict)
+    facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
+    assert facts["registered"] is True
+    assert facts["supports_sol"] is False
+    assert "method='direct'" in facts["unsupported_sol_reason"]
+
+
 @pytest.mark.parametrize(
     "architecture",
     [

@@ -1456,6 +1456,9 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         )
 
     layers = config.get("num_hidden_layers")
+    if layers is None and architecture == "Nemotron4ForConditionalGeneration":
+        layer_types = config.get("layer_types")
+        layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
     if layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):
@@ -1790,6 +1793,8 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         d = extra_params.qk_nope_head_dim
     elif architecture == "DeepseekV41ForCausalLM":
         extra_params = common.DeepSeekV41Config.from_text_config(config)
+    elif architecture == "Nemotron4ForConditionalGeneration":
+        extra_params = common.NemotronShortcutConfig.from_text_config(config)
     elif architecture == "DeepseekV4ForCausalLM":
         compress_ratios = tuple(config["compress_ratios"])
         if len(compress_ratios) < layers:

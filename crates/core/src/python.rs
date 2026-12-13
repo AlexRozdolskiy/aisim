@@ -3269,7 +3269,7 @@ fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> 
         Ok(family.is_none()
             || matches!(
                 family.as_deref(),
-                Some("NEMOTRONH" | "QWEN35" | "QWEN4EXP" | "KIMIK3")
+                Some("NEMOTRONH" | "NEMOTRONSHORTCUT" | "QWEN35" | "QWEN4EXP" | "KIMIK3")
             ))
     })
     .context("cannot resolve the checkpoint architecture in the SDK model registry")
@@ -9045,6 +9045,93 @@ mod tests {
         .unwrap();
         assert_eq!(role.rank.kv_cache_groups.len(), 2);
         assert!(role.rank.kv_cache_capacity_bytes.unwrap() > 0);
+    }
+
+    #[test]
+    fn nemotron_shortcut_profile_replay_requires_gdp_state() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().to_str().unwrap();
+        let architecture = "Nemotron4ForConditionalGeneration";
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [architecture]}).to_string(),
+        )
+        .unwrap();
+        let worker = ForwardPassWorkerType::Decode;
+        let mut identity = ForwardPassPerfModelConfig::new(
+            model_path,
+            "b300_sxm",
+            crate::BackendKind::Vllm,
+            worker,
+        );
+        identity.estimation_mode = EstimationMode::FpmRegression;
+        identity.backend_version = Some("0.25.1".into());
+        identity.moe_tp_size = Some(1);
+        identity.moe_ep_size = Some(1);
+        // A token-only profile: it reserves attention KV but no GDP request state.
+        identity.fpm_profile = Some(serde_json::from_value(serde_json::json!({
+            "schema_version":1, "model":model_path, "model_revision":"local-test",
+            "architecture":architecture, "context_length":4096, "num_experts":1,
+            "provenance":"Synthetic state-cache test fixture.",
+            "deployments":[{
+                "system":"b300_sxm", "backend":"vllm", "backend_version":"0.25.1",
+                "tp":1,"dp":1,"moe_tp":1,"moe_ep":1,"gemm_quant_mode":"bfloat16",
+                "moe_quant_mode":"bfloat16","fmha_quant_mode":"bfloat16","comm_quant_mode":"half",
+                "kv_cache_dtype":"bfloat16",
+                "resources":{"weights_bytes":100,"activations_bytes":20,"runtime_overhead_bytes":30,
+                    "comm_overhead_bytes":50,"max_num_tokens":8192,"max_batch_size":1024,
+                    "provenance":"Synthetic allocation.", "cache_layout":"linear","kv_bytes_per_token":16}
+            }]
+        })).unwrap());
+        let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+        model
+            .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+            .unwrap();
+        let saved = model
+            .save_state_snapshot(
+                &dir.path().join("snapshot"),
+                &crate::StateSnapshotOptions::default(),
+            )
+            .unwrap();
+        let mut role = ReplayRoleConfig::default();
+        role.rank.enable_prefix_caching = false;
+        role.rank.block_size = 16;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::to_value(saved).unwrap(),
+        };
+        let error = resolve_role_timing(
+            &mut role.clone(),
+            false,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .err()
+        .expect("GDP state must be declared");
+        assert!(
+            error
+                .to_string()
+                .contains("do not account for per-request state"),
+            "{error:#}"
+        );
+        role.rank.num_gpu_blocks = 16;
+        role.rank.kv_cache_bytes_per_token = Some(16);
+        role.rank.state_cache =
+            Some(serde_json::from_value(serde_json::json!({"bytes_per_request": 128})).unwrap());
+        resolve_role_timing(
+            &mut role,
+            true,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .unwrap();
     }
 
     #[test]

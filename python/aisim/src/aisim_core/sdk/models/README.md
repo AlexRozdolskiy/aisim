@@ -112,6 +112,7 @@ Each model class has a `create(cls, model_info, model_config, backend_name)` cla
 | HybridMoEModel | Passes MoE args + calls `set_hybrid_config()` after construction |
 | NemotronNas | Applies block configs from `extra_params` after construction |
 | Qwen35Model | Standard args, simple wrapper |
+| NemotronShortcutModel | Passes MoE args and the raw config (quantization and module exclusions for resident weights) |
 
 ### Key Files
 
@@ -143,6 +144,7 @@ Current wiring status per family:
 | MINIMAXM3 (`minimax_m3.py`) | builder (fused only; shared triplet stays hand-wired) | not wired — raises `ValueError` on `moe_comm_backend` |
 | QWEN35 (`qwen35.py`), GEMMA4 (`gemma4.py`), NEMOTRONH (`nemotron_h.py`), DEEPSEEKV4 (`deepseek_v4.py`) | hand-wired MoE spans | not wired (builder adoption is backlog; DeepSeek-V4 owns its own MegaMoE path) |
 | QWEN4EXP (`qwen4_exp.py`) | rides QWEN35's hand-wired spans | not wired |
+| NEMOTRONSHORTCUT (`nemotron_shortcut.py`) | none: no op-level graph, timed by a fitted estimator | not wired |
 
 Moving the remaining hand-wired MoE spans (including the DeepSeek fused spans, whose generation dialect differs from the builder's transcription) onto the builder is tracked backlog, not a prerequisite for large-EP work: a family becomes large-EP-ready by adopting the builder for its MoE block and joining `LARGE_EP_READY_FAMILIES`.
 

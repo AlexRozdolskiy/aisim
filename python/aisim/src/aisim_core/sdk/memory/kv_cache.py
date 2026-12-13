@@ -1961,6 +1961,11 @@ class NaiveKVCacheEstimator:
         if not isinstance(architectures, list) or not all(isinstance(name, str) for name in architectures):
             raise ValueError(f"HF config architectures must be a list of strings, got {architectures!r}")
         architecture = next(iter(architectures), None)
+        if any(ARCHITECTURE_TO_MODEL_FAMILY.get(name) == "NEMOTRONSHORTCUT" for name in architectures):
+            raise ValueError(
+                "naive KV-cache estimation does not support Nemotron shortcut GDP state and sparse-attention "
+                "indexer caches; use runtime cache reservations or qualified FPM resource geometry"
+            )
         # V4.1 shares a compressed representation with source-layer ownership and position-dependent growth.
         # The original V4 checkpoints, including sgl-project's deepseek_ref exports, have no such ownership.
         model_type = hf_config.get("model_type")

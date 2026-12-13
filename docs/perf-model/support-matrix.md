@@ -61,6 +61,23 @@ marks every row of this checkpoint `FAIL` with `ENCODER_UNSUPPORTED`,
 because the export declares a vision encoder that AISim does not
 model; the SDK tests cover the text path.
 
+Nemotron shortcut checkpoints that declare `Nemotron4ForConditionalGeneration`
+(vLLM `nemotron_shortcut`) build from the nested `text_config`. AISim reads
+the layer kinds — gated delta product (GDP) mixers, attention (sparse, with a
+128-dim indexer, when the config sets `index_topk`), dense MLP and shortcut
+latent MoE — and `tie_word_embeddings`, which `text_config` must declare. It
+computes attention KV per token and resident weights on one rank, with routed
+experts in BF16 or MXFP8 as the checkpoint declares them; the configured
+`moe_quant_mode` does not change resident weights. It has no operation graph:
+`op_level` estimation is refused, so time Nemotron shortcut with
+`fpm_regression` or `fpm_learned`. The GDP state per request and, with sparse
+attention, the indexer keys per token are not derived, so token capacity from
+a memory budget is refused. Supply an FPM profile with measured resources, or
+for replay set `kv_cache.capacity.blocks`, `kv_cache.bytes_per_token`
+(attention K/V plus any indexer keys) and the
+[state cache](../replay/engine/kv-cache.md#state-cache).
+Vision and the MTP layers are not modeled.
+
 The bundled `nvidia/Qwen3.5-397B-A17B-NVFP4-V2` export has the same text
 configuration as `nvidia/Qwen3.5-397B-A17B-NVFP4` and a different
 quantization recipe. Its routed experts are NVFP4. Its Gated DeltaNet (GDN)

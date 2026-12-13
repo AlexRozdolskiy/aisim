@@ -724,6 +724,10 @@ def _derive_num_moe_layers(info: dict) -> int:
     if not info.get("num_experts") or not info.get("topk"):
         return 0
     extra_params = info.get("extra_params")
+    if isinstance(extra_params, common.NemotronShortcutConfig):
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        return extra_params.count(MOE_LAYER_KINDS)
     if isinstance(extra_params, common.NemotronHConfig):
         return extra_params.hybrid_override_pattern.count("E")
     if isinstance(extra_params, common.HybridMoEConfig):
@@ -983,6 +987,9 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
     elif quant_algo == "mxfp4":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_mxfp4
+    elif quant_algo == "mxfp8" and architecture == "Nemotron4ForConditionalGeneration":
+        # Only routed experts are MXFP8; every other linear stays BF16.
+        overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
     elif quant_algo == "compressed-tensors":
         # Parse the quantization_config to find which layer categories are quantized.
         # Only set overrides for quantized categories; unset modes fall through to the
@@ -1599,6 +1606,11 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
             return False
         # 'E' in pattern means MoE layers are present
         return "E" in extra_params.hybrid_override_pattern
+    if family == "NEMOTRONSHORTCUT":
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.NemotronShortcutConfig) and extra_params.count(MOE_LAYER_KINDS) > 0
     return False
 
 
@@ -1612,3 +1624,6 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
     if nextn <= 0:
         return 1.0
     return (nextn + num_layers) / num_layers
+
+
+MXFP8_BLOCK_SIZE = 32
