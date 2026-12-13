@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from aisim.sdk.config_adapter import AdapterOverrides, InferenceXSource, adapt_config
-from aisim.sdk.config_adapter.dsv41_vllm import effective_max_active_seqs
+from aisim.sdk.config_adapter.dsv41_vllm import effective_max_active_seqs, load_dsv41_recipe
 
 pytestmark = pytest.mark.unit
 
@@ -56,33 +56,49 @@ B300_RECIPE = {
 }
 
 
-def _config(hardware, recipe, spec_method="dspark"):
+def _config(hardware, spec_method="dspark"):
+    """A record with exactly the fields InferenceX rows carry (INFERENCEX_CONFIG_FIELDS)."""
     return {
-        "config_id": 41,
+        "model": "dsv41",
         "hardware": hardware,
         "framework": "vllm",
-        "silicon_model": "dsv41",
         "precision": "fp4",
         "spec_method": spec_method,
         "disagg": False,
         "is_multinode": False,
+        "prefill_tp": 4,
+        "prefill_ep": 4,
+        "prefill_dp_attention": False,
+        "prefill_num_workers": 1,
         "decode_tp": 4,
         "decode_ep": 4,
         "decode_dp_attention": False,
         "decode_num_workers": 1,
-        "num_prefill_gpu": 0,
-        "prefill_num_workers": 0,
-        "prefill_tp": 1,
-        "prefill_ep": 1,
-        "prefill_dp_attention": False,
+        "num_prefill_gpu": 4,
         "num_decode_gpu": 4,
-        "recipe": recipe,
     }
 
 
 def _adapt(hardware, recipe, conc, **config):
-    source = InferenceXSource(_config(hardware, recipe, **config), {"id": "b", "isl": 1024, "osl": 128, "conc": conc})
+    source = InferenceXSource(
+        _config(hardware, **config), {"id": "b", "isl": 1024, "osl": 128, "conc": conc}, recipe=recipe
+    )
     return adapt_config(source, AdapterOverrides(backend_version="0.33.0")).outcomes[0]
+
+
+def test_record_without_a_recipe_is_rejected_not_guessed():
+    source = InferenceXSource(_config("h200"), {"id": "b", "isl": 1024, "osl": 128, "conc": 1})
+    outcome = adapt_config(source).outcomes[0]
+    assert outcome.status == "rejected"
+    assert "explicit input" in outcome.diagnostics[-1].message
+
+
+def test_recipe_file_round_trips(tmp_path):
+    import json
+
+    path = tmp_path / "recipe.json"
+    path.write_text(json.dumps(H200_RECIPE))
+    assert _adapt("h200", load_dsv41_recipe(path), 128).status == "adapted"
 
 
 def test_h200_dspark_point_maps_model_speculation_and_scheduler():

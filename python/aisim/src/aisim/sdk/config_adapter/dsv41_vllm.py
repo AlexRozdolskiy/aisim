@@ -3,15 +3,18 @@
 
 """DeepSeek-V4.1 on vLLM: recipe flags of one InferenceX operating point to replay controls.
 
-The InferenceX adapter calls ``map_dsv41_vllm_point`` for a ``dsv41`` record. The record's
-``recipe`` mapping carries the launch flags of the deployment, with per-point values keyed by
-``c<concurrency>``, and the ``speculative_config`` it launched with. Only flags that change
+The InferenceX adapter calls ``map_dsv41_vllm_point`` for a ``dsv41`` record. InferenceX records
+hold topology and metrics only, so the launch flags are an explicit input
+(``InferenceXSource.recipe``, or a JSON/YAML file through ``load_dsv41_recipe``): per-point values
+keyed by ``c<concurrency>``, and the ``speculative_config`` the deployment launched with. Only flags that change
 serving behavior in the replay model are mapped; anything else is left to the recipe.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 # The golden acceptance length counts the bonus token (vLLM v0.33.0 4ba787ec,
@@ -19,6 +22,20 @@ from typing import Any
 # _acceptance_length_to_rates uses drafts = length - 1). AISim's expected accepted tokens
 # excludes it, so the replay input is the length minus one.
 DSPARK_DEFAULT_DRAFT_LAYERS = 3
+
+
+def load_dsv41_recipe(path: str | Path) -> dict[str, Any]:
+    """Read the explicit launch recipe from a JSON or YAML file."""
+    text = Path(path).read_text()
+    if Path(path).suffix.lower() in {".yaml", ".yml"}:
+        import yaml
+
+        data = yaml.safe_load(text)
+    else:
+        data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("recipe file must hold a mapping")
+    return data
 
 
 def effective_max_active_seqs(

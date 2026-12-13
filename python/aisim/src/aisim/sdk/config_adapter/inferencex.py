@@ -128,6 +128,9 @@ class InferenceXSource:
     config: Mapping[str, Any]
     benchmark: Mapping[str, Any]
     source_reference: str | None = None
+    # Launch flags the record does not carry (InferenceX rows hold topology and metrics only).
+    # Required for DeepSeek-V4.1-Flash; see ``dsv41_vllm.load_dsv41_recipe`` for the file form.
+    recipe: Mapping[str, Any] | None = None
 
 
 def _integer(record: Mapping[str, Any], key: str) -> int:
@@ -279,7 +282,12 @@ def adapt_inferencex(source: InferenceXSource, overrides: AdapterOverrides) -> A
                 raise ValueError("DeepSeek-V4.1 import is supported for vLLM only")
             from .dsv41_vllm import map_dsv41_vllm_point
 
-            replay_controls = map_dsv41_vllm_point(config.get("recipe") or {}, concurrency, model_path)
+            if not source.recipe:
+                raise ValueError(
+                    "DeepSeek-V4.1 import needs the launch recipe as an explicit input "
+                    "(InferenceXSource.recipe); InferenceX records do not carry it"
+                )
+            replay_controls = map_dsv41_vllm_point(source.recipe, concurrency, model_path)
             if bool(replay_controls.get("speculation")) != speculative:
                 raise ValueError("recipe speculative-config disagrees with the record's spec_method")
             if speculative:
