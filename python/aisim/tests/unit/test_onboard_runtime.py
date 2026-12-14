@@ -2306,7 +2306,7 @@ def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_pat
 def test_historical_grouped_plan_repairs_files_with_retained_collection(tmp_path, capsys, smoke):
     from aisim.support import plan
 
-    from .test_support_plan import _seed_verified_plan_archive
+    from .test_support_plan import _assert_estimator_refresh, _file_contents, _seed_verified_plan_archive
 
     _, _, request, _ = _imported(tmp_path, capsys, layout="mamba_hybrid", capacity_multiplier=10)
     root = tmp_path / "collection"
@@ -2325,13 +2325,12 @@ def test_historical_grouped_plan_repairs_files_with_retained_collection(tmp_path
         plan.create_plan(request, root, overwrite=True)
     pilot.unlink()
     plan.check_plan(request, root, allow_missing=True)
-    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    before = _file_contents(root)
+    before["predict/pilot.yaml"] = original
     assert (
         cli.main(["onboard", "plan", "-c", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"]) == 0
     )
-    assert pilot.read_bytes() == original
-    assert {path: path.read_bytes() for path in before} == before
-    assert json.loads((root / "support-plan.json").read_text()) == historical
+    _assert_estimator_refresh(root, before, _file_contents(root), refresh_validation=True)
     plan.check_plan(request, root, for_collection=True)
 
 
