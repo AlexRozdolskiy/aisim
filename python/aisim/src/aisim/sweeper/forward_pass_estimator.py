@@ -83,9 +83,9 @@ def resolve_estimator_preflight(
         # Self-contained timing needs hardware, not an unrelated operation pin.
         # An unavailable hardware definition still needs the pin's normal
         # hardware-only loader; do not treat an arbitrary directory as evidence.
-        hardware_roots = _snapshot_hardware_systems_paths(
-            {**resolved, "systems_paths": request_systems_paths(configured, require_directories=False)}
-        )
+        # Keep omitted roots empty so packed hardware can win over ambient SDK
+        # roots. Version-policy resolution consults ambient roots separately.
+        hardware_roots = _snapshot_hardware_systems_paths({**resolved, "systems_paths": tuple(configured or ())})
         if is_system_spec(_read_system_spec_from_paths(tuple(hardware_roots), resolved.get("system"))):
             return {**resolved, "systems_paths": hardware_roots}
     if dataset_config is not None:

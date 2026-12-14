@@ -4748,9 +4748,11 @@ def packed_capacity_request(tmp_path_factory):
     return raw, str(snapshot / "perf_db" / "systems")
 
 
-def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request, monkeypatch):
+@pytest.mark.parametrize("ambient", [None, "environment", "sdk"])
+def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request, tmp_path, monkeypatch, ambient):
     from aisim.runner import _materialize_engine_execution_spec
-    from aisim_core.sdk import memory
+    from aisim.sweeper.forward_pass_estimator import resolve_estimator_preflight
+    from aisim_core.sdk import memory, perf_database
 
     raw, hardware = packed_capacity_request
     control = deepcopy(raw)
@@ -4758,11 +4760,21 @@ def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request
     control_spec = prediction_to_replay_spec(_alias_prediction(control))
     expected = _materialize_engine_execution_spec(control_spec, trace_block_size=_BLOCK, record_per_request=True)
     expected_blocks = expected["spec"]["engine"]["rank"]["num_gpu_blocks"]
+    if ambient is not None:
+        other_hardware = tmp_path / "b200-only"
+        other_hardware.mkdir()
+        shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", other_hardware)
+        if ambient == "environment":
+            monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other_hardware))
+        else:
+            perf_database.set_systems_paths([str(other_hardware)])
     monkeypatch.setattr(
         "aisim_core.data.default_systems.default_systems_path", lambda: pytest.fail("expanded omitted snapshot roots")
     )
     spec = prediction_to_replay_spec(_alias_prediction(raw))
-    assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == []
+    config = spec.backend_deployment.agg_engine_args["timing_model"]["config"]
+    assert config["systems_paths"] == []
+    assert resolve_estimator_preflight(None, dataset_config=config)["systems_paths"] == [hardware]
     capacities = []
     estimate = memory.estimate_num_gpu_blocks
 
@@ -4781,6 +4793,29 @@ def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request
     finally:
         runner.close()
     assert len(capacities) >= 2 and set(capacities) == {expected_blocks}
+
+
+@pytest.mark.parametrize("invalid", ["gpu: {}", "node: {}", "gpu: []\nnode: {}", "{}", "- not-a-spec"])
+def test_snapshot_capacity_rejects_present_partial_hardware(tmp_path, invalid):
+    from aisim_core.sdk.rust_engine_step import _snapshot_capacity_inputs, _snapshot_hardware_systems_paths
+
+    first = tmp_path / "first"
+    first.mkdir()
+    # Policy and other non-spec YAML are expected in a systems root. They do
+    # not shadow the requested hardware; a same-named partial file does.
+    (first / "query_versions.yaml").write_text("defaults: {}")
+    config = {
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "backend_version": "0.32.0",
+        "systems_paths": [str(first), str(PACKAGED_SYSTEMS_DIR)],
+    }
+    assert _snapshot_hardware_systems_paths(config) == [str(PACKAGED_SYSTEMS_DIR)]
+    path = first / f"{_SYSTEM}.yaml"
+    path.write_text(invalid)
+    for resolve in (_snapshot_hardware_systems_paths, _snapshot_capacity_inputs):
+        with pytest.raises(ValueError, match=str(path)):
+            resolve(config)
 
 
 def test_packed_kv_fraction_uses_saved_hardware_offline(packed_capacity_request, tmp_path, monkeypatch):

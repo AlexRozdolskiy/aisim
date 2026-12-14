@@ -1639,7 +1639,7 @@ def _worker_engine_args(
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
             systems_paths=(
                 tuple(timing.systems_paths or engine.systems_paths or ())
-                if saved and dataset_pinned
+                if preserve_snapshot_roots
                 else roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot)
             ),
             # A rank hosting the vision tower prices encoder calls through the same estimator.

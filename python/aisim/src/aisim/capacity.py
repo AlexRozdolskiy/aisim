@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import nullcontext
-from functools import cache
+from functools import cache, partial
 from typing import Any
 
 from aisim_core.sdk.memory import estimate_state_cache as estimate_state_cache
@@ -262,29 +262,17 @@ def materialize_aic_num_gpu_blocks(
     if attention_dp is not None and dp > 1:
         lowered["dp_size"] = dp
 
-    if _materialize_profile_cache_groups(lowered, memory_diagnostics):
-        return finish_lowering(lowered)
-    if lowered.get("num_gpu_blocks") is not None:
-        return finish_lowering(lowered)
-    backend = lowered.get("aic_backend")
-    if backend is None:
-        return finish_lowering(lowered)
-    if not isinstance(backend, str) or backend not in DEFAULT_BACKEND_VERSIONS:
-        supported = ", ".join(sorted(DEFAULT_BACKEND_VERSIONS))
-        raise ValueError(
-            f"AIC KV cache capacity estimation does not support {backend!r}; supported backends: {supported}"
-        )
-    model = lowered.get("aic_model_path")
-    if not model:
-        raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
-
     capacity_systems_path = lowered.get("systems_path")
     snapshot_hardware = False
     from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
 
-    if canonical_result is not None and (
-        resolved["estimation_mode"] in {"fpm_learned", "fpm_regression"}
-        or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
+    if (
+        lowered.get("num_gpu_blocks") is None
+        and canonical_result is not None
+        and (
+            resolved["estimation_mode"] in {"fpm_learned", "fpm_regression"}
+            or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
+        )
     ):
         from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
@@ -305,8 +293,28 @@ def materialize_aic_num_gpu_blocks(
         snapshot_hardware = bool(roots)
         # Hardware discovery is local sizing state, not authored alias policy.
         lowered["timing_model"]["config"]["systems_paths"] = policy_roots
-    elif (timing_system_roots and canonical_result is None) or (
-        canonical_result is not None and not resolved["systems_paths"]
+
+    if _materialize_profile_cache_groups(
+        lowered, memory_diagnostics, systems_path=capacity_systems_path, snapshot_hardware=snapshot_hardware
+    ):
+        return finish_lowering(lowered)
+    if lowered.get("num_gpu_blocks") is not None:
+        return finish_lowering(lowered)
+    backend = lowered.get("aic_backend")
+    if backend is None:
+        return finish_lowering(lowered)
+    if not isinstance(backend, str) or backend not in DEFAULT_BACKEND_VERSIONS:
+        supported = ", ".join(sorted(DEFAULT_BACKEND_VERSIONS))
+        raise ValueError(
+            f"AIC KV cache capacity estimation does not support {backend!r}; supported backends: {supported}"
+        )
+    model = lowered.get("aic_model_path")
+    if not model:
+        raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
+
+    if not snapshot_hardware and (
+        (timing_system_roots and canonical_result is None)
+        or (canonical_result is not None and not resolved["systems_paths"])
     ):
         from .sweeper.forward_pass_estimator import resolve_estimator_preflight
 
@@ -410,13 +418,19 @@ def materialize_aic_num_gpu_blocks(
     return finish_lowering(lowered)
 
 
-def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str, Any] | None) -> bool:
+def _materialize_profile_cache_groups(
+    raw: dict[str, Any],
+    diagnostics: dict[str, Any] | None,
+    *,
+    systems_path: str | list[str] | None,
+    snapshot_hardware: bool,
+) -> bool:
     """Transport the canonical grouped byte budget without a scalar capacity."""
     profile = raw.get("aic_fpm_profile")
     if profile is None:
         return False
     from aisim_core.sdk.fpm_profile import load_fpm_profile
-    from aisim_core.sdk.memory import estimate_kv_cache
+    from aisim_core.sdk.memory import _with_snapshot_hardware, estimate_kv_cache
 
     identity = {
         "model": raw.get("aic_model_path"),
@@ -451,7 +465,10 @@ def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str
         for name in ("aic_nextn", "nextn"):
             if name in raw and raw[name] != depth:
                 raise ValueError(f"{name} conflicts with canonical timing configuration")
-    estimate = estimate_kv_cache(
+    # Grouped and scalar capacity must use the same fresh hardware definition
+    # and concrete deployment release, independently of restored timing roots.
+    estimate_cache = partial(_with_snapshot_hardware, estimate_kv_cache) if snapshot_hardware else estimate_kv_cache
+    estimate = estimate_cache(
         identity.pop("model"),
         identity.pop("system"),
         identity.pop("backend"),
@@ -462,7 +479,7 @@ def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str
         memory_fraction_kind="of_total",
         memory_fraction_value=raw.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION),
         cuda_graph_reserved_bytes=raw.get("cuda_graph_reserved_bytes", 0),
-        systems_path=raw.get("systems_path"),
+        systems_path=systems_path,
         fpm_profile=profile,
         nextn=depth,
         **{

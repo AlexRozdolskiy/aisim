@@ -1140,8 +1140,15 @@ def _first_snapshot_hardware_root(roots: list[str], system: str) -> list[str]:
     # Memory's database discovery can prefer a later root with timing tables.
     # Capacity instead belongs to the first applicable hardware definition.
     for root in roots:
-        if is_system_spec(_read_system_spec_from_paths((root,), system)):
-            return [root]
+        path = Path(root) / f"{system}.yaml"
+        if not path.exists():
+            continue
+        # This is a lookup of one requested system, not directory discovery:
+        # unrelated policy/manifest YAML cannot match this exact filename.
+        spec = _read_system_spec_from_paths((root,), system)
+        if not isinstance(spec, dict) or not is_system_spec(spec):
+            raise ValueError(f"invalid hardware YAML {path}: expected gpu and node mappings")
+        return [root]
     return roots
 
 

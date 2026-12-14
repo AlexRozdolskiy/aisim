@@ -226,6 +226,60 @@ def _prediction(profile, root, *, dep=False):
     }
 
 
+@pytest.mark.parametrize("include_default", [False, True])
+def test_packed_grouped_snapshot_capacity_uses_requested_hardware(grouped_case, tmp_path, monkeypatch, include_default):
+    from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_execution_spec
+    from aisim_core.sdk import RustForwardPassPerfModel, memory
+
+    profile, root = grouped_case
+    raw = _prediction(profile, root)
+    raw["engine"]["transfer_policy"] = []  # Synthetic direct rows need no empirical transfers.
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    config = {
+        key: value
+        for key, value in spec.backend_deployment.agg_engine_args["timing_model"]["config"].items()
+        if key not in {"gpu_memory_utilization", "cuda_graph_reserved_bytes"}
+    }
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        saved = perf.save_state_snapshot(tmp_path / "packed", include_perf_db=True)
+    finally:
+        perf.close()
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    system = yaml.safe_load((root / "h200_sxm.yaml").read_text())
+    system["gpu"]["mem_capacity"] = 8192
+    (hardware / "h200_sxm.yaml").write_text(yaml.safe_dump(system))
+    # This root supplies hardware, not the already agreed deployment release.
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm:\n    current: 0.35.0\n")
+    roots = [str(hardware), *(["default"] if include_default else [])]
+    raw["engine"]["systems_paths"] = roots
+    raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"] = saved["estimator_config"]
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == roots
+    capacities = []
+    estimate = memory.estimate_kv_cache
+
+    def record(*args, **kwargs):
+        value = estimate(*args, **kwargs)
+        capacities.append((kwargs["systems_path"], kwargs["backend_version"], value["total_kv_size_bytes"]))
+        return value
+
+    monkeypatch.setattr(memory, "estimate_kv_cache", record)
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=64, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    # Hand-sized fixture: floor(8192 * .9) - (100 + 20 + 30 + 50).
+    # Packed hardware would instead leave 3486 bytes.
+    assert rank["kv_cache_capacity_bytes"] == 7172
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 2
+    finally:
+        runner.close()
+    assert len(capacities) >= 2
+    assert all(item == ([str(hardware)], "0.25.1", 7172) for item in capacities)
+
+
 def _mixed_profile(profile):
     profile = deepcopy(profile)
     resources = profile["deployments"][0]["resources"]
