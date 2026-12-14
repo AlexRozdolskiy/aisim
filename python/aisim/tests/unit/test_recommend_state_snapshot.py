@@ -4832,6 +4832,44 @@ def test_packed_capacity_diagnostics_honor_flat_hardware_override(packed_capacit
         runner.close()
 
 
+@pytest.mark.parametrize("hardware_current", ["0.32.0", "0.35.0"])
+def test_packed_capacity_keeps_policy_separate_from_hardware(
+    packed_capacity_request, tmp_path, monkeypatch, hardware_current
+):
+    from aisim import _runtime
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory
+
+    raw, _ = packed_capacity_request
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    hardware = _policy_root(tmp_path / "hardware", current=hardware_current)
+    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    roots = [str(policy), str(hardware)]
+    raw = deepcopy(raw)
+    raw["engine"]["systems_paths"] = roots
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    expected = materialize_aic_num_gpu_blocks(deepcopy(spec.backend_deployment.agg_engine_args))["num_gpu_blocks"]
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.pop("num_gpu_blocks", None)
+    rank["timing_model"]["config"]["systems_paths"] = roots
+    blocks = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        actual = estimate(*args, **kwargs)
+        blocks.append(actual)
+        return actual
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    assert report["completed_requests"] == 8
+    assert blocks and set(blocks) == {expected}
+
+
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("override", [False, True])
 def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path, monkeypatch, fixed, override):
@@ -4883,6 +4921,30 @@ def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path
     assert (
         actual["spec"]["engine"]["rank"]["num_gpu_blocks"] == expected["spec"]["engine"]["rank"]["num_gpu_blocks"] > 0
     )
+    # Exercise the public native wire without Python's hardware rebasing or
+    # precomputed capacity. Only the snapshot reference has been relocated.
+    from aisim import _runtime
+
+    direct = deepcopy(expected)
+    rank = direct["spec"]["engine"]["rank"]
+    rank["timing_model"]["config"] = saved
+    native_blocks = []
+    if not fixed:
+        from aisim_core.sdk import memory
+
+        estimate = memory.estimate_num_gpu_blocks
+
+        def record(*args, **kwargs):
+            blocks = estimate(*args, **kwargs)
+            native_blocks.append(blocks)
+            return blocks
+
+        monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+        rank.pop("num_gpu_blocks", None)
+    report = json.loads(_runtime.run_replay_json(json.dumps(direct)))
+    assert report["completed_requests"] == 8
+    if not fixed:
+        assert native_blocks and set(native_blocks) == {expected["spec"]["engine"]["rank"]["num_gpu_blocks"]}
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8
@@ -4891,7 +4953,10 @@ def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path
 
 
 @pytest.mark.parametrize("requested", ["0.32.0", "current"])
-def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(tmp_path, monkeypatch, requested):
+@pytest.mark.parametrize("hardware_current", ["0.31.0", "0.35.0"])
+def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(
+    tmp_path, monkeypatch, requested, hardware_current
+):
     from aisim.sweeper import kv_estimate
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search import Sweeper
@@ -4903,7 +4968,7 @@ def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(tmp_pa
     policy = tmp_path / "policy-only"
     policy.mkdir()
     (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
-    hardware = _policy_root(tmp_path / "hardware", current="0.31.0")
+    hardware = _policy_root(tmp_path / "hardware", current=hardware_current)
     (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
     raw = _planner_request(snapshot, mode="aggregated")
     raw["engine"].update(model=model, backend_version="0.32.0", systems_paths=[str(policy), str(hardware)])
@@ -4965,6 +5030,13 @@ def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(tmp_pa
     prediction = _alias_prediction(raw).model_dump(mode="json")
     assert _replay(prediction).metrics["completed_requests"] == 8
 
+    # Capacity does not grant ordinary operation queries an unlisted release.
+    if hardware_current == "0.35.0":
+        from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_database
+
+        with pytest.raises(UnlistedQueryVersionError):
+            get_database(_SYSTEM, "vllm", "0.32.0", systems_paths=[str(hardware)], allow_missing_data=True)
+
     # A literal deployment cannot reinterpret a saved alias under a different policy.
     mismatch = deepcopy(raw)
     mismatch["engine"]["systems_paths"] = [str(hardware)]
@@ -4984,6 +5056,7 @@ def test_snapshot_capacity_observes_new_first_hardware_without_resetting_sdk(tmp
     first_hardware.unlink()
     perf_database.set_systems_paths([str(first), str(later)])
     assert perf_database.load_system_spec(_SYSTEM, [str(first)]) == {}
+
     raw = _planner_request(snapshot, mode="aggregated")
     raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0", systems_paths=[str(later)])
     raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
@@ -5002,6 +5075,69 @@ def test_snapshot_capacity_observes_new_first_hardware_without_resetting_sdk(tmp
     assert 0 < after == expected < before
     # Capacity's fresh definition must not mutate a prediction's cached view.
     assert perf_database.load_system_spec(_SYSTEM, [str(first)]) == {}
+
+
+def test_snapshot_capacity_observes_edited_hardware_without_resetting_sdk(tmp_path, monkeypatch, record_property):
+    from aisim import _runtime
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory, perf_database
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={})
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0", systems_paths=[str(hardware)])
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    wire["spec"]["engine"]["rank"].pop("num_gpu_blocks", None)
+    cached = perf_database.get_database(
+        _SYSTEM, "vllm", "0.32.0", systems_paths=[str(hardware)], allow_missing_data=True
+    )
+    original_memory = cached.system_spec["gpu"]["mem_capacity"]
+    native_blocks = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        blocks = estimate(*args, **kwargs)
+        native_blocks.append(blocks)
+        return blocks
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+
+    def size():
+        python_blocks = materialize_aic_num_gpu_blocks(deepcopy(args))["num_gpu_blocks"]
+        native_blocks.clear()
+        report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+        assert report["completed_requests"] == 8
+        assert native_blocks and set(native_blocks) == {python_blocks}
+        return python_blocks
+
+    before = size()
+    path = hardware / f"{_SYSTEM}.yaml"
+    definition = yaml.safe_load(path.read_text())
+    definition["gpu"]["mem_capacity"] //= 2
+    path.write_text(yaml.safe_dump(definition))
+    after = size()
+    control = _policy_root(tmp_path / "control", current="0.32.0")
+    (control / path.name).write_text(path.read_text())
+    args["timing_model"]["config"]["systems_paths"] = [str(control)]
+    wire["spec"]["engine"]["rank"]["timing_model"]["config"]["systems_paths"] = [str(control)]
+    expected = size()
+    # Only physical memory changed. vLLM's 90% total-memory budget shrinks,
+    # while weights, activations, and runtime reservations stay fixed, so the
+    # remaining KV blocks fall to less than half. The independent root checks
+    # the answer without relying on the previously cached hardware definition.
+    record_property("capacity_blocks", {"before": before, "after": after, "fresh_root": expected})
+    record_property("gpu_memory_bytes", {"before": original_memory, "after": definition["gpu"]["mem_capacity"]})
+    assert 0 < after == expected < before
+    assert (
+        perf_database.get_database(_SYSTEM, "vllm", "0.32.0", systems_paths=[str(hardware)], allow_missing_data=True)
+        is cached
+    )
+    assert cached.system_spec["gpu"]["mem_capacity"] == original_memory
 
 
 def test_mixed_mode_search_keeps_snapshot_release_for_aggregate_learned_branch(tmp_path):

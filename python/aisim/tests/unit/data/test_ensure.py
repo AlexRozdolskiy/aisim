@@ -519,6 +519,7 @@ print(json.dumps({'outcome': outcome, 'revisions': observed, 'resolves': transpo
         ):
             child = subprocess.run(
                 [sys.executable, "-c", script, str(payload), stage, advertised, incoming],
+                cwd=Path(__file__).resolve().parents[3],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -786,6 +787,7 @@ print(json.dumps({'reason': reason, 'revisions': observed, 'bytes': sum(len(file
         workers = [
             subprocess.Popen(
                 [sys.executable, "-c", script, str(payload), stage],
+                cwd=Path(__file__).resolve().parents[3],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

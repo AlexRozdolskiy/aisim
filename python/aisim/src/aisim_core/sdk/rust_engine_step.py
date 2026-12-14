@@ -1106,15 +1106,10 @@ def _snapshot_restore_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
-    """Resolve snapshot capacity inputs without initializing the operation fleet.
-
-    An explicit default uses packed hardware when present, otherwise packaged
-    definitions. Other explicit roots keep their order and precedence.
-    Callers retain policy roots for unpacked saved aliases during sizing.
-    """
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, is_system_spec
-    from aisim_core.sdk.perf_database import _read_system_spec_from_paths, hardware_systems_paths
+def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
+    """Rebase packed roots and expand defaults for snapshot policy/hardware."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import hardware_systems_paths
 
     roots = tuple(config.get("systems_paths") or ())
     packed = _packed_snapshot_systems_root(config.get("estimator_config"))
@@ -1135,13 +1130,43 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
         roots = tuple(
             hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
         )
-    resolved = _resolve_forward_pass_systems_paths(roots)
+    return _resolve_forward_pass_systems_paths(roots)
+
+
+def _first_snapshot_hardware_root(roots: list[str], system: str) -> list[str]:
+    from aisim_core.data.systems import is_system_spec
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths
+
     # Memory's database discovery can prefer a later root with timing tables.
     # Capacity instead belongs to the first applicable hardware definition.
-    for root in resolved:
-        if is_system_spec(_read_system_spec_from_paths((root,), config.get("system"))):
+    for root in roots:
+        if is_system_spec(_read_system_spec_from_paths((root,), system)):
             return [root]
-    return resolved
+    return roots
+
+
+def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
+    """Resolve snapshot capacity hardware without initializing operation data.
+
+    An explicit default uses packed hardware when present, otherwise packaged
+    definitions. Other explicit roots keep their order and precedence.
+    Callers retain policy roots for unpacked saved aliases during sizing.
+    """
+    return _first_snapshot_hardware_root(_snapshot_systems_paths(config), config.get("system"))
+
+
+def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Native capacity's release and hardware, separate from restored timings."""
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    roots = _snapshot_systems_paths(config)
+    version = config.get("backend_version")
+    if version in {"current", "previous", "next"}:
+        slots = get_version_slots(config["system"], config["backend"], systems_paths=roots, snapshot_backed=True)
+        if slots is None or version not in slots:
+            raise ValueError(f"cannot resolve snapshot capacity version {version!r} on {config['system']}")
+        version = slots[version]
+    return {"systems_path": _first_snapshot_hardware_root(roots, config["system"]), "backend_version": version}
 
 
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})

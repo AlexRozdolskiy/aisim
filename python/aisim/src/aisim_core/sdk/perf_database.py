@@ -527,7 +527,11 @@ def load_hardware_spec(system_name: str) -> dict:
 
 @contextmanager
 def _fresh_system_spec(system_name: str, systems_paths: list[str]):
-    """Freeze one capacity request's hardware independently of prediction caches."""
+    """Freeze hardware for snapshot capacity whose release is already agreed.
+
+    Memory builds a request-local metadata database from this definition;
+    ordinary prediction databases and their version gate remain unchanged.
+    """
     paths = tuple(_normalize_systems_paths(systems_paths))
     specs = {**(_REQUEST_SYSTEM_SPECS.get() or {})}
     specs[(paths, system_name)] = _read_system_spec_from_paths(paths, system_name)
@@ -536,6 +540,22 @@ def _fresh_system_spec(system_name: str, systems_paths: list[str]):
         yield
     finally:
         _REQUEST_SYSTEM_SPECS.reset(token)
+
+
+def _get_capacity_database(system: str, backend: str, version: str, systems_paths) -> PerfDatabase | None:
+    scoped = _REQUEST_SYSTEM_SPECS.get()
+    if scoped is None:
+        return get_database(system, backend, version, systems_paths=systems_paths, allow_missing_data=True)
+    paths = tuple(_normalize_systems_paths(systems_paths if systems_paths is not None else get_systems_paths()))
+    spec = scoped.get((paths, system)) if scoped is not None else None
+    if spec is not None:
+        # The snapshot/deployment policy already validated this literal. The
+        # selected hardware root's catalog need not advertise it. Do not reuse
+        # or mutate a prediction template carrying an older hardware definition.
+        if version in _SLOT_ALIASES:
+            raise ValueError("snapshot capacity requires an agreed concrete backend version")
+        return PerfDatabase(system, backend, version, paths[0], _system_spec=spec)
+    return get_database(system, backend, version, systems_paths=systems_paths, allow_missing_data=True)
 
 
 def load_system_spec(
@@ -2704,6 +2724,8 @@ class PerfDatabase:
         database_mode: str | None = None,
         shared_layer: bool | None = None,
         strict_provenance: bool | None = None,
+        *,
+        _system_spec: dict | None = None,
     ) -> None:
         """
         Initialize the perf database.
@@ -2740,8 +2762,11 @@ class PerfDatabase:
         # HYBRID control. Read at query time by op get_empirical, so it can be retuned on
         # the (cached, shared) instance like the default database mode.
         self._transfer_policy: frozenset[common.TransferKind] = common.ALL_TRANSFERS
-        with open(os.path.join(systems_root, system + ".yaml")) as f:
-            self.system_spec = SystemSpec(yaml.load(f, Loader=yaml.SafeLoader))
+        if _system_spec is None:
+            with open(os.path.join(systems_root, system + ".yaml")) as f:
+                self.system_spec = SystemSpec(yaml.load(f, Loader=yaml.SafeLoader))
+        else:
+            self.system_spec = SystemSpec(_system_spec)
         self._default_database_mode = common.DatabaseMode.SILICON  # default mode is SILICON
 
         # Per-op-file source diagnostics (design §6.5 guardrail), lazily populated

@@ -2747,24 +2747,58 @@ fn aic_capacity_kwargs<'py>(
     } else {
         kwargs.set_item("systems_path", config.systems_path.as_deref())?;
     }
+    if let Some(roots) = config
+        .capacity_systems_paths
+        .as_ref()
+        .filter(|_| config.estimator_config.contains_key("state_snapshot"))
+    {
+        // Restore rebases timing inputs, but the captured capacity roots can
+        // still name the save-time packed directory. Resolve those roots and
+        // the agreed release together before either capacity callback, keeping
+        // separately authored hardware overrides and release policy intact.
+        let request = serde_json::json!({
+            "system": config.system,
+            "backend": config.backend,
+            "backend_version": config.capacity_backend_version.as_deref()
+                .unwrap_or_else(|| config.resolved_backend_version()),
+            "systems_paths": roots,
+            "estimator_config": config.estimator_config,
+        });
+        let request =
+            PyModule::import(py, "json")?.call_method1("loads", (request.to_string(),))?;
+        let inputs = PyModule::import(py, "aisim_core.sdk.rust_engine_step")?
+            .call_method1("_snapshot_capacity_inputs", (request,))?;
+        kwargs.update(inputs.cast()?)?;
+    }
     Ok(kwargs)
+}
+
+fn call_aic_capacity<'py>(
+    py: Python<'py>,
+    config: &AicTimingConfig,
+    method: &str,
+    kwargs: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let memory = PyModule::import(py, "aisim_core.sdk.memory")?;
+    let estimate = memory.getattr(method)?;
+    let args = (
+        config.model.as_str(),
+        config.system.as_str(),
+        config.backend.as_str(),
+    );
+    if config.estimator_config.contains_key("state_snapshot") {
+        memory
+            .getattr("_with_snapshot_hardware")?
+            .call((estimate, args.0, args.1, args.2), Some(kwargs))
+    } else {
+        estimate.call(args, Some(kwargs))
+    }
 }
 
 fn estimate_aic_num_gpu_blocks(config: &AicTimingConfig, role: &ReplayRoleConfig) -> Result<usize> {
     Python::attach(|py| -> PyResult<usize> {
-        let memory = PyModule::import(py, "aisim_core.sdk.memory")?;
         let kwargs = aic_capacity_kwargs(py, config, role)?;
-        memory
-            .getattr("estimate_num_gpu_blocks")?
-            .call(
-                (
-                    config.model.as_str(),
-                    config.system.as_str(),
-                    config.backend.as_str(),
-                ),
-                Some(&kwargs),
-            )?
-            .extract()
+        call_aic_capacity(py, config, "estimate_num_gpu_blocks", &kwargs)?.extract()
     })
     .map_err(|error| anyhow!("AIC KV-cache capacity estimation failed: {error}"))
 }
@@ -2774,18 +2808,10 @@ fn estimate_aic_grouped_budget(
     role: &ReplayRoleConfig,
 ) -> Result<crate::perfmodel::fpm::FpmCacheBudget> {
     let serialized = Python::attach(|py| -> PyResult<String> {
-        let memory = PyModule::import(py, "aisim_core.sdk.memory")?;
         let kwargs = aic_capacity_kwargs(py, config, role)?;
         kwargs.del_item("scheduler_block_size")?;
         kwargs.set_item("context_length", role.rank.max_model_len)?;
-        let budget = memory.getattr("estimate_kv_cache")?.call(
-            (
-                config.model.as_str(),
-                config.system.as_str(),
-                config.backend.as_str(),
-            ),
-            Some(&kwargs),
-        )?;
+        let budget = call_aic_capacity(py, config, "estimate_kv_cache", &kwargs)?;
         PyModule::import(py, "json")?
             .call_method1("dumps", (budget,))?
             .extract()

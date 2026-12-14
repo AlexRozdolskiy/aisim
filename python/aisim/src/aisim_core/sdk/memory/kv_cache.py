@@ -1479,12 +1479,11 @@ class KVCacheEstimator:
         apply_nextn(model_config, nextn)
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
-        database = perf_database.get_database(
+        database = perf_database._get_capacity_database(
             system,
             backend,
             "current" if backend_version is None else backend_version,
             systems_paths=systems_path,
-            allow_missing_data=True,
         )
         resolve_sglang_mla_compute(model_config, model_path, backend, database.version, database.system_spec)
         resolve_trtllm_mla_compute(model_config, model_path, backend, database.system_spec)
@@ -4407,6 +4406,17 @@ def estimate_kv_cache(
     _apply_tolerance(estimate, tolerance_fraction)
     estimate.pop("tokens_from_kv_bytes", None)
     return estimate
+
+
+def _with_snapshot_hardware(estimate, model_path: str, system: str, backend: str, **kwargs):
+    """Native replay's scalar and grouped callbacks share request-local hardware.
+
+    The canonical snapshot and deployment policy have agreed on the concrete
+    release before entering here; sizing must not reinterpret its hardware's
+    operation catalog as that release's policy.
+    """
+    with perf_database._fresh_system_spec(system, kwargs["systems_path"]):
+        return estimate(model_path, system, backend, **kwargs)
 
 
 def estimate_num_gpu_blocks(

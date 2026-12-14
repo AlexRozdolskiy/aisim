@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
@@ -61,26 +62,34 @@ def _per_rank_capacity_tokens(
     worker_type: str = "aggregated",
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
+    snapshot_hardware: bool = False,
 ) -> int:
-    tokens = estimate_kv_tokens(
-        shape,
-        model_name=model_name,
-        hardware_sku=hardware_sku,
-        backend=backend,
-        backend_version=backend_version,
-        systems_paths=list(systems_paths),
-        max_num_tokens=max_num_tokens,
-        max_batch_size=max_batch_size,
-        memory_fraction=memory_fraction,
-        nextn=nextn,
-        **({"context_length": context_length} if context_length is not None else {}),
-        **(
-            {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
-            if fpm_profile_json is not None
-            else {}
-        ),
-        **({"model_controls": dict(model_controls)} if model_controls else {}),
-    )
+    from aisim_core.sdk.perf_database import _fresh_system_spec
+
+    # Snapshot policy has already agreed on backend_version. Keep the
+    # hardware catalog out of that decision, including for KV-relative load.
+    # The flag is part of the cache key so ordinary sizing keeps its gate.
+    scope = _fresh_system_spec(hardware_sku, list(systems_paths)) if snapshot_hardware else nullcontext()
+    with scope:
+        tokens = estimate_kv_tokens(
+            shape,
+            model_name=model_name,
+            hardware_sku=hardware_sku,
+            backend=backend,
+            backend_version=backend_version,
+            systems_paths=list(systems_paths),
+            max_num_tokens=max_num_tokens,
+            max_batch_size=max_batch_size,
+            memory_fraction=memory_fraction,
+            nextn=nextn,
+            **({"context_length": context_length} if context_length is not None else {}),
+            **(
+                {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
+                if fpm_profile_json is not None
+                else {}
+            ),
+            **({"model_controls": dict(model_controls)} if model_controls else {}),
+        )
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
@@ -182,6 +191,7 @@ def _role_capacity_tokens(
             context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
             model_controls=tuple(model_controls.items()),
+            **({"snapshot_hardware": True} if snapshot else {}),
         )
     # Dynamo's AIC estimator returns per-rank blocks. Offline replay models one
     # engine-wide KV pool, so attention-DP ranks contribute independent capacity;
