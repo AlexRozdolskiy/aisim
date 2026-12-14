@@ -388,11 +388,6 @@ def get_version_slots(
     slots = {"current": str(entry["current"])}
     if entry.get("previous"):
         slots["previous"] = str(entry["previous"])
-    for slot, version in slots.items():
-        if version == "unknown":
-            raise ValueError(
-                f"invalid version policy for {backend} on {system}: {slot!r} resolves to reserved identity 'unknown'"
-            )
     # next is derived FLEET-WIDE per framework: systematic upgrades and
     # development drops land on typical hardware together, so the next version
     # is one label across every defaults-governed system — a system without

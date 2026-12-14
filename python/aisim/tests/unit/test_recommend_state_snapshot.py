@@ -2433,9 +2433,7 @@ def test_compiled_standalone_learned_identity_keeps_its_alias(tmp_path, alias, c
     model = _synthetic_alias_model(tmp_path)
     artifact = _frozen_forest(tmp_path / "decode.json", "decode")
     policy = _policy_root(tmp_path / "policy", current="unused")
-    (policy / "query_versions.yaml").write_text(
-        "defaults: {sglang: {current: '0.5.23', previous: '0.5.21', next: '0.5.23'}}\n"
-    )
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23', previous: '0.5.21'}}\n")
     raw = _planner_request(None)
     raw["engine"].update(model=model, backend="sglang", backend_version="0.5.23", systems_paths=[str(policy)])
     for worker in raw["engine"]["workers"].values():
@@ -3755,7 +3753,10 @@ def test_replay_rootless_learned_alias_checks_a_flat_role_systems_path(tmp_path,
 
 
 @pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
-def test_replay_unknown_snapshot_uses_learned_companions_flat_release_policy(tmp_path, monkeypatch, unknown_role):
+@pytest.mark.parametrize("list_root", [False, True])
+def test_replay_unknown_snapshot_uses_learned_companions_flat_release_policy(
+    tmp_path, monkeypatch, unknown_role, list_root
+):
     from aisim.runner import _materialize_engine_execution_spec
 
     model = _synthetic_alias_model(tmp_path)
@@ -3792,7 +3793,9 @@ def test_replay_unknown_snapshot_uses_learned_companions_flat_release_policy(tmp
     deployment = spec.backend_deployment
     args = deepcopy(getattr(deployment, f"{known_role}_engine_args"))
     args["timing_model"]["config"].pop("systems_paths", None)
-    args["systems_path"] = str(policy)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    args["systems_path"] = [str(empty), str(policy)] if list_root else str(policy)
     # A public ReplaySpec can retain the deployment alias and put the learned
     # role's policy on the flat rank rather than in its immutable identity.
     spec = replace(
@@ -3872,7 +3875,8 @@ def test_alias_snapshot_inferred_capacity_keeps_literal_release_in_both_estimato
     assert not (tmp_path / "cold").exists()
 
 
-def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("list_root", [False, True])
+def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch, list_root):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk import memory
 
@@ -3890,7 +3894,10 @@ def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch):
     spec = prediction_to_replay_spec(_alias_prediction(raw))
     args = deepcopy(spec.backend_deployment.agg_engine_args)
     args["timing_model"]["config"].pop("systems_paths", None)
-    args["systems_path"] = str(policy)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    roots = [str(empty), str(policy)] if list_root else str(policy)
+    args["systems_path"] = roots
     spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args=args))
     calls = []
     estimate = memory.estimate_num_gpu_blocks
@@ -3908,6 +3915,119 @@ def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch):
     finally:
         runner.close()
     assert calls and all((root if isinstance(root, list) else [root]) == [str(policy)] for root in calls)
+    assert spec.backend_deployment.agg_engine_args["systems_path"] == roots
+
+
+def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.sdk import models
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
+
+    model_path = _synthetic_alias_model(tmp_path)
+    config_path = Path(model_path) / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    config_path.write_text(json.dumps(config))
+    model = models.get_model(model_path, ModelConfig(forward_model="fpm"), "vllm", backend_version="1.0")
+    identity = dict(zip(_CELL_MATCH_COLUMNS, model.context_ops[0]._match_identity, strict=True))
+    for name in ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp"):
+        identity[name] = int(identity[name])
+    for name in ("enable_wideep", "enable_eplb"):
+        identity[name] = identity[name] == "True"
+    raw = _planner_request(None)
+    raw["engine"].update(model=model_path, backend_version="current")
+    paths = {}
+    for role, latency in (("prefill", 3.0), ("decode", 5.0)):
+        policy = _policy_root(tmp_path / role, current="1.0")
+        # Alias resolution requires a data-backed release, even though the
+        # explicit FPM mode reads its timings from the external file below.
+        gemm = policy / "data" / _SYSTEM / "gemm" / "vllm" / "1.0"
+        gemm.mkdir(parents=True)
+        pq.write_table(
+            pa.Table.from_pylist([{"gemm_dtype": "bfloat16", "m": 1, "n": 8, "k": 8, "latency": 1.0}]),
+            gemm / "gemm_perf.parquet",
+        )
+        empty = tmp_path / f"{role}-empty"
+        empty.mkdir()
+        parquet = tmp_path / f"{role}-external.parquet"
+        rows = [
+            identity
+            | {
+                "cell_id": role,
+                "model_path": model_path,
+                "system": _SYSTEM,
+                "backend": "vllm",
+                "backend_version": "1.0",
+                "weight_quantization": identity["gemm_quant_mode"],
+                "workload_kind": role,
+                "batch_size": 1,
+                "total_prefill_tokens": 128 if role == "prefill" else 0,
+                "total_kv_read_tokens": 0 if role == "prefill" else 128,
+                "partition_policy": "balanced_v1",
+                "latency_ms": latency,
+            }
+        ]
+        # Cover both enumerated widths and the four-lane replay's batches
+        # and contexts; all synthetic cells retain the stated constant cost.
+        rows = [
+            {
+                **rows[0],
+                "cell_id": f"{role}-{tp}-{batch}-{kv}",
+                "tp": tp,
+                "batch_size": batch,
+                "total_prefill_tokens": 128 * batch if role == "prefill" else 0,
+                "total_kv_read_tokens": kv,
+            }
+            for tp in (1, 2)
+            for batch in (1, 2, 3, 4)
+            for kv in ((0,) if role == "prefill" else (0, 256 * batch))
+        ]
+        pq.write_table(pa.Table.from_pylist(rows), parquet)
+        parquet.with_suffix(".metadata.json").write_text(
+            json.dumps(
+                {
+                    "schema_name": "aic_fpm_forward_perf",
+                    "schema_version": 6,
+                    "coordinate_system": "iteration_totals_balanced_v1",
+                    "measurement_policy": "dynamo_native_single_sample_v1",
+                    "row_count": len(rows),
+                    "parquet_sha256": hashlib.sha256(parquet.read_bytes()).hexdigest(),
+                    "system": _SYSTEM,
+                    "backend": "vllm",
+                    "backend_version": "1.0",
+                }
+            )
+        )
+        paths[role] = str(parquet)
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={
+                "systems_paths": [str(empty), str(policy)],
+                "forward_model": "fpm",
+                "estimation_mode": "fpm_interpolation",
+                "fpm_parquet_path": str(parquet),
+            },
+        )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    for role, path in paths.items():
+        config = candidate.config["forward_pass_estimators"][role]["config"]
+        assert config["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] == path
+        assert config["backend_version"] == "1.0"
+        perf = RustForwardPassPerfModel.best_available(config)
+        try:
+            # The authored TP=1 cells are 3 ms prefill and 5 ms decode.
+            rank = _rank(128, 0, 0) if role == "prefill" else _rank(0, 1, 128)
+            assert perf.estimate_forward_pass_time_ms([rank]) == (3.0 if role == "prefill" else 5.0)
+        finally:
+            perf.close()
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
 @pytest.mark.parametrize("roots", [None, ["default"], "unpacked"])

@@ -1122,9 +1122,22 @@ def test_version_discovery_downloads_are_budgeted_and_warm_cache_is_free(tree, t
         {"defaults": {"vllm": {"current": ""}}},
         {"default": {"vllm": {"current": "1.0"}}},
         {"schema_version": True},
+        *[
+            {"overrides": {"h200_sxm": {"vllm": {"current": "1.0", slot: "unknown"}}}}
+            if override
+            else {"defaults": {"vllm": {"current": "1.0", slot: "unknown"}}}
+            for override in (False, True)
+            for slot in ("current", "previous")
+        ],
     ],
 )
-def test_digest_correct_malformed_version_policy_cannot_select_latest(tree, tmp_path, document):  # noqa: F811
+@pytest.mark.parametrize("snapshot_backed", [False, True])
+def test_digest_correct_malformed_version_policy_cannot_select_latest(
+    tree,  # noqa: F811
+    tmp_path,
+    document,
+    snapshot_backed,
+):
     import hashlib
 
     import yaml
@@ -1154,6 +1167,10 @@ def test_digest_correct_malformed_version_policy_cannot_select_latest(tree, tmp_
     for relative, raw in files.items():
         (published / relative).write_bytes(raw)
     config = {k: v for k, v in CONFIG.items() if k != "backend_version"}
+    if snapshot_backed:
+        # Fitted snapshots resolve known saved aliases through this same
+        # policy, without requiring operation tables for their hardware.
+        config.update(backend_version="current", estimation_mode="fpm_learned")
     with pytest.raises(MissingDataError, match="version policy"):
         ensure_data(config, _pin(published, tmp_path))
 

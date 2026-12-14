@@ -879,8 +879,8 @@ def _timing_policy_systems_paths(identity, flat_systems_path):
     if not roots and identity.get("systems_path") is not None:
         roots = [identity["systems_path"]]
     if not roots and flat_systems_path is not None:
-        roots = [flat_systems_path]
-    return roots
+        roots = flat_systems_path
+    return [roots] if isinstance(roots, str) else roots
 
 
 def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions):

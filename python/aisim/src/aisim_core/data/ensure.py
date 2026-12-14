@@ -912,6 +912,9 @@ def _validate_version_policy(document: Any) -> None:
                 for name, v in slots.items()
             ):
                 raise ValueError("version policy slots must be version strings or null")
+            for name, value in slots.items():
+                if value == "unknown":
+                    raise ValueError(f"{name!r} resolves to reserved identity 'unknown'")
 
     entries(document.get("defaults", {}))
     overrides = document.get("overrides", {})

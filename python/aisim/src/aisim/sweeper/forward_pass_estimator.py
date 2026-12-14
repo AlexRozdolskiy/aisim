@@ -475,6 +475,7 @@ class ForwardPassEstimatorResolver:
             f"{prefix}moe_tp": shape.moe_tp,
             f"{prefix}moe_ep": shape.moe_ep,
             f"{role}_block_size": block_size,
+            f"{role}_fpm_parquet_path": getattr(self._search_space, f"{role}_fpm_parquet_path"),
         }
         return self._resolve(self._request(sample, role), role)
 

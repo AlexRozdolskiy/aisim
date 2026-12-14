@@ -291,19 +291,17 @@ def materialize_aic_num_gpu_blocks(
         # Restoration keeps its saved spelling. Memory uses the agreed release
         # and hardware selection. Read a legacy flat root from raw input;
         # normalization above may replace lowered's root with packed provenance.
-        capacity_request = {
-            **request,
-            "systems_paths": timing_system_roots or ([raw["systems_path"]] if raw.get("systems_path") else []),
-        }
+        policy_roots = timing_system_roots or raw.get("systems_path") or []
+        if isinstance(policy_roots, str):
+            policy_roots = [policy_roots]
+        capacity_request = {**request, "systems_paths": policy_roots}
         policy = {**capacity_request, "backend_version": deployment_backend_version or resolved["backend_version"]}
         resolve_estimator_policy_alias(policy, resolved["worker_type"])
         lowered["aic_backend_version"] = policy["backend_version"]
         roots = _snapshot_hardware_systems_paths(capacity_request)
         capacity_systems_path = roots or None
         # Hardware discovery is local sizing state, not authored alias policy.
-        lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or (
-            [raw["systems_path"]] if raw.get("systems_path") else []
-        )
+        lowered["timing_model"]["config"]["systems_paths"] = policy_roots
     elif (timing_system_roots and canonical_result is None) or (
         canonical_result is not None and not resolved["systems_paths"]
     ):
