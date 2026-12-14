@@ -255,6 +255,10 @@ class HfTransport:
         http_transfer = False
 
         class TransferProgress(tqdm):
+            # tqdm starts one monitor thread per class, and this class is made for each transfer. Without this
+            # every downloaded file leaves a thread behind until the process runs out of them.
+            monitor_interval = 0
+
             def __init__(self, *args, **kwargs):
                 nonlocal http_transfer
                 http_transfer |= kwargs.get("name") == "huggingface_hub.http_get"

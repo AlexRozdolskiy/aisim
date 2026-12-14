@@ -391,6 +391,28 @@ def test_hub_xet_counts_network_progress_without_reconstruction(
     assert transport.received_bytes == network_bytes
 
 
+def test_hub_transfers_leave_no_progress_thread_per_file(monkeypatch):
+    import io
+    import threading
+    from pathlib import Path
+
+    def download(*, filename, local_dir, tqdm_class, **_):
+        # The Hub client shows enabled bars; an enabled tqdm class starts its monitor thread.
+        with tqdm_class(total=1, disable=False, file=io.StringIO()) as progress:
+            progress.update(1)
+        local = Path(local_dir) / filename
+        local.write_bytes(b"x")
+        return str(local)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    transport = HfTransport(token=False)
+    before = threading.active_count()
+    for index in range(8):
+        assert b"".join(transport.open_file(REPO, SHA, f"file-{index}")) == b"x"
+    # A fleet download opens thousands of files in one process.
+    assert threading.active_count() <= before
+
+
 @pytest.mark.parametrize("progress_bytes", [0, 40])
 def test_hub_http_failure_before_yield_is_charged(monkeypatch, progress_bytes):
     def download(*, tqdm_class, **_):
