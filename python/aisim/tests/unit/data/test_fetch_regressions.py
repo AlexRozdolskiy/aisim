@@ -16,6 +16,7 @@ from aisim_core.data.fetch import (
     Cache,
     HfTransport,
     IntegrityError,
+    Selection,
     TransferError,
     fetch,
     fetch_support,
@@ -450,6 +451,8 @@ def hub_http(monkeypatch):
         replace_client=False,
         prehook_replacement=False,
         initial_connect_error=False,
+        missing_metadata=None,
+        failed_transfer=None,
     ):
         received = []
         requests = []
@@ -477,10 +480,14 @@ def hub_http(monkeypatch):
 
         def respond(request):
             path = request.url.path.split(f"/resolve/{SHA}/", 1)[1]
+            if request.method == "HEAD" and path == missing_metadata:
+                return http.Response(404)
             content = files[path]
             headers = {"X-Repo-Commit": SHA, "ETag": _sha(content), "Content-Length": str(len(content))}
             if request.method == "HEAD":
                 return http.Response(200, headers=headers)
+            if path == failed_transfer:
+                return http.Response(503, content=b"download failed")
             if initial_connect_error and "connect" not in failed:
                 failed.add("connect")
                 # Hub itself replaces the shared client before any GET body.
@@ -513,6 +520,55 @@ def hub_http(monkeypatch):
     yield setup
     for client in clients:
         client.close()
+
+
+def test_hub_metadata_failure_preserves_shared_download_allowance(tmp_path, hub_http):
+    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+
+    from aisim_core.data.ensure import (
+        DataPin,
+        EnsuredData,
+        _fetch_pinned,
+        _pin_download_budget,
+        data_download_budget,
+    )
+
+    files = build_repo(tmp_path)
+    target = "fpm/m1/data.parquet"
+    cache = Cache(tmp_path / "cache")
+    plan(SEL, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+    # Metadata is cached for both selections, so only each Parquet transfer
+    # costs bytes. The first file's HEAD fails before any artifact GET.
+    other = Selection(category="fpm", model="m2", hardware="h200")
+    other_plan = plan(other, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+    [other_target] = [f.path for f in other_plan.files if not f.cached]
+    wire = hub_http(files, missing_metadata=target)
+    transport = HfTransport(token=False)
+    pin = DataPin(repo=REPO, revision=SHA, cache_dir=cache.root, max_bytes=len(files[other_target]))
+    first, second = EnsuredData(config={}), EnsuredData(config={})
+    with data_download_budget():
+        with _pin_download_budget(first, pin), pytest.raises(TransferError) as failure:
+            _fetch_pinned(SEL, pin, transport, first)
+        metadata_error = failure.value.__cause__
+        assert isinstance(metadata_error, LocalEntryNotFoundError)
+        assert isinstance(metadata_error.__cause__, HfHubHTTPError)
+        assert metadata_error.__cause__.response.status_code == 404
+        assert first.downloaded_bytes == transport.received_bytes == 0
+        with _pin_download_budget(second, pin):
+            result = _fetch_pinned(other, pin, transport, second)
+        assert second.downloaded_bytes == result.downloaded_bytes == len(files[other_target])
+    assert wire.requests == [(other_target, 0)]
+    assert cache.path_for(REPO, SHA, other_target).read_bytes() == files[other_target]
+
+
+def test_hub_http_status_failure_before_progress_is_charged(hub_http):
+    from huggingface_hub.errors import HfHubHTTPError
+
+    hub_http({"file": b"data"}, failed_transfer="file")
+    transport = HfTransport(token=False)
+    with pytest.raises(HfHubHTTPError, match="503"):
+        list(transport.open_file(REPO, SHA, "file"))
+    assert transport.received_bytes >= sys.maxsize
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

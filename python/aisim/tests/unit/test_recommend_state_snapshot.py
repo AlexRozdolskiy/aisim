@@ -1908,6 +1908,35 @@ def _synthetic_alias_snapshot(
     return snapshot
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_snapshot_recorded_capacity_replays_without_authored_hardware(tmp_path, nested):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    missing = str(tmp_path / "hardware-on-another-machine")
+    raw["engine"].update(model=model, backend_version="0.32.0", systems_paths=[missing])
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=False)
+    rank = deepcopy(wire["spec"]["engine"]["rank"])
+    assert rank["timing_model"]["config"]["deployment_limits"]["max_kv_tokens"] == 16384
+    if nested:
+        # Public ReplaySpecs may omit the block count and leave the native
+        # runtime to derive it from the fitted snapshot's recorded limit.
+        rank.pop("num_gpu_blocks", None)
+        rank["timing_model"]["config"]["systems_paths"] = [missing]
+        spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args={"rank": rank}))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(spec)
+        assert report.metrics["completed_requests"] == 8
+        # Every fitted pass has the independent one-leaf forest's 5 ms cost.
+        assert report.metrics["mean_tpot_ms"] == pytest.approx(5.0)
+    finally:
+        runner.close()
+
+
 @pytest.fixture
 def learned_default_policy(tmp_path, monkeypatch):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR

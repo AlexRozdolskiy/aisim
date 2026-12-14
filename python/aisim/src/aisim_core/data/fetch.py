@@ -314,6 +314,7 @@ class HfTransport:
         progress_bytes = 0
         transfer_bytes = 0
         has_transfer_progress = False
+        transfer_started = False
         http_transfer = False
 
         class TransferProgress(tqdm):
@@ -322,7 +323,8 @@ class HfTransport:
             monitor_interval = 0
 
             def __init__(self, *args, **kwargs):
-                nonlocal http_transfer
+                nonlocal http_transfer, transfer_started
+                transfer_started = True
                 http_transfer |= kwargs.get("name") == "huggingface_hub.http_get"
                 super().__init__(*args, **kwargs)
 
@@ -355,11 +357,15 @@ class HfTransport:
                     tqdm_class=TransferProgress,
                 )
             except Exception:
-                if http_transfer or not has_transfer_progress:
+                # HTTP can fail on the GET status before creating its bar.
+                # A metadata HEAD alone cannot leave a discarded file tail.
+                http_transfer |= any(response.request.method == "GET" for response in responses)
+                if http_transfer or (transfer_started and not has_transfer_progress):
                     # Retain the conservative terminal-failure charge: HTTP
                     # progress cannot bound discarded tails if a custom client
                     # bypasses body accounting. Xet's separate network-byte
-                    # callback remains measurable.
+                    # callback remains measurable. Metadata failures before
+                    # transfer setup have no unmeasured artifact body to charge.
                     failure_charge = sys.maxsize
                 raise
             finally:

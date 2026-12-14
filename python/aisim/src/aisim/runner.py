@@ -26,7 +26,12 @@ from aisim_core._native import (
 )
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
-from .capacity import materialize_aic_num_gpu_blocks, reject_pipeline_parallelism, resolve_model_context_length
+from .capacity import (
+    _recorded_kv_blocks,
+    materialize_aic_num_gpu_blocks,
+    reject_pipeline_parallelism,
+    resolve_model_context_length,
+)
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
 from .config.engine import StateCacheConfig, _validate_hybrid_host_offload
 from .power import normalize_power_summary, power_metadata
@@ -2219,6 +2224,9 @@ def _materialize_engine_role(
         if (
             not num_gpu_blocks_is_explicit
             and (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+            # Recorded fitted capacity needs no hardware lookup, including
+            # when authored roots refer to another machine.
+            and _recorded_kv_blocks(timing_config, rank) is None
             and (
                 timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
                 or _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
