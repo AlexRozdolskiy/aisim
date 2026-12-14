@@ -1123,11 +1123,12 @@ def test_version_discovery_downloads_are_budgeted_and_warm_cache_is_free(tree, t
         {"default": {"vllm": {"current": "1.0"}}},
         {"schema_version": True},
         *[
-            {"overrides": {"h200_sxm": {"vllm": {"current": "1.0", slot: "unknown"}}}}
+            {"overrides": {"h200_sxm": {"vllm": {"current": "1.0", slot: reserved}}}}
             if override
-            else {"defaults": {"vllm": {"current": "1.0", slot: "unknown"}}}
+            else {"defaults": {"vllm": {"current": "1.0", slot: reserved}}}
             for override in (False, True)
             for slot in ("current", "previous")
+            for reserved in ("unknown", "current", "previous", "next")
         ],
     ],
 )

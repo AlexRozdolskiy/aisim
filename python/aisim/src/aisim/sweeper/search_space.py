@@ -614,9 +614,33 @@ def _heterogeneous_disagg_configs(
         from .kv_estimate import _TP_DIVISIBILITY, IllegalParallelShape, estimate_kv_tokens
 
         estimator = ForwardPassEstimatorResolver(search_space)
+        role_domains, role_custom_shapes = {}, {}
+        for role in canonical_roles:
+            # Capacity is per shape; replicas are filtered on the final pairs.
+            prefix = f"{role}_"
+            role_domains[role] = tuple(
+                {
+                    key.removeprefix(prefix): value
+                    for key, value in mapping.get("disagg", {}).items()
+                    if key.startswith(prefix) and key != f"{prefix}replicas"
+                }
+                for mapping in (
+                    search_space.parallel_independent_by_mode,
+                    search_space.parallel_independent_log_ranges_by_mode,
+                )
+            )
+            custom = search_space.parallel_custom_configs_by_mode.get("disagg", {}).get(role)
+            role_custom_shapes[role] = None if custom is None else {_replica_from_dict(entry).shape for entry in custom}
 
         @cache
         def canonical_capacity(backend, role, shape):
+            # Do not construct estimators outside the authored role topology.
+            domains, bounds = role_domains[role]
+            custom = role_custom_shapes[role]
+            if not matches_parallel_domains(ReplicaParallelConfig(shape, 1), domains, bounds) or (
+                custom is not None and shape not in custom
+            ):
+                return 0
             if fixed_capacity_resolver is not None:
                 fixed = fixed_capacity_resolver(backend, role, shape)
                 if fixed is not None:
@@ -645,6 +669,10 @@ def _heterogeneous_disagg_configs(
                 return 0
             except ForwardPassEstimatorResolutionError as exc:
                 message = str(exc)
+                if "No FPM cell matches" in message:
+                    # This topology has no timing data; other shapes may still
+                    # have a constructible estimator and sufficient capacity.
+                    return 0
                 if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
                     return 0
                 raise NoPerfDatabase(str(exc)) from exc

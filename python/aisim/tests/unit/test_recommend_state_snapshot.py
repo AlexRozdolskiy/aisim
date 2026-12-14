@@ -2480,6 +2480,24 @@ def test_compiled_standalone_learned_identity_keeps_its_alias(tmp_path, alias, c
 
 @pytest.mark.parametrize("alias", ["current", "previous", "next"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_snapshot_policy_rejects_alias_values(tmp_path, alias, command):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm", backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "current", backend="vllm")
+        policy = _policy_root(tmp_path / f"{role}-policy", current=alias)
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    with pytest.raises(ValueError, match="reserved identity"):
+        _compile_alias_request(raw, command)
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("command", ["predict", "recommend"])
 def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, command):
     model = _synthetic_alias_model(tmp_path)
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", alias)
@@ -3918,12 +3936,14 @@ def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch, lis
     assert spec.backend_deployment.agg_engine_args["systems_path"] == roots
 
 
-def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
+@pytest.mark.parametrize("tensor", [1, {"choices": [1, 2]}], ids=["requested-tp1", "missing-tp2"])
+def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path, monkeypatch, tensor):
     import hashlib
 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from aisim.sweeper.search_space import enumerate_branches
     from aisim_core.sdk import models
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
@@ -3972,8 +3992,8 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
                 "latency_ms": latency,
             }
         ]
-        # Cover both enumerated widths and the four-lane replay's batches
-        # and contexts; all synthetic cells retain the stated constant cost.
+        # Only TP=1 has data. Cover the four-lane replay's batches and
+        # contexts; all synthetic cells retain the stated constant cost.
         rows = [
             {
                 **rows[0],
@@ -3983,7 +4003,7 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
                 "total_prefill_tokens": 128 * batch if role == "prefill" else 0,
                 "total_kv_read_tokens": kv,
             }
-            for tp in (1, 2)
+            for tp in (1,)
             for batch in (1, 2, 3, 4)
             for kv in ((0,) if role == "prefill" else (0, 256 * batch))
         ]
@@ -4005,7 +4025,7 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
         )
         paths[role] = str(parquet)
         raw["engine"]["workers"][role].update(
-            parallelism=deepcopy(_DECODE_SHAPE),
+            parallelism={**deepcopy(_DECODE_SHAPE), "tensor": tensor},
             timing={
                 "systems_paths": [str(empty), str(policy)],
                 "forward_model": "fpm",
@@ -4013,6 +4033,17 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
                 "fpm_parquet_path": str(parquet),
             },
         )
+    probed = []
+    resolve_shape = ForwardPassEstimatorResolver.resolve_shape
+
+    def record_shape(self, backend, role, shape, block_size=None):
+        probed.append(shape.tp)
+        return resolve_shape(self, backend, role, shape, block_size)
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", record_shape)
+    [branch] = enumerate_branches(recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw)))
+    assert all(config.prefill.shape.tp == config.decode.shape.tp == 1 for config in branch.parallel_configs)
+    assert set(probed) == ({1} if tensor == 1 else {1, 2})
     result = _planner_run(raw)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
@@ -4027,7 +4058,14 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path):
             assert perf.estimate_forward_pass_time_ms([rank]) == (3.0 if role == "prefill" else 5.0)
         finally:
             perf.close()
-    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+    replayed = _replay(candidate.prediction_config)
+    assert replayed.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
+    if tensor == 1:
+        raw["engine"]["backend_version"] = "1.0"
+        [literal] = _planner_run(raw).selected_candidates
+        assert literal.metrics["completed_requests"] == 8
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert candidate.metrics[metric] == replayed.metrics[metric] == literal.metrics[metric]
 
 
 @pytest.mark.parametrize("roots", [None, ["default"], "unpacked"])
