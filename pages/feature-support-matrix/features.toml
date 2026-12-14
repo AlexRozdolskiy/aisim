@@ -208,6 +208,14 @@ doc = "replay/engine/kv-cache.md#g3-offload"
 cells = ["limited", "not_supported", "not_supported", "na", "na", "na"]
 note = "Same g3_offload limits as G3 local."
 
+[[sections.rows]]
+name = "External KV manager"
+detail = "LMCache through vLLM's KV connector"
+doc = "replay/engine/README.md#kv-connector"
+# config/engine.py _validate_prediction_kv_connector; sweeper/replay.py requires online execution.
+cells = ["limited", "not_supported", "not_supported", "not_supported", "na", "na"]
+note = "engine.kv_connector puts a real LMCache worker behind each rank of an aggregated vLLM worker, with any replica count and attention DP: lookups, loads and saves take their real time, so it needs prefix caching and predict --online on the engine stack. No P/D, speculation, host_offload, g3_offload, kvcr, state_cache, scheduler.launch, pipeline or context parallelism, or recommend; saves of generated tokens are not modeled."
+
 [[sections]]
 id = "routing"
 title = "KV transfer and routing"
@@ -245,6 +253,13 @@ name = "Multi-turn sessions"
 doc = "replay/workloads.md#synthetic-session-source"
 cells = ["supported", "supported", "supported"]
 note = "Think time between turns."
+
+[[sections.rows]]
+name = "Online (wall-clock) replay"
+doc = "reference/cli.md#choose-an-execution-stack"
+# runner.py supported_execution_modes; offline-only gates in compiler.py, runner.py and sweeper/replay.py.
+cells = ["limited", "limited", "limited"]
+note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, tokenization, detokenization or extra CPU overhead costs, scheduler.launch, telemetry capture, AIPerf metric objectives, agentic G2 or a non-default agentic warmup policy; recommend is always offline."
 
 [[sections.rows]]
 name = "Vision-language on the language worker"
