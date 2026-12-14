@@ -977,6 +977,15 @@ impl VllmHostOffloadAdapter {
         kv_manager: &mut G1Manager,
         now_ms: f64,
     ) -> HostTransferProgress {
+        self.advance_at(kv_manager, now_ms, false)
+    }
+
+    fn advance_at(
+        &mut self,
+        kv_manager: &mut G1Manager,
+        now_ms: f64,
+        pass_ended: bool,
+    ) -> HostTransferProgress {
         let retain_source_read = self.polls_simple_cpu_loads();
         let mut tier = self.host.lock();
         let client = self.host.id();
@@ -1008,7 +1017,14 @@ impl VllmHostOffloadAdapter {
         }
 
         if let Some(g3) = &mut self.g3 {
-            completed_any |= g3.advance(&mut tier, now_ms);
+            if completed_any {
+                g3.clear_relookup();
+            }
+            completed_any |= if pass_ended {
+                g3.advance_pass_end(&mut tier, now_ms)
+            } else {
+                g3.advance(&mut tier, now_ms)
+            };
         }
         if let Some(kvcr) = &mut self.kvcr {
             completed_any |= kvcr.advance(&mut tier, now_ms);
@@ -1076,8 +1092,9 @@ impl VllmHostOffloadAdapter {
         &mut self,
         kv_manager: &mut G1Manager,
         now_ms: f64,
+        pass_ran_model: bool,
     ) -> HostTransferProgress {
-        let mut progress = self.advance(kv_manager, now_ms);
+        let mut progress = self.advance_at(kv_manager, now_ms, pass_ran_model);
         {
             let mut tier = self.host.lock();
             tier.submit_prepared_stores(self.host.id(), now_ms);
@@ -1704,6 +1721,12 @@ impl VllmHostOffloadAdapter {
         }
     }
 
+    pub(super) fn clear_g3_relookup(&mut self) {
+        if let Some(g3) = &mut self.g3 {
+            g3.clear_relookup();
+        }
+    }
+
     pub(super) fn cancel_request(
         &mut self,
         request: &mut VllmHostRequestState,
@@ -1711,31 +1734,31 @@ impl VllmHostOffloadAdapter {
         mutation_now_ms: f64,
         observed_at_ms: f64,
     ) -> bool {
-        let detached = self.g3.as_mut().is_some_and(|g3| g3.release(request.owner))
+        let mut cancelled = self.g3.as_mut().is_some_and(|g3| g3.release(request.owner))
             | self
                 .kvcr
                 .as_mut()
                 .is_some_and(|kvcr| kvcr.release(request.owner));
-        let Some(load) = request.load.take() else {
-            return detached;
-        };
-        let LoadState::Loading(load) = load else {
-            return false;
-        };
-        if self.rules.waits_for_loads {
-            for key in &load.keys {
-                assert_eq!(self.load_by_key.remove(key), Some(load.transfer_id));
+        if let Some(LoadState::Loading(load)) = request.load.take() {
+            if self.rules.waits_for_loads {
+                for key in &load.keys {
+                    assert_eq!(self.load_by_key.remove(key), Some(load.transfer_id));
+                }
+                self.load_keys_epoch += 1;
             }
-            self.load_keys_epoch += 1;
+            assert!(self.host.lock().cancel_load(
+                self.host.id(),
+                load.transfer_id,
+                mutation_now_ms,
+                observed_at_ms
+            ));
+            kv_manager.cancel_destination(load.reservation);
+            cancelled = true;
         }
-        assert!(self.host.lock().cancel_load(
-            self.host.id(),
-            load.transfer_id,
-            mutation_now_ms,
-            observed_at_ms
-        ));
-        kv_manager.cancel_destination(load.reservation);
-        true
+        if cancelled {
+            self.clear_g3_relookup();
+        }
+        cancelled
     }
 
     /// Load poll: completed loads keep their keys loading until released,
@@ -2481,7 +2504,7 @@ mod tests {
                 adapter.host.lock().lookup(host.block_keys[chunk]),
                 Lookup::Pending { .. }
             ));
-            adapter.complete_engine_boundary(&mut manager, now_ms);
+            adapter.complete_engine_boundary(&mut manager, now_ms, false);
         }
         adapter.advance(&mut manager, 3.0);
         assert_eq!(adapter.host.lock().resident_snapshot().len(), 3);
@@ -2530,7 +2553,7 @@ mod tests {
                 &mut manager,
                 now_ms,
             );
-            adapter.complete_engine_boundary(&mut manager, now_ms);
+            adapter.complete_engine_boundary(&mut manager, now_ms, false);
             // The landed chunks, the prompt's first block newest.
             let landed: Vec<_> = host.block_keys[..4 * chunk].iter().rev().copied().collect();
             assert_eq!(adapter.host.lock().lru_order(), landed);
@@ -2546,7 +2569,7 @@ mod tests {
             stored(&mut adapter, &mut manager, source_id, vec![1, 2, 3, 4], 0.0);
         let store_id = source_host.latest_store.unwrap();
         assert!(manager.is_native_source_dependency_pending(source_dependency(store_id)));
-        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0, false);
         assert_eq!(adapter.host.lock().transfer_deadline(store_id), Some(1.0));
         assert!(matches!(
             adapter.lookup(
@@ -2609,7 +2632,7 @@ mod tests {
         let (_, source_lease, source_host) =
             stored(&mut adapter, &mut manager, source_id, vec![1, 2, 3, 4], 0.0);
         let store = source_dependency(source_host.latest_store.unwrap());
-        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0, false);
         // Alone on the 1 GB/s pool the 1 MB D2H would finish at 1 ms; a peer
         // store joining later halves its share and moves completion to 1.5 ms.
         assert_eq!(adapter.next_deadline(), Some(1.0));
@@ -2622,7 +2645,7 @@ mod tests {
             vec![5, 6, 7, 8],
             0.5,
         );
-        peer.complete_engine_boundary(&mut peer_manager, 0.5);
+        peer.complete_engine_boundary(&mut peer_manager, 0.5, false);
 
         manager.finish_native(source_id, source_lease);
         assert_eq!(manager.num_active_blocks(), 1, "the D2H still holds G1");
@@ -3684,7 +3707,7 @@ mod tests {
         preempted.latest_store = Some(transfer_id);
         adapter.preempt_request(&mut preempted);
         assert_eq!(adapter.compute_not_before_ms(0.0), 0.0);
-        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0, false);
         assert_eq!(adapter.compute_not_before_ms(0.0), 1.0);
     }
 
@@ -3767,7 +3790,7 @@ mod tests {
         // A's block fills the one-block G2. Its store completes at 1 ms and
         // stays pinned until G3 has written it, at 2 ms.
         let _a = stored(&mut adapter, &mut manager, Uuid::nil(), vec![1; 4], 0.0);
-        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0, false);
         adapter.advance(&mut manager, 1.0);
         assert_eq!(adapter.next_deadline(), Some(2.0));
         // B's first block finds no room. It is offered in the first pass only.
@@ -4239,7 +4262,7 @@ mod tests {
             vec![2; 4],
             0.0,
         );
-        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0, false);
         // By pass formation both stores have finished, at 1 and 2 ms.
         adapter.advance(&mut manager, 3.0);
         adapter.preempt_request(&mut first);

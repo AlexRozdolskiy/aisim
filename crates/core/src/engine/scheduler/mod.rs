@@ -370,7 +370,7 @@ impl EngineCore {
     pub(crate) fn model_work_in_pass(&self) -> bool {
         match self {
             Self::Sglang(core) => core.model_work_in_pass(),
-            Self::Vllm(_) => false,
+            Self::Vllm(core) => core.model_work_in_pass(),
         }
     }
 
@@ -385,7 +385,7 @@ impl EngineCore {
     pub(crate) fn finish_group_pass(&mut self, any_rank_prefilled: bool, any_rank_ran_model: bool) {
         match self {
             Self::Sglang(core) => core.finish_group_pass(any_rank_prefilled, any_rank_ran_model),
-            Self::Vllm(_) => {}
+            Self::Vllm(core) => core.finish_group_pass(any_rank_ran_model),
         }
     }
 

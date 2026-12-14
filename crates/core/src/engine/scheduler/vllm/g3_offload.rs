@@ -245,9 +245,10 @@ impl VllmG3OffloadAdapter {
         // its own `prepare_write([key])`, a promotion protects only the blocks
         // it reserves: it may evict a later G2 hit of this same prefix, which
         // the walk then sees as missing.
-        let mut walked = held_len;
+        let mut hits = Vec::new();
         for key in keys[held_len..].iter().copied() {
             match tier.planned_lookup(plan.as_ref(), key) {
+                Lookup::Hit if self.relookup_at.is_none() => hits.push(key),
                 Lookup::Hit => {}
                 Lookup::Pending { .. } => deferred = true,
                 Lookup::Miss => match registry.probe(self.worker, key) {
@@ -286,7 +287,6 @@ impl VllmG3OffloadAdapter {
                     Probe::Miss => break,
                 },
             }
-            walked += 1;
         }
         // A walk that met no resident block has only counted its probes.
         let stats = &registry.stats;
@@ -301,16 +301,16 @@ impl VllmG3OffloadAdapter {
             RestWalk::read(tier, &registry, self.worker, keys, held)
         );
         let plan = plan.filter(|plan| !plan.reserved().is_empty());
-        // A victim among the keys the walk had passed is a block this lookup
-        // counted as held. Evicting any other block leaves the lookup as it
-        // was.
-        let stale = plan
-            .as_ref()
-            .is_some_and(|plan| keys[..walked].iter().any(|key| plan.evicts(*key)));
-        if stale {
-            // An earlier promotion's repeat comes first and covers this one.
-            self.relookup_at.get_or_insert(now + EMPTY_STEP_SLEEP_MS);
-        }
+        // A victim among the G2 hits this lookup counted makes its parked
+        // answer stale. Evicting any other block leaves the lookup as it was.
+        let stale = self.relookup_at.is_none()
+            && plan.as_ref().is_some_and(|plan| {
+                !plan.victims().is_empty()
+                    && keys[..held_len]
+                        .iter()
+                        .chain(&hits)
+                        .any(|key| plan.evicts(*key))
+            });
         let missing = plan
             .as_ref()
             .map(|plan| plan.reserved().to_vec())
@@ -331,6 +331,10 @@ impl VllmG3OffloadAdapter {
             tier.cancel_external(reservation);
             return deferred;
         };
+        if stale {
+            // An earlier promotion's repeat comes first and covers this one.
+            self.relookup_at.get_or_insert(now + EMPTY_STEP_SLEEP_MS);
+        }
         if restore.record_round(self.rank_progress) {
             registry.stats.bypassed_restores += 1;
             tracing::warn!(
@@ -350,6 +354,21 @@ impl VllmG3OffloadAdapter {
         );
         self.epoch += 1;
         true
+    }
+
+    pub(super) fn advance_pass_end(&mut self, tier: &mut HostTier, now: f64) -> bool {
+        if let Some(at) = &mut self.relookup_at {
+            *at = at.min(now);
+        }
+        self.advance(tier, now)
+    }
+
+    /// Clear a pending repeat when the scheduler is already waking waiting
+    /// lookups for another reason (such as a G2 completion or cancellation).
+    pub(super) fn clear_relookup(&mut self) {
+        if self.relookup_at.take().is_some() {
+            self.deadline_epoch.store(u64::MAX, Ordering::Release);
+        }
     }
 
     pub(super) fn advance(&mut self, tier: &mut HostTier, now: f64) -> bool {
@@ -403,9 +422,10 @@ impl VllmG3OffloadAdapter {
     }
 
     /// Replay asks every idle rank several times per timestamp, so the answer
-    /// is kept until the tier is next locked for change. This rank's own
-    /// `observed_completion_epoch` and `relookup_at` move only in
-    /// [`Self::stage`] and [`Self::advance`], which lock the tier.
+    /// is kept until the tier is next locked for change or this rank clears
+    /// its repeat timer. This rank's own `observed_completion_epoch` and
+    /// `relookup_at` otherwise move only in [`Self::stage`] and
+    /// [`Self::advance`], which lock the tier.
     pub(super) fn next_deadline(&self) -> Option<f64> {
         let seen = self.deadline_epoch.load(Ordering::Acquire);
         if seen == self.registry.epoch() {
@@ -558,6 +578,7 @@ mod tests {
         seed(&mut tier, h);
         seed(&mut tier, x);
         let now = seed_secondary(&registry, &mut tier, &[a, h]);
+        g3.advance(&mut tier, now);
         assert!(g3.stage_new(&mut tier, Uuid::nil(), &[a, h], now));
         let Lookup::Pending { transfer_id } = tier.lookup(a) else {
             panic!("A is promoted")
@@ -565,6 +586,8 @@ mod tests {
         assert_eq!(tier.lookup(h), Lookup::Pending { transfer_id });
         assert_eq!(tier.lookup(x), Lookup::Miss);
         assert_eq!(g3.stages.len(), 1);
+        // H was re-reserved by the same promotion, so no 1 ms repeat is armed.
+        assert_eq!(g3.next_deadline(), Some(now + 2.0));
         g3.advance(&mut tier, now + 10.0);
         assert_eq!([tier.lookup(a), tier.lookup(h)], [Lookup::Hit; 2]);
         assert_eq!(
@@ -913,6 +936,88 @@ mod tests {
         assert_eq!(tier.lookup(x), Lookup::Miss);
         // Only the read is left to wait for.
         assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
+    }
+
+    #[test]
+    fn a_promotion_evicting_a_mid_walk_hit_arms_a_repeat() {
+        // One free slot absorbs A; H is counted as a G2 hit after `held_len`
+        // (which is 0); promoting B then evicts H.
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [a, h, b] = [1, 2, 3].map(HostBlockKey::new);
+        seed(&mut tier, h);
+        let now = seed_secondary(&registry, &mut tier, &[a, b]);
+        g3.advance(&mut tier, now);
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(1), &[a, h, b], now));
+        assert_eq!(tier.lookup(h), Lookup::Miss);
+        assert_eq!(g3.next_deadline(), Some(now + 1.0));
+    }
+
+    #[test]
+    fn evicting_an_unwalked_or_pending_tail_repeats_no_lookup() {
+        // Case 1: promoting A evicts H, which the walk then sees as Probe::Miss.
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [a, h, x] = [1, 2, 9].map(HostBlockKey::new);
+        seed(&mut tier, h);
+        seed(&mut tier, x);
+        let now = seed_secondary(&registry, &mut tier, &[a]);
+        g3.advance(&mut tier, now);
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(1), &[a, h], now));
+        assert_eq!(tier.lookup(h), Lookup::Miss);
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
+
+        // Case 2: promoting A fills G2 and evicts H; H then hits no_room.
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(1, 1e-4);
+        seed(&mut tier, h);
+        let now = seed_secondary(&registry, &mut tier, &[a, h]);
+        g3.advance(&mut tier, now);
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(2), &[a, h], now));
+        assert_eq!(tier.lookup(h), Lookup::Miss);
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
+
+        // Case 3: promoting A evicts P, which a sibling rank is writing to G3
+        // (`Probe::Pending`). P was never counted as a G2 hit.
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [p, q, r] = [3, 4, 5].map(HostBlockKey::new);
+        seed(&mut tier, p);
+        seed(&mut tier, x);
+        let now = seed_secondary(&registry, &mut tier, &[a]);
+        g3.advance(&mut tier, now);
+        // Submit 3 write blocks (3 ms at 1 GB/s) so the write deadline stays
+        // past `now + 1.0` and cannot mask a spurious 1 ms repeat timer.
+        registry
+            .lock()
+            .unwrap()
+            .submit(0, Direction::Write, &[p, q, r], now)
+            .unwrap();
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(3), &[a, p], now));
+        assert_eq!(tier.lookup(p), Lookup::Miss);
+        assert_eq!(g3.relookup_at, None);
+        assert_eq!(g3.next_deadline(), Some(now + 3.0));
+    }
+
+    #[test]
+    fn clear_relookup_and_advance_pass_end_manage_the_repeat_timer() {
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [x, y, a, b] = [8, 9, 1, 2].map(HostBlockKey::new);
+        seed(&mut tier, x);
+        seed(&mut tier, y);
+        let now = seed_secondary(&registry, &mut tier, &[a, b]);
+        g3.advance(&mut tier, now);
+
+        // Clearing invalidates the cached 1 ms repeat without firing at `now + 1`.
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(1), &[x, a], now));
+        assert_eq!(g3.next_deadline(), Some(now + 1.0));
+        g3.clear_relookup();
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
+        assert!(!g3.advance(&mut tier, now + 1.0));
+
+        // A forward pass ending before 1 ms fires and clears the repeat timer.
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(2), &[y, b], now + 1.0));
+        assert_eq!(g3.next_deadline(), Some(now + 2.0));
+        assert!(g3.advance_pass_end(&mut tier, now + 1.5));
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 2.0));
+        assert!(!g3.advance_pass_end(&mut tier, now + 1.6));
+        assert!(!g3.advance(&mut tier, now + 2.0));
     }
 
     #[test]

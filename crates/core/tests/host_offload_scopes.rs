@@ -923,53 +923,67 @@ fn decode_g2_keeps_minimized_pd_inputs_live() {
 #[test]
 fn g3_restore_thrash_ends_by_computing_without_further_restores() {
     // A 31-token prefix restored from G3 cannot fit the 4-block G2, so every
-    // promotion evicts one needed earlier. This minimized input never finished
-    // before; r111 now stops restoring after 1024 restore rounds in which its
-    // rank makes no progress, and computes everything G1 does not hold.
-    let report = run(
-        json!({"kind": "aggregated", "workers": {"initial_workers": 1}}),
-        json!({
-            "rank": small_rank(16, 2, 32, json!({
-                "g3_offload": {
-                    "latency_to_first_byte_ms": 0.25,
-                    "num_g3_blocks": 64,
-                    "read_bandwidth_gbps": 0.5,
-                    "scope": "cluster_shared",
-                    "shared_read_bandwidth_gbps": 2.0,
-                    "shared_write_bandwidth_gbps": 0.75,
-                    "write_bandwidth_gbps": 0.5,
-                },
-                "native_host_offload": {"d2h_bandwidth_gbps": 1.0, "h2d_bandwidth_gbps": 0.0, "num_host_blocks": 4},
-            })),
-        }),
-        token_ranges(&[
-            ("r93", 2872.55, 1100, 12, 3),
-            ("r97", 3035.964, 600, 31, 1),
-            ("r99", 3084.905, 300, 24, 6),
-            ("r100", 3111.521, 1100, 31, 3),
-            ("r108", 3285.675, 300, 31, 2),
-            ("r109", 3325.659, 1000, 5, 6),
-            ("r110", 3341.429, 200, 16, 2),
-            ("r111", 3376.429, 1100, 31, 3),
-        ]),
-    )
-    .unwrap();
-    assert_eq!(report.request_counts.completed_requests, 8);
-    let r111 = report
-        .per_request
-        .iter()
-        .find(|record| record.request_id.as_deref() == Some("r111"))
+    // promotion evicts one needed earlier.
+    //
+    // When G3 reads outlast vLLM's 1 ms empty-step sleep, the repeated lookup
+    // fills G2 with in-flight promotions, hits no_room on the evicted leading
+    // block, and admits r111 after five reads without waiting for the bypass.
+    // When reads complete within 1 ms, each finishes before the repeat fires
+    // and r111 falls back to the 1,024-round no-progress bypass.
+    let trace = token_ranges(&[
+        ("r93", 2872.55, 1100, 12, 3),
+        ("r97", 3035.964, 600, 31, 1),
+        ("r99", 3084.905, 300, 24, 6),
+        ("r100", 3111.521, 1100, 31, 3),
+        ("r108", 3285.675, 300, 31, 2),
+        ("r109", 3325.659, 1000, 5, 6),
+        ("r110", 3341.429, 200, 16, 2),
+        ("r111", 3376.429, 1100, 31, 3),
+    ]);
+    for (ttfb_ms, read_gbps, shared_read_gbps, expected_admit_ms, expected_g3) in [
+        (0.25, 0.5, 2.0, 3394.679, (0, 5)),
+        (0.0, 10.0, 10.0, 3683.629, (1, 1024)),
+    ] {
+        let report = run(
+            json!({"kind": "aggregated", "workers": {"initial_workers": 1}}),
+            json!({
+                "rank": small_rank(16, 2, 32, json!({
+                    "g3_offload": {
+                        "latency_to_first_byte_ms": ttfb_ms,
+                        "num_g3_blocks": 64,
+                        "read_bandwidth_gbps": read_gbps,
+                        "scope": "cluster_shared",
+                        "shared_read_bandwidth_gbps": shared_read_gbps,
+                        "shared_write_bandwidth_gbps": 0.75,
+                        "write_bandwidth_gbps": 0.5,
+                    },
+                    "native_host_offload": {"d2h_bandwidth_gbps": 1.0, "h2d_bandwidth_gbps": 0.0, "num_host_blocks": 4},
+                })),
+            }),
+            trace.clone(),
+        )
         .unwrap();
-    assert_eq!(r111.first_admit_ms, Some(9776.429));
-    assert_eq!(
-        (
-            r111.first_admission_g1_reused_input_tokens,
-            r111.first_admission_host_reused_input_tokens
-        ),
-        (Some(4), Some(0))
-    );
-    let g3 = report.g3_offload.unwrap();
-    assert_eq!((g3.bypassed_restores, g3.read.completed_jobs), (1, 1024));
+        assert_eq!(report.request_counts.completed_requests, 8);
+        let r111 = report
+            .per_request
+            .iter()
+            .find(|record| record.request_id.as_deref() == Some("r111"))
+            .unwrap();
+        assert!(
+            (r111.first_admit_ms.unwrap() - expected_admit_ms).abs() < 1e-6,
+            "ttfb={ttfb_ms} read_gbps={read_gbps}: got {:?}, expected {expected_admit_ms}",
+            r111.first_admit_ms
+        );
+        assert_eq!(
+            (
+                r111.first_admission_g1_reused_input_tokens,
+                r111.first_admission_host_reused_input_tokens
+            ),
+            (Some(4), Some(0))
+        );
+        let g3 = report.g3_offload.unwrap();
+        assert_eq!((g3.bypassed_restores, g3.read.completed_jobs), expected_g3);
+    }
 }
 
 #[test]

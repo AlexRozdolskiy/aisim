@@ -165,6 +165,7 @@ pub(crate) struct ExternalPlan {
     cursor: Option<NonZeroU32>,
     victims: Vec<HostBlockKey>,
     evicted: FxHashSet<HostBlockKey>,
+    re_reserved: FxHashSet<HostBlockKey>,
     reserved: Vec<HostBlockKey>,
 }
 
@@ -181,7 +182,7 @@ impl ExternalPlan {
 
     /// Whether applying the plan evicts `key` without reserving it again.
     pub(crate) fn evicts(&self, key: HostBlockKey) -> bool {
-        self.evicted.contains(&key) && !self.reserved.contains(&key)
+        self.evicted.contains(&key) && !self.re_reserved.contains(&key)
     }
 }
 
@@ -1005,6 +1006,7 @@ impl HostTier {
             cursor: None,
             victims: Vec::new(),
             evicted: FxHashSet::default(),
+            re_reserved: FxHashSet::default(),
             reserved: Vec::new(),
         }
     }
@@ -1069,6 +1071,9 @@ impl HostTier {
             plan.cursor = Some(node);
             plan.victims.push(victim);
             plan.evicted.insert(victim);
+        }
+        if plan.evicted.contains(&key) {
+            plan.re_reserved.insert(key);
         }
         plan.reserved.push(key);
         true
@@ -3846,5 +3851,23 @@ pub(crate) mod tests {
         assert_eq!(tier.lru_order(), [b, c, a]);
         make_resident(&mut tier, &[d], now);
         assert!(!tier.is_resident(b) && tier.is_resident(a));
+    }
+
+    #[test]
+    fn external_plan_evicts_excludes_re_reserved_victims() {
+        let mut tier = tier(2);
+        let (a, b, c) = (key(1), key(2), key(3));
+        let now = make_resident(&mut tier, &[a], 0.0);
+        let now = make_resident(&mut tier, &[b], now);
+        let mut plan = tier.plan_external(&[], now);
+        assert!(tier.plan_reserve(&mut plan, c));
+        assert!(plan.evicts(a));
+        assert!(!plan.evicts(b));
+        assert!(!plan.evicts(c));
+        // Re-reserving the evicted victim `a` evicts `b` and leaves `a` planned.
+        assert!(tier.plan_reserve(&mut plan, a));
+        assert!(!plan.evicts(a));
+        assert!(plan.evicts(b));
+        assert!(!plan.evicts(c));
     }
 }
