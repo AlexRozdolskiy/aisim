@@ -212,8 +212,13 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
         # The saved source yields to named roots, which stay as requested so a literal `default` stays visible.
         assert selected == []
         assert compiled == (["default"] if roots else [str(tmp_path)])
+    elif roots:
+        # A named `default` stays literal without a pin too: construction expands it once, and a copy expanded
+        # here could not be told from the expansion of unset roots.
+        assert compiled == ["default"]
     else:
-        # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
+        # Without a pin unset roots are expanded to directories as before; consumers such as Dynamo replay read
+        # them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)
 
 

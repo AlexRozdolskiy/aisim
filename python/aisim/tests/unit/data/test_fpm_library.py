@@ -3498,7 +3498,9 @@ def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
         if shared:
             shared_data_download_budget()
         pin = DataPin(repo=REPO, revision=SHA, categories=("fpm",), cache_dir=cache)
-        result = ensure_data(user_config(profile), pin)
+        # An FPM-only pin composes the default fleet only for a request that names it.
+        config = {**user_config(profile), "systems_paths": ["default"]}
+        result = ensure_data(config, pin)
         staged = Path(result.config["systems_paths"][0])
         assert (staged / "h200_sxm.yaml").is_file() and (staged / ".staged.json").is_file()
         assert ds.resolved_default_systems_path() is not None
@@ -3508,7 +3510,7 @@ def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
         # Reentrant preparation must not reset an earlier stage's spend, and
         # subsequent warm uses remain free under the same allowance.
         before = list(transport.opened)
-        assert ensure_data(user_config(profile), pin).downloaded_bytes == 0
+        assert ensure_data(config, pin).downloaded_bytes == 0
         assert transport.opened == before
 
 

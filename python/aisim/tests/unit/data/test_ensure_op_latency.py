@@ -1514,7 +1514,7 @@ def test_preflight_and_construction_share_one_download_allowance(two_families, t
     staged = test_fetch.FakeTransport(files)
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: staged)
 
-    def stages(engine, *, workload):
+    def stages(engine, *, workload, estimate_missing_state_cache=False):
         roots = resolve_systems_paths(None, dataset_config=config)
         assert roots and staged.opened
         return res._ensure_dataset(config, None)
