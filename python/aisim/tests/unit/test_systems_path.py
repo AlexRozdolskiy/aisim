@@ -563,13 +563,14 @@ def test_disaggregated_preflight_selects_data_only_for_aic_roles_with_their_shar
     from aisim.sweeper import forward_pass_estimator
 
     calls = []
-    original = forward_pass_estimator.resolve_systems_paths
+    original = forward_pass_estimator.resolve_estimator_preflight
 
     def record(configured, **kwargs):
         calls.append(kwargs.get("dataset_config"))
         return original(configured, **kwargs)
 
-    monkeypatch.setattr(forward_pass_estimator, "resolve_systems_paths", record)
+    # The compiler resolves each role's roots and release through the preflight, not through resolve_systems_paths.
+    monkeypatch.setattr(forward_pass_estimator, "resolve_estimator_preflight", record)
     raw = _local_request(local_profiles[0], "disaggregated")
     if fixed_prefill:
         raw["engine"]["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1, "decode_ms": 2}
