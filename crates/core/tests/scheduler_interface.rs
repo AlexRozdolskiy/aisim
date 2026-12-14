@@ -466,9 +466,13 @@ fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
     );
 }
 
-#[test]
-fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
-    let spec = replay_spec(vec![request("a", 3)]);
+#[rstest::rstest]
+fn a_replay_advances_to_the_deadline_a_scheduler_reports(#[values(false, true)] host_loop: bool) {
+    let mut spec = replay_spec(vec![request("a", 3)]);
+    if host_loop {
+        spec.engine["rank"]["backend"] = "sglang".into();
+        spec.engine["rank"]["sglang"]["host_loop"] = true.into();
+    }
     let factory = ReplayEngineFactory::new().with_scheduler(|identity, timing| {
         Ok(Box::new(Fifo {
             dp_rank: identity.dp_rank,
@@ -481,11 +485,28 @@ fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
         }))
     });
 
-    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+    let report = Replayer::new(spec, factory)
+        .unwrap()
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
 
     // Three 2 ms passes that start at the deadline, not at arrival.
     assert_eq!(report.request_counts.completed_requests, 1);
     assert_eq!(report.per_request[0].terminal_time_ms, 36.0);
+    let mut prefill = (0, 0.0);
+    let mut decode = (0, 0.0);
+    for row in report.telemetry.unwrap().samples {
+        if let Some(batches) = row.sample.decode_forward_batches {
+            prefill.0 += batches.prefill_only.pass_count;
+            prefill.1 += batches.prefill_only.duration_ms;
+            decode.0 += batches.decode_only.pass_count;
+            decode.1 += batches.decode_only.duration_ms;
+        }
+    }
+    assert_eq!(prefill, (1, 2.0));
+    assert_eq!(decode, (2, 4.0));
 }
 
 #[test]

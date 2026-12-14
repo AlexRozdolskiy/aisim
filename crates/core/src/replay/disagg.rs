@@ -51,9 +51,9 @@ use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot
 use super::state::DisaggRequestSnapshot;
 use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
-    ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
-    ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
+    ReplayTelemetryCaptureSink, ReplayTelemetryHostCache, ReplayTelemetryObserver,
+    ReplayTelemetryRuntime, ReplayTelemetrySampleKind, ReplayTelemetrySnapshot,
+    ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -3391,39 +3391,17 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (
-            prefill_scheduler_metrics,
-            prefill_interval_metrics,
-            prefill_rank_intervals,
-            decode_scheduler_metrics,
-            decode_interval_metrics,
-            decode_rank_intervals,
-            traffic,
-        ) = match kind {
+        let (prefill, decode, traffic) = match kind {
             ReplayTelemetrySampleKind::Baseline => (
-                self.prefill_engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                Vec::new(),
-                self.decode_engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                Vec::new(),
+                self.prefill_engine.telemetry_baseline_snapshot(),
+                self.decode_engine.telemetry_baseline_snapshot(),
                 ReplayTrafficMetricsSnapshot::default(),
             ),
-            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (prefill_gauges, prefill_interval, prefill_rank_intervals) =
-                    self.prefill_engine.take_telemetry_snapshot()?;
-                let (decode_gauges, decode_interval, decode_rank_intervals) =
-                    self.decode_engine.take_telemetry_snapshot()?;
-                (
-                    prefill_gauges,
-                    prefill_interval,
-                    prefill_rank_intervals,
-                    decode_gauges,
-                    decode_interval,
-                    decode_rank_intervals,
-                    self.traffic.drain_telemetry(self.now_ms),
-                )
-            }
+            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => (
+                self.prefill_engine.take_telemetry_snapshot()?,
+                self.decode_engine.take_telemetry_snapshot()?,
+                self.traffic.drain_telemetry(self.now_ms),
+            ),
         };
         let mut host_caches: Vec<_> = self
             .prefill_engine
@@ -3465,12 +3443,14 @@ where
             interval_start_ms,
             sampled_at_ms: self.now_ms,
             traffic,
-            prefill_scheduler_metrics,
-            decode_scheduler_metrics,
-            prefill_interval_metrics,
-            decode_interval_metrics,
-            prefill_rank_intervals,
-            decode_rank_intervals,
+            prefill_scheduler_metrics: prefill.gauges,
+            decode_scheduler_metrics: decode.gauges,
+            prefill_interval_metrics: prefill.interval,
+            decode_interval_metrics: decode.interval,
+            prefill_rank_intervals: prefill.rank_intervals,
+            decode_rank_intervals: decode.rank_intervals,
+            prefill_forward_batches: prefill.forward_batches,
+            decode_forward_batches: decode.forward_batches,
             router_pending_prefill_requests: self.prefill_placement.pending_count(),
             router_pending_decode_requests: self.decode_placement.pending_count(),
             active_prefill_ids: self.prefill_engine.active_group_ids(),
