@@ -1114,7 +1114,7 @@ def _learned_binding_version(path: str, source_digest: str | None, modified_ns: 
     # Retain only one scalar per source revision, not a forest per candidate.
     # Core independently checks the complete identity and source digest.
     document = json.loads(Path(path).read_text())
-    identity = document.get("identity") if checkpoint else document.get("metadata", {}).get("identity")
+    identity = document.get("identity") if checkpoint else (document.get("metadata") or {}).get("identity")
     return identity.get("backend_version") if isinstance(identity, dict) else None
 
 

@@ -543,7 +543,13 @@ def _deployment(
                 # the saved spelling intact for exact snapshot restoration.
                 snapshots[role] = {**saved, "systems_paths": worker.timing.systems_paths or engine.systems_paths}
                 hardware[role] = worker.hardware or engine.hardware
-        version = require_agreed_estimator_versions(snapshots, hardware_by_role=hardware)
+        if mode == "disagg" and len(snapshots) == 1:
+            # A lone known snapshot constrains its companion too. Resolve its
+            # alias under its own policy before the companion sees the release.
+            role = next(iter(snapshots))
+            version = _snapshot_backend_version(engine, getattr(engine.workers, role), role, saved=snapshots[role])
+        else:
+            version = require_agreed_estimator_versions(snapshots, hardware_by_role=hardware)
         if version is not None:
             engine = engine.model_copy(update={"backend_version": version})
     if mode == "disagg":

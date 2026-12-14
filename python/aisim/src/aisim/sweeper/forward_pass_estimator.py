@@ -75,10 +75,13 @@ def resolve_systems_paths(
                     packed = packed_systems_root(request.get("estimator_config"))
                     hardware_roots = (packed,) if packed else ()
                 has_hardware = False
-                if hardware_roots and "default" not in hardware_roots and literal_version:
+                if hardware_roots and literal_version:
                     from aisim_core.data.systems import is_system_spec
                     from aisim_core.sdk.perf_database import load_system_spec
 
+                    # An explicit default selects hardware independently of an
+                    # otherwise unused dataset pin for self-contained timings.
+                    hardware_roots = _resolve_forward_pass_systems_paths(tuple(hardware_roots))
                     has_hardware = is_system_spec(load_system_spec(request.get("system"), hardware_roots))
                     if has_hardware:
                         configured = list(hardware_roots)
@@ -633,6 +636,12 @@ class ForwardPassEstimatorResolver:
                 "Core provenance must pin its selected systems root in the resolved config: "
                 f"config={resolved_config.get('systems_paths')!r}, selected={selected_root!r}"
             )
+        if request.estimator_config.get("state_snapshot") and any(
+            root.strip().lower() == "default" for root in request.systems_paths
+        ):
+            # Native restore drops policy-only tokens. Agreement and replay
+            # still need the authored policy, including its root precedence.
+            resolved_config["systems_paths"] = list(request.systems_paths)
         for field in (
             "model",
             "fpm_profile",

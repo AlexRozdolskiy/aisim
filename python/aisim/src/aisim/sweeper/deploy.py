@@ -269,6 +269,11 @@ def _kv_geometry_args(
     """Use the source role's resolved layout and topology for byte geometry."""
     prefix = _role_prefix(role)
     resolved = estimator.config if estimator is not None else {}
+    version = resolved.get("backend_version", backend_version)
+    if version in {"current", "previous", "next", "unknown"}:
+        # A fitted model's saved spelling belongs to its restoration identity;
+        # geometry needs the release already validated for the deployment.
+        version = backend_version
     result = {
         "tp_size": int(sample[f"{prefix}tp"]),
         "pp_size": int(sample[f"{prefix}pp"]),
@@ -280,7 +285,7 @@ def _kv_geometry_args(
         "worker_type": "aggregated" if role == "agg" else role,
         "system": resolved.get("system", _role_hardware_sku(sample, role)),
         "backend": resolved.get("backend", sample["backend"]),
-        "backend_version": resolved.get("backend_version", backend_version),
+        "backend_version": version,
         "attention_backend": resolved.get("attention_backend", sample.get("attention_backend")),
         "kvcache_quant_mode": resolved.get("kvcache_quant_mode", sample.get("kvcache_quant_mode")),
     }
