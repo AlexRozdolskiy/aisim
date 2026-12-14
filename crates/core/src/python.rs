@@ -337,6 +337,9 @@ struct AicTimingConfig {
     /// Internal replay-wire sizing release, separate from the restored identity.
     #[serde(default, skip_serializing)]
     capacity_backend_version: Option<String>,
+    /// Requested snapshot hardware survives replacement by packed timing provenance.
+    #[serde(skip)]
+    capacity_systems_paths: Option<Vec<PathBuf>>,
     #[serde(
         default = "one",
         alias = "pp_size",
@@ -914,6 +917,9 @@ impl AicTimingModel {
         // Fitted timings can omit operation roots in their provenance, but
         // inferred capacity must retain the request's hardware selection.
         let requested_systems_paths = request.systems_paths.clone();
+        if request.estimator_config.state_snapshot.is_some() {
+            config.capacity_systems_paths = Some(requested_systems_paths.clone());
+        }
         if vision {
             ensure!(
                 config.backend == "sglang"
@@ -2704,7 +2710,19 @@ fn aic_capacity_kwargs<'py>(
     if config.fpm_profile.is_some() && config.nextn > 0 {
         kwargs.set_item("nextn", config.nextn)?;
     }
-    if config
+    if let Some(roots) = config
+        .capacity_systems_paths
+        .as_ref()
+        .filter(|roots| !roots.is_empty())
+    {
+        kwargs.set_item(
+            "systems_path",
+            roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )?;
+    } else if config
         .systems_path
         .as_deref()
         .is_some_and(|root| root.eq_ignore_ascii_case("default"))
@@ -8503,6 +8521,20 @@ mod tests {
                     .unwrap(),
                 vec!["/policy-only", "/hardware"]
             );
+            // Packed timing construction selects its own root. Capacity must
+            // continue using the separately captured request hardware.
+            config.systems_path = Some("/packed-timing".into());
+            config.capacity_systems_paths = Some(vec!["/requested-hardware".into()]);
+            let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                kwargs
+                    .get_item("systems_path")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap(),
+                vec!["/requested-hardware"]
+            );
         });
     }
 
@@ -8514,6 +8546,7 @@ mod tests {
             tp: 1,
             backend_version: None,
             capacity_backend_version: None,
+            capacity_systems_paths: None,
             pp: 1,
             attention_dp: 1,
             dcp: None,

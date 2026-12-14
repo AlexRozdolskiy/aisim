@@ -1184,3 +1184,31 @@ def test_heterogeneous_preflight_compares_releases_for_each_role(
             config.search_space, backend="trtllm", max_seq_len=None
         )
         assert calls == ["1.0", "1.0"]
+
+
+def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    root = tmp_path / "systems"
+    root.mkdir()
+    for system in ("h200_sxm", "gb200"):
+        (root / f"{system}.yaml").write_text((PACKAGED_SYSTEMS_DIR / f"{system}.yaml").read_text())
+        for backend in ("vllm", "sglang"):
+            folder = root / "data" / system / "gemm" / backend / "1.0"
+            folder.mkdir(parents=True)
+            (folder / "gemm_perf.parquet").touch()
+    (root / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0", "previous": "1.0"}, "sglang": {"current": "1.0"}}})
+    )
+    config = _config(
+        deployment_mode=["disagg"],
+        backend=["sglang", "vllm"],
+        backend_version={"sglang": "previous", "vllm": "previous"},
+        prefill_hardware_sku="h200_sxm",
+        systems_paths=[str(root)],
+    )
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", lambda *a, **k: [_AGG_CFG])
+    (branch,) = enumerate_branches(config)
+    assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})

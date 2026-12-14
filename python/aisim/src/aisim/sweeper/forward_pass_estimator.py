@@ -64,6 +64,7 @@ def resolve_estimator_preflight(
     if _carries_state_snapshot(resolved.get("estimator_config")) and (
         resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
         or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
+        or any(root.strip().lower() != "default" for root in request_systems_paths(configured))
     ):
         from aisim_core.data.systems import is_system_spec
         from aisim_core.sdk.perf_database import load_system_spec

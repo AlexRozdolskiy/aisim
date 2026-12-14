@@ -107,6 +107,7 @@ _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring
 class _RequestData:
     downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
     revisions: dict[tuple[str, str], str] = field(default_factory=dict)
+    version_policy_cache: dict[tuple, Any] = field(default_factory=dict)
     shared_path: str | None = None
     directory: tempfile.TemporaryDirectory | None = None
 

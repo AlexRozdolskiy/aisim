@@ -197,7 +197,10 @@ def resolved_default_systems_path() -> str | None:
     """The default root if already composed in this process (never builds or downloads)."""
     try:
         cached = _resolved.get((*_settings(os.environ), None))
-        return None if cached is None else cached[1]
+        if cached is None:
+            return None
+        pin, _ = _resolved_pin(_default_pin(_settings(os.environ)), None)
+        return cached[1] if cached[0] == pin.revision else None
     except (ValueError, OSError):
         return None
 
@@ -331,8 +334,8 @@ class _FleetCountingTransport:
 
     def __init__(self, transport: Transport, reserve=None):
         self.transport = transport
-        self._before = getattr(transport, "received_bytes", 0)
-        self._yielded = 0
+        self._downloaded = 0
+        self._legacy_transfer_lock = threading.Lock()
         self._lock = threading.Lock()
         self._reserve = reserve
 
@@ -342,7 +345,7 @@ class _FleetCountingTransport:
     @property
     def downloaded_bytes(self):
         with self._lock:
-            return max(self._yielded, getattr(self.transport, "received_bytes", 0) - self._before)
+            return self._downloaded
 
     def open_file(self, repo, sha, path):
         with self._lock:
@@ -351,10 +354,33 @@ class _FleetCountingTransport:
                 # reservation once, before any thread opens the transport.
                 self._reserve()
                 self._reserve = None
-        for chunk in self.transport.open_file(repo, sha, path):
-            with self._lock:
-                self._yielded += len(chunk)
-            yield chunk
+        # Cover eager legacy openers too: their network I/O may happen before
+        # they return an iterator. Local stream counters permit parallel reads.
+        self._legacy_transfer_lock.acquire()
+        locked = True
+        before = getattr(self.transport, "received_bytes", None)
+        stream = None
+        yielded = 0
+        try:
+            stream = self.transport.open_file(repo, sha, path)
+            if hasattr(stream, "received_bytes") or before is None:
+                self._legacy_transfer_lock.release()
+                locked = False
+            for chunk in stream:
+                yielded += len(chunk)
+                with self._lock:
+                    self._downloaded += len(chunk)
+                yield chunk
+        finally:
+            try:
+                received = getattr(stream, "received_bytes", None)
+                if received is None:
+                    received = self.transport.received_bytes - before if locked and before is not None else yielded
+                with self._lock:
+                    self._downloaded += max(yielded, received) - yielded
+            finally:
+                if locked:
+                    self._legacy_transfer_lock.release()
 
 
 def _fetch_all(

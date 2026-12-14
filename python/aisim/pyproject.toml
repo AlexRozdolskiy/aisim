@@ -54,7 +54,7 @@ dependencies = [
     "grpcio>=1.76.0",
     # Default predictions download op-latency data on first use (aisim_core.data.fetch.HfTransport).
     # 1.1 provides hf_hub_download(tqdm_class=...) for interrupted-transfer accounting.
-    "huggingface_hub>=1.1.0",
+    "huggingface_hub>=2.0.0",
     "jinja2>=3.1.0",
     "jax==0.8.3",
     "jaxlib==0.8.3",

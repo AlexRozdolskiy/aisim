@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import pyarrow.parquet as pq
@@ -218,10 +219,30 @@ class Transport(Protocol):
         yielding) may also offer ``file_size(repo, sha, path) -> int | None``: the planner asks it for the size of a
         file that declares none, before any transfer starts.
 
-        A buffered transport may expose a monotonic ``received_bytes`` counter
+        The returned iterator may expose a transfer-local ``received_bytes``
+        count for concurrent accounting. Otherwise, a buffered transport may
+        expose a monotonic ``received_bytes`` counter
         to account for bytes received before yielding, including conservative
         charges when a failed buffered transfer cannot be measured.
         """
+
+
+class _ReceivedStream:
+    """One buffered download's network count, independent of concurrent transfers."""
+
+    def __init__(self):
+        self.progress = SimpleNamespace(received_bytes=0)
+        self.iterator = None
+
+    @property
+    def received_bytes(self):
+        return self.progress.received_bytes
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.iterator)
 
 
 class HfTransport:
@@ -252,6 +273,11 @@ class HfTransport:
         return size if isinstance(size, int) else None
 
     def open_file(self, repo: str, sha: str, path: str) -> Iterator[bytes]:
+        stream = _ReceivedStream()
+        stream.iterator = self._open_file(repo, sha, path, stream.progress)
+        return stream
+
+    def _open_file(self, repo: str, sha: str, path: str, measured: SimpleNamespace) -> Iterator[bytes]:
         from huggingface_hub import hf_hub_download
         from huggingface_hub.utils import tqdm
 
@@ -322,8 +348,9 @@ class HfTransport:
                     # charge. Hook the replacement for subsequent responses.
                     _hook_http_client()
                     received = max(received, sum(response.num_bytes_downloaded for response in responses))
+                measured.received_bytes = failure_charge + received
                 with transport._received_lock:
-                    transport.received_bytes += failure_charge + received
+                    transport.received_bytes += measured.received_bytes
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):
                     yield chunk

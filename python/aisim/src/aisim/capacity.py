@@ -280,13 +280,9 @@ def materialize_aic_num_gpu_blocks(
     capacity_systems_path = lowered.get("systems_path")
     from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
 
-    if (
-        canonical_result is not None
-        and snapshot is not None
-        and (
-            resolved["estimation_mode"] in {"fpm_learned", "fpm_regression"}
-            or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
-        )
+    if canonical_result is not None and (
+        resolved["estimation_mode"] in {"fpm_learned", "fpm_regression"}
+        or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
     ):
         from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
@@ -303,7 +299,10 @@ def materialize_aic_num_gpu_blocks(
         lowered["aic_backend_version"] = policy["backend_version"]
         roots = _snapshot_hardware_systems_paths(capacity_request)
         capacity_systems_path = roots or None
-        lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or roots
+        # Hardware discovery is local sizing state, not authored alias policy.
+        lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or (
+            [raw["systems_path"]] if raw.get("systems_path") else []
+        )
     elif (timing_system_roots and canonical_result is None) or (
         canonical_result is not None and not resolved["systems_paths"]
     ):

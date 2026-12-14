@@ -904,7 +904,10 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         if isinstance(timing, Mapping) and timing.get("provider") == "aic":
             identity = timing.get("config")
             if isinstance(identity, Mapping):
-                identities[other_role] = identity
+                identities[other_role] = {
+                    **identity,
+                    "backend_version": identity.get("backend_version") or deployment.backend_version,
+                }
                 hardware[other_role] = (args or {}).get("aic_system")
                 policy_roots[other_role] = _timing_policy_systems_paths(identity, rank.get("systems_path"))
         elif isinstance(rank, Mapping) and timing is None and other_role not in deployment.afd_roles:
@@ -2214,9 +2217,9 @@ def _materialize_engine_role(
             }
         if restored is not timing_config:
             rank["timing_model"] = {**timing, "config": restored}
-        if (
-            not num_gpu_blocks_is_explicit
-            and (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+        if not num_gpu_blocks_is_explicit and (
+            timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+            or (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
         ):
             # Native construction restores the saved alias again. Keep the
             # agreed memory release on the execution wire, outside its identity.

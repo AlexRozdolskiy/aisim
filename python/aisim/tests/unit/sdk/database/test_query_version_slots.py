@@ -164,3 +164,22 @@ def test_next_resolves_to_current_when_nothing_newer_has_data(systems_root):
     assert pdb.resolve_query_version("h200_sxm", "sglang", "next", root) == "0.5.14"
     # Override baselines still expose no next.
     assert "next" not in pdb.get_version_slots("a100_sxm", "trtllm", root)
+
+
+def test_policy_and_fleet_cache_lifetime_is_one_request(systems_root):
+    from pathlib import Path
+
+    from aisim_core.data.ensure import data_download_budget
+
+    with data_download_budget():
+        first = pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
+        policy = Path(systems_root) / "query_versions.yaml"
+        changed = yaml.safe_load(policy.read_text())
+        changed["defaults"]["trtllm"]["current"] = "1.3.0rc22"
+        policy.write_text(yaml.safe_dump(changed))
+        _touch_data(Path(systems_root), "h200_sxm", "gemm", "trtllm", "1.4.0")
+        assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root) == first
+    with data_download_budget():
+        refreshed = pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
+        assert refreshed["current"] == "1.3.0rc22"
+        assert refreshed["next"] == "1.4.0"

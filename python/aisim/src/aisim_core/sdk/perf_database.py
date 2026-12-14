@@ -286,7 +286,33 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
-@functools.cache
+def _request_cached(function):
+    """Cache policy and fleet discovery only for one immutable prediction request."""
+
+    @functools.wraps(function)
+    def wrapped(*args):
+        from aisim_core.data.ensure import _download_budgets
+
+        request = _download_budgets.get()
+        if request is None:
+            return function(*args)
+        key = (function.__name__, args)
+        if key not in request.version_policy_cache:
+            request.version_policy_cache[key] = function(*args)
+        return request.version_policy_cache[key]
+
+    def clear():
+        from aisim_core.data.ensure import _download_budgets
+
+        request = _download_budgets.get()
+        if request is not None:
+            request.version_policy_cache.clear()
+
+    wrapped.cache_clear = clear
+    return wrapped
+
+
+@_request_cached
 def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
     for systems_root in systems_paths:
         path = os.path.join(systems_root, _QUERY_VERSIONS_BASENAME)
@@ -372,7 +398,7 @@ def get_version_slots(
     return slots
 
 
-@functools.cache
+@_request_cached
 def _derive_fleet_next(
     systems_paths: tuple[str, ...], backend: str, current: str, exclude_systems: frozenset[str] = frozenset()
 ) -> str | None:

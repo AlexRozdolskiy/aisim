@@ -541,12 +541,9 @@ def _heterogeneous_disagg_configs(
     if backend_version in (None, "current", "previous", "next"):
         role_versions = {}
         for role, hardware in role_hardware.items():
-            if (
-                getattr(search_space, f"{role}_timing_model") is not None
-                and getattr(search_space, f"{role}_num_gpu_blocks") is not None
-            ):
-                # Fixed timing and fixed capacity consume no release-specific
-                # data. Preserve the authored version when every role is fixed.
+            if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+                # Fixed capacity needs no release preflight. Canonical estimators
+                # select their own root and compare concrete releases later.
                 continue
             snapshot = search_space.state_snapshot_role(role)
             if snapshot is not None and snapshot.identity["backend_version"] == "unknown":
@@ -574,11 +571,14 @@ def _heterogeneous_disagg_configs(
                     resolve_estimator_policy_alias(policy, role)
                     version = policy["backend_version"]
                 else:
-                    from aisim_core.sdk.perf_database import resolve_query_version
+                    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
 
-                    version = resolve_query_version(
-                        hardware, backend, version, systems_paths=preflight[role]["systems_paths"]
-                    )
+                    try:
+                        version = resolve_query_version(
+                            hardware, backend, version, systems_paths=preflight[role]["systems_paths"]
+                        )
+                    except UnlistedQueryVersionError as exc:
+                        raise NoPerfDatabase(str(exc)) from exc
             role_versions[role] = version
         if len(set(role_versions.values())) > 1:
             raise NoPerfDatabase(

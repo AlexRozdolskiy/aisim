@@ -402,7 +402,10 @@ def build_backend_deployment(
 ) -> BackendDeploymentSpec:
     """Build the Dynamo-independent backend part of a :class:`ReplaySpec`."""
     forward_pass_estimators = dict(forward_pass_estimators or {})
-    if forward_pass_estimators and sample.get("kv_transfer_bytes_per_token") == "auto":
+    if forward_pass_estimators and (
+        sample.get("kv_transfer_bytes_per_token") == "auto"
+        or any(sample.get(f"{role}_kv_bytes_per_token") == "auto" for role in ("agg", "prefill", "decode"))
+    ):
         from .forward_pass_estimator import require_agreed_estimator_versions
 
         release = require_agreed_estimator_versions(

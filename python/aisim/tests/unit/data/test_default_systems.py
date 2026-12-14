@@ -876,3 +876,71 @@ def test_restored_sdk_roots_keep_default_discovery_precedence(published, tmp_pat
     expected = root if concrete else str(environment)
     assert _resolve_forward_pass_systems_paths(()) == [expected]
     assert perf_database.hardware_systems_paths()[0] == expected
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_fleet_sums_each_transfers_larger_charge(legacy):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from aisim_core.data.fetch import _ReceivedStream
+
+    barrier = Barrier(2)
+
+    class Transport:
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            stream = _ReceivedStream()
+
+            def chunks():
+                if not legacy:
+                    barrier.wait(timeout=10)
+                stream.progress.received_bytes = 80 if path == "first" else 130
+                self.received_bytes += stream.received_bytes
+                yield b"x" * 100
+
+            stream.iterator = chunks()
+            return stream.iterator if legacy else stream
+
+    counted = ds._FleetCountingTransport(Transport())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lambda path: len(b"".join(counted.open_file("o/n", SHA, path))), ["first", "second"])) == [
+            100,
+            100,
+        ]
+    # Independent per-file lower bounds: 100 + 130; 80 must not cancel retry traffic.
+    assert counted.downloaded_bytes == 230
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_eager_fleet_transfers_keep_their_local_charge(interrupted):
+    class Transport:
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            self.received_bytes += 80 if path == "first" else 130
+            if interrupted and path == "second":
+                raise OSError("failed before returning an iterator")
+            return iter([b"x" * 100])
+
+    counted = ds._FleetCountingTransport(Transport())
+    assert len(b"".join(counted.open_file("o/n", SHA, "first"))) == 100
+    if interrupted:
+        with pytest.raises(OSError, match="before returning"):
+            list(counted.open_file("o/n", SHA, "second"))
+    else:
+        assert len(b"".join(counted.open_file("o/n", SHA, "second"))) == 100
+    assert counted.downloaded_bytes == 230
+
+
+def test_composed_policy_cache_matches_request_revision(monkeypatch):
+    import os
+
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    settings = (*ds._settings(os.environ), None)
+    monkeypatch.setattr(ds, "_resolved", {settings: ("a" * 40, "/stale-root")})
+    with data_download_budget(revisions=(("o/n", "main", SHA),)):
+        assert ds.resolved_default_systems_path() is None
+        ds._resolved[settings] = (SHA, "/matching-root")
+        assert ds.resolved_default_systems_path() == "/matching-root"
