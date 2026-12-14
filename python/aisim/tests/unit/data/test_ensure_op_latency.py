@@ -1836,9 +1836,10 @@ def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
     assert deployment.backend_version == "1.0"
     timing = deployment.prefill_engine_args["timing_model"]["config"]
     assert timing["backend_version"] == "1.0"
-    # Deployment policy/hardware roots survive compilation. Core still reads
-    # timing tables from the packed snapshot independently of those roots.
-    assert timing["systems_paths"] == ([str(fleet)] if roots != "pin" else [])
+    # Authored policy/hardware roots survive compilation. An ambient SDK root
+    # stays out of the spec, so packed hardware is not overridden by it. Core
+    # reads timing tables from the packed snapshot independently of those roots.
+    assert timing["systems_paths"] == ([str(fleet)] if roots == "configured" else [])
     restored = RustForwardPassPerfModel.best_available(timing)
     try:
         timing_root = restored.diagnostics()["provenance"]["selected_systems_root"]
@@ -1927,7 +1928,9 @@ def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin
         monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(systems)])
     elif root_source == "environment":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
-    if not has_hardware:
+    # An authored root must supply the hardware itself. An ambient SDK or
+    # environment root is discovery only: packed hardware sizes the role.
+    if not has_hardware and root_source not in {"sdk", "environment"}:
         with pytest.raises(MissingDataError, match="offline"):
             prediction_to_replay_spec(_alias_prediction(raw))
         return
