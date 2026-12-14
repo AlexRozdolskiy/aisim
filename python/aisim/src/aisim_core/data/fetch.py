@@ -180,16 +180,33 @@ def _count_http_body(response):
         _hook_http_client()
 
 
-def _hook_http_client():
-    """Attach accounting to the current client, including Hub replacements."""
-    from huggingface_hub.utils import get_session
-
-    client = get_session()
+def _attach_http_hook(client):
     with _HTTP_HOOK_LOCK:
         hooks = client.event_hooks["response"]
         if _count_http_body not in hooks:
             hooks.append(_count_http_body)
     return client
+
+
+class _AccountingClientFactory:
+    def __init__(self, factory):
+        self.factory = factory
+
+    def __call__(self):
+        return _attach_http_hook(self.factory())
+
+
+def _hook_http_client():
+    """Hook both the existing client and replacements before their first response."""
+    from huggingface_hub.utils import _http, get_session
+
+    # Preserve the caller's factory and live client. set_client_factory closes
+    # the shared client, which could interrupt another in-flight download.
+    # Hub 2.x creates retry clients under this same lock.
+    with _http._CLIENT_LOCK:
+        if not isinstance(_http._GLOBAL_CLIENT_FACTORY, _AccountingClientFactory):
+            _http._GLOBAL_CLIENT_FACTORY = _AccountingClientFactory(_http._GLOBAL_CLIENT_FACTORY)
+    return _attach_http_hook(get_session())
 
 
 @contextmanager

@@ -374,6 +374,9 @@ def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, pu
     other_sha = "c" * 40
     table_path = "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
     pq.write_table(_fixtures._table(rows=5), tree / table_path)
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "3.0", previous: null}}\noverrides: {}\n'
+    )
     moved = tmp_path / "moved"
     _build(tree, moved)
 
@@ -405,7 +408,19 @@ def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, pu
     # A later request may resolve the branch again; the process cache must not
     # substitute the earlier composed revision for its new policy.
     with data_download_budget():
-        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        from aisim.sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+        from aisim_core.data.ensure import resolved_data_revisions
+
+        assert ds.resolved_default_systems_path() is None
+        learned = {
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "backend_version": "current",
+            "estimation_mode": "fpm_learned",
+        }
+        resolve_estimator_policy_alias(learned, "decode")
+        assert learned["backend_version"] == "3.0"
+        assert resolved_data_revisions() == (("o/n", "main", other_sha),)
         new_root = Path(ds.default_systems_path())
         assert json.loads((new_root / ds.MARKER).read_text())["revision"] == other_sha
         assert pq.read_table(new_root / table_path).num_rows == 5
@@ -532,7 +547,7 @@ def test_local_override_needs_no_network(published, monkeypatch):
 
 @pytest.mark.parametrize("discovered", [False, True])
 @pytest.mark.parametrize("explicit_default", [False, True])
-@pytest.mark.parametrize("source", ["local", "remote"])
+@pytest.mark.parametrize("source", ["local", "legacy", "remote"])
 @pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])
 def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
     tree, tmp_path, monkeypatch, discovered, explicit_default, source, alias, version
@@ -553,9 +568,23 @@ def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
     )
     published = tmp_path / "published"
     _build(tree, published)
+    if source == "legacy":
+        import hashlib
+
+        category_path = published / "catalog/op-latency.json"
+        category = json.loads(category_path.read_bytes())
+        category.pop("support")
+        category_path.write_text(json.dumps(category))
+        dataset_path = published / "catalog/dataset.json"
+        dataset = json.loads(dataset_path.read_bytes())
+        artifact = dataset["categories"]["op-latency"]["index"]
+        artifact.update(
+            bytes=category_path.stat().st_size, sha256=hashlib.sha256(category_path.read_bytes()).hexdigest()
+        )
+        dataset_path.write_text(json.dumps(dataset))
     transport = DirTransport(published)
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
-    if source == "local":
+    if source in {"local", "legacy"}:
         monkeypatch.setenv(ds.LOCAL_ENV, str(published))
     if discovered:
         assert perf_database.get_systems_paths() == [ds.default_systems_path()]
@@ -1089,6 +1118,46 @@ def test_composed_policy_probe_does_not_resolve_a_symbolic_ref(published, monkey
     monkeypatch.setattr(ds, "_resolved_pin", unavailable)
     assert ds.resolved_default_systems_path() == root
     # A request that already pinned a newer revision must not reuse this root.
+    with data_download_budget():
+        assert ds.resolved_default_systems_path() is None
     with data_download_budget(revisions=(("o/n", "branch", "a" * 40),)):
         assert ds.resolved_default_systems_path() is None
     assert ds.resolved_default_systems_path() == root
+
+
+@pytest.mark.parametrize("damage", ["embedded", "declared", "empty_support", "unindexed_remote"])
+def test_snapshot_policy_preserves_integrity_guards(published, tmp_path, monkeypatch, damage):
+    import hashlib
+
+    import pyarrow.parquet as pq
+
+    category_path = published / "catalog/op-latency.json"
+    category = json.loads(category_path.read_bytes())
+    if damage != "declared":
+        category.pop("support")
+    if damage == "empty_support":
+        category["support"] = []
+    if damage in {"embedded", "declared"}:
+        path = published / "data/op-latency/query_versions.parquet"
+        table = pq.read_table(path)
+        metadata = dict(table.schema.metadata)
+        if damage == "embedded":
+            metadata[b"aisim.source_sha256"] = b"0" * 64
+        else:
+            # Keep the embedded YAML/checksum valid: the category's declared
+            # digest must independently reject this edited Parquet file.
+            metadata[b"edited"] = b"unindexed change"
+        pq.write_table(table.replace_schema_metadata(metadata), path)
+    category_path.write_text(json.dumps(category))
+    dataset_path = published / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    dataset["categories"]["op-latency"]["index"].update(
+        bytes=category_path.stat().st_size, sha256=hashlib.sha256(category_path.read_bytes()).hexdigest()
+    )
+    dataset_path.write_text(json.dumps(dataset))
+    if damage == "unindexed_remote":
+        monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    else:
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    with pytest.raises(MissingDataError):
+        ds.default_backend_version("h200_sxm", "vllm", "current")

@@ -12,6 +12,8 @@ import traceback
 from collections import UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import ClassVar, Optional
 
 import yaml
@@ -31,6 +33,7 @@ class _ExplicitSystemsPaths(list[str]):
 
 # A literal SDK ``default`` remains ambient discovery; a concrete root is pinned.
 _SYSTEMS_PATHS: list[str] | None = None
+_REQUEST_SYSTEM_SPECS: ContextVar[dict | None] = ContextVar("aisim_request_system_specs", default=None)
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
 # factor an element count into ``x * per_token_elements`` with both in range
@@ -522,6 +525,19 @@ def load_hardware_spec(system_name: str) -> dict:
     return _read_system_spec_from_paths(tuple(hardware_systems_paths()), system_name)
 
 
+@contextmanager
+def _fresh_system_spec(system_name: str, systems_paths: list[str]):
+    """Freeze one capacity request's hardware independently of prediction caches."""
+    paths = tuple(_normalize_systems_paths(systems_paths))
+    specs = {**(_REQUEST_SYSTEM_SPECS.get() or {})}
+    specs[(paths, system_name)] = _read_system_spec_from_paths(paths, system_name)
+    token = _REQUEST_SYSTEM_SPECS.set(specs)
+    try:
+        yield
+    finally:
+        _REQUEST_SYSTEM_SPECS.reset(token)
+
+
 def load_system_spec(
     system_name: str | None,
     systems_paths: str | os.PathLike | Iterable[str] | None = None,
@@ -529,6 +545,10 @@ def load_system_spec(
     if not system_name:
         return {}
     resolved_paths = _normalize_systems_paths(systems_paths if systems_paths is not None else get_systems_paths())
+    scoped = _REQUEST_SYSTEM_SPECS.get()
+    key = (tuple(resolved_paths), system_name)
+    if scoped is not None and key in scoped:
+        return scoped[key]
     return _load_system_spec_from_paths(tuple(resolved_paths), system_name)
 
 

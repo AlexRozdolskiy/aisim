@@ -630,10 +630,13 @@ def _materialize_one(
         else:
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
-            agreed_version = require_agreed_estimator_versions(
-                {role: spec.config for role, spec in forward_pass_estimators.items()},
-                hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
-            )
+            if hasattr(forward_pass_estimators, "deployment_version"):
+                agreed_version = forward_pass_estimators.deployment_version
+            else:
+                agreed_version = require_agreed_estimator_versions(
+                    {role: spec.config for role, spec in forward_pass_estimators.items()},
+                    hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
+                )
             # An artifact validates its authored spelling exactly. Snapshots
             # can restore through an equivalent literal, which also keeps an
             # explicit dataset pin independent of the ambient alias policy.
@@ -647,7 +650,7 @@ def _materialize_one(
                 ),
                 None,
             )
-            snapshot_constrained = any(
+            snapshot_constrained = config.search_space.snapshot_version_alias is not None or any(
                 spec.config.get("estimator_config", {}).get("state_snapshot")
                 and spec.backend_version not in (None, UNKNOWN_IDENTITY)
                 for spec in forward_pass_estimators.values()

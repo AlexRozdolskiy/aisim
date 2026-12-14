@@ -1271,3 +1271,48 @@ def test_heterogeneous_sweep_does_not_skip_malformed_policy(tmp_path, monkeypatc
     monkeypatch.setattr(search_space_module, "parallel_configs_for", lambda *a, **k: [_AGG_CFG])
     with pytest.raises(ValueError, match="invalid version policy"):
         enumerate_branches(config)
+
+
+@pytest.mark.parametrize("available_block", [64, None])
+def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch, available_block):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.forward_pass_estimator import (
+        ForwardPassEstimatorResolutionError,
+        ForwardPassEstimatorResolver,
+    )
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    space = _config(
+        deployment_mode=["disagg"],
+        backend_version="current",
+        systems_paths=roots,
+        prefill_block_size=[32, 64],
+        decode_block_size=[32, 64],
+    ).search_space
+    visited = []
+
+    def resolve(self, backend, role, shape, block_size):
+        visited.append((role, block_size))
+        if block_size != available_block:
+            raise ForwardPassEstimatorResolutionError("No FPM cell matches the request")
+        return SimpleNamespace(backend_version="1.0", systems_paths=roots[:1])
+
+    def enumerate_role(*args, worker_type, fixed_capacity_resolver, **kwargs):
+        if fixed_capacity_resolver("trtllm", worker_type, _AGG_CFG.shape):
+            return [_AGG_CFG]
+        return []
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", enumerate_role)
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_tokens", lambda *args, **kwargs: 1024)
+    if available_block is None:
+        with pytest.raises(NoViableParallelConfig, match="no legal pair"):
+            search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=None)
+    else:
+        assert search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=None) == [
+            _DISAGG_DP1_CFG
+        ]
+    assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]

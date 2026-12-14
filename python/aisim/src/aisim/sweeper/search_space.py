@@ -647,35 +647,35 @@ def _heterogeneous_disagg_configs(
                     return fixed
             tokens, sequences, fraction, _ = _role_runtime(search_space, backend, role)
             blocks = getattr(search_space, f"{role}_block_size")
-            block_size = min(blocks) if isinstance(blocks, list) else blocks
-            try:
-                selected = estimator.resolve_shape(backend, role, shape, block_size)
-                return (
-                    estimate_kv_tokens(
-                        shape,
-                        model_name=search_space.model_name,
-                        hardware_sku=role_hardware[role],
-                        backend=backend,
-                        backend_version=selected.backend_version,
-                        systems_paths=list(selected.systems_paths),
-                        max_num_tokens=tokens,
-                        max_batch_size=sequences,
-                        memory_fraction=fraction,
-                        **_engine_memory_kwargs(search_space),
+            for block_size in sorted(set(blocks)) if isinstance(blocks, list) else [blocks]:
+                try:
+                    selected = estimator.resolve_shape(backend, role, shape, block_size)
+                    return (
+                        estimate_kv_tokens(
+                            shape,
+                            model_name=search_space.model_name,
+                            hardware_sku=role_hardware[role],
+                            backend=backend,
+                            backend_version=selected.backend_version,
+                            systems_paths=list(selected.systems_paths),
+                            max_num_tokens=tokens,
+                            max_batch_size=sequences,
+                            memory_fraction=fraction,
+                            **_engine_memory_kwargs(search_space),
+                        )
+                        or 0
                     )
-                    or 0
-                )
-            except IllegalParallelShape:
-                return 0
-            except ForwardPassEstimatorResolutionError as exc:
-                message = str(exc)
-                if "No FPM cell matches" in message:
-                    # This topology has no timing data; other shapes may still
-                    # have a constructible estimator and sufficient capacity.
+                except IllegalParallelShape:
                     return 0
-                if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
-                    return 0
-                raise NoPerfDatabase(str(exc)) from exc
+                except ForwardPassEstimatorResolutionError as exc:
+                    message = str(exc)
+                    if "No FPM cell matches" in message:
+                        # A different allowed block size may have a timing cell.
+                        continue
+                    if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
+                        return 0
+                    raise NoPerfDatabase(str(exc)) from exc
+            return 0
 
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():

@@ -4941,3 +4941,100 @@ def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(tmp_pa
     mismatch["engine"]["systems_paths"] = [str(hardware)]
     with pytest.raises(ValueError, match="snapshot|version"):
         _compile_alias_request(mismatch, "predict")
+
+
+def test_snapshot_capacity_observes_new_first_hardware_without_resetting_sdk(tmp_path):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk import perf_database
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={})
+    first = _policy_root(tmp_path / "first", current="0.32.0")
+    later = _policy_root(tmp_path / "later", current="0.32.0")
+    first_hardware = first / f"{_SYSTEM}.yaml"
+    first_hardware.unlink()
+    perf_database.set_systems_paths([str(first), str(later)])
+    assert perf_database.load_system_spec(_SYSTEM, [str(first)]) == {}
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0", systems_paths=[str(later)])
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+    args = deepcopy(prediction_to_replay_spec(_alias_prediction(raw)).backend_deployment.agg_engine_args)
+    args.pop("systems_path", None)
+    args["timing_model"]["config"]["systems_paths"] = [str(first), str(later)]
+    before = materialize_aic_num_gpu_blocks(deepcopy(args))["num_gpu_blocks"]
+    # Emulate an operator installing the earlier root between independent
+    # requests, while both SDK roots and the warmed prediction cache survive.
+    hardware = yaml.safe_load((later / f"{_SYSTEM}.yaml").read_text())
+    hardware["gpu"]["mem_capacity"] //= 2
+    first_hardware.write_text(yaml.safe_dump(hardware))
+    after = materialize_aic_num_gpu_blocks(deepcopy(args))["num_gpu_blocks"]
+    args["timing_model"]["config"]["systems_paths"] = [str(first)]
+    expected = materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"]
+    assert 0 < after == expected < before
+    # Capacity's fresh definition must not mutate a prediction's cached view.
+    assert perf_database.load_system_spec(_SYSTEM, [str(first)]) == {}
+
+
+def test_mixed_mode_search_keeps_snapshot_release_for_aggregate_learned_branch(tmp_path):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.search import _materialize_one
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "1.0", backend="vllm")
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    artifact = _frozen_forest(tmp_path / "aggregate.json", "aggregated")
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=model, backend_version="current", systems_paths=[str(policy)])
+    raw["engine"]["workers"]["prefill"].update(
+        timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}},
+    )
+    data = _space(raw).model_dump(mode="json")
+    data.update(deployment_mode=["agg", "disagg"], agg_block_size=_BLOCK, agg_num_gpu_blocks=4096)
+    data["role_estimator_controls"]["agg"] = {
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    config = SmartSearchConfig(
+        search_space=data, workload={"isl": 128, "osl": 16, "concurrency": 4, "request_count": 8}
+    )
+    assert config.search_space.snapshot_version_alias == "current"
+    selection = {
+        "deployment_mode": "agg",
+        "backend": "vllm",
+        "agg_block_size": _BLOCK,
+        "agg_max_num_batched_tokens": 8192,
+        "agg_max_num_seqs": 256,
+    }
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    sample = unroll_sample(search_space=config.search_space, selection=selection, parallel_config=parallel)
+    request = (
+        ForwardPassEstimatorResolver(config.search_space)._request(sample, "agg").to_dict(resolve_systems_paths=False)
+    )
+    assert request["backend_version"] == "current"
+    document = json.loads(artifact.read_text())
+    document["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(request)}
+    artifact.write_text(json.dumps(document))
+    prepared, failure = _materialize_one(
+        selection,
+        parallel,
+        config=config,
+        goal=config.goal,
+        providers={},
+        provider_plans={},
+        runner_factory=EngineReplayRunnerFactory(),
+    )
+    assert failure is None, failure
+    assert prepared is not None
+    assert prepared.replay_spec.backend_deployment.backend_version == "1.0"
+    assert (
+        prepared.replay_spec.backend_deployment.agg_engine_args["timing_model"]["config"]["backend_version"]
+        == "current"
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(prepared.replay_spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()

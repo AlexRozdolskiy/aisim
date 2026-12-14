@@ -442,12 +442,19 @@ def hub_http(monkeypatch):
 
     clients = []
 
-    def setup(files, *, interrupted=None, on_body=lambda: None, replace_client=False, prehook_replacement=False):
+    def setup(
+        files,
+        *,
+        interrupted=None,
+        on_body=lambda: None,
+        replace_client=False,
+        prehook_replacement=False,
+        initial_connect_error=False,
+    ):
         received = []
         requests = []
         responses = []
         failed = set()
-        active = [None]
 
         class Body(http.SyncByteStream):
             def __init__(self, path, start):
@@ -465,15 +472,7 @@ def hub_http(monkeypatch):
                 if fail:
                     if replace_client:
                         # Match Hub's client recreation after a connection error.
-                        from aisim_core.data.fetch import _count_http_body
-
-                        active[0] = http.Client(
-                            transport=http.MockTransport(respond),
-                            event_hooks={
-                                "response": [_count_http_body] if prehook_replacement else [],
-                            },
-                        )
-                        clients.append(active[0])
+                        _http.close_session()
                     raise http.ReadTimeout("discard seven buffered bytes, then resume")
 
         def respond(request):
@@ -482,6 +481,10 @@ def hub_http(monkeypatch):
             headers = {"X-Repo-Commit": SHA, "ETag": _sha(content), "Content-Length": str(len(content))}
             if request.method == "HEAD":
                 return http.Response(200, headers=headers)
+            if initial_connect_error and "connect" not in failed:
+                failed.add("connect")
+                # Hub itself replaces the shared client before any GET body.
+                raise http.ConnectError("retry with a fresh client", request=request)
             start = int(request.headers.get("Range", "bytes=0-").split("=")[1].rstrip("-"))
             requests.append((path, start))
             if start:
@@ -493,11 +496,16 @@ def hub_http(monkeypatch):
                 )
             return http.Response(206 if start else 200, headers=headers, stream=Body(path, start))
 
+        def factory():
+            hooks = [fetch_module._count_http_body] if prehook_replacement else []
+            client = http.Client(transport=http.MockTransport(respond), event_hooks={"response": hooks})
+            clients.append(client)
+            return client
+
         client = http.Client(transport=http.MockTransport(respond), event_hooks={"response": [responses.append]})
         clients.append(client)
-        active[0] = client
-        monkeypatch.setattr(_http, "get_session", lambda: active[0])
-        monkeypatch.setattr("huggingface_hub.utils.get_session", lambda: active[0])
+        monkeypatch.setattr(_http, "_GLOBAL_CLIENT", client)
+        monkeypatch.setattr(_http, "_GLOBAL_CLIENT_FACTORY", factory)
         monkeypatch.setattr(file_download.time, "sleep", lambda _: None)
         monkeypatch.setattr(file_download.constants, "DOWNLOAD_CHUNK_SIZE", 8)
         return SimpleNamespace(client=client, received=received, requests=requests, responses=responses)
@@ -585,19 +593,21 @@ def test_hub_http_accounting_isolates_parallel_downloads(hub_http):
 
 
 @pytest.mark.parametrize("prehook_replacement", [False, True])
-def test_hub_successful_client_replacement_has_a_bounded_charge(hub_http, prehook_replacement):
+@pytest.mark.parametrize("initial_connect_error", [False, True])
+def test_hub_successful_client_replacement_has_a_bounded_charge(hub_http, prehook_replacement, initial_connect_error):
     wire = hub_http(
         {"value.json": b"a" * 20},
         interrupted="value.json",
         replace_client=True,
         prehook_replacement=prehook_replacement,
+        initial_connect_error=initial_connect_error,
     )
     transport = HfTransport(token=False)
     assert b"".join(transport.open_file(REPO, SHA, "value.json")) == b"a" * 20
     assert sum(wire.received) == 27
-    # Before the new client is hooked, progress still bounds the charge.
-    # A successful reconnect must never exhaust an otherwise usable budget.
-    assert 20 <= transport.received_bytes <= sum(wire.received)
+    # The first attempt receives 15 bytes but commits only one eight-byte
+    # chunk; the resumed response receives 12. Charge the discarded seven too.
+    assert transport.received_bytes == 27
     before = transport.received_bytes
     assert b"".join(transport.open_file(REPO, SHA, "value.json")) == b"a" * 20
     assert transport.received_bytes - before == 20

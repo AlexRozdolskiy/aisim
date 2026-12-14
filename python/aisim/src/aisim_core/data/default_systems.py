@@ -178,7 +178,7 @@ def default_backend_version(
     pin, transport = _resolved_pin(pin, None)
     out = EnsuredData(config={})
     with _pin_download_budget(out, pin):
-        index, default_policy = _version_policy(pin, transport, out)
+        index, default_policy = _version_policy(pin, transport, out, allow_legacy_local=True)
     document = default_policy if policy is None else policy
     versions = {
         (entry.identity.hardware, entry.identity.framework, entry.identity.framework_version) for entry in index.entries
@@ -197,7 +197,7 @@ def default_backend_version(
 
 def resolved_default_systems_path() -> str | None:
     """The default root if already composed in this process (never builds or downloads)."""
-    from aisim_core.data.ensure import resolved_data_revisions
+    from aisim_core.data.ensure import _download_budgets, resolved_data_revisions
 
     try:
         settings = _settings(os.environ)
@@ -213,6 +213,8 @@ def resolved_default_systems_path() -> str | None:
             (sha for source, ref, sha in resolved_data_revisions() or () if (source, ref) == (repo, revision)),
             revision if _FULL_SHA.fullmatch(revision) else None,
         )
+        if pinned is None and _download_budgets.get() is not None:
+            return None  # this request has not resolved the symbolic ref yet
         return cached[1] if pinned is None or cached[0] == pinned else None
     except (ValueError, OSError):
         return None

@@ -29,6 +29,14 @@ class ForwardPassEstimatorResolutionError(ValueError):
     """A configured forward-pass estimator identity cannot be resolved exactly."""
 
 
+class _ResolvedEstimators(dict[str, ForwardPassEstimatorSpec]):
+    """Timing identities plus the separately validated deployment release."""
+
+    def __init__(self, estimators, deployment_version):
+        super().__init__(estimators)
+        self.deployment_version = deployment_version
+
+
 def resolve_systems_paths(
     configured: list[str] | None,
     *,
@@ -69,7 +77,7 @@ def resolve_estimator_preflight(
         )
     ):
         from aisim_core.data.systems import is_system_spec
-        from aisim_core.sdk.perf_database import load_system_spec
+        from aisim_core.sdk.perf_database import _read_system_spec_from_paths
         from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
         # Self-contained timing needs hardware, not an unrelated operation pin.
@@ -78,7 +86,7 @@ def resolve_estimator_preflight(
         hardware_roots = _snapshot_hardware_systems_paths(
             {**resolved, "systems_paths": request_systems_paths(configured, require_directories=False)}
         )
-        if is_system_spec(load_system_spec(resolved.get("system"), hardware_roots)):
+        if is_system_spec(_read_system_spec_from_paths(tuple(hardware_roots), resolved.get("system"))):
             return {**resolved, "systems_paths": hardware_roots}
     if dataset_config is not None:
         from aisim_core.data.ensure import pin_from_environment
@@ -781,7 +789,7 @@ class ForwardPassEstimatorResolver:
             configs["snapshot"] = {
                 "backend_version": self._search_space.requested_backend_version(str(sample["backend"]))
             }
-        require_agreed_estimator_versions(
+        deployment_version = require_agreed_estimator_versions(
             configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in resolved}
         )
-        return resolved
+        return _ResolvedEstimators(resolved, deployment_version)

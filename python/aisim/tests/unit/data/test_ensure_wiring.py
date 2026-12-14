@@ -983,3 +983,25 @@ def test_predict_keeps_download_allowance_across_compile_and_replay(tmp_path, mo
         predict.run_prediction(config, stack="engine", runner_factory=factory)
     # A new request starts its own allowance and reuses verified cached inputs.
     assert predict.run_prediction(config, stack="engine", runner_factory=factory).summary["completed_requests"] == 2
+
+
+@pytest.mark.parametrize("mode", ["op_level", "auto"])
+def test_ambient_sdk_default_still_uses_saved_source(native_dataset, monkeypatch, default_root, mode):  # noqa: F811
+    published, systems, config = native_dataset
+    transport = FakeTransport(_tree(published))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    perf_database.set_systems_paths("default")
+    request = replace(config, estimation_mode=mode, systems_paths=())
+    model = res.RustForwardPassPerfModel.best_available(request)
+    try:
+        assert model.dataset_revisions == {"op-latency": SHA}
+        assert Path(model.diagnostics()["provenance"]["selected_systems_root"]) != Path(default_root)
+        assert model.predict_prefill_latency(1, 4) >= 7.0
+    finally:
+        model.close()
+    # Request tokens and concrete SDK roots remain caller choices, even when
+    # they expand to the directory held by the ambient default above.
+    assert res._ensure_dataset(replace(request, systems_paths=("default",)), None) is None
+    perf_database.set_systems_paths([default_root])
+    assert res._ensure_dataset(request, None) is None

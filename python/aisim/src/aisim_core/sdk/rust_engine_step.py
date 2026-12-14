@@ -1114,7 +1114,7 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     Callers retain policy roots for unpacked saved aliases during sizing.
     """
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, is_system_spec
-    from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths, hardware_systems_paths
 
     roots = tuple(config.get("systems_paths") or ())
     packed = _packed_snapshot_systems_root(config.get("estimator_config"))
@@ -1139,7 +1139,7 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     # Memory's database discovery can prefer a later root with timing tables.
     # Capacity instead belongs to the first applicable hardware definition.
     for root in resolved:
-        if is_system_spec(load_system_spec(config.get("system"), [root])):
+        if is_system_spec(_read_system_spec_from_paths((root,), config.get("system"))):
             return [root]
     return resolved
 
@@ -1225,9 +1225,9 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
     if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
         return True
-    from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.perf_database import _ExplicitSystemsPaths, explicit_systems_paths
 
-    return bool(explicit_systems_paths())
+    return isinstance(explicit_systems_paths(), _ExplicitSystemsPaths)
 
 
 def _forward_pass_config_json(

@@ -11,6 +11,7 @@ State sizing is re-exported from the shared estimator SDK.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from functools import cache
 from typing import Any
 
@@ -278,6 +279,7 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
+    snapshot_hardware = False
     from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
 
     if canonical_result is not None and (
@@ -300,6 +302,7 @@ def materialize_aic_num_gpu_blocks(
         lowered["aic_backend_version"] = policy["backend_version"]
         roots = _snapshot_hardware_systems_paths(capacity_request)
         capacity_systems_path = roots or None
+        snapshot_hardware = bool(roots)
         # Hardware discovery is local sizing state, not authored alias policy.
         lowered["timing_model"]["config"]["systems_paths"] = policy_roots
     elif (timing_system_roots and canonical_result is None) or (
@@ -344,58 +347,66 @@ def materialize_aic_num_gpu_blocks(
                         raise ValueError(f"{name} conflicts with canonical timing configuration")
             speculative_profile_kwargs["nextn"] = depth
 
-    lowered["num_gpu_blocks"] = estimate_num_gpu_blocks(
-        backend_name=backend,
-        system=lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
-        model_path=model,
-        tp_size=(lowered.get("aic_tp_size") if lowered.get("aic_tp_size") is not None else 1),
-        block_size=_resolve_block_size(lowered, backend),
-        max_num_batched_tokens=(
-            lowered.get("max_num_batched_tokens")
-            if lowered.get("max_num_batched_tokens") is not None
-            else _DEFAULT_MAX_NUM_BATCHED_TOKENS
-        ),
-        max_num_sequences=(
-            lowered.get("max_num_seqs") if lowered.get("max_num_seqs") is not None else _DEFAULT_MAX_NUM_SEQUENCES
-        ),
-        gpu_memory_utilization=lowered.get("gpu_memory_utilization"),
-        mem_fraction_static=lowered.get("mem_fraction_static"),
-        free_gpu_memory_fraction=lowered.get("free_gpu_memory_fraction"),
-        backend_version=(
-            lowered.get("aic_backend_version")
-            if lowered.get("aic_backend_version") is not None
-            else lowered.get("backend_version")
-        ),
-        pp_size=(lowered.get("aic_pp_size") if lowered.get("aic_pp_size") is not None else 1),
-        moe_tp_size=lowered.get("aic_moe_tp_size"),
-        moe_ep_size=lowered.get("aic_moe_ep_size"),
-        attention_dp_size=attention_dp,
-        cp_size=(lowered.get("aic_cp_size") if lowered.get("aic_cp_size") is not None else 1),
-        dcp_size=(lowered.get("aic_dcp_size") if lowered.get("aic_dcp_size") is not None else 1),
-        gemm_dtype=lowered.get("aic_gemm_dtype"),
-        moe_dtype=lowered.get("aic_moe_dtype"),
-        fmha_dtype=lowered.get("aic_fmha_dtype"),
-        kv_cache_dtype=lowered.get("aic_kv_cache_dtype"),
-        comm_dtype=lowered.get("aic_comm_dtype"),
-        **{
-            name: lowered[f"aic_{name}"]
-            for name in ("moe_backend", "moe_kernel_source", "attention_backend", "enable_eplb", "wideep_num_slots")
-            if lowered.get(f"aic_{name}") is not None
-        },
-        systems_path=capacity_systems_path,
-        cuda_graph_reserved_bytes=lowered.get("cuda_graph_reserved_bytes", 0),
-        **(
-            {"fpm_profile": lowered["aic_fpm_profile"], "worker_type": lowered.get("worker_type", "aggregated")}
-            if lowered.get("aic_fpm_profile") is not None
-            else {}
-        ),
-        **({"context_length": lowered.get("max_model_len")} if lowered.get("aic_fpm_profile") is not None else {}),
-        colocated_encoder=bool(lowered.get("vision", False)),
-        reserved_bytes=_vision_cache_bytes(lowered) if lowered.get("vision") else 0,
-        encoder_parallel=_vision_encoder_parallel(lowered) if lowered.get("vision") else None,
-        **({"diagnostics": memory_diagnostics} if memory_diagnostics is not None else {}),
-        **speculative_profile_kwargs,
+    from aisim_core.sdk.perf_database import _fresh_system_spec
+
+    hardware_scope = (
+        _fresh_system_spec(lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM, capacity_systems_path)
+        if snapshot_hardware
+        else nullcontext()
     )
+    with hardware_scope:
+        lowered["num_gpu_blocks"] = estimate_num_gpu_blocks(
+            backend_name=backend,
+            system=lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+            model_path=model,
+            tp_size=(lowered.get("aic_tp_size") if lowered.get("aic_tp_size") is not None else 1),
+            block_size=_resolve_block_size(lowered, backend),
+            max_num_batched_tokens=(
+                lowered.get("max_num_batched_tokens")
+                if lowered.get("max_num_batched_tokens") is not None
+                else _DEFAULT_MAX_NUM_BATCHED_TOKENS
+            ),
+            max_num_sequences=(
+                lowered.get("max_num_seqs") if lowered.get("max_num_seqs") is not None else _DEFAULT_MAX_NUM_SEQUENCES
+            ),
+            gpu_memory_utilization=lowered.get("gpu_memory_utilization"),
+            mem_fraction_static=lowered.get("mem_fraction_static"),
+            free_gpu_memory_fraction=lowered.get("free_gpu_memory_fraction"),
+            backend_version=(
+                lowered.get("aic_backend_version")
+                if lowered.get("aic_backend_version") is not None
+                else lowered.get("backend_version")
+            ),
+            pp_size=(lowered.get("aic_pp_size") if lowered.get("aic_pp_size") is not None else 1),
+            moe_tp_size=lowered.get("aic_moe_tp_size"),
+            moe_ep_size=lowered.get("aic_moe_ep_size"),
+            attention_dp_size=attention_dp,
+            cp_size=(lowered.get("aic_cp_size") if lowered.get("aic_cp_size") is not None else 1),
+            dcp_size=(lowered.get("aic_dcp_size") if lowered.get("aic_dcp_size") is not None else 1),
+            gemm_dtype=lowered.get("aic_gemm_dtype"),
+            moe_dtype=lowered.get("aic_moe_dtype"),
+            fmha_dtype=lowered.get("aic_fmha_dtype"),
+            kv_cache_dtype=lowered.get("aic_kv_cache_dtype"),
+            comm_dtype=lowered.get("aic_comm_dtype"),
+            **{
+                name: lowered[f"aic_{name}"]
+                for name in ("moe_backend", "moe_kernel_source", "attention_backend", "enable_eplb", "wideep_num_slots")
+                if lowered.get(f"aic_{name}") is not None
+            },
+            systems_path=capacity_systems_path,
+            cuda_graph_reserved_bytes=lowered.get("cuda_graph_reserved_bytes", 0),
+            **(
+                {"fpm_profile": lowered["aic_fpm_profile"], "worker_type": lowered.get("worker_type", "aggregated")}
+                if lowered.get("aic_fpm_profile") is not None
+                else {}
+            ),
+            **({"context_length": lowered.get("max_model_len")} if lowered.get("aic_fpm_profile") is not None else {}),
+            colocated_encoder=bool(lowered.get("vision", False)),
+            reserved_bytes=_vision_cache_bytes(lowered) if lowered.get("vision") else 0,
+            encoder_parallel=_vision_encoder_parallel(lowered) if lowered.get("vision") else None,
+            **({"diagnostics": memory_diagnostics} if memory_diagnostics is not None else {}),
+            **speculative_profile_kwargs,
+        )
     return finish_lowering(lowered)
 
 

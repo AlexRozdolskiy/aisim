@@ -762,7 +762,7 @@ def _resolve_backend_version(
     system, backend = out.config.get("system"), out.config.get("backend")
     if not system or not backend:
         return  # nothing to select; the category selection reports the missing field
-    index, query_versions = _version_policy(pin, transport, out)
+    index, query_versions = _version_policy(pin, transport, out, allow_legacy_local=snapshot_backed)
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
     out.config["backend_version"] = _slot_version(
         system, backend, requested, versions, query_versions, snapshot_backed=snapshot_backed
@@ -850,7 +850,7 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
             out.downloaded_bytes += counted.downloaded_bytes
 
 
-def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData):
+def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData, *, allow_legacy_local: bool = False):
     """The op-latency category index of the pinned dataset and its parsed ``query_versions`` document."""
     name = f"{DATA_PREFIX}/{QUERY_VERSIONS_NAME}.parquet"
     where = str(pin.local_root) if pin.local_root is not None else f"{pin.repo}@{pin.revision}"
@@ -859,14 +859,17 @@ def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData)
             root = Path(pin.local_root).absolute()
             index = _op_latency_index(root)
             support = {a.path: a for a in index.support}
-            if name not in support:
-                # An unindexed file has no pinned digest; remote pins resolve the policy only through the index, so
-                # a local root must too, or a stray file could pick the backend version.
+            if name in support:
+                path = _verify(root, support[name])
+            elif allow_legacy_local and "support" not in index.model_fields_set:
+                # Legacy local trees use the lookup's embedded checksum, just
+                # as load_op_latency_tree does. Remote pins require an index.
+                path = _file(root, name)
+            else:
                 raise MissingDataError(
                     f"{where} does not index {name}; the backend version cannot be resolved (pass an explicit "
                     "backend_version, or republish the dataset with the current publisher)"
                 )
-            path = _verify(root, support[name])
         else:
             cache = Cache(pin.cache_dir)
             common = {"repo": pin.repo, "revision": pin.revision, "cache": cache}
