@@ -3046,8 +3046,11 @@ def test_cold_offline_explicit_default_is_not_composed_for_snapshot_timing(
     roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
     snapshots = {role: _synthetic_alias_snapshot(tmp_path, model, role, "0.32.0") for role in roles}
     if mode == "disaggregated":
-        # The selected hardware root is available independently of the uncached pin.
-        default_systems_path()
+        # The selected hardware root is available independently of the uncached pin. The composed root is keyed by
+        # the cache and the offline setting changed below, so hold it here: the test must not depend on a local
+        # operation dataset in the environment.
+        root = default_systems_path()
+        monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: root)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
     monkeypatch.setenv("AISIM_DATASET", "test/cold@" + "a" * 40)
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
