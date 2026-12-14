@@ -120,6 +120,22 @@ def _role_capacity_tokens(
             roots = [resolved["systems_path"]]
         if not roots:
             roots = sample_systems_paths(sample, role)
+        snapshot = (resolved.get("estimator_config") or {}).get("state_snapshot") is not None
+        capacity_version = resolved.get("backend_version") or backend_version
+        if snapshot:
+            from .forward_pass_estimator import require_agreed_backend_versions, resolve_estimator_policy_alias
+
+            # Ordinary snapshot roles already agreed on a release. External
+            # timing configs also reach this path, so resolve and compare their
+            # spellings under the authored policy before selecting hardware.
+            saved_policy = {**resolved, "systems_paths": roots, "backend_version": capacity_version}
+            deployment_policy = {**saved_policy, "backend_version": backend_version}
+            resolve_estimator_policy_alias(saved_policy, role)
+            resolve_estimator_policy_alias(deployment_policy, role)
+            require_agreed_backend_versions(
+                {"snapshot": saved_policy["backend_version"], "deployment": deployment_policy["backend_version"]}
+            )
+            capacity_version = deployment_policy["backend_version"]
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))
@@ -141,12 +157,15 @@ def _role_capacity_tokens(
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
-            backend_version=resolved.get("backend_version") or backend_version,
+            # Agreement has already resolved the deployment release under the
+            # authored policy. A snapshot keeps its saved timing alias, but its
+            # hardware-only root must not reinterpret that alias for capacity.
+            backend_version=capacity_version,
             # Snapshot provenance retains authored policy roots. Hardware for
             # sizing may instead live inside the packed snapshot.
             systems_paths=resolve_systems_paths(
                 roots,
-                dataset_config=resolved if (resolved.get("estimator_config") or {}).get("state_snapshot") else None,
+                dataset_config=resolved if snapshot else None,
             ),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),

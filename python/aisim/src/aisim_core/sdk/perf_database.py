@@ -148,7 +148,11 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
             "Invalid --systems-paths: each entry must be an existing directory. "
             f"Invalid entries: {', '.join(invalid_paths)}"
         )
-    entries = raw_paths.split(",") if isinstance(raw_paths, str) else list(raw_paths)
+    entries = (
+        [part.strip() for part in raw_paths.split(",") if part.strip()]
+        if isinstance(raw_paths, str)
+        else [os.fspath(entry) for entry in raw_paths if entry is not None]
+    )
     only_default = all(str(entry).strip().lower() == "default" for entry in entries)
     _SYSTEMS_PATHS = resolved_paths if only_default else _ExplicitSystemsPaths(resolved_paths)
     _drop_systems_caches()

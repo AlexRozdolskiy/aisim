@@ -197,12 +197,23 @@ def default_backend_version(
 
 def resolved_default_systems_path() -> str | None:
     """The default root if already composed in this process (never builds or downloads)."""
+    from aisim_core.data.ensure import resolved_data_revisions
+
     try:
-        cached = _resolved.get((*_settings(os.environ), None))
+        settings = _settings(os.environ)
+        cached = _resolved.get((*settings, None))
         if cached is None:
             return None
-        pin, _ = _resolved_pin(_default_pin(_settings(os.environ)), None)
-        return cached[1] if cached[0] == pin.revision else None
+        # Normalize repository aliases locally, just as the composing loader
+        # does, without resolving a remote branch or tag.
+        repo, revision, _ = _resolve_source(*settings[:2], None)
+        # A probe must not refresh a moving ref. Match a revision already pinned
+        # by this request, or reuse the last composed root outside a request.
+        pinned = next(
+            (sha for source, ref, sha in resolved_data_revisions() or () if (source, ref) == (repo, revision)),
+            revision if _FULL_SHA.fullmatch(revision) else None,
+        )
+        return cached[1] if pinned is None or cached[0] == pinned else None
     except (ValueError, OSError):
         return None
 

@@ -1117,11 +1117,19 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
 
     roots = tuple(config.get("systems_paths") or ())
+    packed = _packed_snapshot_systems_root(config.get("estimator_config"))
     if not roots:
-        packed = _packed_snapshot_systems_root(config.get("estimator_config"))
         return [packed] if packed is not None else hardware_systems_paths()
+    if packed is not None:
+        # config.json retains the save-time absolute root. Core rebases packed
+        # timing inputs on restore; capacity must rebase that same saved root
+        # before checking directories, while keeping authored hardware overrides.
+        saved_config = Path(packed).parents[1] / "config.json"
+        if saved_config.is_file():
+            saved_roots = json.loads(saved_config.read_text()).get("systems_paths") or ()
+            roots = tuple(packed if root in saved_roots else root for root in roots)
     if any(isinstance(root, str) and root.strip().lower() == "default" for root in roots):
-        hardware = _packed_snapshot_systems_root(config.get("estimator_config")) or os.fspath(PACKAGED_SYSTEMS_DIR)
+        hardware = packed or os.fspath(PACKAGED_SYSTEMS_DIR)
         roots = tuple(
             hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
         )
@@ -1142,7 +1150,8 @@ def _learned_binding_version(path: str, source_digest: str | None, modified_ns: 
     # Retain only one scalar per source revision, not a forest per candidate.
     # Core independently checks the complete identity and source digest.
     document = json.loads(Path(path).read_text())
-    identity = document.get("identity") if checkpoint else (document.get("metadata") or {}).get("identity")
+    metadata = document if checkpoint else document.get("metadata")
+    identity = metadata.get("identity") if isinstance(metadata, dict) else None
     return identity.get("backend_version") if isinstance(identity, dict) else None
 
 

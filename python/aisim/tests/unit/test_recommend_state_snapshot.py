@@ -3464,12 +3464,13 @@ def test_recommend_snapshot_automatic_kv_geometry_uses_deployment_release(tmp_pa
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_snapshot_companion_accepts_legacy_null_artifact_metadata(tmp_path, command):
+@pytest.mark.parametrize("metadata", [None, ["trainer-run-123"], "trainer-run-123", 123, True])
+def test_snapshot_companion_accepts_free_form_artifact_metadata(tmp_path, command, metadata):
     model = _synthetic_alias_model(tmp_path)
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "0.32.0")
     artifact = _frozen_forest(tmp_path / "legacy.json", "decode")
     document = json.loads(artifact.read_text())
-    document["metadata"] = None
+    document["metadata"] = metadata
     artifact.write_text(json.dumps(document))
     raw = _planner_request(None)
     raw["engine"].update(model=model, backend="sglang", backend_version="0.32.0")
@@ -4478,3 +4479,143 @@ def test_packed_capacity_diagnostics_honor_flat_hardware_override(packed_capacit
         assert runner.run(replace(spec, backend_deployment=deployment)).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path, monkeypatch, fixed, override):
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, hardware = packed_capacity_request
+    perf = _native(
+        "aggregated",
+        model=raw["engine"]["model"],
+        systems_paths=(hardware,),
+        backend_version="0.32.0",
+        deployment_limits={},
+    )
+    original, moved = tmp_path / "original", tmp_path / "moved"
+    try:
+        _calibrate(perf, "aggregated")
+        perf.save_state_snapshot(original, include_perf_db=True)
+    finally:
+        perf.close()
+    original.rename(moved)
+    saved = _snapshot_config(moved)
+    assert saved["systems_paths"] == [str(original / "perf_db" / "systems")]
+    raw = deepcopy(raw)
+    raw["engine"]["workers"]["aggregated"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(moved)}}}
+    if fixed:
+        raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    if override:
+        roots = [str(_policy_root(tmp_path / "override", current="0.32.0"))]
+        raw["engine"]["systems_paths"] = roots
+        saved["systems_paths"] = roots
+    if not fixed:
+        from aisim.sweeper.forward_pass_estimator import resolve_estimator_preflight
+
+        preflight = resolve_estimator_preflight(saved["systems_paths"], dataset_config=saved)
+        assert preflight["systems_paths"] == (roots if override else [str(moved / "perf_db" / "systems")])
+
+    control = prediction_to_replay_spec(_alias_prediction(raw))
+    expected = _materialize_engine_execution_spec(control, trace_block_size=_BLOCK, record_per_request=True)
+    args = deepcopy(control.backend_deployment.agg_engine_args)
+    args["timing_model"]["config"] = saved
+    spec = replace(control, backend_deployment=replace(control.backend_deployment, agg_engine_args=args))
+    if fixed:
+        monkeypatch.setattr(
+            "aisim_core.sdk.rust_engine_step._snapshot_hardware_systems_paths",
+            lambda _: pytest.fail("fixed capacity resolved hardware roots"),
+        )
+    actual = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    assert (
+        actual["spec"]["engine"]["rank"]["num_gpu_blocks"] == expected["spec"]["engine"]["rank"]["num_gpu_blocks"] > 0
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("requested", ["0.32.0", "current"])
+def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(tmp_path, monkeypatch, requested):
+    from aisim.sweeper import kv_estimate
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import memory
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm", deployment_limits={})
+    policy = tmp_path / "policy-only"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    hardware = _policy_root(tmp_path / "hardware", current="0.31.0")
+    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0", systems_paths=[str(policy), str(hardware)])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    saved = {**_snapshot_config(snapshot), "systems_paths": [str(policy), str(hardware)]}
+    # The Sweeper's external timing API restores a complete Core config.
+    # Unlike a fitted snapshot role, it permits inferred capacity. Validate a
+    # serialized search normally so the regression exercises a reachable input.
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": model,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": requested,
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "systems_paths": saved["systems_paths"],
+            "agg_block_size": _BLOCK,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": saved},
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [256],
+        },
+        workload={"isl": 128, "osl": 16, "kv_load_ratio": 0.0001, "request_count": 8},
+        sweep={"max_rounds": 1, "max_trials": 1, "algorithm": "random", "candidates_per_round": 1, "parallel_evals": 1},
+        goal={"target": "throughput"},
+    )
+    config = SmartSearchConfig.model_validate(config.model_dump(mode="json"))
+    releases, sizing_releases = [], []
+    estimate, size = memory.estimate_num_gpu_blocks, kv_estimate.estimate_kv_cache
+
+    def record(*args, **kwargs):
+        releases.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    def record_sizing(*args, **kwargs):
+        # Enumeration can resolve an alias using the full authored root list.
+        # The later hardware-only sizing call must carry the agreed literal.
+        if kwargs.get("systems_path") == [str(hardware)]:
+            sizing_releases.append(kwargs["backend_version"])
+        return size(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    monkeypatch.setattr(kv_estimate, "estimate_kv_cache", record_sizing)
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert sizing_releases and set(sizing_releases) == {"0.32.0"}
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == requested
+    assert candidate.config["agg_timing_model"]["config"]["backend_version"] == "current"
+    assert candidate.metrics["completed_requests"] == 8
+    assert releases and set(releases) == {"0.32.0"}
+    wire = prediction_to_replay_spec(_alias_prediction(raw))
+    from aisim.runner import _materialize_engine_execution_spec
+
+    native = _materialize_engine_execution_spec(wire, trace_block_size=_BLOCK, record_per_request=True)
+    assert candidate.config["kv_load_capacity_tokens"] == native["spec"]["engine"]["rank"]["num_gpu_blocks"] * _BLOCK
+    prediction = _alias_prediction(raw).model_dump(mode="json")
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+    # A literal deployment cannot reinterpret a saved alias under a different policy.
+    mismatch = deepcopy(raw)
+    mismatch["engine"]["systems_paths"] = [str(hardware)]
+    with pytest.raises(ValueError, match="snapshot|version"):
+        _compile_alias_request(mismatch, "predict")

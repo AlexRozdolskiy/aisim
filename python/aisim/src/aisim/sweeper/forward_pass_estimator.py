@@ -64,7 +64,9 @@ def resolve_estimator_preflight(
     if _carries_state_snapshot(resolved.get("estimator_config")) and (
         resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
         or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
-        or any(root.strip().lower() != "default" for root in request_systems_paths(configured))
+        or any(
+            root.strip().lower() != "default" for root in request_systems_paths(configured, require_directories=False)
+        )
     ):
         from aisim_core.data.systems import is_system_spec
         from aisim_core.sdk.perf_database import load_system_spec
@@ -74,7 +76,7 @@ def resolve_estimator_preflight(
         # An unavailable hardware definition still needs the pin's normal
         # hardware-only loader; do not treat an arbitrary directory as evidence.
         hardware_roots = _snapshot_hardware_systems_paths(
-            {**resolved, "systems_paths": request_systems_paths(configured)}
+            {**resolved, "systems_paths": request_systems_paths(configured, require_directories=False)}
         )
         if is_system_spec(load_system_spec(resolved.get("system"), hardware_roots)):
             return {**resolved, "systems_paths": hardware_roots}

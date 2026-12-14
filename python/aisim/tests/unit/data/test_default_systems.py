@@ -1071,3 +1071,24 @@ def test_composed_policy_cache_matches_request_revision(monkeypatch):
         assert ds.resolved_default_systems_path() is None
         ds._resolved[settings] = (SHA, "/matching-root")
         assert ds.resolved_default_systems_path() == "/matching-root"
+
+
+def test_composed_policy_probe_does_not_resolve_a_symbolic_ref(published, monkeypatch):
+    from aisim_core.data import fetch
+
+    transport = DirTransport(published)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@branch")
+    monkeypatch.setattr(fetch, "HfTransport", lambda: transport)
+    with data_download_budget():
+        root = ds.default_systems_path()
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("cache probe attempted live ref resolution")
+
+    monkeypatch.setattr(transport, "resolve_revision", unavailable)
+    monkeypatch.setattr(ds, "_resolved_pin", unavailable)
+    assert ds.resolved_default_systems_path() == root
+    # A request that already pinned a newer revision must not reuse this root.
+    with data_download_budget(revisions=(("o/n", "branch", "a" * 40),)):
+        assert ds.resolved_default_systems_path() is None
+    assert ds.resolved_default_systems_path() == root

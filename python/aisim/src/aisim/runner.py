@@ -2200,9 +2200,13 @@ def _materialize_engine_role(
         # Alias agreement above uses the request policy. Native restoration
         # reads only the snapshot's timing inputs, without composing a fleet.
         restored = _snapshot_restore_config(timing_config)
-        if (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None and (
-            timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
-            or _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
+        if (
+            not num_gpu_blocks_is_explicit
+            and (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+            and (
+                timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+                or _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
+            )
         ):
             from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 

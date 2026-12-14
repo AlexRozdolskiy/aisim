@@ -73,3 +73,18 @@ def test_fresh_hardware_read_preserves_prediction_cache(tmp_path, monkeypatch):
     assert perf_database.load_hardware_spec("b200_sxm")["node"]["num_gpus_per_node"] == 4
     assert perf_database.load_system_spec("b200_sxm", [str(tmp_path)]) is prediction_spec
     assert prediction_spec["node"]["num_gpus_per_node"] == 8
+
+
+@pytest.mark.parametrize("configured", ["default", "default,", ", default, ,", ["default", None]])
+def test_default_tokens_preserve_environment_hardware_precedence(tmp_path, monkeypatch, configured):
+    default = tmp_path / "default"
+    default.mkdir()
+    environment = tmp_path / "environment"
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(default))
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.is_resolved_default_systems_path", lambda root: root == str(default)
+    )
+    perf_database.set_systems_paths(configured)
+    assert perf_database.get_systems_paths() == [str(default)]
+    assert perf_database.hardware_systems_paths() == [str(environment), os.fspath(PACKAGED_SYSTEMS_DIR)]
