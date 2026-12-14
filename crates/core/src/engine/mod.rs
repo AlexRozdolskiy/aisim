@@ -77,6 +77,7 @@ pub use protocol::{
     PressureState, Request, StoredBlocks, TtftMilestone,
 };
 pub use runtime::{Engine, EngineFactory};
+pub(crate) use scheduler::RankForwardBatch;
 #[cfg(all(test, feature = "python"))]
 pub(crate) use scheduler::VllmCore;
 #[cfg(feature = "python")]

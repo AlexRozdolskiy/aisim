@@ -30,8 +30,8 @@ use crate::replay::TraceCollector;
 use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
 use crate::replay::telemetry::{
-    ReplayRankSchedulerInterval, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
-    RunningSessions,
+    ForwardBatch, ReplayForwardBatchMetrics, ReplayRankSchedulerInterval,
+    ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot, RunningSessions,
 };
 
 // SGLang admission may require hundreds of effect-free passes while its
@@ -189,6 +189,7 @@ struct LogicalWorker {
     held_completions: Vec<HeldCompletion>,
     // SGLang's host loop observes this forward in the next pass.
     previous_forward_requests: Vec<Uuid>,
+    unobserved_forward: Option<ForwardBatch>,
     consecutive_same_timestamp_retries: usize,
     same_timestamp_countdown: Option<usize>,
     #[cfg(test)]
@@ -289,6 +290,15 @@ impl RankMetricsState {
 struct EngineTelemetryState {
     retired_interval: ReplaySchedulerIntervalMetrics,
     retired_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    forward_batches: ReplayForwardBatchMetrics,
+}
+
+#[derive(Default)]
+pub(crate) struct EngineTelemetrySnapshot {
+    pub(crate) gauges: Vec<ReplaySchedulerMetricsSnapshot>,
+    pub(crate) interval: ReplaySchedulerIntervalMetrics,
+    pub(crate) rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    pub(crate) forward_batches: Option<ReplayForwardBatchMetrics>,
 }
 
 /// Fleet/lifecycle adapter around the authoritative generalized mock engine.
@@ -416,6 +426,9 @@ where
         let total_blocks = self.factory.total_blocks();
         let dp_size = self.factory.dp_size();
         for worker in self.workers.iter_mut().filter_map(Option::as_mut) {
+            for rank in worker.engine.ranks_mut() {
+                rank.enable_forward_batch_telemetry();
+            }
             worker.telemetry = Some(
                 (0..dp_size)
                     .map(|dp_rank| {
@@ -431,6 +444,7 @@ where
         self.telemetry = Some(EngineTelemetryState {
             retired_interval: ReplaySchedulerIntervalMetrics::default(),
             retired_rank_intervals: Vec::new(),
+            forward_batches: ReplayForwardBatchMetrics::default(),
         });
     }
 
@@ -594,7 +608,7 @@ where
             .live_worker_count
             .checked_add(1)
             .context("live worker count overflow")?;
-        let engine = self.factory.build(worker_id)?;
+        let mut engine = self.factory.build(worker_id)?;
         let dp_size = usize::try_from(self.factory.dp_size())
             .context("native engine dp_size does not fit usize")?;
         let mut scheduler_ids = Vec::with_capacity(dp_size);
@@ -605,6 +619,9 @@ where
             scheduler_ids.push(scheduler_id);
         }
         let telemetry = self.telemetry.as_ref().map(|_| {
+            for rank in engine.ranks_mut() {
+                rank.enable_forward_batch_telemetry();
+            }
             (0..self.factory.dp_size())
                 .map(|dp_rank| {
                     RankMetricsState::new(
@@ -625,6 +642,7 @@ where
             holds_completions,
             held_completions: Vec::new(),
             previous_forward_requests: Vec::new(),
+            unobserved_forward: None,
             consecutive_same_timestamp_retries: 0,
             same_timestamp_countdown: None,
             #[cfg(test)]
@@ -993,22 +1011,19 @@ where
         snapshots
     }
 
-    /// Return live gauge rows and drain all role-level additive observations,
+    pub(crate) fn telemetry_baseline_snapshot(&self) -> EngineTelemetrySnapshot {
+        EngineTelemetrySnapshot {
+            gauges: self.telemetry_gauges_snapshot(),
+            ..EngineTelemetrySnapshot::default()
+        }
+    }
+
+    /// Return live gauge rows and drain all interval observations,
     /// including the folded contribution of ranks retired since the last call.
-    pub(crate) fn take_telemetry_snapshot(
-        &mut self,
-    ) -> Result<(
-        Vec<ReplaySchedulerMetricsSnapshot>,
-        ReplaySchedulerIntervalMetrics,
-        Vec<ReplayRankSchedulerInterval>,
-    )> {
-        let gauges = self.telemetry_gauges_snapshot();
+    pub(crate) fn take_telemetry_snapshot(&mut self) -> Result<EngineTelemetrySnapshot> {
+        let mut snapshot = self.telemetry_baseline_snapshot();
         let Some(telemetry) = self.telemetry.as_mut() else {
-            return Ok((
-                gauges,
-                ReplaySchedulerIntervalMetrics::default(),
-                Vec::new(),
-            ));
+            return Ok(snapshot);
         };
         let mut interval = telemetry.retired_interval;
         for worker in self.workers.iter().filter_map(Option::as_ref) {
@@ -1037,7 +1052,10 @@ where
             }
         }
         rank_intervals.sort_unstable_by_key(|row| (row.worker_id, row.dp_rank));
-        Ok((gauges, interval, rank_intervals))
+        snapshot.interval = interval;
+        snapshot.rank_intervals = rank_intervals;
+        snapshot.forward_batches = Some(std::mem::take(&mut telemetry.forward_batches));
+        Ok(snapshot)
     }
 
     pub(crate) fn telemetry_has_interval_observations(&self) -> bool {
@@ -1045,6 +1063,7 @@ where
             return false;
         };
         telemetry.retired_interval.has_observations()
+            || telemetry.forward_batches.has_observations()
             || self
                 .workers
                 .iter()
@@ -1688,6 +1707,8 @@ where
             );
         }
         let capture_sglang_overlap = self.capture_sglang_overlap;
+        let collect_forward_batches = self.telemetry.is_some();
+        let sglang_host_loop = self.factory.uses_sglang_host_loop();
         let worker = self.required_worker_mut(completion.worker_id)?;
         let pending = worker
             .pending_pass
@@ -1703,6 +1724,24 @@ where
         let holds_completions = worker.holds_completions;
         if capture_sglang_overlap {
             worker.previous_forward_requests = pending.committed_requests;
+        }
+        let batch = if collect_forward_batches {
+            let mut batch = ForwardBatch::from_ranks(
+                worker
+                    .engine
+                    .ranks_mut()
+                    .filter_map(|rank| rank.take_forward_batch()),
+            );
+            if sglang_host_loop {
+                // This iteration waits for the previous forward and launches the next one.
+                std::mem::swap(&mut batch, &mut worker.unobserved_forward);
+            }
+            batch
+        } else {
+            None
+        };
+        if let (Some(batch), Some(telemetry)) = (batch, self.telemetry.as_mut()) {
+            telemetry.forward_batches.record(batch);
         }
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
         let mut held = Vec::new();
@@ -2892,7 +2931,7 @@ mod tests {
                 assert!(effects.is_empty());
                 assert!(!effects.progress.made_progress);
                 assert_eq!(component.in_flight(), 1);
-                let (_, interval, _) = component.take_telemetry_snapshot().unwrap();
+                let interval = component.take_telemetry_snapshot().unwrap().interval;
                 assert_eq!(
                     interval.g1_prefix_cache_lookup,
                     capture.then_some(crate::engine::PrefixCacheLookupCounts {
@@ -2982,6 +3021,139 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn forward_batch_telemetry_counts_completed_attention_dp_groups(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        use crate::replay::ReplayForwardBatchStats;
+
+        let config = ReplayEngineConfig {
+            dp_size: 2,
+            rank: EngineConfig {
+                num_gpu_blocks: 32,
+                block_size: 4,
+                enable_prefix_caching: false,
+                sglang: SglangConfig {
+                    host_loop,
+                    ..Default::default()
+                },
+                timing_model: TimingModelConfig::Fixed {
+                    prefill_ms: 3.0,
+                    decode_ms: 5.0,
+                },
+                ..EngineConfig::for_backend(Backend::Sglang)
+            },
+            ..Default::default()
+        };
+        let factory = ReplayEngineFactory::new()
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .unwrap();
+        let mut component: EngineComponent = EngineComponent::new_with_factory(
+            SimulationWorkerStage::Aggregated,
+            EnginePassMode::Visible,
+            factory,
+            1,
+            None,
+        )
+        .unwrap();
+        component.enable_telemetry();
+        let dispatch = |component: &mut EngineComponent, rank, max_output_tokens, now_ms| {
+            component
+                .dispatch(
+                    rank,
+                    DirectRequest {
+                        tokens: vec![1; 4],
+                        max_output_tokens,
+                        uuid: Some(Uuid::from_u128(rank as u128 + 1)),
+                        ..Default::default()
+                    },
+                    None,
+                    now_ms,
+                )
+                .unwrap();
+        };
+        let complete = |component: &mut EngineComponent, start_ms, end_ms| {
+            let scheduled = component
+                .drive_ready(start_ms, None)
+                .unwrap()
+                .scheduled_completion
+                .unwrap();
+            assert_eq!(scheduled.at_ms, end_ms);
+            assert_eq!(
+                component
+                    .take_telemetry_snapshot()
+                    .unwrap()
+                    .forward_batches
+                    .unwrap(),
+                Default::default()
+            );
+            component
+                .on_scheduled_completion(scheduled.completion, scheduled.at_ms)
+                .unwrap();
+            component
+                .take_telemetry_snapshot()
+                .unwrap()
+                .forward_batches
+                .unwrap()
+        };
+
+        dispatch(&mut component, 0, 3, 0.0);
+        if host_loop {
+            // The first iteration launches rank 0's prefill and returns at t=0.
+            assert!(
+                component
+                    .drive_ready(0.0, None)
+                    .unwrap()
+                    .scheduled_completion
+                    .is_none()
+            );
+            // The second iteration launches mixed work while observing the prefill.
+            dispatch(&mut component, 1, 1, 0.0);
+        }
+        let prefill = ReplayForwardBatchStats {
+            pass_count: 1,
+            duration_ms: 3.0,
+        };
+        assert_eq!(
+            complete(&mut component, 0.0, 3.0),
+            ReplayForwardBatchMetrics {
+                prefill_only: prefill,
+                ..Default::default()
+            }
+        );
+        if !host_loop {
+            dispatch(&mut component, 1, 1, 3.0);
+        }
+        let decode = ReplayForwardBatchStats {
+            pass_count: 1,
+            duration_ms: 5.0,
+        };
+        assert_eq!(
+            complete(&mut component, 3.0, 8.0),
+            ReplayForwardBatchMetrics {
+                mixed: decode,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            complete(&mut component, 8.0, 13.0),
+            ReplayForwardBatchMetrics {
+                decode_only: decode,
+                ..Default::default()
+            }
+        );
+        component.drive_ready(13.0, None).unwrap();
+        assert_eq!(
+            component
+                .take_telemetry_snapshot()
+                .unwrap()
+                .forward_batches
+                .unwrap(),
+            Default::default()
+        );
+        assert!(component.is_drained());
+    }
+
     #[test]
     fn scheduler_cache_metrics_accumulate_and_drain_per_tick() {
         let mut state = RankMetricsState::new(2, 100, None);
@@ -3063,10 +3235,10 @@ mod tests {
         let (_, _, removed) = component.apply_target_count(0).unwrap();
         assert_eq!(removed, vec![0]);
 
-        let (gauges, interval, rows) = component.take_telemetry_snapshot().unwrap();
-        assert!(gauges.is_empty());
+        let snapshot = component.take_telemetry_snapshot().unwrap();
+        assert!(snapshot.gauges.is_empty());
         assert_eq!(
-            rows,
+            snapshot.rank_intervals,
             vec![ReplayRankSchedulerInterval {
                 worker_id: 0,
                 dp_rank: 0,
@@ -3074,14 +3246,14 @@ mod tests {
                 g1_prefix_cache_lookup: Some(lookup),
             }]
         );
-        assert_eq!(interval.cache_hit_tokens, 3);
-        assert_eq!(interval.cache_total_tokens, 5);
-        assert_eq!(interval.preemptions, 4);
-        assert_eq!(interval.g1_prefix_cache_lookup, Some(lookup));
+        assert_eq!(snapshot.interval.cache_hit_tokens, 3);
+        assert_eq!(snapshot.interval.cache_total_tokens, 5);
+        assert_eq!(snapshot.interval.preemptions, 4);
+        assert_eq!(snapshot.interval.g1_prefix_cache_lookup, Some(lookup));
 
-        let (_, next_interval, rows) = component.take_telemetry_snapshot().unwrap();
-        assert_eq!(next_interval, ReplaySchedulerIntervalMetrics::default());
-        assert!(rows.is_empty());
+        let next = component.take_telemetry_snapshot().unwrap();
+        assert_eq!(next.interval, ReplaySchedulerIntervalMetrics::default());
+        assert!(next.rank_intervals.is_empty());
     }
 
     #[test]

@@ -4092,6 +4092,74 @@ mod agentic_pd_qualification {
     }
 
     #[test]
+    fn disagg_forward_batch_telemetry_keeps_warmup_out_of_profile() {
+        use crate::replay::telemetry::ReplayTelemetryCaptureSink;
+
+        let interval_ms = 2.25;
+        for backend in [EngineType::Vllm, EngineType::Sglang] {
+            let mut config = config(backend, false);
+            config.prefill_args.sglang.host_loop = backend == EngineType::Sglang;
+            let sink = ReplayTelemetryCaptureSink::new(interval_ms);
+            let replay = runtime(
+                &config,
+                prepared(graph(false), 1),
+                true,
+                1.0,
+                ReplayEngineFactory::new(),
+            )
+            .with_telemetry_capture(interval_ms, sink.clone());
+            let capture = sink.finish(&mut finish(replay), true);
+
+            let mut profile_prefill = (0, 0.0);
+            let mut profile_decode = (0, 0.0);
+            let mut preparation_prefill = 0;
+            let mut preparation_decode = 0;
+            let mut profile_kinds = Vec::new();
+            for row in capture.samples {
+                let sample = row.sample;
+                let json = serde_json::to_value(&sample).unwrap();
+                if row.phase == "profile" {
+                    profile_kinds.push(sample.kind);
+                }
+                if sample.kind == ReplayTelemetrySampleKind::Baseline {
+                    assert!(sample.prefill_forward_batches.is_none());
+                    assert!(sample.decode_forward_batches.is_none());
+                    assert!(json.get("prefill_forward_batches").is_none());
+                    assert!(json.get("decode_forward_batches").is_none());
+                    continue;
+                }
+                let prefill = sample.prefill_forward_batches.unwrap().prefill_only;
+                let decode = sample.decode_forward_batches.unwrap().decode_only;
+                assert_eq!(
+                    json["prefill_forward_batches"]["prefill_only"],
+                    serde_json::json!({"pass_count": prefill.pass_count, "duration_ms": prefill.duration_ms})
+                );
+                assert_eq!(
+                    json["decode_forward_batches"]["decode_only"],
+                    serde_json::json!({"pass_count": decode.pass_count, "duration_ms": decode.duration_ms})
+                );
+                if row.phase == "profile" {
+                    profile_prefill.0 += prefill.pass_count;
+                    profile_prefill.1 += prefill.duration_ms;
+                    profile_decode.0 += decode.pass_count;
+                    profile_decode.1 += decode.duration_ms;
+                } else {
+                    preparation_prefill += prefill.pass_count;
+                    preparation_decode += decode.pass_count;
+                }
+            }
+            assert!(preparation_prefill > 1, "{backend:?}");
+            assert!(preparation_decode > 1, "{backend:?}");
+            assert!(profile_kinds.contains(&ReplayTelemetrySampleKind::Baseline));
+            assert!(profile_kinds.contains(&ReplayTelemetrySampleKind::Periodic));
+            assert!(profile_kinds.contains(&ReplayTelemetrySampleKind::Final));
+            assert_eq!(profile_prefill, (1, 3.0), "{backend:?}");
+            // The decode worker receives the full two-token output budget at handoff.
+            assert_eq!(profile_decode, (2, 4.0), "{backend:?}");
+        }
+    }
+
+    #[test]
     fn duration_profile_recycles_and_preserves_cross_cutoff_handoff() {
         for backend in [EngineType::Vllm, EngineType::Sglang] {
             for duration in [0.051, 0.35] {

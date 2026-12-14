@@ -48,6 +48,23 @@ pub fn engine_seed_offset(identity: RankIdentity) -> Result<u64> {
         .ok_or_else(|| anyhow!("native mock-engine seed offset overflow"))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RankForwardBatch {
+    pub(crate) prefill: bool,
+    pub(crate) decode: bool,
+    pub(crate) duration_ms: f64,
+}
+
+impl RankForwardBatch {
+    fn for_work(prefill: bool, decode: bool) -> Option<Self> {
+        (prefill || decode).then_some(Self {
+            prefill,
+            decode,
+            duration_ms: 0.0,
+        })
+    }
+}
+
 /// One preserved vLLM/SGLang scheduler rank behind the neutral contract.
 pub struct SchedulerRank {
     core: EngineCore,
@@ -68,6 +85,8 @@ pub struct SchedulerRank {
     tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
+    capture_forward_batches: bool,
+    forward_batch: Option<RankForwardBatch>,
     /// Steps between the prefill cadence steps of an attention-DP group.
     prefill_schedule_interval: usize,
     /// Whether the prepared group step defers new prefills.
@@ -113,6 +132,14 @@ impl SchedulerRank {
         worker_type: WorkerType,
     ) {
         self.afd_request_kv_capacity = capacity.map(|tokens| (tokens, worker_type));
+    }
+
+    pub(crate) fn enable_forward_batch_telemetry(&mut self) {
+        self.capture_forward_batches = true;
+    }
+
+    pub(crate) fn take_forward_batch(&mut self) -> Option<RankForwardBatch> {
+        self.forward_batch.take()
     }
 
     /// vLLM `launch`: whether the engine loop launches another pass now, so
@@ -288,6 +315,8 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            capture_forward_batches: false,
+            forward_batch: None,
             prefill_schedule_interval,
             throttle_prefills: false,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
@@ -316,6 +345,8 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            capture_forward_batches: false,
+            forward_batch: None,
             prefill_schedule_interval: config.prefill_schedule_interval,
             throttle_prefills: false,
             held_outputs: None,
@@ -564,6 +595,10 @@ impl RankEngine for SchedulerRank {
     ) -> Result<ScheduledPass<Self::PassStartEffects, Self::PendingPass>> {
         let work = self.core.schedule_pass(now_ms, self.throttle_prefills)?;
         self.scheduled_at_ms = Some(now_ms);
+        if self.capture_forward_batches {
+            self.forward_batch =
+                RankForwardBatch::for_work(work.prefill.is_some(), work.decode.is_some());
+        }
         Ok(ScheduledPass::Unpriced(work))
     }
 
@@ -603,6 +638,24 @@ impl RankEngine for SchedulerRank {
             .take()
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
         let pass = self.core.resolve_pass(iteration)?;
+        if self.capture_forward_batches
+            && self.forward_batch.is_none()
+            && matches!(self.core, EngineCore::Custom(_))
+            && let Some(metrics) = &pass.fpm
+        {
+            // A self-priced scheduler can report its work in the result alone.
+            self.forward_batch = RankForwardBatch::for_work(
+                metrics.num_prefill_requests != 0,
+                metrics.num_decode_requests != 0,
+            );
+        }
+        if let Some(batch) = &mut self.forward_batch {
+            batch.duration_ms = match self.core {
+                // A supplied scheduler reports its forward as the pass duration.
+                EngineCore::Custom(_) => (pass.end_ms - started_at_ms).max(0.0),
+                EngineCore::Vllm(_) | EngineCore::Sglang(_) => pass.forward_time.end_ms(0.0),
+            };
+        }
         if self.tracks_attention_dp_wait && iteration.is_none() {
             self.phase_priced_forward_ns = match self.core {
                 // A supplied scheduler reports no phase times. Its pass has

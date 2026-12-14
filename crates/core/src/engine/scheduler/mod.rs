@@ -12,6 +12,7 @@ pub mod sglang;
 mod source_holds;
 pub mod vllm;
 
+pub(crate) use rank::RankForwardBatch;
 pub use rank::{SchedulerRank, engine_seed_offset};
 
 #[cfg(test)]
