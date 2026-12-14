@@ -49,6 +49,72 @@ def test_no_pin_does_not_touch_config(monkeypatch):
     assert res._ensure_dataset({"system": "h200"}, None) is None
 
 
+def test_packed_snapshot_literal_preflight_uses_its_hardware_before_explicit_default(
+    native_dataset,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    from aisim.compiler import prediction_to_replay_spec
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _planner_request
+
+    _, systems, config = native_dataset
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "batch_size": 1,
+                    "isl": 4,
+                    "step": 1,
+                    "num_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 4,
+                    "kv_cache_dtype": "bfloat16",
+                    "latency": 3.0,
+                }
+            ]
+        ),
+        systems / "data/h200_sxm/attention/vllm/1.0/generation_attention_perf.parquet",
+    )
+    raw = _planner_request(None)
+    raw["engine"].update(
+        model=config.model,
+        backend="vllm",
+        backend_version="1.0",
+        systems_paths=["default"],
+        context_length=128,
+    )
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=4)
+    for role, worker in raw["engine"]["workers"].items():
+        model = res.RustForwardPassPerfModel.best_available(replace(config, worker_type=role))
+        snapshot = tmp_path / f"{role}-packed"
+        try:
+            model.save_state_snapshot(snapshot, include_perf_db=True)
+        finally:
+            model.close()
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    shutil.rmtree(systems)
+    monkeypatch.setenv("AISIM_DATASET", "test/uncached@" + SHA)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+
+    def no_default(*args, **kwargs):
+        pytest.fail("literal packed snapshot preflight must not compose the default operation fleet")
+
+    monkeypatch.setattr(default_systems, "_compose", no_default)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "1.0"
+    for role in ("prefill", "decode"):
+        args = getattr(spec.backend_deployment, f"{role}_engine_args")
+        assert args["timing_model"]["config"]["systems_paths"] == ["default"]
+
+
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("explicit_roots", [False, True])
 def test_saved_source_snapshot_preflight_needs_only_hardware_and_policy(

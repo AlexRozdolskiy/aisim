@@ -69,11 +69,14 @@ def resolve_systems_paths(
                     "previous",
                     "next",
                 }
-                if not hardware_roots and literal_version:
+                if literal_version and (
+                    not hardware_roots or all(root.strip().lower() == "default" for root in hardware_roots)
+                ):
                     from .state_snapshot import packed_systems_root
 
                     packed = packed_systems_root(request.get("estimator_config"))
-                    hardware_roots = (packed,) if packed else ()
+                    if packed:
+                        hardware_roots = (packed,)
                 has_hardware = False
                 if hardware_roots and literal_version:
                     from aisim_core.data.systems import is_system_spec
@@ -314,10 +317,13 @@ def require_agreed_estimator_versions(
 ) -> str | None:
     """Compare deployment releases without changing immutable fitted identities."""
     known = {role: config for role, config in configs.items() if config["backend_version"] != UNKNOWN_IDENTITY}
-    if len(configs) < 2:
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _names_systems_paths
+
+    if len(configs) < 2 and not any(
+        _carries_state_snapshot(config.get("estimator_config")) for config in known.values()
+    ):
         # Standalone fitted estimators need no additional data or policy.
         return next((config["backend_version"] for config in known.values()), None)
-    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _names_systems_paths
 
     systems = {
         hardware_by_role.get(role, UNKNOWN_IDENTITY)

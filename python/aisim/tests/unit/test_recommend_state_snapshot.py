@@ -2051,7 +2051,7 @@ def test_snapshot_alias_sizes_default_custom_timing_capacity(tmp_path, timing_ty
     # Two layers * 16 KV heads * width 128 * K/V * BF16 = 16 KiB/token.
     assert aliased.prefill_engine_args["kv_transfer_bytes_per_token"] == 16384
     assert aliased.prefill_engine_args["num_gpu_blocks"] == literal.prefill_engine_args["num_gpu_blocks"] > 0
-    assert aliased.backend_version == ("previous" if saved_as_alias else "0.5.23")
+    assert aliased.backend_version == "0.5.23"
     assert literal.backend_version == "0.5.23"
     assert aliased.decode_engine_args["timing_model"]["config"]["backend_version"] == saved
     assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
@@ -2145,7 +2145,12 @@ def test_fitted_roles_compare_concrete_releases_without_rewriting_aliases(tmp_pa
             runner.close()
 
     if not matching:
-        with pytest.raises(ValueError, match=r"backend versions.*prefill.*0\.5\.21.*decode.*0\.5\.23"):
+        message = (
+            r"decode timing_model.config.backend_version='0\.5\.23'.*BackendDeploymentSpec backend_version='0\.5\.21'"
+            if fitted == "snapshot" and command == "runner"
+            else r"backend versions.*prefill.*0\.5\.21.*decode.*0\.5\.23"
+        )
+        with pytest.raises(ValueError, match=message):
             run()
     else:
         compiled = run()
@@ -2366,7 +2371,7 @@ def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, c
     )
     compiled = _compile_alias_request(raw, command)
     release = "0.5.21" if alias == "previous" else "0.5.23"
-    assert compiled.backend_version == (release if command == "recommend" else alias)
+    assert compiled.backend_version == release
     if command == "predict":
         config = compiled.decode_engine_args["timing_model"]["config"]
         assert config["backend_version"] == alias
@@ -2786,6 +2791,95 @@ def test_recommendation_replays_the_agreed_release_with_saved_role_spellings(tmp
         assert replayed.metrics[metric] == candidate.metrics[metric]
 
 
+def test_aggregated_snapshot_candidate_pins_release_and_keeps_timing_alias(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, systems_paths=[str(policy)])
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "1.0"
+    assert candidate.config["forward_pass_estimators"]["agg"]["config"]["backend_version"] == "current"
+    assert candidate.prediction_config["engine"]["backend_version"] == "1.0"
+    deployment = prediction_to_replay_spec(
+        CorePredictionConfig.model_validate(candidate.prediction_config)
+    ).backend_deployment
+    assert deployment.backend_version == "1.0"
+    assert deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "current"
+    replayed = _replay(candidate.prediction_config)
+    assert replayed.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert replayed.metrics[metric] == candidate.metrics[metric]
+
+
+@pytest.mark.parametrize("requested", [None, "current"])
+def test_compiled_snapshot_release_cannot_drift_after_kv_transfer_sizing(tmp_path, requested):
+    import pickle
+    import subprocess
+    import sys
+
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "policy", current="0.5.23")
+    # This synthetic Gemma checkpoint changes KV layout across these releases.
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
+    raw = _planner_request(None)
+    raw["engine"].update(
+        model=model,
+        backend="sglang",
+        backend_version=requested,
+        systems_paths=[str(policy)],
+        kv_transfer={"bandwidth_gb_per_second": 50},
+    )
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "current")
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "0.5.23"
+    # SGLang 0.5.23 uses two layers, 16 per-layer KV heads, width 128,
+    # K+V and bfloat16; the older global geometry has only two KV heads.
+    assert spec.backend_deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 2 * 16 * 128 * 2 * 2
+    for role in ("prefill", "decode"):
+        assert (
+            getattr(spec.backend_deployment, f"{role}_engine_args")["timing_model"]["config"]["backend_version"]
+            == "current"
+        )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.21'}}\n")
+    # Replay the serialized spec in a fresh worker, without the compiler's
+    # cached policy document or configuration objects.
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import pickle, sys
+from aisim.runner import EngineReplayRunnerFactory
+runner = EngineReplayRunnerFactory().create(0)
+try:
+    runner.run(pickle.loads(sys.stdin.buffer.read()))
+finally:
+    runner.close()
+""",
+        ],
+        input=pickle.dumps(spec),
+        capture_output=True,
+        timeout=60,
+    )
+    assert child.returncode != 0
+    error = child.stderr.decode()
+    assert "0.5.21" in error and "conflicts" in error and "0.5.23" in error, error
+
+
 def test_shared_g2_pool_rejects_distinct_rank_versions_without_deployment_version(tmp_path):
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)
@@ -3102,10 +3196,7 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(
     bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity({**config, "backend_version": binding})}
     artifact.write_text(json.dumps(bound))
     compiled = _compile_alias_request(raw, command)
-    expected_version = (
-        "current" if command == "predict" and snapshot_binding == requested == "current" and alias_binding else "0.5.23"
-    )
-    assert compiled.backend_version == expected_version
+    assert compiled.backend_version == "0.5.23"
     if command == "predict":
         assert compiled.decode_engine_args["timing_model"]["config"]["backend_version"] == binding
         assert compiled.prefill_engine_args["timing_model"]["config"]["backend_version"] == snapshot_binding

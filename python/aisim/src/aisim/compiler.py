@@ -338,10 +338,10 @@ def _pin_estimator_version_aliases(
         role_configs,
         hardware_by_role={role: getattr(engine.workers, role).hardware or engine.hardware for role in role_configs},
     )
-    # Preserve a shared authored alias for fitted-only deployments. Different
-    # spellings (for example an op-level literal and a saved alias) use the
-    # concrete release whose agreement was just checked.
-    if agreed is not None and len(versions) > 1:
+    # Snapshots keep their authored timing identity, while the deployment pins
+    # the release used for capacity and KV sizing across serialization/replay.
+    # Standalone learned artifacts retain their rootless no-policy shortcut.
+    if agreed is not None and (snapshot_deployment or len(versions) > 1):
         versions = {agreed}
     if unversioned and agreed in {"current", "previous", "next"}:
         from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias

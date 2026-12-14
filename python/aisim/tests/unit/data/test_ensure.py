@@ -105,6 +105,51 @@ def test_no_pin_is_a_noop():
     assert out.config == CONFIG and out.datasets == {}
 
 
+@pytest.mark.parametrize("scope", ["fresh", "nested", "shared"])
+@pytest.mark.parametrize("revision,sha", [(SHA, "b" * 40), ("main", "main"), ("main", "a" * 39), ("main", None)])
+def test_replay_revision_metadata_rejects_invalid_immutable_pins(scope, revision, sha):
+    from aisim_core.data.ensure import data_download_budget, resolved_data_revisions, shared_data_download_budget
+
+    with nullcontext() if scope == "fresh" else data_download_budget():
+        ledger = shared_data_download_budget() if scope == "shared" else None
+        with (
+            pytest.raises(DataConflictError, match="full commit SHA|remap an explicit SHA"),
+            data_download_budget(revisions=((REPO, "valid", SHA), (REPO, revision, sha)), shared_path=ledger),
+        ):
+            pytest.fail("invalid replay metadata reached dataset preparation")
+        assert resolved_data_revisions() is None
+        with data_download_budget(revisions=((REPO, "main", SHA), (REPO, SHA, SHA)), shared_path=ledger):
+            assert resolved_data_revisions() == ((REPO, SHA, SHA), (REPO, "main", SHA))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("cache_form", ["relative", "default", "distinct"])
+def test_request_allowance_uses_the_effective_cache_root(tmp_path, files, monkeypatch, shared, cache_form):
+    from dataclasses import replace
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    cap = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    first = pin(tmp_path, max_bytes=cap)
+    second = replace(
+        first, cache_dir={"relative": Path("cache"), "default": None, "distinct": tmp_path / "other"}[cache_form]
+    )
+    transport = FakeTransport(files)
+    with data_download_budget():
+        if shared:
+            shared_data_download_budget()
+        assert ensure_data(CONFIG, first, transport=transport).downloaded_bytes == cap
+        if cache_form == "distinct":
+            assert ensure_data(CONFIG, second, transport=transport).downloaded_bytes == cap
+        else:
+            assert ensure_data(CONFIG, second, transport=transport).downloaded_bytes == 0
+            with pytest.raises(DataTooLargeError):
+                ensure_data({**CONFIG, "model": "m2"}, second, transport=transport)
+            assert sum(len(files[path]) for path in transport.opened) == cap
+
+
 def test_cold_revision_lookup_does_not_block_cached_pins_and_uses_first_publisher(tmp_path, files):
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
@@ -782,15 +827,21 @@ def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path
 import os, sys
 from dataclasses import replace
 from pathlib import Path
-from aisim_core.data.ensure import DataPin, EnsuredData, _pin_download_budget, data_download_budget
+from aisim_core.data.ensure import DataPin, EnsuredData, _CountingTransport, _pin_download_budget, data_download_budget
+class KilledTransfer:
+    def open_file(self, *args):
+        os._exit(17)
+        yield
+def transfer(out):
+    list(_CountingTransport(KilledTransfer(), out._reserve_download).open_file('', '', ''))
 with data_download_budget(shared_path=sys.argv[1]):
     pin = DataPin(repo=sys.argv[2], revision=sys.argv[3], cache_dir=Path(sys.argv[4]),
                   categories=('fpm',), max_bytes=100)
-    with _pin_download_budget(EnsuredData(config={}), pin):
+    with _pin_download_budget(out := EnsuredData(config={}), pin):
         if sys.argv[5] != 'None':
-            with _pin_download_budget(EnsuredData(config={}), replace(pin, max_bytes=int(sys.argv[5]))):
-                os._exit(17)
-        os._exit(17)
+            with _pin_download_budget(nested := EnsuredData(config={}), replace(pin, max_bytes=int(sys.argv[5]))):
+                transfer(nested)
+        transfer(out)
 """,
                 ledger,
                 limited.repo,
@@ -804,6 +855,45 @@ with data_download_budget(shared_path=sys.argv[1]):
         reserved = max(100, nested_cap or 0)
         with pytest.raises(DataTooLargeError, match=f"{reserved} bytes of this pin were already charged"):
             ensure_data(CONFIG, limited, transport=FakeTransport(files))
+
+
+def test_worker_killed_during_cache_verification_leaves_allowance_available(tmp_path, files):
+    import pickle
+    import subprocess
+    import sys
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    source = pin(tmp_path)
+    ensure_data(CONFIG, source, transport=FakeTransport(files))
+    payload = tmp_path / "worker.pkl"
+    payload.write_bytes(pickle.dumps((source, CONFIG)))
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os, pickle, sys
+from aisim_core.data.ensure import data_download_budget, ensure_data
+from aisim_core.data.fetch import Cache
+source, config = pickle.loads(open(sys.argv[2], 'rb').read())
+def killed_verification(*args, **kwargs):
+    os._exit(17)
+Cache.valid = killed_verification
+with data_download_budget(shared_path=sys.argv[1]):
+    ensure_data(config, source)
+""",
+                ledger,
+                str(payload),
+            ],
+            timeout=60,
+        )
+        assert child.returncode == 17
+        assert not any(json.loads(Path(ledger).read_text()).values())
+        # The next worker may fetch a previously uncached model on this pin.
+        assert ensure_data({**CONFIG, "model": "m2"}, source, transport=FakeTransport(files)).downloaded_bytes > 0
 
 
 def test_cached_unrelated_pin_does_not_wait_for_a_cold_pin_transfer(tmp_path, files):

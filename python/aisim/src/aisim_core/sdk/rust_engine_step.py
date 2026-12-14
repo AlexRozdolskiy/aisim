@@ -1177,26 +1177,18 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     """Whether the roots of ``config`` were chosen by someone: its ``systems_paths``, ``set_systems_paths`` or the
     ``AICONFIGURATOR_SYSTEMS_PATH`` environment variable.
 
-    Callers such as the Sweeper expand an unset ``systems_paths`` before construction, so the roots they hand over
-    may be that expansion rather than a choice. Only the default root is a default: any other roots, however
-    they were set, outrank the source saved by ``aisim init``.
+    Staging callers must preserve unset roots (``to_dict(resolve_systems_paths=False)``).
+    A concrete path is a choice even if it was composed as a default for an earlier request.
     """
     named = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
-    # The literal ``default`` token is an explicit request for the default tables, not an unset value.
-    if any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in named or ()):
+    if named:
         return True
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
     if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
         return True
-    # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
-    # dataset: a saved source answers these runs, and offline hosts may have none cached.
-    if named:
-        roots = _resolve_forward_pass_systems_paths(tuple(named), require_directories=False)
-    else:
-        from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.perf_database import explicit_systems_paths
 
-        roots = explicit_systems_paths() or []
-    return bool(roots) and not _is_default_systems_roots(roots)
+    return bool(explicit_systems_paths())
 
 
 def _forward_pass_config_json(

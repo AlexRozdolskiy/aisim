@@ -181,7 +181,7 @@ def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatc
     assert next(iter(ds._resolved.values()))[0] == "c" * 40
 
 
-def test_expanded_default_keeps_saved_source_after_another_request_advances_ref(published, tmp_path, monkeypatch):
+def test_named_historical_default_survives_saved_source_while_unset_roots_use_it(published, tmp_path, monkeypatch):
     from aisim_core.data import ensure as ensure_mod
     from aisim_core.sdk import ForwardPassPerfModelConfig, perf_database
     from aisim_core.sdk.rust_engine_step import _ensure_dataset
@@ -205,12 +205,16 @@ def test_expanded_default_keeps_saved_source_after_another_request_advances_ref(
     saved = ensure_mod.DataPin(repo="o/saved", revision=SHA, saved_source=True)
     selected = []
     monkeypatch.setattr(ensure_mod, "ensure_data", lambda payload, pin: selected.append(pin) or "saved source")
-    assert _ensure_dataset(mapping, saved) == "saved source"
-    assert selected == [saved]
+    # Concrete paths remain explicit after a request is serialized. Staging
+    # keeps an unset request unresolved until source selection instead.
+    assert _ensure_dataset(mapping, saved) is None
+    assert _ensure_dataset(config, saved) == "saved source"
+    assert _ensure_dataset(config.to_dict(resolve_systems_paths=False), saved) == "saved source"
+    assert selected == [saved, saved]
     custom = tmp_path / "named"
     custom.mkdir()
     assert _ensure_dataset({**mapping, "systems_paths": [str(custom)]}, saved) is None
-    assert selected == [saved]
+    assert selected == [saved, saved]
 
 
 @pytest.mark.parametrize("overhead", [0, 1])

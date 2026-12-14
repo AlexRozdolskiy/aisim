@@ -129,6 +129,10 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
     request = _download_budgets.get()
     pinned = {}
     for repo, revision, sha in revisions or ():
+        if not isinstance(sha, str) or not _FULL_SHA.fullmatch(sha):
+            raise DataConflictError(f"resolved dataset revision for {repo}@{revision} must be a full commit SHA")
+        if _FULL_SHA.fullmatch(revision) and revision != sha:
+            raise DataConflictError(f"resolved dataset revision for {repo}@{revision} cannot remap an explicit SHA")
         key = (repo, revision)
         if key in pinned and pinned[key] != sha:
             raise DataConflictError(f"conflicting resolved dataset revisions for {repo}@{revision}")
@@ -212,7 +216,7 @@ def _merge_data_revisions(request: _RequestData, pinned: dict[tuple[str, str], s
 
 
 @contextmanager
-def _shared_pin_budget(path: str, key: tuple, cap: int):
+def _shared_pin_budget(path: str, key: tuple):
     name = _budget_key(key)
     # Serialize a pin's complete accounting interval, without blocking other
     # pins during policy lookup, cache verification or transfer. Ledger locks
@@ -221,9 +225,6 @@ def _shared_pin_budget(path: str, key: tuple, cap: int):
     with _budget_lock(pin_lock):
         with _shared_budget_ledger(path) as spent:
             previous = spent.get(name, 0)
-            # The spend file is outside SQLite's transaction: termination must
-            # retain this reservation rather than roll back received bytes.
-            spent[name] = max(previous, cap)
 
         def save(value):
             with _shared_budget_ledger(path) as spent:
@@ -243,7 +244,8 @@ def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
 @contextmanager
 def _pin_download_budget(out, pin):
     budgets = _download_budgets.get()
-    key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
+    key = (pin.repo, pin.revision, pin.local_root, Cache(pin.cache_dir).root.resolve())
+    prior_reservation = out._reserve_download
     # FPM staging may compose the default fleet for this same pin. Reuse the
     # current execution's reservation, while other threads/processes still
     # acquire the pin lock. A fork must not inherit its parent's active owner.
@@ -254,26 +256,26 @@ def _pin_download_budget(out, pin):
         parent, reserved, save = owner
         previous = parent.downloaded_bytes
         out.downloaded_bytes = previous
-        if save is not None and pin.max_bytes > reserved:
-            # A nested caller may allow more bytes. Persist its reservation
-            # before any transfer, so termination still fails closed.
-            save(max(previous, pin.max_bytes))
-        token = _active_pin_budgets.set({**active, owner_key: (out, max(reserved, pin.max_bytes), save)})
+        token = _active_pin_budgets.set({**active, owner_key: (out, reserved, save)})
+        out._reserve_download = _transfer_reservation(pin.max_bytes, reserved, save)
         try:
             yield
         finally:
             parent.downloaded_bytes += out.downloaded_bytes - previous
             out.downloaded_bytes -= previous
+            out._reserve_download = prior_reservation
             _active_pin_budgets.reset(token)
         return
     shared = (
-        _shared_pin_budget(budgets.shared_path, key, pin.max_bytes)
+        _shared_pin_budget(budgets.shared_path, key)
         if budgets is not None and budgets.shared_path is not None
         else nullcontext((0 if budgets is None else budgets.downloaded_bytes.get(key, 0), None))
     )
     with shared as (previous, save):
         out.downloaded_bytes = previous
-        token = _active_pin_budgets.set({**active, owner_key: (out, pin.max_bytes, save)})
+        reserved = [previous]
+        out._reserve_download = _transfer_reservation(pin.max_bytes, reserved, save)
+        token = _active_pin_budgets.set({**active, owner_key: (out, reserved, save)})
         try:
             yield
         finally:
@@ -285,7 +287,20 @@ def _pin_download_budget(out, pin):
             finally:
                 # Provenance still reports only what this ensure call downloaded.
                 out.downloaded_bytes -= previous
+                out._reserve_download = prior_reservation
                 _active_pin_budgets.reset(token)
+
+
+def _transfer_reservation(cap, reserved, save):
+    def reserve():
+        if save is not None and cap > reserved[0]:
+            # Cache checks remain free even if the worker dies. Immediately
+            # before opening a transfer, persist a conservative reservation
+            # outside SQLite's transaction so termination cannot roll it back.
+            save(cap)
+            reserved[0] = cap
+
+    return reserve
 
 
 # --------------------------------------------------------------------------- errors
@@ -379,6 +394,7 @@ class EnsuredData:
     datasets: dict[str, dict[str, Any]] = field(default_factory=dict)  # category -> provenance
     roots: dict[str, list[str]] = field(default_factory=dict)  # category -> systems roots it contributed
     downloaded_bytes: int = 0  # everything this call fetched, charged against the pin's one size allowance
+    _reserve_download: Callable[[], None] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {"datasets": self.datasets}
@@ -753,14 +769,17 @@ def _resolve_backend_version(
 class _CountingTransport:
     """Account received bytes even if selection, verification or transfer fails."""
 
-    def __init__(self, transport):
+    def __init__(self, transport, before_transfer=None):
         self.transport = transport
         self.downloaded_bytes = 0
+        self.before_transfer = before_transfer
 
     def __getattr__(self, name):
         return getattr(self.transport, name)
 
     def open_file(self, repo, sha, path):
+        if self.before_transfer is not None:
+            self.before_transfer()
         before = getattr(self.transport, "received_bytes", None)
         yielded = charged = 0
 
@@ -787,7 +806,7 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
     # Select category-specific path rewriting before wrapping the transport:
     # the fetch layer must still see and unwrap a retired FPM alias for ops.
     _, _, transport = _resolve_source(pin.repo, pin.revision, transport, category)
-    counted = _CountingTransport(transport)
+    counted = _CountingTransport(transport, out._reserve_download if out is not None else None)
     try:
         return fetcher(
             category,
@@ -1175,7 +1194,7 @@ def _fetch_pinned(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
     _, _, transport = _resolve_source(pin.repo, pin.revision, transport, selection.category)
-    counted = _CountingTransport(transport)
+    counted = _CountingTransport(transport, out._reserve_download if out is not None else None)
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only
         # what the earlier fetches left.
