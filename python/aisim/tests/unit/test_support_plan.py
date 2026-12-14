@@ -775,6 +775,8 @@ def test_historical_estimator_and_hardware_plan_verifies_until_overwrite(tmp_pat
             assert engine["workers"]["aggregated"]["timing"] == timing
     # The saved plan verifies as it is, and verification leaves its bytes alone.
     check_plan(request, root)
+    if request.fpm_profile is not None:
+        assert check_plan(request, root, for_collection=True) == root / "systems/h200_sxm.yaml"
     assert all((root / path).read_bytes() == data for path, data in earlier.items())
 
     # One file of this planner inside that plan is no planner's plan.
