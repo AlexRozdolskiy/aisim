@@ -1037,6 +1037,30 @@ def test_buffered_fleet_overage_blocks_admission_while_consumer_is_still_reading
     assert counted.downloaded_bytes == 250
 
 
+def test_rejected_queued_download_preserves_a_concurrently_cached_copy(tmp_path):
+    import hashlib
+
+    from aisim_core.data.fetch import Cache, PlannedFile
+
+    payload = b"verified concurrent download"
+    planned = PlannedFile("table", len(payload), hashlib.sha256(payload).hexdigest(), "artifact", False)
+    cache = Cache(tmp_path / "cache")
+    # The plan saw a miss, then another request installed the verified object.
+    target, _ = cache.store("o/n", SHA, planned.path, [payload], planned)
+
+    class Unopened:
+        def open_file(self, *args):
+            pytest.fail("over-budget admission must precede the transport")
+
+    transport = ds._FleetCountingTransport(Unopened())
+    transport.limit(0, [planned])
+    with pytest.raises(DataTooLargeError):
+        ds._download(transport, cache, "o/n", SHA, planned)
+    assert target.read_bytes() == payload
+    assert cache.valid("o/n", SHA, planned.path, planned)
+    assert not list(target.parent.glob("*.part"))
+
+
 def test_composed_policy_cache_matches_request_revision(monkeypatch):
     import os
 

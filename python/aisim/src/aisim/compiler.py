@@ -1566,7 +1566,7 @@ def _worker_engine_args(
     if worker.timing.type == "default" and engine.workers.encoder is None:
         from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
-        from aisim_core.sdk.rust_engine_step import _ensure_dataset
+        from aisim_core.sdk.rust_engine_step import _ensure_dataset, _packed_snapshot_systems_root
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import (
@@ -1588,13 +1588,22 @@ def _worker_engine_args(
         # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
         # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
         # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        # Packed snapshots keep authored roots even without a pin: their hardware is
+        # the capacity default, and an expanded ambient root would override it.
         dataset_pinned = pin_from_environment() is not None
+        preserve_snapshot_roots = bool(saved) and (
+            dataset_pinned or _packed_snapshot_systems_root(estimator_config) is not None
+        )
         # Keep an explicit default through construction: expanding it twice
         # lets the SDK mistake the composed root for an unset-root expansion.
         explicit_default = any(
             root.strip().lower() == "default" for root in (timing.systems_paths or engine.systems_paths or ())
         )
-        roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
+        roots_for = (
+            request_systems_paths
+            if preserve_snapshot_roots or dataset_pinned or explicit_default
+            else resolve_systems_paths
+        )
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1637,7 +1646,7 @@ def _worker_engine_args(
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
         timing_config = omit_inactive_moe_controls(
-            canonical.to_dict(resolve_systems_paths=not (dataset_pinned or explicit_default))
+            canonical.to_dict(resolve_systems_paths=not (preserve_snapshot_roots or dataset_pinned or explicit_default))
         )
         if saved:
             # Restoration compares the saved identity exactly, including how

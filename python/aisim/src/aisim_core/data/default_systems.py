@@ -327,7 +327,6 @@ def _download_marker() -> Iterator[None]:
 
 
 def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: PlannedFile) -> None:
-    cache.discard(repo, sha, f.path)
     cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
 
 

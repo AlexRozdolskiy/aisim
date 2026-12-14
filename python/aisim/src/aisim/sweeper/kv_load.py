@@ -142,7 +142,12 @@ def _role_capacity_tokens(
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
             backend_version=resolved.get("backend_version") or backend_version,
-            systems_paths=resolve_systems_paths(roots),
+            # Snapshot provenance retains authored policy roots. Hardware for
+            # sizing may instead live inside the packed snapshot.
+            systems_paths=resolve_systems_paths(
+                roots,
+                dataset_config=resolved if (resolved.get("estimator_config") or {}).get("state_snapshot") else None,
+            ),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(

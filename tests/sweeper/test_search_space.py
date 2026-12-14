@@ -331,6 +331,46 @@ def test_heterogeneous_disagg_requires_one_common_implicit_backend_version(monke
         )
 
 
+@pytest.mark.parametrize("shape_error", ["Invalid quantized MoE configuration: block size", "missing operation data"])
+def test_canonical_capacity_keeps_shape_rejections_local(tmp_path, monkeypatch, shape_error):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    config = _config(deployment_mode=["disagg"], backend_version="current", systems_paths=roots)
+    rejected = ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)
+    visited = []
+
+    def resolve(self, backend, role, shape, block_size):
+        visited.append((role, shape))
+        if shape == rejected:
+            raise ForwardPassEstimatorResolutionError(shape_error)
+        return SimpleNamespace(backend_version="1.0", systems_paths=roots[:1])
+
+    def enumerate_role(*args, worker_type, fixed_capacity_resolver, **kwargs):
+        shapes = [rejected, _AGG_CFG.shape]
+        return [
+            ReplicaParallelConfig(shape, replicas=1)
+            for shape in shapes
+            if fixed_capacity_resolver("trtllm", worker_type, shape) > 0
+        ]
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", enumerate_role)
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_tokens", lambda *args, **kwargs: 1024)
+    if "MoE" in shape_error:
+        assert search_space_module._heterogeneous_disagg_configs(
+            config.search_space, backend="trtllm", max_seq_len=None
+        ) == [_DISAGG_DP1_CFG]
+        assert visited == [(role, shape) for role in ("prefill", "decode") for shape in (rejected, _AGG_CFG.shape)]
+    else:
+        with pytest.raises(NoPerfDatabase, match=shape_error):
+            search_space_module._heterogeneous_disagg_configs(config.search_space, backend="trtllm", max_seq_len=None)
+
+
 def test_heterogeneous_disagg_filters_authored_pairs_without_rebuilding_them(
     monkeypatch,
 ):

@@ -545,6 +545,7 @@ def _heterogeneous_disagg_configs(
         role
         for role in role_hardware
         if backend_version in {"current", "previous", "next"}
+        and getattr(search_space, f"{role}_timing_model") is None
         and search_space.fpm_profile is None
         and len(preflight[role]["systems_paths"]) > 1
         and search_space.state_snapshot_role(role) is None
@@ -639,7 +640,8 @@ def _heterogeneous_disagg_configs(
             except IllegalParallelShape:
                 return 0
             except ForwardPassEstimatorResolutionError as exc:
-                if _TP_DIVISIBILITY.search(str(exc)):
+                message = str(exc)
+                if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
                     return 0
                 raise NoPerfDatabase(str(exc)) from exc
 

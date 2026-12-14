@@ -289,10 +289,11 @@ def materialize_aic_num_gpu_blocks(
         from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
 
         # Restoration keeps its saved spelling. Memory uses the agreed release
-        # and hardware selection, including a legacy flat root when supplied.
+        # and hardware selection. Read a legacy flat root from raw input;
+        # normalization above may replace lowered's root with packed provenance.
         capacity_request = {
             **request,
-            "systems_paths": timing_system_roots or ([capacity_systems_path] if capacity_systems_path else []),
+            "systems_paths": timing_system_roots or ([raw["systems_path"]] if raw.get("systems_path") else []),
         }
         policy = {**capacity_request, "backend_version": deployment_backend_version or resolved["backend_version"]}
         resolve_estimator_policy_alias(policy, resolved["worker_type"])

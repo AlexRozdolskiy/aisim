@@ -4321,3 +4321,155 @@ def test_unknown_snapshot_inherits_release_from_ordinary_companion(tmp_path, exp
         assert runner.run(replace(spec, backend_deployment=deployment)).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+def test_multiroot_custom_timing_capacity_needs_no_ready_estimator(tmp_path, timing_type):
+    model = _synthetic_alias_model(tmp_path)
+    path = Path(model) / "config.json"
+    config = json.loads(path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    path.write_text(json.dumps(config))
+    roots = [_policy_root(tmp_path / name, current="0.30.0") for name in ("first", "second", "decode")]
+    data = Path(default_systems_path()) / "data"
+    # Prefill has hardware/version evidence and GEMM data, but no attention
+    # timing tables. Its custom timing supplies latency independently.
+    for root in roots[:2]:
+        gemm = root / "data" / _SYSTEM / "gemm" / "vllm" / "0.30.0"
+        gemm.parent.mkdir(parents=True)
+        gemm.symlink_to(data / _SYSTEM / "gemm" / "vllm" / "0.30.0", target_is_directory=True)
+    (roots[2] / "data").symlink_to(data, target_is_directory=True)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current", systems_paths=[str(root) for root in roots[:2]])
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"type": timing_type} if role == "prefill" else {"systems_paths": [str(roots[2])]},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}},
+        )
+    if timing_type == "fixed":
+        raw["engine"]["workers"]["prefill"]["timing"].update(prefill_ms=1.0, decode_ms=1.0)
+    aliased = _planner_run(raw)
+    raw["engine"]["backend_version"] = "0.30.0"
+    literal = _planner_run(raw)
+    assert aliased.counts.feasible == literal.counts.feasible == 1, [record.reason for record in aliased.candidates]
+    [candidate], [control] = aliased.selected_candidates, literal.selected_candidates
+    assert candidate.metrics["completed_requests"] == control.metrics["completed_requests"] == 8
+    assert set(candidate.config["forward_pass_estimators"]) == {"decode"}
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert candidate.metrics[metric] == control.metrics[metric]
+
+
+@pytest.fixture(scope="module")
+def packed_capacity_request(tmp_path_factory):
+    root = tmp_path_factory.mktemp("packed-capacity")
+    model = _synthetic_alias_model(root)
+    path = Path(model) / "config.json"
+    config = json.loads(path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    path.write_text(json.dumps(config))
+    hardware = _policy_root(root / "half-memory", current="0.32.0")
+    spec = hardware / f"{_SYSTEM}.yaml"
+    system = yaml.safe_load(spec.read_text())
+    system["gpu"]["mem_capacity"] //= 2
+    spec.write_text(yaml.safe_dump(system))
+    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    perf = _native(
+        "aggregated", model=model, systems_paths=(str(hardware),), backend_version="0.32.0", deployment_limits={}
+    )
+    snapshot = root / "packed"
+    try:
+        _calibrate(perf, "aggregated")
+        perf.save_state_snapshot(snapshot, include_perf_db=True)
+    finally:
+        perf.close()
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    return raw, str(snapshot / "perf_db" / "systems")
+
+
+def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request, monkeypatch):
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory
+
+    raw, hardware = packed_capacity_request
+    control = deepcopy(raw)
+    control["engine"]["systems_paths"] = [hardware]
+    control_spec = prediction_to_replay_spec(_alias_prediction(control))
+    expected = _materialize_engine_execution_spec(control_spec, trace_block_size=_BLOCK, record_per_request=True)
+    expected_blocks = expected["spec"]["engine"]["rank"]["num_gpu_blocks"]
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path", lambda: pytest.fail("expanded omitted snapshot roots")
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == []
+    capacities = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        blocks = estimate(*args, **kwargs)
+        capacities.append(blocks)
+        assert kwargs["systems_path"] == [hardware]
+        return blocks
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    assert wire["spec"]["engine"]["rank"]["num_gpu_blocks"] == expected_blocks > 0
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert len(capacities) >= 2 and set(capacities) == {expected_blocks}
+
+
+def test_packed_kv_fraction_uses_saved_hardware_offline(packed_capacity_request, tmp_path, monkeypatch):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware = packed_capacity_request
+    raw = deepcopy(raw)
+    control = deepcopy(raw)
+    control["engine"]["systems_paths"] = [hardware]
+    spec = prediction_to_replay_spec(_alias_prediction(control))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    native_tokens = wire["spec"]["engine"]["rank"]["num_gpu_blocks"] * _BLOCK
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.0001}
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["kv_load_capacity_tokens"] == native_tokens
+    # Each in-flight request occupies 128 prompt + 16/2 output tokens on average.
+    assert candidate.config["concurrency"] == max(1, int(0.0001 * (native_tokens // 136)))
+    assert candidate.config["forward_pass_estimators"]["agg"]["config"]["systems_paths"] == []
+    assert not (tmp_path / "cold").exists()
+
+
+def test_packed_capacity_diagnostics_honor_flat_hardware_override(packed_capacity_request, tmp_path):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+
+    raw, _ = packed_capacity_request
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    hardware = _policy_root(tmp_path / "full-memory", current="0.32.0")
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    args["timing_model"]["config"]["systems_paths"] = [str(hardware)]
+    expected = materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"]
+    args["timing_model"]["config"].pop("systems_paths")
+    args["systems_path"] = str(hardware)
+    actual = materialize_aic_num_gpu_blocks(args)
+    assert actual["num_gpu_blocks"] == expected > 0
+    assert actual["timing_model"]["config"]["systems_paths"] == [str(hardware)]
+    # The native replay path must accept the same authored flat override.
+    deployment = replace(spec.backend_deployment, agg_engine_args=args)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(replace(spec, backend_deployment=deployment)).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
