@@ -335,6 +335,38 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 | Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
+Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
+`set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
+Missing YAML files fall through to the packaged definition; malformed selected YAML or a missing/invalid
+`gpu.mem_capacity` fails rather than using generic GPU memory defaults. This lookup never composes the operation
+dataset, even after an earlier `get_systems_paths()` call. Profile-based collection freezes its selected hardware in
+the plan for admission and rendering. The low-level collector accepts `--fpm-system-spec PATH` to select that YAML
+explicitly; guided onboarding supplies its saved campaign spec, keeping later SDK/environment overrides from
+changing its memory budget or node layout.
+Launch-only runtime probes use the packaged hardware that guided onboarding
+saves, so their Slurm node count also agrees with formal collection in the
+presence of SDK or environment overrides.
+Collection checks the accepted probe's SHA-bound node-layout evidence. Older
+probes use their retained deployment manifests; missing evidence or a different
+node allocation requires a fresh probe before collection. Legacy plans that
+verify against their original SDK hardware keep that hardware source for
+collection admission.
+When historical capacity-only plans match both hardware sources but their node
+layouts differ, verified accepted probe placement selects the source. Without
+that evidence, use a newly planned campaign with an explicit hardware choice.
+The low-level collector's `--fpm-runtime-launch` accepts the saved runtime
+probe context bound to its completed active attempt and retained observations;
+a preview context cannot admit formal collection. A historical plain launch file needs its adjacent immutable
+`observations.json` and retained placement artifacts; launch settings alone
+cannot qualify the node layout.
+
+An FPM-only dataset pin also avoids composing the default operation dataset, online or offline. Staging overlays
+explicit `systems_paths`, then SDK or environment roots, and finally packaged hardware and lookup policies. Operation
+tables and dataset-derived policies are retained only when those roots supply them. To preserve op-level selection
+or fallback, include `op-latency` in the pin or explicitly name an operation-data root (`systems_paths: [default]`
+requests the default dataset). Without operation tables, `auto` can select FPM instead; an explicit FPM mode with
+fallback denied needs no operation tables. Joint FPM/op-latency pins keep the pinned operation root isolated.
+
 <a id="common-options"></a>
 
 ## Common Options

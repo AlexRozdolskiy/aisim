@@ -126,16 +126,21 @@ def run_prediction(
     encoder = config.engine.workers.encoder
     analytical_epd = encoder is not None and encoder.mode == "analytical"
     adapter_specs = compile_prediction_adapters(config, adapter_configs, providers, stack=stack)
+    capabilities = runner_factory.capabilities()
     spec = prediction_to_replay_spec(
         config,
         adapter_specs=adapter_specs,
         execution_mode=execution_mode,
+        # Accepting authored geometry does not opt a runner into compiler-owned sizing.
+        estimate_missing_state_cache=(
+            capabilities.supports_state_cache and capabilities.uses_compiler_state_cache_estimate
+        ),
     )
-    runner_factory.capabilities().require_compatible(spec)
+    capabilities.require_compatible(spec)
     if output_requirements is None:
         output_requirements = ReplayOutputRequirements(include_raw_report=not analytical_epd)
     # Refuse before create(), so an unsupported capture never runs the replay.
-    runner_factory.capabilities().require_output_support(output_requirements)
+    capabilities.require_output_support(output_requirements)
     # Capacity is already computed by the runner. Retain its resolved precision
     # for ordinary output too, without recomputing a model or its memory budget.
     capture_memory_details = output_requirements.capture_memory_diagnostics
@@ -200,6 +205,24 @@ def run_prediction(
                 f"analytical EPD report is missing required metadata field(s): {', '.join(missing)}"
             )
         native["summary"]["metric_semantics"] = report.metadata["metric_semantics"]
+        if "state_cache" in report.metadata:
+            native["state_cache"] = report.metadata["state_cache"]
+    # Compiler-resolved geometry is prediction provenance even when a runner
+    # returns only metrics, or raw-report capture was disabled.
+    state_sizes = {
+        role: metadata["state_cache"]
+        for role, metadata in spec.backend_deployment.performance_model_metadata.items()
+        if isinstance(metadata, dict) and "state_cache" in metadata
+    }
+    if state_sizes:
+        # Preserve runner-only diagnostics without mutating its original report.
+        # Compiler geometry and provenance remain authoritative for each role.
+        reported_state = native.get("state_cache")
+        merged_state = dict(reported_state) if isinstance(reported_state, dict) else {}
+        for role, size in state_sizes.items():
+            reported_role = merged_state.get(role)
+            merged_state[role] = {**(reported_role if isinstance(reported_role, dict) else {}), **size}
+        native = {**native, "state_cache": merged_state}
     # The aggregated or the prefill worker hosts the measured frontend stages.
     for role in ("aggregated", "prefill"):
         vl = (spec.backend_deployment.performance_model_metadata.get(role) or {}).get("vl")

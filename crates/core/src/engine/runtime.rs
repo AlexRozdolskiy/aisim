@@ -56,6 +56,8 @@ pub struct EngineFactory {
     /// Replaces the backend's built-in scheduler on every rank.
     scheduler: Option<SchedulerBuilder>,
     tensor_parallel_size: Option<u32>,
+    /// Physical headroom is checked against each actual request, not timing references.
+    afd_request_kv_capacity: Option<usize>,
 }
 
 impl EngineFactory {
@@ -64,8 +66,17 @@ impl EngineFactory {
         &self.config
     }
 
+    /// Limit individual requests without changing the pooled scheduler budget.
+    pub(crate) fn with_afd_request_kv_capacity(mut self, capacity: usize) -> Self {
+        if let Some(tokens) = &mut self.afd_request_kv_capacity {
+            *tokens = (*tokens).min(capacity);
+        }
+        self
+    }
+
     /// Construct a factory for a built-in timing model.
     pub fn new(config: EngineConfig) -> Result<Self> {
+        let afd_request_kv_capacity = config.afd_request_kv_capacity()?;
         let config = config.into_runtime_config()?;
         let timing = config.built_in_timing_model()?;
         Ok(Self {
@@ -75,11 +86,13 @@ impl EngineFactory {
             g2: None,
             scheduler: None,
             tensor_parallel_size: None,
+            afd_request_kv_capacity,
         })
     }
 
     /// Construct a factory with a process-local timing provider.
     pub fn with_timing_model(config: EngineConfig, timing: Arc<dyn TimingModel>) -> Result<Self> {
+        let afd_request_kv_capacity = config.afd_request_kv_capacity()?;
         let config = config.into_runtime_config()?;
         if config.worker_type == crate::engine::WorkerType::Decode
             && config.enable_prefix_caching
@@ -99,6 +112,7 @@ impl EngineFactory {
             g2: None,
             scheduler: None,
             tensor_parallel_size: None,
+            afd_request_kv_capacity,
         })
     }
 
@@ -226,6 +240,7 @@ impl EngineFactory {
             seed_offset,
             self.g2.as_ref(),
         )?;
+        rank.set_afd_request_kv_capacity(self.afd_request_kv_capacity, self.config.worker_type);
         if let Some(oracle) = &self.belady_oracle {
             rank.set_belady_oracle(oracle.clone());
         }
@@ -355,6 +370,590 @@ mod tests {
             let factory =
                 EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
             assert_eq!(factory.config.max_model_len, Some(expected));
+        }
+    }
+
+    #[test]
+    fn afd_omitted_window_requires_physical_kv_headroom() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (osl, worker_type, minimum) in [
+            (4, WorkerType::Aggregated, 23),
+            (4, WorkerType::Prefill, 23),
+            (4, WorkerType::Decode, 22),
+            (128, WorkerType::Aggregated, 146),
+            // Prefill hands off after one output token; its admission floor
+            // of isl+osl must not become a physical KV requirement.
+            (128, WorkerType::Prefill, 23),
+            (128, WorkerType::Decode, 146),
+        ] {
+            for capacity in [minimum - 1, minimum, minimum + 1] {
+                let mut declaration = afd_declaration(None);
+                declaration.worker_type = worker_type;
+                declaration.block_size = 1;
+                declaration.num_gpu_blocks = capacity;
+                if let TimingModelConfig::External { config, .. } = &mut declaration.timing_model {
+                    config["osl"] = serde_json::json!(osl);
+                }
+                let saved = serde_json::to_value(&declaration).unwrap();
+                let factory =
+                    EngineFactory::with_timing_model(declaration.clone(), Arc::clone(&timing))
+                        .unwrap();
+                let mut engine = factory
+                    .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                    .unwrap();
+                let request = Request {
+                    request_id: uuid::Uuid::from_u128(1),
+                    tokens: vec![1; 16],
+                    max_output_tokens: osl,
+                    output_token_ids: None,
+                    session_id: None,
+                    cache_salt: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                };
+                let result = engine
+                    .apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), 0.0);
+                // A plain submission to a decode rank is a fresh prompt. The
+                // 22-position decode window of osl=4 admits fresh prompts
+                // below 16 tokens, so SGLang rejects this one by itself.
+                let over_context = worker_type == WorkerType::Decode && osl == 4;
+                assert_eq!(result.is_ok(), over_context || capacity >= minimum);
+                if let Err(error) = result {
+                    assert!(
+                        format!("{error:#}").contains("AFD KV capacity"),
+                        "{error:#}"
+                    );
+                    assert!(engine.is_drained());
+                }
+                assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
+    fn afd_over_context_fresh_prompt_keeps_per_request_rejection() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        // Reference lengths 16 and 128: the aggregated and decode windows are
+        // 146 and the prefill window 144, so fresh prompts are limited to 139
+        // and 137. A plain submission to a decode rank is a fresh prompt too.
+        for (role, limit) in [
+            (WorkerType::Aggregated, 140),
+            (WorkerType::Prefill, 138),
+            (WorkerType::Decode, 140),
+        ] {
+            let mut declaration = afd_declaration(None);
+            declaration.worker_type = role;
+            declaration.block_size = 1;
+            declaration.num_gpu_blocks = 140;
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            let mut engine = factory
+                .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                .unwrap();
+            let command = |id: u128, prompt: usize| {
+                let request = Request {
+                    request_id: uuid::Uuid::from_u128(id),
+                    tokens: vec![1; prompt],
+                    max_output_tokens: 4,
+                    output_token_ids: None,
+                    session_id: None,
+                    cache_salt: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                };
+                let command = if role == WorkerType::Prefill {
+                    Command::SubmitHandoffPrefill {
+                        handoff_id: HandoffId::new(uuid::Uuid::from_u128(id + 100)),
+                        request,
+                    }
+                } else {
+                    Command::Submit(request)
+                };
+                SchedulerCommand::new(0, command)
+            };
+            // Under the context limit the pool is genuinely too small.
+            let error = engine
+                .apply_command_effects(command(1, limit - 1), 0.0)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("AFD KV capacity 140 tokens"));
+            assert!(engine.is_drained());
+            // At and over the limit SGLang rejects the request by itself.
+            for (id, prompt) in [(2, limit), (3, 200)] {
+                engine
+                    .apply_command_effects(command(id, prompt), 0.0)
+                    .unwrap();
+            }
+            let pass = engine
+                .execute_pass(0.0)
+                .unwrap()
+                .expect("rejections are reported by a pass");
+            let done = engine.complete_pass(pass.pass_id, pass.end_ms).unwrap();
+            let mut rejected: Vec<_> = done
+                .effects
+                .by_rank
+                .into_iter()
+                .flat_map(|rank| rank.effects.outputs)
+                .filter(|output| output.rejected)
+                .map(|output| output.request_id.as_u128())
+                .collect();
+            rejected.sort_unstable();
+            assert_eq!(rejected, [2, 3], "{role:?}");
+            assert!(engine.is_drained());
+        }
+    }
+
+    #[test]
+    fn afd_kv_headroom_uses_context_capped_output_and_keeps_rejections_atomic() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (role, destination) in [
+            (WorkerType::Aggregated, false),
+            (WorkerType::Decode, false),
+            (WorkerType::Prefill, false),
+            (WorkerType::Aggregated, true),
+            (WorkerType::Decode, true),
+        ] {
+            for capacity in [145, 146, 200] {
+                for exact_output in [None, Some(4), Some(256)] {
+                    let mut declaration = afd_declaration(None);
+                    declaration.worker_type = role;
+                    declaration.block_size = 1;
+                    declaration.num_gpu_blocks = capacity;
+                    declaration.sglang.num_reserved_decode_tokens = 0;
+                    let factory =
+                        EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+                    let mut engine = factory
+                        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                        .unwrap();
+                    let request = Request {
+                        request_id: uuid::Uuid::from_u128(1),
+                        tokens: vec![1; 16],
+                        max_output_tokens: 256,
+                        output_token_ids: exact_output.map(|n| vec![2; n]),
+                        session_id: None,
+                        cache_salt: None,
+                        images: Vec::new(),
+                        kv_hint: None,
+                    };
+                    let command = |request| {
+                        if destination {
+                            Command::ReserveDestination {
+                                handoff_id: HandoffId::new(uuid::Uuid::from_u128(2)),
+                                request,
+                            }
+                        } else if role == WorkerType::Prefill {
+                            Command::SubmitHandoffPrefill {
+                                handoff_id: HandoffId::new(uuid::Uuid::from_u128(2)),
+                                request,
+                            }
+                        } else {
+                            Command::Submit(request)
+                        }
+                    };
+                    let result = engine.apply_command_effects(
+                        SchedulerCommand::new(0, command(request.clone())),
+                        0.0,
+                    );
+                    // A 146-position context caps this 16-token prompt at
+                    // 128 outputs even when its maximum or plan is 256.
+                    let required = if role == WorkerType::Prefill {
+                        23
+                    } else if exact_output == Some(4) {
+                        22
+                    } else {
+                        146
+                    };
+                    assert_eq!(result.is_ok(), capacity >= required, "{result:?}");
+                    if let Err(error) = result {
+                        assert!(format!("{error:#}").contains("AFD KV capacity"));
+                        assert!(engine.is_drained());
+                        let mut retry = request;
+                        retry.max_output_tokens = 4;
+                        retry.output_token_ids = None;
+                        engine
+                            .apply_command_effects(SchedulerCommand::new(0, command(retry)), 0.0)
+                            .expect("capacity rejection must not claim request or handoff IDs");
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn afd_zero_output_destination_keeps_native_capacity_checks(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for exact_empty_plan in [false, true] {
+            for reserve in [0, 1, 2] {
+                for capacity in [15, 16, 17, 18] {
+                    let mut declaration = afd_declaration(None);
+                    declaration.worker_type = worker_type;
+                    declaration.block_size = 1;
+                    declaration.num_gpu_blocks = capacity;
+                    declaration.sglang.num_reserved_decode_tokens = reserve;
+                    let factory =
+                        EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+                    let mut engine = factory
+                        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                        .unwrap();
+                    let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+                    let request = Request {
+                        request_id: uuid::Uuid::from_u128(1),
+                        tokens: vec![1; 16],
+                        max_output_tokens: if exact_empty_plan { 4 } else { 0 },
+                        output_token_ids: exact_empty_plan.then(Vec::new),
+                        session_id: None,
+                        cache_salt: None,
+                        images: Vec::new(),
+                        kv_hint: None,
+                    };
+                    let result = engine.apply_command_effects(
+                        SchedulerCommand::new(
+                            0,
+                            Command::ReserveDestination {
+                                handoff_id,
+                                request,
+                            },
+                        ),
+                        0.0,
+                    );
+                    if capacity < 16 + reserve {
+                        let error = result.unwrap_err();
+                        // AFD validates the prompt; the backend still checks
+                        // its configured reserve before taking ownership.
+                        let expected = if capacity < 16 {
+                            "AFD KV capacity"
+                        } else {
+                            "destination prompt"
+                        };
+                        assert!(format!("{error:#}").contains(expected), "{error:#}");
+                    } else {
+                        result.expect("zero output needs no generation headroom");
+                        assert!(!engine.is_drained());
+                        engine
+                            .apply_command_effects(
+                                SchedulerCommand::new(0, Command::CancelDestination { handoff_id }),
+                                0.0,
+                            )
+                            .unwrap();
+                    }
+                    assert!(engine.is_drained());
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn afd_zero_output_destination_enforces_per_replica_prompt_capacity(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+        #[values(false, true)] exact_empty_plan: bool,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let mut declaration = afd_declaration(None);
+        declaration.worker_type = worker_type;
+        declaration.block_size = 1;
+        declaration.num_gpu_blocks = 32;
+        declaration.sglang.num_reserved_decode_tokens = 0;
+        let factory = EngineFactory::with_timing_model(declaration, timing)
+            .unwrap()
+            .with_afd_request_kv_capacity(16);
+        let mut engine = factory
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+        let mut request = Request {
+            request_id: uuid::Uuid::from_u128(1),
+            tokens: vec![1; 17],
+            max_output_tokens: if exact_empty_plan { 4 } else { 0 },
+            output_token_ids: exact_empty_plan.then(Vec::new),
+            session_id: None,
+            cache_salt: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let reserve = |request| {
+            SchedulerCommand::new(
+                0,
+                Command::ReserveDestination {
+                    handoff_id,
+                    request,
+                },
+            )
+        };
+        let error = engine
+            .apply_command_effects(reserve(request.clone()), 0.0)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("16 tokens cannot hold 17"),
+            "{error:#}"
+        );
+        assert!(engine.is_drained());
+        // Rejection must leave both IDs reusable; an exactly fitting prompt
+        // requires no generation headroom and can still be cancelled cleanly.
+        request.tokens.pop();
+        engine.apply_command_effects(reserve(request), 0.0).unwrap();
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::CancelDestination { handoff_id }),
+                0.0,
+            )
+            .unwrap();
+        assert!(engine.is_drained());
+    }
+
+    #[rstest::rstest]
+    fn afd_destination_uses_decode_headroom_and_rejection_allows_retry(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+        #[values(false, true)] exact_output_plan: bool,
+        #[values(21, 22, 23)] capacity: usize,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, CommandResult, HandoffId, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let mut declaration = afd_declaration(None);
+        declaration.worker_type = worker_type;
+        declaration.block_size = 1;
+        declaration.num_gpu_blocks = capacity;
+        declaration.sglang.num_reserved_decode_tokens = 4;
+        let factory = EngineFactory::with_timing_model(declaration, timing).unwrap();
+        let mut engine = factory
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+        let mut request = Request {
+            request_id: uuid::Uuid::from_u128(1),
+            tokens: vec![1; 16],
+            max_output_tokens: if exact_output_plan { 128 } else { 4 },
+            output_token_ids: exact_output_plan.then(|| vec![2, 3, 4, 5]),
+            session_id: None,
+            cache_salt: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let reserve = |request| {
+            SchedulerCommand::new(
+                0,
+                Command::ReserveDestination {
+                    handoff_id,
+                    request,
+                },
+            )
+        };
+        let result = engine.apply_command_effects(reserve(request.clone()), 0.0);
+        // Transferred KV skips prefill: 16 prompt + 4 output + 2 decode
+        // positions need 22 tokens, even when the rank can also prefill.
+        // The prefill floor (16 + 7 = 23) applies only to fresh submissions.
+        if capacity == 21 {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("21 tokens cannot hold 22"),
+                "{error:#}"
+            );
+            assert!(engine.is_drained());
+            // Reuse the rejected request and handoff IDs with a fitting prompt.
+            request.tokens.pop();
+            engine
+                .apply_command_effects(reserve(request.clone()), 0.0)
+                .unwrap();
+        } else {
+            assert!(matches!(
+                result.unwrap().by_rank[0].effects.result,
+                CommandResult::DestinationAccepted { request_id } if request_id == request.request_id
+            ));
+        }
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::ActivateDestination { handoff_id }),
+                0.0,
+            )
+            .unwrap();
+        let mut now_ms = 0.0;
+        let mut tokens = Vec::new();
+        let mut completed = 0;
+        for _ in 0..8 {
+            if engine.is_drained() {
+                break;
+            }
+            let pass = engine
+                .execute_pass(now_ms)
+                .unwrap()
+                .expect("activated destination must progress");
+            now_ms = pass.end_ms;
+            let done = engine.complete_pass(pass.pass_id, now_ms).unwrap();
+            for output in done
+                .effects
+                .by_rank
+                .into_iter()
+                .flat_map(|rank| rank.effects.outputs)
+            {
+                assert_eq!(output.request_id, request.request_id);
+                completed += usize::from(output.completed);
+                tokens.extend(output.token_id);
+            }
+        }
+        assert!(engine.is_drained());
+        assert_eq!(completed, 1);
+        assert_eq!(tokens.len(), 4);
+        if exact_output_plan {
+            assert_eq!(tokens, [2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn afd_kv_headroom_uses_actual_requests_and_rejection_allows_retry() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for provider in ["afd", "aic-afd"] {
+            let mut declaration = afd_declaration(None);
+            declaration.block_size = 1;
+            declaration.num_gpu_blocks = 144;
+            if let TimingModelConfig::External { provider: name, .. } =
+                &mut declaration.timing_model
+            {
+                *name = provider.into();
+            }
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            let mut engine = factory
+                .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                .unwrap();
+            let mut request = Request {
+                request_id: uuid::Uuid::from_u128(1),
+                tokens: vec![1; 16],
+                max_output_tokens: 128,
+                output_token_ids: None,
+                session_id: None,
+                cache_salt: None,
+                images: Vec::new(),
+                kv_hint: None,
+            };
+            let error = engine
+                .apply_command_effects(
+                    SchedulerCommand::new(0, Command::Submit(request.clone())),
+                    0.0,
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("144 tokens cannot hold 146"),
+                "{error:#}"
+            );
+            assert!(engine.is_drained());
+            // The same ID can be retried. An exact output plan overrides the
+            // maximum, just as it does in the scheduler and replay contracts.
+            request.output_token_ids = Some(vec![2, 3, 4, 5]);
+            engine
+                .apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), 0.0)
+                .unwrap();
+            let mut now_ms = 0.0;
+            let mut tokens = Vec::new();
+            for _ in 0..16 {
+                if engine.is_drained() {
+                    break;
+                }
+                let pass = engine
+                    .execute_pass(now_ms)
+                    .unwrap()
+                    .expect("request must progress");
+                now_ms = pass.end_ms;
+                let done = engine.complete_pass(pass.pass_id, now_ms).unwrap();
+                tokens.extend(done.effects.by_rank.into_iter().flat_map(|rank| {
+                    rank.effects
+                        .outputs
+                        .into_iter()
+                        .filter_map(|output| output.token_id)
+                }));
+            }
+            assert!(engine.is_drained());
+            assert_eq!(tokens, [2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn afd_kv_headroom_rejects_handoffs_without_claiming_the_request() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (role, capacity) in [(WorkerType::Prefill, 22), (WorkerType::Decode, 21)] {
+            let mut declaration = afd_declaration(None);
+            declaration.worker_type = role;
+            declaration.block_size = 1;
+            declaration.num_gpu_blocks = capacity;
+            // The destination's separately configured reservation must fit
+            // this small pool as well as the request's scheduler headroom.
+            declaration.sglang.num_reserved_decode_tokens = 4;
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            let mut engine = factory
+                .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                .unwrap();
+            let request_id = uuid::Uuid::from_u128(1);
+            let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+            for input in [16, 15] {
+                let request = Request {
+                    request_id,
+                    tokens: vec![1; input],
+                    max_output_tokens: 4,
+                    output_token_ids: None,
+                    session_id: None,
+                    cache_salt: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                };
+                let command = if role == WorkerType::Prefill {
+                    Command::SubmitHandoffPrefill {
+                        handoff_id,
+                        request,
+                    }
+                } else {
+                    Command::ReserveDestination {
+                        handoff_id,
+                        request,
+                    }
+                };
+                let result = engine.apply_command_effects(SchedulerCommand::new(0, command), 0.0);
+                if input == 16 {
+                    let error = result.unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("AFD KV capacity"),
+                        "{error:#}"
+                    );
+                    assert!(engine.is_drained());
+                } else {
+                    result
+                        .expect("rejected request and handoff IDs must remain available for retry");
+                }
+            }
         }
     }
 

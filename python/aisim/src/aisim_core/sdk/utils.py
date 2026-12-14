@@ -28,7 +28,7 @@ from urllib.parse import quote
 import yaml
 from packaging.version import Version
 
-from aisim_core.decoder_config import layout_integer
+from aisim_core.decoder_config import layout_integer, resolve_model_context_length_from_config
 from aisim_core.sdk import common
 from aisim_core.sdk.common import (
     ARCHITECTURE_TO_MODEL_FAMILY,
@@ -1416,6 +1416,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     Raises:
         ValueError: If a required field is missing from the config or the architecture is not supported
     """
+    source_config = config
     architecture = config["architectures"][0]
     vision_cfg = config.get("vision_config")
     vision_feature_layer = config.get("vision_feature_layer", -1)
@@ -1456,6 +1457,9 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         )
 
     layers = config.get("num_hidden_layers")
+    if layers is None and architecture == "Nemotron4ForConditionalGeneration":
+        layer_types = config.get("layer_types")
+        layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
     if layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):
@@ -1469,7 +1473,11 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     hidden_size = config["hidden_size"]
     n = config["num_attention_heads"]
     vocab = config["vocab_size"]
-    context = config["max_position_embeddings"]
+    context = config.get("max_position_embeddings")
+    if context is None:
+        # Reuse replay's aliases on the original document, before unwrapping
+        # drops any parent fallback. Saturated KV caches need this bound too.
+        context = resolve_model_context_length_from_config(source_config, architecture, required=False)
 
     # Handle nullable fields (e.g., Nemotron has null for these)
     n_kv = config.get("num_key_value_heads") or 0
@@ -1790,6 +1798,8 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         d = extra_params.qk_nope_head_dim
     elif architecture == "DeepseekV41ForCausalLM":
         extra_params = common.DeepSeekV41Config.from_text_config(config)
+    elif architecture == "Nemotron4ForConditionalGeneration":
+        extra_params = common.NemotronShortcutConfig.from_text_config(config)
     elif architecture == "DeepseekV4ForCausalLM":
         compress_ratios = tuple(config["compress_ratios"])
         if len(compress_ratios) < layers:
@@ -2113,7 +2123,14 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # ple_layer_ids are 1-BASED (runtime: ``(layer_id + 1) in ple_layer_ids``).
         # A 0 or an out-of-range id means the config changed convention, which
         # would move the PLE branch onto the wrong layer and misprice the model.
-        ple_layer_ids = tuple(int(idx) for idx in (config.get("ple_layer_ids") or ()))
+        ple_layer_ids_raw = config.get("ple_layer_ids")
+        if ple_layer_ids_raw is None:
+            ple_layer_ids_raw = ()
+        if not isinstance(ple_layer_ids_raw, list | tuple) or any(type(idx) is not int for idx in ple_layer_ids_raw):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next ple_layer_ids must contain integer layer ids; got {ple_layer_ids_raw!r}"
+            )
+        ple_layer_ids = tuple(ple_layer_ids_raw)
         invalid = [idx for idx in ple_layer_ids if idx < 1 or idx > layers]
         if invalid:
             raise ValueError(
@@ -2125,6 +2142,19 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # per list entry would price a table the process never allocates.
         if len(set(ple_layer_ids)) != len(ple_layer_ids):
             raise ValueError(f"Qwen3.8-Flash-Next ple_layer_ids must not repeat a layer; got {sorted(ple_layer_ids)}")
+
+        ple_offload = config.get("ple_offload_embedding")
+        raw_backend = config.get("ple_offload_backend")
+        if raw_backend is not None and not (isinstance(raw_backend, str) and raw_backend == "pinned"):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend only supports 'pinned'; got {raw_backend!r}")
+        if ple_offload is None:
+            ple_placement = None
+        elif type(ple_offload) is not bool:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
+        elif ple_offload:
+            ple_placement = "pinned"
+        else:
+            ple_placement = "resident"
 
         # The six PLE geometry fields have no safe zero. A missing key would emit
         # a zero-width table plus zero-width ``key_proj``/``value_proj`` GEMMs —
@@ -2186,6 +2216,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             moe_inter_size=moe_inter_size,
             shared_expert_inter_size=config.get("shared_expert_intermediate_size", 0),
             mtp_num_hidden_layers=mtp_layers,
+            ple_placement=ple_placement,
             vision_config=_parse_qwen_vision_encoder_config(
                 vision_cfg,
                 expected_out_hidden_size=hidden_size,

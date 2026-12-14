@@ -217,8 +217,8 @@ def _runtime_config(plan, cell):
     config = observer.execution_config(_vllm_config(tp=cell.topology.tp, dp=cell.topology.dp))
     config["model_config"].update(
         model=plan.model_path,
-        revision=plan.fpm_profile.model_revision,
-        max_model_len=plan.options.vllm_max_model_len,
+        revision=plan.fpm_profile.model_revision if plan.fpm_profile is not None else None,
+        max_model_len=plan.options.vllm_max_model_len if plan.options.vllm_max_model_len > 0 else 8192,
         enforce_eager=plan.options.enforce_eager,
     )
     if cell.gemm_quant_mode in {"fp8", "fp8_static", "fp8_block"}:
@@ -238,10 +238,10 @@ def _runtime_config(plan, cell):
         enable_prefix_caching=cell.workload_kind == "decode"
         and runner._decode_prefix_caching_mode(plan, cell) == "enabled",
     )
-    resources = plan.deployment_profile(cell).resources
+    resources = plan.deployment_profile(cell).resources if plan.fpm_profile is not None else None
     config["scheduler_config"].update(
-        max_num_batched_tokens=plan.options.max_num_batched_tokens or resources.max_num_tokens,
-        max_num_seqs=plan.options.max_num_seqs or resources.max_batch_size,
+        max_num_batched_tokens=plan.options.max_num_batched_tokens or (resources.max_num_tokens if resources else 8192),
+        max_num_seqs=plan.options.max_num_seqs or (resources.max_batch_size if resources else 1024),
     )
     if cell.workload_kind == "prefill":
         config["scheduler_config"]["max_num_batched_tokens"] = plan.options.prefill_sampling.max_total_prefill_tokens
@@ -3098,3 +3098,275 @@ def test_archived_environment_resolves_for_replay_and_detects_drift(campaign, tm
     monkeypatch.setenv("CUSTOM_AUTH", token)
     with pytest.raises(ValueError, match="differ from the source plan"):
         repeatability.load_repeatability_deployment(source)
+
+
+@pytest.mark.parametrize("ambient_gpus_per_node", [4, 8])
+@pytest.mark.parametrize("profile_free", [False, True])
+def test_legacy_repeatability_checks_source_placement_before_launch(
+    campaign, tmp_path, monkeypatch, ambient_gpus_per_node, profile_free
+):
+    import yaml
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    plan, source, checkpoint = campaign
+    if profile_free:
+        # Build through the current planner: profile-free collection records
+        # unavailable memory estimates rather than requiring a profile.
+        def unavailable(*_args, **_kwargs):
+            raise RuntimeError("test has no initialized model")
+
+        monkeypatch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
+        current = _plan(
+            _profile(),
+            fpm_profile=None,
+            collector_config={"aic_database_version": "0.28.0", "runtime_backend_version": "0.28.0"},
+        )
+        current = replace(
+            current,
+            options=replace(current.options, prefill_cudagraph_policy="runtime", max_prefill_cudagraph_size=None),
+        )
+        current = repeatability._subset_plan(
+            current,
+            {"cell_id": current.cells[0].cell_id, "benchmark_points": json.loads(plan.options.benchmark_points_json)},
+        )
+        saved = current.to_dict()
+        assert "system_spec" not in saved
+    else:
+        saved = plan.to_dict()
+        saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    legacy = repeatability.load_repeatability_source(source, saved_plan=saved)
+    assert legacy.system_spec is None
+    # Render the historical source on one eight-GPU node, under its original hash.
+    _write_campaign(source, checkpoint, legacy)
+    override = tmp_path / "override"
+    override.mkdir()
+    spec = plan.system_spec
+    spec["node"]["num_gpus_per_node"] = ambient_gpus_per_node
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: legacy.aic_revision)
+    calls = _fake_collector(monkeypatch)
+    kwargs = {**_args((legacy, source, checkpoint), tmp_path), "samples": 2}
+    if ambient_gpus_per_node == 4 and not profile_free:
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.run_repeatability(**kwargs)
+        assert calls == []
+        assert not list((tmp_path / "validation").glob("samples/**/attempt-*"))
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+        assert len(calls) == 2
+        # Profile-free sources lack a pinned model revision; placement alone
+        # permits repetition but must not qualify their serving accuracy.
+        assert report["source_qualification"]["status"] == ("unestablished" if profile_free else "qualified")
+        for executed, _ in calls:
+            assert executed.system_spec["node"]["num_gpus_per_node"] == 8
+            assert "system_spec" not in executed.to_dict()
+
+
+@pytest.fixture
+def legacy_campaign(campaign):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    plan, source, checkpoint = campaign
+    saved = plan.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    legacy = repeatability.load_repeatability_source(source, saved_plan=saved)
+    _write_campaign(source, checkpoint, legacy)
+    return legacy, source, checkpoint
+
+
+def test_legacy_repeatability_freezes_preview_hardware_for_execution(legacy_campaign, tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    plan, _, _ = legacy_campaign
+    hardware = perf_database.load_hardware_spec(plan.system)
+    override = tmp_path / "hardware"
+    override.mkdir()
+    path = override / f"{plan.system}.yaml"
+    path.write_text(yaml.safe_dump(hardware))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    render = repeatability._render_cell
+
+    def change_after_preview(*args, **kwargs):
+        result = render(*args, **kwargs)
+        hardware["node"]["num_gpus_per_node"] = 4
+        path.write_text(yaml.safe_dump(hardware))
+        return result
+
+    monkeypatch.setattr(repeatability, "_render_cell", change_after_preview)
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: plan.aic_revision)
+    calls = _fake_collector(monkeypatch)
+    report = repeatability.run_repeatability(**_args(legacy_campaign, tmp_path, samples=2))
+    assert report["source_qualification"]["status"] == "qualified", report
+    assert len(calls) == 2
+    for executed, kwargs in calls:
+        assert executed.system_spec["node"]["num_gpus_per_node"] == 8
+        assert "system_spec" not in executed.to_dict()  # Preserve historical sample hashes.
+        manifest = Path(kwargs["artifact_root"]) / executed.sha256[:16] / "cells" / executed.cells[0].cell_id
+        assert runner._expected_nodes(manifest / repeatability.FPM_MANIFEST_FILENAME) == 1
+
+
+@pytest.mark.parametrize("retained", ["new", "interrupted", "passed"])
+def test_legacy_repeatability_rejects_retained_wrong_placement(legacy_campaign, tmp_path, monkeypatch, retained):
+    from aisim_core.sdk import perf_database
+
+    plan, _, _ = legacy_campaign
+    wrong_spec = perf_database.load_hardware_spec(plan.system)
+    wrong_spec["node"]["num_gpus_per_node"] = 4
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: plan.aic_revision)
+
+    def wrong_render(root, index):
+        executed = calls[-1][0]
+        wrong_plan = replace(executed, _execution_system_spec_json=json.dumps(wrong_spec))
+        runner._render_cell(wrong_plan, wrong_plan.cells[0], root / "cells" / wrong_plan.cells[0].cell_id, {})
+        if retained == "interrupted":
+            raise KeyboardInterrupt
+
+    calls = _fake_collector(monkeypatch, mutate=wrong_render)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    if retained == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            repeatability.run_repeatability(**kwargs)
+        report = repeatability.run_repeatability(**kwargs, resume=True)
+    elif retained == "passed":
+        # Reproduce a report accepted by the old worker, then verify it using
+        # today's offline assessment and resume paths without launching again.
+        with monkeypatch.context() as old_worker:
+            old_worker.setattr(repeatability, "_verify_sample_placement", lambda *_: None)
+            report = repeatability.run_repeatability(**kwargs)
+        assert report["source_qualification"]["status"] == "qualified"
+        frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.run_repeatability(**kwargs, resume=True)
+        assert len(calls) == 2
+        return
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+    attempt = report["samples"][plan.cells[0].cell_id][0]["attempts"][0]
+    assert attempt["status"] == "failed"
+    assert attempt["failure_kind"] == "validation_failed"
+    assert "sample node layout differs from the retained source" in attempt["error"]
+    assert report["source_qualification"]["status"] != "qualified"
+    assert len(calls) == 1
+
+
+def test_archived_v2_reassessment_does_not_require_unfrozen_source_manifests(legacy_campaign, tmp_path, monkeypatch):
+    calls = _fake_collector(monkeypatch)
+    freeze = repeatability.freeze_repeatability_plan
+
+    def historical_freeze(*args, **kwargs):
+        kwargs["bind_source_placement"] = False
+        return freeze(*args, **kwargs)
+
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    with monkeypatch.context() as historical:
+        historical.setattr(repeatability, "freeze_repeatability_plan", historical_freeze)
+        report = repeatability.run_repeatability(**kwargs)
+    frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    assert all("source_placement" not in cell for cell in frozen["cells"])
+    for manifest in legacy_campaign[1].glob("cells/*/k8s_deploy.yaml"):
+        manifest.unlink()
+    assert (
+        repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)["source_qualification"]["status"]
+        == "qualified"
+    )
+    assert repeatability.run_repeatability(**kwargs, resume=True)["source_qualification"]["status"] == "qualified"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_source_manifest_cannot_replace_attempt_placement(legacy_campaign, tmp_path, monkeypatch, when):
+    plan, source, _ = legacy_campaign
+    hardware = __import__("aisim_core.sdk.perf_database", fromlist=["load_hardware_spec"]).load_hardware_spec(
+        plan.system
+    )
+    hardware["node"]["num_gpus_per_node"] = 4
+    wrong = replace(plan, _execution_system_spec_json=json.dumps(hardware))
+    rendered = tmp_path / "replacement"
+    rendered.mkdir()
+    runner._render_cell(wrong, wrong.cells[0], rendered, {})
+    manifest = source / "cells" / plan.cells[0].cell_id / "k8s_deploy.yaml"
+
+    def replace_manifest(*_):
+        shutil.copyfile(rendered / "k8s_deploy.yaml", manifest)
+
+    calls = _fake_collector(monkeypatch, mutate=replace_manifest if when == "after" else None)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    if when == "before":
+        replace_manifest()
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.run_repeatability(**kwargs)
+        assert not calls
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+        assert report["source_qualification"]["status"] != "qualified"
+        assert len(calls) == 1
+        frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.run_repeatability(**kwargs, resume=True)
+
+
+def test_new_repeatability_freeze_binds_source_manifest_digest(legacy_campaign, tmp_path, monkeypatch):
+    calls = _fake_collector(monkeypatch)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    report = repeatability.run_repeatability(**kwargs)
+    frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    selected = frozen["cells"][0]
+    placement = selected["source_placement"]
+    assert placement["layout"] == {"nodes": 1, "gpus_per_node": 8}
+    manifest = Path(placement["manifest"]["path"])
+    manifest.write_text(manifest.read_text() + "\n# changed after collection\n")
+    with pytest.raises(ValueError, match="source artifacts changed"):
+        repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+    with pytest.raises(ValueError, match="source artifacts changed"):
+        repeatability.run_repeatability(**kwargs, resume=True)
+    assert len(calls) == 2
+
+
+def test_freeze_hashes_the_manifest_snapshot_it_parsed(tmp_path, monkeypatch):
+    plan = SimpleNamespace(system_spec=None)
+    cell = SimpleNamespace(topology=SimpleNamespace(total_gpus=8))
+    directory = tmp_path
+    manifest = directory / "k8s_deploy.yaml"
+    manifest.write_text("kind: Pod\nmetadata:\n  name: source\n")
+    (directory / "fpm_env.sh").write_text("export FPM_NODE_COUNT=1\n")
+    original = manifest.read_bytes()
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def mutate(self, raw):
+        if self == manifest:
+            # An independent two-node workload replaces the one-node snapshot.
+            self.write_text("kind: LeaderWorkerSet\nspec:\n  leaderWorkerTemplate:\n    size: 2\n")
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: mutate(self, read_bytes(self)))
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: mutate(self, read_text(self, *a, **kw)))
+    placement = repeatability._freeze_source_placement(plan, cell, directory)
+    assert placement["layout"] == {"nodes": 1, "gpus_per_node": 8}
+    assert placement["manifest"]["sha256"] == hashlib.sha256(original).hexdigest()
+    assert read_bytes(manifest) != original
+
+
+@pytest.mark.parametrize("missing", ["fpm_env.sh", "k8s_deploy.yaml"])
+def test_absent_archive_placement_remains_diagnostic_without_new_launches(campaign, tmp_path, monkeypatch, missing):
+    plan, source, checkpoint = campaign
+    (source / "cells" / plan.cells[0].cell_id / missing).unlink()
+    frozen = repeatability.freeze_repeatability_plan(plan, source, checkpoint, samples=2)
+    assert frozen["cells"][0]["execution"]["status"] == "incomplete"
+    assert "source placement evidence is unavailable" in frozen["cells"][0]["execution"]["missing_evidence"]
+    calls = _fake_collector(monkeypatch)
+    kwargs = _args(campaign, tmp_path, samples=2)
+    with pytest.raises(ValueError, match="launch requires retained source placement evidence"):
+        repeatability.run_repeatability(**kwargs)
+    assert not calls
+    report = json.loads((kwargs["output_dir"] / repeatability.REPORT_FILENAME).read_text())
+    result = repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+    assert result["source_qualification"]["status"] != "qualified"

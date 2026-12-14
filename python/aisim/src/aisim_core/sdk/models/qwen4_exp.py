@@ -94,7 +94,11 @@ from __future__ import annotations
 import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.models.base import BaseModel, register_model
-from aisim_core.sdk.models.helpers import quant_exclude_patterns
+from aisim_core.sdk.models.helpers import (
+    _modelopt_key_excluded,
+    modelopt_mixed_precision_targets,
+    quant_exclude_patterns,
+)
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 from aisim_core.sdk.speculation.mtp import MTPScheme
 
@@ -148,6 +152,7 @@ class Qwen4ExpModel(Qwen35Model):
             model_info["extra_params"],
             raw_config=model_info["raw_config"],
             allow_checkpoint_split=not model_info["gemm_quant_mode_is_explicit"],
+            allow_moe_checkpoint_split=not model_info.get("moe_quant_mode_is_explicit", False),
             backend_name=backend_name,
         )
 
@@ -156,6 +161,7 @@ class Qwen4ExpModel(Qwen35Model):
         *args,
         raw_config: dict | None = None,
         allow_checkpoint_split: bool = True,
+        allow_moe_checkpoint_split: bool = True,
         backend_name: str,
     ) -> None:
         # Qwen35Model.__init__ builds the op graphs, so the raw config the extra
@@ -166,6 +172,7 @@ class Qwen4ExpModel(Qwen35Model):
         # ``_extra_gemm_mode``.
         self._raw_config = raw_config or {}
         self._allow_checkpoint_split = allow_checkpoint_split
+        self._allow_moe_checkpoint_split = allow_moe_checkpoint_split
         # Qwen35Model.__init__ validates the shared GDN contract, resolves the
         # SSM state dtype, the projection/shared-expert/FFN quant modes and the
         # vision tower, then dispatches to the overridden builders below.
@@ -220,6 +227,20 @@ class Qwen4ExpModel(Qwen35Model):
         return self._extra_gemm_mode(_MTP_FC_EXCLUSION_MARKERS)
 
     @property
+    def _ple_placement(self) -> str:
+        """Resolved PLE n-gram table placement: ``resident`` or ``pinned``.
+
+        Uses the config's explicit offload setting when present; otherwise
+        defaults to ``pinned`` host memory on TensorRT-LLM (matching
+        ``modeling_v2``'s default host table) and ``resident`` HBM on vLLM and
+        SGLang.
+        """
+        cfg: common.Qwen4ExpConfig = self.extra_params
+        if cfg.ple_placement is not None:
+            return cfg.ple_placement
+        return "pinned" if self._backend_name == "trtllm" else "resident"
+
+    @property
     def _ple_table_gemm_quant_mode(self) -> common.GEMMQuantMode:
         """Dtype of the 51.2e9-parameter n-gram table.
 
@@ -229,11 +250,56 @@ class Qwen4ExpModel(Qwen35Model):
         weights = 120.8 GB routed experts + 51.2 GB table). Pricing it BF16
         over-reports resident weights by 51 GB per model.
 
+        ModelOpt MIXED_PRECISION checkpoints (such as the NVFP4 release) list
+        ``ngram_embedding`` directly under ``quantized_layers`` with ``FP8``
+        while leaving dense GEMMs in BF16.
+
         The same mode is the table's lookup width: a lookup reads only the rows
         it touches, so each token costs ``ple_embed_dim`` bytes here — 1 on FP8,
         2 on BF16.
         """
+        if self._allow_checkpoint_split:
+            targets = modelopt_mixed_precision_targets(self._raw_config)
+            if targets:
+                patterns = [str(p) for p in quant_exclude_patterns(self._raw_config)]
+                for key, algo in targets.items():
+                    if _PLE_TABLE_QUANT_MARKER in key.lower() and not _modelopt_key_excluded(key, patterns):
+                        if algo == "fp8":
+                            return common.GEMMQuantMode.fp8_static
+                        if algo in ("fp8_block", "mxfp8"):
+                            return common.GEMMQuantMode.fp8_block
+                        if algo == "nvfp4":
+                            return common.GEMMQuantMode.nvfp4
         return self._extra_gemm_mode((_PLE_TABLE_QUANT_MARKER,))
+
+    @property
+    def _mtp_moe_quant_mode(self) -> common.MoEQuantMode:
+        """Routed-expert precision for the MTP draft layer.
+
+        ModelOpt MIXED_PRECISION checkpoints can quantize the MTP experts at a
+        different precision than the trunk (e.g. ``FP8_PB_WO``/``FP8_BLOCK_SCALES``
+        on the NVFP4 checkpoint). Falls back to ``self.config.moe_quant_mode``
+        when an explicit caller override is set or no distinct MTP expert entry
+        is declared.
+        """
+        if self._allow_moe_checkpoint_split:
+            patterns = [str(p) for p in quant_exclude_patterns(self._raw_config)]
+            targets = modelopt_mixed_precision_targets(self._raw_config)
+            if targets:
+                for key, algo in targets.items():
+                    lower = key.lower()
+                    if lower.startswith("mtp.") and lower.endswith(".experts"):
+                        if _modelopt_key_excluded(key, patterns):
+                            return common.MoEQuantMode.bfloat16
+                        if algo in ("fp8_block", "mxfp8"):
+                            return common.MoEQuantMode.fp8_block
+                        if algo == "fp8":
+                            return common.MoEQuantMode.fp8
+                        if algo == "nvfp4":
+                            return common.MoEQuantMode.nvfp4
+            if _modelopt_key_excluded("mtp.layers.0.mlp.experts", patterns):
+                return common.MoEQuantMode.bfloat16
+        return self.config.moe_quant_mode
 
     def _validate_qwen4exp_geometry(self) -> None:
         """Reject geometries the op graph cannot price, before any op is built."""
@@ -247,26 +313,34 @@ class Qwen4ExpModel(Qwen35Model):
             )
         if cfg.hc_count <= 1:
             raise ValueError("Qwen3.8-Flash-Next hyper-connection needs hc_count > 1")
+        backend = getattr(self, "_backend_name", None)
+        placement = (
+            cfg.ple_placement if cfg.ple_placement is not None else ("pinned" if backend == "trtllm" else "resident")
+        )
+        if placement not in ("resident", "pinned"):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next ple_placement only supports 'resident' or 'pinned'; got {placement!r}"
+            )
         # The HC blocks are replicated, so ``hc_count * hidden`` is never divided
         # by TP (see ``_hc_block_ops``); there is no divisibility precondition.
-        # The PLE table, however, is a ``VocabParallelEmbedding`` and IS sharded.
-        if cfg.ple_layer_ids and cfg.ngram_vocab_size_base % self.config.tp_size != 0:
-            raise ValueError(
-                f"ngram_vocab_size_base ({cfg.ngram_vocab_size_base}) must be divisible by "
-                f"tp_size ({self.config.tp_size}) for the PLE table shard"
-            )
-        if cfg.ple_layer_ids and self.config.pp_size > 1:
-            # The backend divides the whole resident inventory by ``pp_size``,
-            # but the PLE table is sharded by TP only: pipeline stages carry
-            # disjoint layer ranges, and the stage whose layers own the table
-            # keeps the full per-rank shard. Dividing it across stages
-            # under-reports that stage by the table's share (51.2 GB BF16 at
-            # TP1) and can accept a placement that cannot fit.
-            raise ValueError(
-                "Qwen3.8-Flash-Next PLE n-gram table residency is not pipeline-"
-                f"stage aware; pp_size ({self.config.pp_size}) above 1 is unsupported "
-                "while the checkpoint carries PLE layers"
-            )
+        # An HBM-resident PLE table, however, is a ``VocabParallelEmbedding`` and IS sharded;
+        # a pinned-host table lives in host RAM and does not require TP sharding.
+        if cfg.ple_layer_ids:
+            if placement == "resident" and cfg.ngram_vocab_size_base % self.config.tp_size != 0:
+                raise ValueError(
+                    f"ngram_vocab_size_base ({cfg.ngram_vocab_size_base}) must be divisible by "
+                    f"tp_size ({self.config.tp_size}) for the PLE table shard"
+                )
+            if self.config.pp_size > 1:
+                # The backend divides the whole resident inventory by ``pp_size``,
+                # but PLE weights (the table when resident, plus GPU-resident
+                # key_proj/value_proj GEMMs even when pinned) live on the owning
+                # pipeline stage rather than dividing evenly across stages.
+                raise ValueError(
+                    "Qwen3.8-Flash-Next PLE residency is not pipeline-"
+                    f"stage aware; pp_size ({self.config.pp_size}) above 1 is unsupported "
+                    "while the checkpoint carries PLE layers"
+                )
 
     # ------------------------------------------------------------------
     # Memory
@@ -293,7 +367,11 @@ class Qwen4ExpModel(Qwen35Model):
         once, correctly: ``_ple_ops`` passes ``_ple_table_gemm_quant_mode`` to
         the ``Embedding``.
         """
-        draft = sum(op.get_weights() for op in self.generation_ops if op._name.startswith(_DRAFT_PREFIX))
+        draft = sum(
+            op.get_weights()
+            for op in self.generation_ops
+            if op._name.startswith(_DRAFT_PREFIX) and not op._name.endswith("logits_gemm")
+        )
         if draft:
             # ``_draft_ops`` repeats the stack once per draft *step*
             # (``nextn``), but the module holds only the checkpoint's physical
@@ -306,6 +384,12 @@ class Qwen4ExpModel(Qwen35Model):
             * self._projection_gemm_quant_mode.value.memory
         )
         return float(super().get_resident_weights_bytes() + qsa_projections + draft)
+
+    def get_additional_activation_bytes(self, num_tokens: int) -> float:
+        if self._backend_name == "trtllm":
+            # The hc_count BF16 hyper-connection residual streams.
+            return float(num_tokens * self.extra_params.hc_count * self._hidden_size * 2)
+        return super().get_additional_activation_bytes(num_tokens)
 
     def _mtp_physical_layers(self) -> int:
         """Physical MTP draft layers the checkpoint ships.
@@ -441,11 +525,14 @@ class Qwen4ExpModel(Qwen35Model):
     # Op builders shared by both phases
     # ------------------------------------------------------------------
 
-    def _hc_block_ops(self, phase: str, prefix: str, count: float, cfg: common.Qwen4ExpConfig) -> list:
+    def _hc_block_ops(
+        self, phase: str, prefix: str, count: float, cfg: common.Qwen4ExpConfig, *, with_inject: bool = True
+    ) -> list:
         """One gated-residual ("hyper connection") block.
 
         Norm over the ``hc_count * hidden`` manifold, down to ``hc_lowrank``, back
-        up, and a ``-> hc_count`` injection GEMV that weights the branches.
+        up, and a ``-> hc_count`` injection GEMV that weights the branches
+        (omitted on stack-final mixers where ``with_inject=False``).
 
         Every width here is the full, unsharded one. Both runtimes build these as
         ``ReplicatedLinear``, and the down+inject pair as a
@@ -455,7 +542,7 @@ class Qwen4ExpModel(Qwen35Model):
         resident memory.
         """
         hc_w = cfg.hc_count * self._hidden_size
-        return [
+        ops_list = [
             ops.ElementWise(f"{prefix}_hc_norm", count, 2 * hc_w, 2 * hc_w, 0.8),
             ops.GEMM(f"{prefix}_hc_down_gemm", count, cfg.hc_lowrank, hc_w, self._hc_gemm_quant_mode),
             ops.GEMM(
@@ -466,16 +553,20 @@ class Qwen4ExpModel(Qwen35Model):
                 self._hc_gemm_quant_mode,
                 low_precision_input=True,
             ),
-            # hc_count-wide output sits far below the collected GEMM n-grid.
-            ops.GEMM(
-                f"{prefix}_hc_inject_gemm",
-                count,
-                cfg.hc_count,
-                hc_w,
-                self._hc_gemm_quant_mode,
-                below_grid_sol=True,
-            ),
         ]
+        if with_inject:
+            # hc_count-wide output sits far below the collected GEMM n-grid.
+            ops_list.append(
+                ops.GEMM(
+                    f"{prefix}_hc_inject_gemm",
+                    count,
+                    cfg.hc_count,
+                    hc_w,
+                    self._hc_gemm_quant_mode,
+                    below_grid_sol=True,
+                )
+            )
+        return ops_list
 
     def _qsa_ops(self, phase: str, prefix: str, count: float, cfg: common.Qwen4ExpConfig) -> list:
         """QSA block: the MSA module op, priced with the checkpoint's fused halves.
@@ -557,15 +648,26 @@ class Qwen4ExpModel(Qwen35Model):
         """
         h = self._hidden_size
         hc_w = cfg.hc_count * h
-        return [
-            ops.Embedding(
+        table_op = (
+            ops.HostEmbedding(
+                f"{prefix}_ngram_embedding",
+                count,
+                cfg.ngram_vocab_size_base,
+                cfg.ple_embed_dim,
+                quant_mode=self._ple_table_gemm_quant_mode,
+            )
+            if self._ple_placement == "pinned"
+            else ops.Embedding(
                 f"{prefix}_ngram_embedding",
                 count,
                 cfg.ngram_vocab_size_base // self.config.tp_size,
                 cfg.ple_embed_dim,
                 0.3,
                 quant_mode=self._ple_table_gemm_quant_mode,
-            ),
+            )
+        )
+        return [
+            table_op,
             # Merged kv_proj, first half: 2560 -> hc_count * hidden.
             ops.GEMM(f"{prefix}_key_proj_gemm", count, hc_w, cfg.ple_embed_dim, self._ple_gemm_quant_mode),
             # Merged kv_proj, second half: 2560 -> 2560.
@@ -584,6 +686,127 @@ class Qwen4ExpModel(Qwen35Model):
             ),
             ops.ElementWise(f"{prefix}_norm_conv", count, 2 * hc_w, 2 * hc_w, 0.8),
         ]
+
+    def _trtllm_ffn_ops(
+        self,
+        prefix: str,
+        count: float,
+        h: int,
+        moe_tp: int,
+        moe_ep: int,
+        attn_dp: int,
+        shared_expert_gemm_q: common.GEMMQuantMode,
+        moe_q: common.MoEQuantMode,
+        workload_dist: str,
+        cfg: common.Qwen4ExpConfig,
+        *,
+        is_context: bool,
+        overlap_shared: bool,
+    ) -> list:
+        """TensorRT-LLM ``modeling_v2`` FFN block for Qwen4-Exp.
+
+        Differs from vLLM/SGLang in three ways:
+        - the shared expert is replicated (not TP-sharded) and runs on a side
+          stream overlapped with routed MoE + its collective on trunk layers
+          (serial on the MTP draft layer);
+        - attention TP omits ``pre_dispatch`` because attention already emits
+          its explicit ``CustomAllReduce``, avoiding double-counting;
+        - hyper-connection ``hc_pre_moe`` replaces ``ffn_norm``.
+        """
+        if cfg.num_experts <= 0:
+            tp = self.config.tp_size
+            dense_q = self._dense_ffn_gemm_quant_mode
+            return [
+                ops.GEMM(f"{prefix}_gate_ffn1_gemm", count, 2 * self._inter_size // tp, h, dense_q),
+                ops.ElementWise(f"{prefix}_act_gate", count, 2 * self._inter_size // tp, self._inter_size // tp, 0.8),
+                ops.GEMM(
+                    f"{prefix}_ffn2_gemm",
+                    count,
+                    h,
+                    self._inter_size // tp,
+                    dense_q,
+                    low_precision_input=True,
+                ),
+                ops.CustomAllReduce(f"{prefix}_ffn_ar", count, h, tp),
+            ]
+
+        routed_ops: list = []
+        if cfg.num_experts >= 128:
+            routed_ops.append(
+                ops.GEMM(f"{prefix}_router_gemm", count, cfg.num_experts, h, common.GEMMQuantMode.bfloat16)
+            )
+        if attn_dp > 1:
+            routed_ops.append(
+                ops.MoEDispatch(
+                    f"{prefix}_moe_pre_dispatch",
+                    count,
+                    h,
+                    cfg.topk,
+                    cfg.num_experts,
+                    moe_tp,
+                    moe_ep,
+                    attn_dp,
+                    True,
+                    quant_mode=moe_q,
+                    sms=self.config.sms,
+                    moe_backend=self.config.moe_backend,
+                    is_context=is_context,
+                    attn_ar_modeled=True,
+                    backend=self._backend_name,
+                )
+            )
+        routed_ops.append(
+            ops.MoE(
+                f"{prefix}_moe",
+                count,
+                h,
+                cfg.moe_inter_size,
+                cfg.topk,
+                cfg.num_experts,
+                moe_tp,
+                moe_ep,
+                moe_q,
+                workload_dist,
+                attn_dp,
+                is_context=is_context,
+                moe_backend=self.config.moe_backend,
+                moe_kernel_source=self.config.moe_kernel_source,
+                enable_eplb=False,
+            )
+        )
+        routed_ops.append(
+            ops.MoEDispatch(
+                f"{prefix}_moe_post_dispatch",
+                count,
+                h,
+                cfg.topk,
+                cfg.num_experts,
+                moe_tp,
+                moe_ep,
+                attn_dp,
+                False,
+                quant_mode=moe_q,
+                sms=self.config.sms,
+                moe_backend=self.config.moe_backend,
+                is_context=is_context,
+                attn_ar_modeled=True,
+                backend=self._backend_name,
+            )
+        )
+        shared_ops = (
+            self._shared_expert_ops(prefix, count, h, 1, shared_expert_gemm_q, cfg)
+            if cfg.shared_expert_inter_size > 0
+            else []
+        )
+        ops_list: list = []
+        if shared_ops and overlap_shared:
+            ops_list.append(ops.OverlapOp(f"{prefix}_moe_overlap", group_a=routed_ops, group_b=shared_ops))
+        else:
+            ops_list.extend(routed_ops)
+            ops_list.extend(shared_ops)
+        if cfg.shared_expert_inter_size > 0:
+            ops_list.append(self._shared_merge_op(prefix, count, h))
+        return ops_list
 
     # ------------------------------------------------------------------
     # Context (prefill)
@@ -619,10 +842,14 @@ class Qwen4ExpModel(Qwen35Model):
         gdn_nk_per_tp = nk // tp
         gdn_nv_per_tp = nv // tp
 
-        self.context_ops = [
-            ops.Embedding("context_embedding", 1, self._vocab_size // tp, h, 0.3),
-            ops.CustomAllReduce("context_embedding_ar", 1, h, tp),
-        ]
+        self.context_ops = (
+            [ops.Embedding("context_embedding", 1, self._vocab_size, h, 0.3)]
+            if self._backend_name == "trtllm"
+            else [
+                ops.Embedding("context_embedding", 1, self._vocab_size // tp, h, 0.3),
+                ops.CustomAllReduce("context_embedding_ar", 1, h, tp),
+            ]
+        )
 
         # --- linear_attention (GDN) layers ---
         if counts["linear"] > 0:
@@ -676,7 +903,22 @@ class Qwen4ExpModel(Qwen35Model):
             )
             self.context_ops.extend(self._hc_block_ops("context", "context_gdn_mlp", c, cfg))
             self.context_ops.extend(
-                self._ffn_context_ops(
+                self._trtllm_ffn_ops(
+                    "context_gdn",
+                    c,
+                    h,
+                    moe_tp,
+                    moe_ep,
+                    attn_dp,
+                    shared_expert_gemm_q,
+                    moe_q,
+                    workload_dist,
+                    cfg,
+                    is_context=True,
+                    overlap_shared=True,
+                )
+                if self._backend_name == "trtllm"
+                else self._ffn_context_ops(
                     "context_gdn",
                     c,
                     h,
@@ -704,7 +946,22 @@ class Qwen4ExpModel(Qwen35Model):
             )
             self.context_ops.extend(self._hc_block_ops("context", "context_qsa_mlp", c, cfg))
             self.context_ops.extend(
-                self._ffn_context_ops(
+                self._trtllm_ffn_ops(
+                    "context_qsa",
+                    c,
+                    h,
+                    moe_tp,
+                    moe_ep,
+                    attn_dp,
+                    shared_expert_gemm_q,
+                    moe_q,
+                    workload_dist,
+                    cfg,
+                    is_context=True,
+                    overlap_shared=True,
+                )
+                if self._backend_name == "trtllm"
+                else self._ffn_context_ops(
                     "context_qsa",
                     c,
                     h,
@@ -725,9 +982,31 @@ class Qwen4ExpModel(Qwen35Model):
         if n_ple:
             self.context_ops.extend(self._ple_ops("context", "context_ple", n_ple, cfg))
 
+        if self._backend_name == "trtllm":
+            self.context_ops.extend(self._hc_block_ops("context", "context_hc_final", 1, cfg, with_inject=False))
+
         self.context_ops.extend(
             [
                 ops.GEMM("context_logits_gemm", 1, self._vocab_size // tp, h, common.GEMMQuantMode.bfloat16),
+                *(
+                    [
+                        ops.NCCL(
+                            "context_logits_ag",
+                            1,
+                            "all_gather",
+                            self._vocab_size,
+                            tp,
+                            self.config.comm_quant_mode,
+                        )
+                    ]
+                    if self._backend_name == "trtllm" and tp > 1
+                    else []
+                ),
+                *(
+                    self._trtllm_draft_ops("context", cfg, workload_dist, h, attn_dp)
+                    if self._backend_name == "trtllm" and self._nextn > 0
+                    else []
+                ),
                 ops.P2P("context_p2p", pp - 1, h, pp),
             ]
         )
@@ -771,10 +1050,14 @@ class Qwen4ExpModel(Qwen35Model):
         # per-iteration token I/O keeps the ``mtp_scale_factor`` convention.
         sf = self._mtp_scale_factor
 
-        self.generation_ops = [
-            ops.Embedding("generation_embedding", 1 * sf, self._vocab_size // tp, h, 0.3),
-            ops.CustomAllReduce("generation_embedding_ar", 1 * sf, h, tp),
-        ]
+        self.generation_ops = (
+            [ops.Embedding("generation_embedding", 1, self._vocab_size, h, 0.3)]
+            if self._backend_name == "trtllm"
+            else [
+                ops.Embedding("generation_embedding", 1 * sf, self._vocab_size // tp, h, 0.3),
+                ops.CustomAllReduce("generation_embedding_ar", 1 * sf, h, tp),
+            ]
+        )
 
         # --- linear_attention (GDN) layers ---
         if counts["linear"] > 0:
@@ -829,7 +1112,22 @@ class Qwen4ExpModel(Qwen35Model):
             )
             self.generation_ops.extend(self._hc_block_ops("generation", "generation_gdn_mlp", c, cfg))
             self.generation_ops.extend(
-                self._ffn_generation_ops(
+                self._trtllm_ffn_ops(
+                    "generation_gdn",
+                    c,
+                    h,
+                    moe_tp,
+                    moe_ep,
+                    attn_dp,
+                    shared_expert_gemm_q,
+                    moe_q,
+                    workload_dist,
+                    cfg,
+                    is_context=False,
+                    overlap_shared=True,
+                )
+                if self._backend_name == "trtllm"
+                else self._ffn_generation_ops(
                     "generation_gdn",
                     c,
                     h,
@@ -855,7 +1153,22 @@ class Qwen4ExpModel(Qwen35Model):
             )
             self.generation_ops.extend(self._hc_block_ops("generation", "generation_qsa_mlp", c, cfg))
             self.generation_ops.extend(
-                self._ffn_generation_ops(
+                self._trtllm_ffn_ops(
+                    "generation_qsa",
+                    c,
+                    h,
+                    moe_tp,
+                    moe_ep,
+                    attn_dp,
+                    shared_expert_gemm_q,
+                    moe_q,
+                    workload_dist,
+                    cfg,
+                    is_context=False,
+                    overlap_shared=True,
+                )
+                if self._backend_name == "trtllm"
+                else self._ffn_generation_ops(
                     "generation_qsa",
                     c,
                     h,
@@ -876,16 +1189,153 @@ class Qwen4ExpModel(Qwen35Model):
         if n_ple:
             self.generation_ops.extend(self._ple_ops("generation", "generation_ple", n_ple, cfg))
 
+        if self._backend_name == "trtllm":
+            self.generation_ops.extend(
+                self._hc_block_ops("generation", "generation_hc_final", 1, cfg, with_inject=False)
+            )
+
         # --- MTP draft stack: nextn steps x (QSA layer + MoE + 2 HC blocks + mixer) ---
         if self._nextn > 0:
-            self.generation_ops.extend(self._draft_ops(cfg, workload_dist, h, moe_tp, moe_ep, attn_dp))
+            self.generation_ops.extend(
+                self._trtllm_draft_ops("generation", cfg, workload_dist, h, attn_dp)
+                if self._backend_name == "trtllm"
+                else self._draft_ops(cfg, workload_dist, h, moe_tp, moe_ep, attn_dp)
+            )
 
+        head_sf = 1 if self._backend_name == "trtllm" else 1 * sf
         self.generation_ops.extend(
             [
-                ops.GEMM("generation_logits_gemm", 1 * sf, self._vocab_size // tp, h, common.GEMMQuantMode.bfloat16),
-                ops.P2P("generation_p2p", (pp - 1) * sf, h, pp),
+                ops.GEMM("generation_logits_gemm", head_sf, self._vocab_size // tp, h, common.GEMMQuantMode.bfloat16),
+                *(
+                    [
+                        ops.NCCL(
+                            "generation_logits_ag",
+                            1,
+                            "all_gather",
+                            self._vocab_size,
+                            tp,
+                            self.config.comm_quant_mode,
+                        )
+                    ]
+                    if self._backend_name == "trtllm" and tp > 1
+                    else []
+                ),
+                ops.P2P("generation_p2p", (pp - 1) * head_sf, h, pp),
             ]
         )
+
+    def _trtllm_draft_pass_ops(
+        self,
+        phase: str,
+        prefix: str,
+        count: float,
+        cfg: common.Qwen4ExpConfig,
+        workload_dist: str,
+        h: int,
+        attn_dp: int,
+    ) -> list:
+        """One TRT-LLM ``modeling_v2`` MTP QSA + EP-MoE draft pass (serial shared expert)."""
+        tp = self.config.tp_size
+        mtp_ep = tp * attn_dp
+        mtp_moe_q = self._mtp_moe_quant_mode
+        # TRT-LLM modeling_v2 keeps fc_embedding and fc_hidden replicated [h, h]
+        # on every rank (weights.py:1421-1432). fc_hidden runs across hc_count
+        # streams (modeling.py:2545); scale rows via TokenScaleOp so weight
+        # accounting stays at one [h, h] matrix.
+        fc_hidden = ops.GEMM(f"{prefix}_fc_hidden_gemm", count, h, h, self._mtp_fc_gemm_quant_mode)
+        fc_hidden._draft_token_width = (cfg.hc_count, 1)
+        ops_list = [
+            ops.GEMM(f"{prefix}_fc_embedding_gemm", count, h, h, self._mtp_fc_gemm_quant_mode),
+            ops.ElementWise(
+                f"{prefix}_pre_fc_norm_hidden",
+                count,
+                2 * cfg.hc_count * h,
+                2 * cfg.hc_count * h,
+                0.8,
+            ),
+            fc_hidden,
+            ops.ElementWise(f"{prefix}_pre_fc_norm_embedding", count, 2 * h, 2 * h, 0.8),
+        ]
+        ops_list.extend(self._hc_block_ops(phase, f"{prefix}_attn", count, cfg))
+        ops_list.extend(self._qsa_ops(phase, prefix, count, cfg))
+        if tp > 1:
+            ops_list.append(ops.CustomAllReduce(f"{prefix}_qsa_ar", count, h, tp))
+        ops_list.extend(self._hc_block_ops(phase, f"{prefix}_mlp", count, cfg))
+        ops_list.extend(
+            self._trtllm_ffn_ops(
+                prefix,
+                count,
+                h,
+                1,
+                mtp_ep,
+                attn_dp,
+                self._shared_expert_gemm_quant_mode,
+                mtp_moe_q,
+                workload_dist,
+                cfg,
+                is_context=(phase == "context"),
+                overlap_shared=False,
+            )
+        )
+        return ops_list
+
+    def _trtllm_draft_ops(
+        self,
+        phase: str,
+        cfg: common.Qwen4ExpConfig,
+        workload_dist: str,
+        h: int,
+        attn_dp: int,
+    ) -> list:
+        """TRT-LLM MTP draft passes: pass 0 at verify width, passes 1..nextn at 1 token/req."""
+        tp = self.config.tp_size
+        ops_list = self._trtllm_draft_pass_ops(phase, f"{_DRAFT_PREFIX}0", 1.0, cfg, workload_dist, h, attn_dp)
+        if phase == "generation" and self._nextn > 1:
+            rest = self._trtllm_draft_pass_ops(
+                phase,
+                f"{_DRAFT_PREFIX}step",
+                float(self._nextn - 1),
+                cfg,
+                workload_dist,
+                h,
+                attn_dp,
+            )
+            denom = int(self._nextn) + 1
+            for op in rest:
+                prev = getattr(op, "_draft_token_width", None)
+                op._draft_token_width = (prev[0], prev[1] * denom) if prev is not None else (1, denom)
+            ops_list.extend(rest)
+
+        # MTPLayer.shared_head (modeling.py:6394-6409): stack-final mixer (no inject)
+        # followed by shared lm_head (+ vocab all-gather under TP), at 1 token/req in decode.
+        head_count = 1.0 if phase == "context" else float(self._nextn)
+        head_ops: list = [
+            *self._hc_block_ops(phase, f"{_DRAFT_PREFIX}fhc", head_count, cfg, with_inject=False),
+            ops.GEMM(
+                f"{_DRAFT_PREFIX}logits_gemm",
+                head_count,
+                self._vocab_size // tp,
+                h,
+                common.GEMMQuantMode.bfloat16,
+            ),
+        ]
+        if tp > 1:
+            head_ops.append(
+                ops.NCCL(
+                    f"{_DRAFT_PREFIX}logits_ag",
+                    head_count,
+                    "all_gather",
+                    self._vocab_size,
+                    tp,
+                    self.config.comm_quant_mode,
+                )
+            )
+        if phase == "generation":
+            width = (1, int(self._nextn) + 1)
+            for op in head_ops:
+                op._draft_token_width = width
+        ops_list.extend(head_ops)
+        return ops_list
 
     def _draft_ops(
         self,

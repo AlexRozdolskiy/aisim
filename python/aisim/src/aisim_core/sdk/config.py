@@ -85,6 +85,7 @@ class ModelConfig:
     # Internal provenance carried through dataclasses.replace() during sweeps.
     # None preserves the legacy direct-caller rule (non-None mode is explicit).
     _gemm_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _moe_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
     # Set when a data-driven FMHA fallback chose this fmha_quant_mode because the
     # reachable context table has no fp8 slice; the runtime resolvers then leave it alone.
     _fmha_quant_mode_from_data: bool | None = field(default=None, repr=False, compare=False, kw_only=True)

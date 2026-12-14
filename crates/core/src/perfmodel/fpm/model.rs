@@ -1869,6 +1869,18 @@ impl ForwardPassPerfModel {
         }
     }
 
+    /// GPU SM from the hardware spec owned by the selected native estimator.
+    /// Returns `None` for non-native estimators or hardware without an SM.
+    /// This never rereads the systems root after model construction.
+    pub fn gpu_sm_version(&self) -> Option<u32> {
+        match &self.mode {
+            ForwardPassPerfMode::Native { engine, .. } => {
+                engine.database().system_spec.gpu.sm_version
+            }
+            _ => None,
+        }
+    }
+
     /// API:
     /// `model.deployment_topology() -> Option<ForwardPassDeploymentTopology>`
     ///

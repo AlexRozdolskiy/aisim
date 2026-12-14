@@ -116,6 +116,7 @@ fn request(tolerance_fraction: Option<f64>) -> KvCacheEstimateRequest {
             tolerate_dirless_version: false,
             database_mode: Default::default(),
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
             extra: BTreeMap::new(),
         },
         max_num_tokens: 8192,

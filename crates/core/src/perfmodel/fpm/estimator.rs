@@ -561,6 +561,11 @@ fn invalid_mixed_composition(reason: &str) -> AicError {
 pub struct OpLevelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<crate::perfmodel::execution_profile::ExecutionProfileSelection>,
+    /// Captured CUDA-graph decode batch sizes (strictly ascending positive
+    /// logical request counts). Decode-only iterations pad to the smallest
+    /// captured size >= the group's max logical batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuda_graph_batch_sizes: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

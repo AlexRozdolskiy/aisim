@@ -201,6 +201,12 @@ selection.
 
 ### Diagnostic source values
 
+`model.gpu_sm_version()` returns the SM from the hardware specification owned by
+the selected native estimator. It does not reread hardware files or consult the
+Python hardware cache. It returns `None` for non-native estimators or hardware
+without an SM. Saved Sweeper candidates retain this value so deployment kernel
+selection uses the hardware that scored the candidate.
+
 `model.diagnostics()["source"]` identifies the selected model and its current
 calibration state. The Rust API serializes the same values that the Python SDK
 returns:
@@ -357,6 +363,18 @@ fields report their nested paths. The supported namespaces are:
   an absolute `path` and lowercase `sha256`. See
   [external execution profiles](methods/op-level.md#external-execution-profiles)
   for admission, data isolation and query limits.
+- `op_level.cuda_graph_batch_sizes`: optional list of strictly ascending
+  positive integers specifying captured decode CUDA-graph logical batch sizes
+  (default `[]`, disabled). TensorRT-LLM only: non-empty values are rejected
+  for non-TensorRT-LLM backends, for explicit FPM modes (`fpm_interpolation`,
+  `fpm_regression`, `fpm_learned`), and when any capture multiplied by
+  `nextn + 1` overflows `u32`. Applies only when the `op_level` estimator is
+  selected (under `estimation_mode: auto`, fallback to an FPM estimator does
+  not apply op-level padding). Decode-only steps at or below the largest
+  captured size pad to the smallest captured size (lockstep across
+  attention-DP ranks, shared across static, diagnostic, and iteration decode
+  queries); prefill/mixed steps and batches above the largest captured size
+  stay eager.
 - `features`: `attention_kv_weight`, `prefill_attention_pair_weight`, and
   `ffn_token_weight`, each defaulting to 1.0. These currently affect regression
   only; positive finite values are required when regression is constructed.

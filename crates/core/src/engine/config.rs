@@ -1744,18 +1744,40 @@ impl EngineConfig {
             let (isl, osl) = Self::afd_workload_lengths(config)?;
             // SGLang reserves positions for admission and generation. Keep
             // these runtime limits separate from workload-sized KV memory.
+            let required_window = match self.worker_type {
+                WorkerType::Prefill => isl + 7,
+                WorkerType::Decode => isl + osl + 2,
+                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+            };
             let window = match self.worker_type {
                 // Native traffic can differ from the provider's reference
                 // lengths. Retain the previous isl+osl admission range.
-                WorkerType::Prefill => (isl + 7).max(isl + osl),
-                WorkerType::Decode => isl + osl + 2,
-                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+                WorkerType::Prefill => required_window.max(isl + osl),
+                _ => required_window,
             };
             self.max_model_len =
                 Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
+    }
+
+    /// Capture the omitted-window policy before resolving the runtime window.
+    /// Timing reference lengths need not describe the requests being replayed.
+    pub(crate) fn afd_request_kv_capacity(&self) -> Result<Option<usize>> {
+        if self.max_model_len.is_none()
+            && self.afd.is_some()
+            && matches!(&self.timing_model, TimingModelConfig::External { provider, .. }
+                if matches!(provider.as_str(), "afd" | "aic-afd"))
+        {
+            Ok(Some(
+                self.num_gpu_blocks
+                    .checked_mul(self.block_size)
+                    .context("AFD KV capacity exceeds usize range")?,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Recognize legacy scheduler declarations, which omitted headroom.

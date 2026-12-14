@@ -24,10 +24,10 @@ use crate::operators::{
     AfdCombineOp, AfdFCollectiveOp, AfdTransferOp, ContextAttentionOp, ContextMlaOp,
     CustomAllReduceOp, DsaModuleOp, Dsv4MegaMoeOp, Dsv4ModuleOp, Dsv41AttentionOp, Dsv41EngramOp,
     Dsv41LinearOp, Dsv41MhcOp, Dsv41StageOp, ElementwiseOp, EmbeddingOp, EncoderAttentionOp,
-    FpmForwardOp, GdnOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, KdaOp, Mamba2Op,
-    MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp, MoeOp,
-    MsaModuleOp, NcclOp, P2POp, PerformanceResult, Source, VisionEncoderOp, WideEpContextMlaOp,
-    WideEpGenerationMlaOp,
+    FpmForwardOp, GdnOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp, KdaOp,
+    Mamba2Op, MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp,
+    MoeOp, MsaModuleOp, NcclOp, P2POp, PerformanceResult, Source, VisionEncoderOp,
+    WideEpContextMlaOp, WideEpGenerationMlaOp,
 };
 use crate::perf_database::PerfDatabase;
 
@@ -230,6 +230,9 @@ pub enum Op {
     /// Whole-decode MoE compute from a qualified Kimi graph trace.
     /// Tag 52 preserves existing v32 encodings. Older v32 readers reject this new tag on decode.
     KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
+    /// Pinned-host embedding gather (zero GPU resident weight bytes, priced over host interconnect).
+    /// Appended at tail (tag 53) to preserve existing v33 bincode indices.
+    HostEmbedding(HostEmbeddingOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -349,6 +352,7 @@ impl Op {
             Op::TokenScale(o) => return o.op.weight_bytes_with_coverage(),
             Op::Gemm(o) => o.weights_bytes(),
             Op::Embedding(o) => o.weights_bytes(),
+            Op::HostEmbedding(o) => o.weights_bytes(),
             Op::Moe(o) => o.weight_bytes(),
             Op::MoeExpertCompute(o) => o.weight_bytes(),
             Op::Dsv4MegaMoe(o) => o.weight_bytes(),
@@ -455,6 +459,7 @@ impl Op {
             Op::TokenScale(o) => o.op.name(),
             Op::Gemm(o) => &o.name,
             Op::Embedding(o) => &o.name,
+            Op::HostEmbedding(o) => &o.name,
             Op::Elementwise(o) => &o.name,
             Op::ContextAttention(o) => &o.name,
             Op::GenerationAttention(o) => &o.name,
@@ -516,6 +521,7 @@ impl Op {
             Op::TokenScale(o) => o.op.set_name(name),
             Op::Gemm(o) => o.name = name,
             Op::Embedding(o) => o.name = name,
+            Op::HostEmbedding(o) => o.name = name,
             Op::Elementwise(o) => o.name = name,
             Op::ContextAttention(o) => o.name = name,
             Op::GenerationAttention(o) => o.name = name,
@@ -565,6 +571,7 @@ impl Op {
             Op::KimiK31FusedMoe(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
+            Op::HostEmbedding(o) => o.scale_factor = scale_factor,
             Op::Elementwise(o) => o.scale_factor = scale_factor,
             Op::ContextAttention(o) => o.scale_factor = scale_factor,
             Op::GenerationAttention(o) => o.scale_factor = scale_factor,
@@ -626,6 +633,7 @@ impl Op {
             Op::TokenScale(o) => o.op.seq_split(),
             Op::Gemm(o) => o.seq_split,
             Op::Embedding(o) => o.seq_split,
+            Op::HostEmbedding(o) => o.seq_split,
             Op::Elementwise(o) => o.seq_split,
             Op::CustomAllReduce(o) => o.seq_split,
             Op::Nccl(o) => o.seq_split,
@@ -665,13 +673,15 @@ impl Op {
         matches!(self, Op::Glm53Attention(o) if o.is_context == context)
     }
 
-    /// Identifies the logits projection GEMM by name. Python special-cases
-    /// `logits_gemm` in `_run_context_phase` to use `x=batch_size` instead
-    /// of `x=batch_size * effective_isl`.
+    /// Identifies per-request logits ops by name. Context walks price these at
+    /// `x=batch_size` instead of `x=batch_size * effective_isl` because the
+    /// logits projection and its vocab all-gather produce one row per request.
     pub fn is_logits_gemm(&self) -> bool {
         match self {
             Op::TokenScale(o) => o.op.is_logits_gemm(),
-            _ => matches!(self, Op::Gemm(_)) && self.name().contains("logits_gemm"),
+            Op::Gemm(_) => self.name().contains("logits_gemm"),
+            Op::Nccl(_) => self.name().contains("logits_ag"),
+            _ => false,
         }
     }
 
@@ -702,6 +712,7 @@ impl Op {
             | Op::Glm53Router(_)
             | Op::Gemm(_)
             | Op::Embedding(_)
+            | Op::HostEmbedding(_)
             | Op::Elementwise(_)
             | Op::Moe(_)
             | Op::MoeDispatch(_)
@@ -776,6 +787,7 @@ impl Op {
             }
             Op::Gemm(op) => op.query(db, ctx.num_tokens, None),
             Op::Embedding(op) => op.query(db, ctx.num_tokens),
+            Op::HostEmbedding(op) => op.query(db, ctx.num_tokens),
             Op::Elementwise(op) => op.query(db, ctx.num_tokens),
             Op::ContextAttention(op) => op.query(
                 db,
