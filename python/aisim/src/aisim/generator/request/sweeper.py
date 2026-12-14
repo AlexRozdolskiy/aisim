@@ -644,13 +644,37 @@ def from_sweeper_candidate(
             raw[f"ModelConfig.{key}"] = value
     if backend == "trtllm":
         # The benchmark rule renders the MiniMax-M3 sparse-attention keys from ModelConfig as the
-        # default path does (module_bridge): TRT-LLM >= 1.3.0rc29 needs `algorithm` to build the M3
+        # naive path does: TRT-LLM >= 1.3.0rc29 needs `algorithm` to build the M3
         # KV-cache manager on every SM; `implementation` is the SM100-family prescription.
         from aisim.generator.utils import msa_sparse_algorithm, msa_sparse_implementation
 
+        # Resolved scoring identity wins over sample roots; ambient hardware
+        # must not change the implementation represented by the candidate.
+        estimators = config.get("forward_pass_estimators") or {}
+        implementations = set()
+        for role in active_roles:
+            estimator = estimators.get(role) or {}
+            identity = estimator.get("config") or {}
+            paths = identity.get("systems_paths") or config.get(f"{role}_systems_paths") or config.get("systems_paths")
+            facts = estimator.get("hardware_facts")
+            implementations.add(
+                msa_sparse_implementation(
+                    backend,
+                    model_path,
+                    hardware_sku,
+                    system_spec={"gpu": facts} if facts is not None else None,
+                    systems_paths=paths,
+                    missing_hardware_implementation=raw.get("ModelConfig.msa_sparse_implementation"),
+                )
+            )
+        if len(implementations) != 1:
+            raise SweeperCandidateError(
+                "candidate role hardware requires different sparse-attention implementations; "
+                "the generator has one global model configuration"
+            )
         for key, value in (
             ("msa_sparse_algorithm", msa_sparse_algorithm(backend, model_path)),
-            ("msa_sparse_implementation", msa_sparse_implementation(backend, model_path, hardware_sku)),
+            ("msa_sparse_implementation", implementations.pop()),
         ):
             if value and f"ModelConfig.{key}" not in raw:
                 raw[f"ModelConfig.{key}"] = value

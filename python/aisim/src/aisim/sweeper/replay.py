@@ -42,6 +42,8 @@ class ForwardPassEstimatorSpec:
     config: dict[str, JSONValue]
     options: dict[str, JSONValue] | None = None
     diagnostics: dict[str, JSONValue] = field(default_factory=dict)
+    # Rendering facts frozen when the estimator is resolved. Older ledgers omit them.
+    hardware_facts: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def model_path(self) -> str:
@@ -468,6 +470,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False

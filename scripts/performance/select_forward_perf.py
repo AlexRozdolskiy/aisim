@@ -27,7 +27,6 @@ PATH_PATTERNS = (
     "crates/core/src/perfmodel/**",
     "python/aisim/pyproject.toml",
     "python/aisim/src/aisim/__init__.py",
-    "python/aisim/src/aisim/sdk/**",
     "python/aisim/src/aisim_core/*.py",
     "python/aisim/src/aisim_core/sdk/**",
     "python/aisim/src/aisim_core/systems/*.yaml",

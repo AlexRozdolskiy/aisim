@@ -6,7 +6,7 @@ vLLM 0.29.0 resolves `--kv-cache-dtype auto` for the modelopt NVFP4 DSA
 artifacts (hf_quant kv_cache_quant_algo FP8) to the literal fp8_e4m3 and its
 sparse-MLA selector rejects that spelling; the same engine with an explicit
 `fp8` loads FlashMLASparseImpl. The prescription is keyed on the checkpoint
-architecture and the task's nvfp4 GEMM quant mode — never on model names.
+architecture and the caller's nvfp4 GEMM quant mode — never on model names.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def _stub_sdk_lookups(monkeypatch):
 @pytest.mark.parametrize(
     ("backend", "model", "gemm", "expected"),
     [
-        # optimized path: the task's nvfp4 GEMM quant mode is the artifact fact
+        # a caller that knows the GEMM quant mode: nvfp4 is the artifact fact
         ("vllm", "nvidia/GLM-5.3-NVFP4", "nvfp4", "fp8"),
         ("vllm", "nvidia/DeepSeek-V3.2-NVFP4", "nvfp4", "fp8"),
         # naive path (no quant mode): the artifact's fp8 KV fact, either spelling

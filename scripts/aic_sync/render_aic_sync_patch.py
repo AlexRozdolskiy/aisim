@@ -133,6 +133,8 @@ def render(
         upstream = str(mapping["source"]).strip("/")
         target = str(mapping["target"]).strip("/")
         _require_source_path(source, from_ref, upstream)
+        # Exclusions are literal paths relative to this mirror, not Git globs.
+        exclusions = [f":(exclude,literal){upstream}/{path}" for path in mapping.get("exclude", [])]
         patch = _git(
             source,
             "diff",
@@ -146,6 +148,7 @@ def render(
             to_ref,
             "--",
             upstream,
+            *exclusions,
         )
         if patch:
             patch = _prefix_extended_header_paths(patch, target)

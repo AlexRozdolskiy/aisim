@@ -51,7 +51,7 @@ pub use dsa::DsaModuleOp;
 pub use dsv4::{Dsv4MegaMoeOp, Dsv4ModuleOp};
 pub use dsv41::{Dsv41AttentionOp, Dsv41EngramOp, Dsv41LinearOp, Dsv41MhcOp, Dsv41StageOp};
 pub use elementwise::ElementwiseOp;
-pub use embedding::EmbeddingOp;
+pub use embedding::{EmbeddingOp, HostEmbeddingOp};
 pub use fpm_forward::{FpmForwardOp, FpmPhase};
 pub use gemm::GemmOp;
 pub use mamba::{GdnOp, KdaOp, Mamba2Op};

@@ -758,7 +758,6 @@ assert not {"aisim.config.engine", "vllm"}.intersection(sys.modules)
 
 def test_state_memory_public_paths_share_one_implementation() -> None:
     from aisim import capacity
-    from aisim.sdk.memory import estimate_state_cache as legacy
     from aisim_core.sdk.memory.state import estimate_state_cache as canonical
 
-    assert sdk.estimate_state_cache is estimate_state_cache is legacy is capacity.estimate_state_cache is canonical
+    assert sdk.estimate_state_cache is estimate_state_cache is capacity.estimate_state_cache is canonical

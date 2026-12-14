@@ -13,15 +13,13 @@ When modifying the generator, check this map to identify affected modules outsid
 ## Dependency Directions
 
 ```text
-CLI (cli/)
-  |-- calls --> generator/api.py (generate_config_from_input_dict, parse_cli_params)
-  |-- calls --> generator/main.py (render-config, render-artifacts subcommands)
-  |-- reads --> generator/config/deployment_config.yaml (for --generator-help)
+Generator CLI (generator/main.py: render-config, render-artifacts)
+  |-- calls --> generator/api.py (generate_backend_config, generate_backend_artifacts)
 
-SDK/Profiler Bridge (generator/module_bridge.py)
-  |-- reads <-- sdk/task.py (TaskConfig)
-  |-- reads <-- sdk/perf_database.py (result DataFrame)
-  |-- calls --> generator/api.py (generate_config_from_input_dict)
+Sweeper Request Adapter (generator/request/sweeper.py: from_sweeper_candidate)
+  |-- reads <-- ranked Sweeper candidate + matching workload
+  |-- produces --> generator/request/schema.py (GeneratorRequest)
+  |-- consumed by --> generator/api.py (generate_from_request)
 
 Dynamo Profiler (external: ai-dynamo/dynamo/components/src/dynamo/profiler)
   |-- produces --> performance CSV data consumed by sdk/perf_database.py
@@ -48,8 +46,8 @@ Collector (collector/)
 |---|---|---|
 | 1. Schema | `src/aisim/generator/config/deployment_config.yaml` | Define the param, default, backend support |
 | 2. Mapping | `src/aisim/generator/config/backend_config_mapping.yaml` | Map to backend CLI flag names |
-| 3. CLI | `src/aisim/legacy_cli/main.py` or CLI arg group | Expose via `--generator-set` (auto if in schema) |
-| 4. Bridge | `src/aisim/generator/module_bridge.py` | Pass from SDK search results if profiler-sourced |
+| 3. Entry points | `src/aisim/generator/api.py`, `src/aisim/generator/request/cli.py` | Keep CLI overrides and typed request inputs aligned |
+| 4. Sweeper request | `src/aisim/generator/request/sweeper.py`, `request/schema.py` | Carry the field from ranked candidates into `GeneratorRequest` when applicable |
 | 5. Validator | `tools/generator_validator/` | Add to expected flags if new CLI flag |
 | 6. Docs | `docs/aic-backward-compatibility/cli.md` (repository root) | Document the new parameter |
 
@@ -59,7 +57,7 @@ Collector (collector/)
 |---|---|---|
 | 1. Schema | `deployment_config.yaml` | Update key name |
 | 2. Mapping | `backend_config_mapping.yaml` | Update param_key |
-| 3. Bridge | `module_bridge.py` | Update field extraction from TaskConfig/DataFrame |
+| 3. Request adapters | `request/sweeper.py`, `request/schema.py`, `request/legacy.py` | Update candidate extraction, typed fields and lowering to renderer parameters |
 | 4. Rules | `rule_plugin/*.rule` | Update all references in rule expressions |
 | 5. Templates | `backend_templates/**/*.j2` | Update variable references |
 | 6. Aggregators | `aggregators.py` | Update if param is aggregated there |
@@ -72,7 +70,7 @@ Collector (collector/)
 |---|---|---|
 | 1. All backends | `rule_plugin/*.rule` | Same rule may need update in all backends |
 | 2. Benchmark rules | `rule_plugin/benchmark/*.rule` | Benchmark may need different logic |
-| 3. Bridge output | `module_bridge.py` | If rule uses fields from bridge output |
+| 3. Request output | `request/sweeper.py`, `request/legacy.py` | If the rule uses fields populated or lowered from a generator request |
 | 4. Template consumers | `backend_templates/**/*.j2` | Templates may assume rule output format |
 | 5. Validator | `tools/generator_validator/` | New computed values may need validation |
 

@@ -115,6 +115,7 @@ def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, 
     runtime = {}
     if instrumented:
         from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
+        from collector.fpm_forward.runtime_probe import LAUNCH_SCHEMA, normalize_probe_launch
 
         deployment = request.profile_deployment()
         runtime = {
@@ -153,6 +154,14 @@ def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, 
                 },
                 "deployment": {"executor": "kubernetes", "image": overrides["K8sConfig"]["k8s_image"]},
             },
+        }
+        # Formal collection takes the context of the accepted probe, with the node layout that the probe ran on:
+        # the two TP ranks of this deployment on one H200 node.
+        runtime["runtime_probe_context"] = {
+            "schema_version": LAUNCH_SCHEMA,
+            "launch": normalize_probe_launch(runtime["runtime_launch"]),
+            "bundle_sha256": runtime["runtime_instrumentation"].sha256,
+            "node_layout": {"nodes": 1, "gpus_per_node": 2},
         }
     monkeypatch.setattr(planner, "_git_revision", lambda: "synthetic-workflow-revision")
     plan = planner.build_collection_plan(

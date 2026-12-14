@@ -71,14 +71,18 @@ not. Its offloaded table is `Qwen4ExpPinnedHostEmbedding`, a
 `VocabParallelEmbedding` subclass, and `--ple-offload-dir` selects an
 `mmap`-backed backend for unified-memory parts.
 
-AISim prices the table as **HBM residency sharded over TP**, i.e. the
-`cpu_offload=False` case, because that is the only residency model it
-implements for n-gram tables. The DeepSeek-V4.1 FPM identity does the same thing
-more strictly: `sdk/fpm_identity.py` raises unless `engram_cpu_offload is False`
-is passed explicitly.
+AISim defaults PLE n-gram table residency per backend (with
+`ple_offload_embedding` and `ple_offload_backend` as explicit overrides):
+TensorRT-LLM defaults to **pinned host memory** (`HostEmbeddingOp`, zero GPU
+resident weight bytes, priced over `node.pcie_bw`), whereas vLLM and SGLang
+default to **HBM residency sharded over TP** (`cpu_offload=False`). The
+DeepSeek-V4.1 FPM identity remains stricter: `sdk/fpm_identity.py` raises
+unless `engram_cpu_offload is False` is passed explicitly, and
+`forward_model='fpm'` rejects pinned PLE placement on Qwen4Exp.
 
-A Qwen3.8-Flash-Next collection run must therefore pin the flag off, and the two
-CLIs spell it differently (both checked against the pinned images):
+A vLLM or SGLang collection run targeting resident PLE must therefore pin the
+flag off, and the two CLIs spell it differently (both checked against the
+pinned images):
 
 | Runtime | Flag |
 | --- | --- |

@@ -25,7 +25,7 @@ inputs:
     required: false
     default: "ServiceConfig.served_model_name"
   # Referenced by served_model_name / BenchConfig default expressions and set by
-  # the SDK bridge; declared here so every key used in the schema is declared.
+  # some callers; declared here so every key used in the schema is declared.
   # No default: when absent the `... or model_path` fallbacks apply (unchanged).
   - key: ServiceConfig.served_model_path
     required: false

@@ -3,40 +3,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Support matrix generation and validation utilities.
+Support matrix inventory and task enumeration.
 
-This module provides the SupportMatrix class for generating and validating
-the model/system/backend/version support matrix for AIConfigurator.
+``SupportMatrix`` lists the model/system/backend/version combinations of the
+curated roster, and ``MatrixTask`` resolves one combination into the worker
+topologies and model configurations that the FPE support matrix probes.
 """
 
-import csv
-import json
-import logging
-import multiprocessing
-import os
-import shlex
-import traceback
-from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
-from itertools import groupby
-from pathlib import Path
+from __future__ import annotations
 
-import pandas as pd
-from packaging.version import Version
-from tqdm import tqdm
+import logging
+import os
+from collections.abc import Mapping, Set
+from dataclasses import dataclass
+from typing import Any
 
 from aisim.generator.naive import _estimate_model_weight_bytes
-
-# The MoE communication resolver has no home outside the legacy AIC SDK yet.
-from aisim.sdk.moe_comm_resolver import (
-    a2a_covers_parallel,
-    moe_compute_coverage,
-    resolve_model_config_moe_comm,
-    select_moe_comm_backend,
-)
 from aisim_core.sdk import common, perf_database
 from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import (
+    _architecture_to_model_family,
     _get_model_info,
     _infer_quant_modes_from_raw_config,
     attention_op_keys,
@@ -54,47 +41,270 @@ from aisim_core.sdk.models.helpers import (
     attention_projection_exclusions,
     trtllm_mla_runs_fp8,
 )
-from aisim_core.sdk.operations.attention import EncoderAttention
 from aisim_core.sdk.operations.moe_comm import MOE_A2A_BACKENDS, nodes_for
-from aisim_core.sdk.operations.util_empirical import PROVENANCE_ORDER, capture_provenance, worst_provenance
 from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
+from aisim_core.sdk.perf_database import PerfDataNotAvailableError
 from aisim_core.sdk.utils import enumerate_parallel_config, get_model_config_from_model_path
 
 logger = logging.getLogger(__name__)
 
-STATUS_PASS = "PASS"
-STATUS_HYBRID_PASS = "HYBRID_PASS"
-STATUS_FAIL = "FAIL"
-STATUS_HW_INCOMPATIBLE = "HW_INCOMPATIBLE"
-STATUS_FRAMEWORK_INCOMPATIBLE = "FRAMEWORK_INCOMPATIBLE"
-# ErrMsg prefixes of the deterministic encoder preflights in run_single_test.
-ENCODER_UNSUPPORTED_PREFIX = "ENCODER_UNSUPPORTED:"
-ENCODER_DATA_UNAVAILABLE_PREFIX = "ENCODER_DATA_UNAVAILABLE:"
-VALID_STATUSES = frozenset(
-    {STATUS_PASS, STATUS_HYBRID_PASS, STATUS_FAIL, STATUS_HW_INCOMPATIBLE, STATUS_FRAMEWORK_INCOMPATIBLE}
-)
-VALID_PROVENANCE_SOURCES = frozenset(PROVENANCE_ORDER)
-SUPPORT_MATRIX_BASE_HEADER = [
-    "HuggingFaceID",
-    "Architecture",
-    "System",
-    "Backend",
-    "Version",
-    "Mode",
-    "Status",
-    "ErrMsg",
-]
-# "Source" = data provenance of PASS/HYBRID_PASS (silicon, or the worst empirical
-# transfer tier that fired: empirical/xshape/xquant/xprofile/xop). Empty otherwise.
-# The image fields persist the exact multimodal workload exercised by the row.
-# They stay empty for text-only checkpoints.
-SUPPORT_MATRIX_HEADER_WITH_SOURCE = SUPPORT_MATRIX_BASE_HEADER + ["Command", "Source"]
-SUPPORT_MATRIX_HEADER = SUPPORT_MATRIX_HEADER_WITH_SOURCE + ["ImageHeight", "ImageWidth", "NumImages"]
+# Keep the inventory self-contained: released FPE qualification tooling copies
+# only this module from the selected source, alongside its own probe modules.
+# MoE resolution stays here so those harnesses need no additional source files.
+_DEEPEP_NODE1_FALLBACK_BACKENDS = frozenset(("deepep_ht", "deepep_ll", "trtllm_deepep_ht", "trtllm_deepep_ll"))
+
+LargeEpCoverage = Mapping[str, Mapping[str, Set[int]]]
+
+
+def a2a_covers_parallel(
+    pairs: set[tuple[int, int]],
+    *,
+    framework: str,
+    comm_backend: str,
+    moe_ep_size: int,
+    expected_nodes: int,
+    gpus_per_node: int,
+) -> bool:
+    """Whether A2A data can serve a target EP/node scale.
+
+    Prefer an exact scale. DeepEP-LL Stage 1 may use any matching single-domain
+    row because the Rust estimator applies topology-aware donor scaling.
+    Other vLLM/TRT-LLM DeepEP backends may use the physical full-node
+    ``(ep=gpus_per_node, node_num=1)`` row, while SGLang HT keeps its legacy
+    normalized ``(ep=8, node_num=1)`` coordinate from PR #1314. The query
+    engine marks every substitution as estimated.
+    """
+    if (moe_ep_size, expected_nodes) in pairs:
+        return True
+    if comm_backend == "deepep_ll":
+        # LL Stage 1 calibrates any target topology from a same-H/K/N
+        # single-domain curve. GB legacy rows are EP4 while HGX rows are EP8,
+        # so the donor coordinate is intentionally not hardcoded.
+        return any(node_num == 1 for _ep_size, node_num in pairs)
+    if comm_backend not in _DEEPEP_NODE1_FALLBACK_BACKENDS or expected_nodes <= 1:
+        return False
+    if framework == "sglang":
+        # Preserve PR #1314's legacy adapter coordinate. Those tables are
+        # normalized to EP8/node1 independently of the queried system width.
+        return (8, 1) in pairs
+    return framework in {"vllm", "trtllm"} and (gpus_per_node, 1) in pairs
+
+
+def moe_compute_coverage(
+    database: Any,
+    *,
+    backend_name: str,
+    hidden_size: int,
+    inter_size: int,
+    topk: int,
+    num_experts: int,
+    quant_mode: common.MoEQuantMode,
+    phase: str,
+) -> set[int]:
+    """Return compute coverage for the large-EP graph without comm fallback.
+
+    Prefer the unified WideEP compute table. vLLM/TRT-LLM may additionally
+    use their regular expert-kernel table; communication remains exclusively
+    modeled by ``MoEAllToAll``.
+    """
+    compute_probe = getattr(database, "moe_expert_compute_coverage", None)
+    covered = (
+        set(compute_probe(hidden_size, inter_size, topk, num_experts, quant_mode, phase))
+        if compute_probe is not None
+        else set()
+    )
+    if backend_name in {"vllm", "trtllm"}:
+        legacy_probe = getattr(database, "legacy_moe_compute_coverage", None)
+        if legacy_probe is not None:
+            covered.update(legacy_probe(hidden_size, inter_size, topk, num_experts, quant_mode))
+    return covered
+
+
+def select_moe_comm_backend(
+    coverage: LargeEpCoverage,
+    *,
+    backend_name: str,
+    attention_dp_size: int,
+    moe_ep_size: int,
+) -> dict[str, str]:
+    """Select one communication backend for every covered phase at one EP."""
+    if backend_name == "trtllm" and attention_dp_size <= 1:
+        return {}
+
+    resolved: dict[str, str] = {}
+    for phase, per_backend in coverage.items():
+        for comm_backend, eps in per_backend.items():
+            if moe_ep_size in eps:
+                resolved[phase] = comm_backend
+                break
+    return resolved
+
+
+def resolve_model_config_moe_comm(
+    model_config: ModelConfig,
+    *,
+    model_path: str,
+    backend_name: str,
+    database: Any,
+    required_phases: tuple[str, ...],
+    fmha_quant_mode_explicit: bool = False,
+    kvcache_quant_mode_explicit: bool = False,
+    coverage_snapshot: LargeEpCoverage | None = None,
+) -> dict[str, str] | None:
+    """Resolve DeepEP data, requiring it when EP spans physical nodes."""
+    if not check_is_moe(model_path):
+        return None
+
+    moe_tp_size = int(model_config.moe_tp_size or 1)
+    moe_ep_size = int(model_config.moe_ep_size or 1)
+    if moe_ep_size <= 1:
+        return None
+
+    gpus_per_node = 0
+    if database is not None and hasattr(database, "system_spec"):
+        gpus_per_node = int(database.system_spec.get("node", {}).get("num_gpus_per_node", 0) or 0)
+    if not gpus_per_node:
+        gpus_per_node = int(model_config.num_gpus_per_node or 0)
+    if not gpus_per_node:
+        raise ValueError("Cannot resolve MoE communication: num_gpus_per_node is missing from the system spec.")
+    model_config.num_gpus_per_node = gpus_per_node
+
+    cross_node = moe_ep_size > gpus_per_node
+    if not cross_node and coverage_snapshot is None:
+        # Without a coverage snapshot, intra-node EP stays on the fused path.
+        # MatrixTask supplies its cached coverage snapshot and can still
+        # resolve an explicitly covered intra-node tuple.
+        return None
+    if moe_tp_size != 1:
+        if cross_node:
+            raise ValueError(
+                "Cross-node EP requires pure expert parallelism "
+                f"(moe_tp_size=1); got moe_tp_size={moe_tp_size}, moe_ep_size={moe_ep_size}."
+            )
+        return None
+
+    info = _get_model_info(model_path)
+    _apply_model_quant_defaults(
+        model_config,
+        info.get("raw_config", {}),
+        info["architecture"],
+        backend_name,
+        worker_name=model_path,
+    )
+    family = _architecture_to_model_family(info["architecture"])
+    shape = MoEBlockShape.from_model_info(info)
+    sm_version = (
+        database.system_spec.get("gpu", {}).get("sm_version")
+        if database is not None and hasattr(database, "system_spec")
+        else None
+    )
+    sm_version = int(sm_version) if sm_version is not None else None
+    expected_nodes = nodes_for(moe_ep_size, gpus_per_node)
+
+    resolved: dict[str, str]
+    if coverage_snapshot is not None:
+        resolved = select_moe_comm_backend(
+            coverage_snapshot,
+            backend_name=backend_name,
+            attention_dp_size=int(model_config.attention_dp_size or 1),
+            moe_ep_size=moe_ep_size,
+        )
+    else:
+        coverage: dict[str, dict[str, set[int]]] = {}
+        resolved = {}
+    if coverage_snapshot is None and family in LARGE_EP_READY_FAMILIES and database is not None:
+        a2a_probe = getattr(database, "moe_a2a_coverage", None)
+        for phase in dict.fromkeys(required_phases):
+            a2a = (
+                a2a_probe(
+                    shape.hidden_size,
+                    shape.topk,
+                    shape.num_experts,
+                    model_config.moe_quant_mode,
+                    phase,
+                )
+                if a2a_probe is not None
+                else {}
+            )
+            compute_eps = moe_compute_coverage(
+                database,
+                backend_name=backend_name,
+                hidden_size=shape.hidden_size,
+                inter_size=shape.moe_inter_size,
+                topk=shape.topk,
+                num_experts=shape.num_experts,
+                quant_mode=model_config.moe_quant_mode,
+                phase=phase,
+            )
+            for comm_backend, backend_spec in MOE_A2A_BACKENDS.items():
+                if backend_name not in backend_spec.frameworks or phase not in backend_spec.inference_phases:
+                    continue
+                if comm_backend == "deepep_ll" and model_config.enable_eplb:
+                    # DeepEP-LL + EPLB is intentionally unsupported in Stage
+                    # 1. Prune it during coverage resolution instead of
+                    # admitting a configuration that fails only at runtime.
+                    continue
+                if backend_name == "trtllm" and int(model_config.attention_dp_size or 1) <= 1:
+                    # TRT-LLM large EP requires attention DP. Do not return early;
+                    # cross-node EP must reach the missing-coverage error.
+                    continue
+                if (
+                    a2a_covers_parallel(
+                        a2a.get(comm_backend, set()),
+                        framework=backend_name,
+                        comm_backend=comm_backend,
+                        moe_ep_size=moe_ep_size,
+                        expected_nodes=expected_nodes,
+                        gpus_per_node=gpus_per_node,
+                    )
+                    and moe_ep_size in compute_eps
+                    and backend_spec.feasible(
+                        topk=shape.topk,
+                        num_experts=shape.num_experts,
+                        moe_tp_size=moe_tp_size,
+                        moe_ep_size=moe_ep_size,
+                        sm_version=sm_version,
+                    )
+                ):
+                    coverage.setdefault(phase, {}).setdefault(comm_backend, set()).add(moe_ep_size)
+                    break
+        resolved = select_moe_comm_backend(
+            coverage,
+            backend_name=backend_name,
+            attention_dp_size=int(model_config.attention_dp_size or 1),
+            moe_ep_size=moe_ep_size,
+        )
+
+    missing = set(required_phases) - set(resolved)
+    if missing:
+        if cross_node:
+            system_name = getattr(database, "system", "") if database is not None else ""
+            version = getattr(database, "version", "") if database is not None else ""
+            raise PerfDataNotAvailableError(
+                "Cross-node EP requires DeepEP A2A data, but no compatible exact or supported node-1 coverage "
+                "was found for "
+                f"model={model_path!r}, system={system_name!r}, backend={backend_name!r}, version={version!r}, "
+                f"moe_ep={moe_ep_size}, gpus_per_node={gpus_per_node}, "
+                f"phase(s)={','.join(sorted(missing))}."
+            )
+        return None
+
+    model_config.moe_comm_backend = resolved
+    if database is not None:
+        model_config.system = getattr(database, "system", None)
+    if backend_name == "sglang" and info["architecture"] == "DeepseekV3ForCausalLM":
+        # The SGLang WideEP MLA collectors label their rows fp8_block/fp8.
+        # Preserve explicit user modes, but restore the PR #1314 defaults for
+        # inferred DeepSeek-V3/R1 configs once this tuple selects DeepEP.
+        if not fmha_quant_mode_explicit:
+            model_config.fmha_quant_mode = common.FMHAQuantMode.fp8_block
+        # A declared nvfp4 cache is kept, so get_model refuses it instead of sizing FP8.
+        if not kvcache_quant_mode_explicit and model_config.kvcache_quant_mode != common.KVCacheQuantMode.nvfp4:
+            model_config.kvcache_quant_mode = common.KVCacheQuantMode.fp8
+    return resolved
+
+
 _BYTES_PER_PARAM = 2
-_FP8_QUANT_MODE_NAMES = frozenset({"fp8", "fp8_static", "fp8_block", "w4afp8"})
-_NATIVE_FP4_QUANT_MODE_NAMES = frozenset({"nvfp4"})
-_FP8_SOFTWARE_FALLBACK_SYSTEMS = frozenset({"b60"})
-_DSV4_VLLM_NATIVE_W4A8_MIN_VERSION = Version("0.24.0")
 
 
 class ModelMetadataError(RuntimeError):
@@ -106,11 +316,6 @@ def _combination_sort_key(combo: tuple[str, str, str, str]) -> tuple[tuple[int, 
     return common.get_support_matrix_system_sort_key(system), backend, version, model
 
 
-def _combination_group_key(combo: tuple[str, str, str, str]) -> tuple[str, str, str]:
-    _model, system, backend, version = combo
-    return system, backend, version
-
-
 @dataclass(frozen=True)
 class TestConstraints:
     total_gpus: int
@@ -119,248 +324,6 @@ class TestConstraints:
     prefix: int
     ttft: float
     tpot: float
-
-
-@dataclass(frozen=True)
-class ImageWorkload:
-    image_height: int
-    image_width: int
-    num_images: int
-
-    def command_args(self) -> list[str]:
-        return [
-            "--image-height",
-            str(self.image_height),
-            "--image-width",
-            str(self.image_width),
-            "--num-images",
-            str(self.num_images),
-        ]
-
-    def csv_values(self) -> tuple[str, str, str]:
-        return str(self.image_height), str(self.image_width), str(self.num_images)
-
-
-@dataclass(frozen=True)
-class EncoderCoverage:
-    checkpoint_declares_encoder: bool
-    aic_encoder_implemented: bool
-    architecture: str
-
-    @property
-    def workload(self) -> ImageWorkload | None:
-        return SUPPORT_MATRIX_IMAGE_WORKLOAD if self.aic_encoder_implemented else None
-
-
-@dataclass(frozen=True)
-class HardwareIncompatibility:
-    missing_datatypes: tuple[str, ...]
-    reason: str
-
-
-# One deterministic image is enough to force encoder execution while keeping the
-# daily matrix bounded. This matches the existing tier-2 multimodal regression case.
-SUPPORT_MATRIX_IMAGE_WORKLOAD = ImageWorkload(image_height=1024, image_width=1024, num_images=1)
-
-
-def _get_encoder_coverage(model: str) -> EncoderCoverage:
-    """Return checkpoint declaration and AIC implementation state separately."""
-    try:
-        model_info = _get_model_info(model)
-    except Exception as exc:
-        raise ModelMetadataError(f"Failed to load model metadata for {model!r}: {exc}") from exc
-    raw_config = model_info.get("raw_config") or {}
-    vision_config = raw_config.get("vision_config")
-    architecture = model_info["architecture"]
-    # Some bundled configs intentionally retain only the normalized text fields
-    # needed by AIC.  The architecture registry is the durable declaration for
-    # those trimmed multimodal checkpoints (for example Llama 4 and Step-3.7).
-    checkpoint_declares_encoder = (isinstance(vision_config, dict) and bool(vision_config)) or (
-        architecture in common.MULTIMODAL_TEXT_CONFIG_KEY
-    )
-
-    # ``VisionEncoderConfig`` is emitted only when the config parser knows how to
-    # normalize this architecture's encoder: either as the model's extra_params
-    # (Qwen3-VL) or nested under a hybrid model config's ``vision_config``
-    # (Qwen3.5). The subsequent nonzero evidence gate catches a model
-    # implementation that fails to turn it into executable ops.
-    extra_params = model_info.get("extra_params")
-    aic_encoder_implemented = checkpoint_declares_encoder and (
-        isinstance(extra_params, common.VisionEncoderConfig)
-        or isinstance(getattr(extra_params, "vision_config", None), common.VisionEncoderConfig)
-    )
-    return EncoderCoverage(
-        checkpoint_declares_encoder=checkpoint_declares_encoder,
-        aic_encoder_implemented=aic_encoder_implemented,
-        architecture=architecture,
-    )
-
-
-def _encoder_unsupported_error(model: str, coverage: EncoderCoverage) -> str:
-    return (
-        f"{ENCODER_UNSUPPORTED_PREFIX} checkpoint "
-        f"{model!r} declares a vision encoder, but AIC has no encoder implementation "
-        f"for architecture {coverage.architecture!r}."
-    )
-
-
-def _encoder_perf_data_available(system: str, backend: str, version: str) -> bool | None:
-    """Return whether the encoder-attention perf table exists for this database.
-
-    ``None`` means no database exists for the combination at all; the regular
-    sweep path owns that failure. ``False`` means the ``encoder_attention``
-    table is absent, so the canonical image workload can never be answered on
-    this system/backend/version.
-    """
-    database = perf_database.get_database(system, backend, version)
-    if database is None:
-        return None
-    EncoderAttention.load_data(database)
-    data = getattr(database, "_encoder_attention_data", None)
-    return bool(data is not None and data.loaded)
-
-
-def _encoder_data_unavailable_error(
-    model: str, system: str, backend: str, version: str, workload: ImageWorkload
-) -> str:
-    return (
-        f"{ENCODER_DATA_UNAVAILABLE_PREFIX} "
-        f"{system}/{backend} v{version} has no encoder_attention perf data, so the canonical "
-        f"{workload.num_images}x{workload.image_height}x{workload.image_width} image workload "
-        f"for {model!r} cannot be exercised."
-    )
-
-
-def _image_workload_csv_values(model: str) -> tuple[str, str, str]:
-    workload = _get_encoder_coverage(model).workload
-    return workload.csv_values() if workload is not None else ("", "", "")
-
-
-def _support_matrix_row_command(
-    *,
-    model: str,
-    system: str,
-    backend: str,
-    version: str,
-    database_mode: str = "SILICON",
-    transfer_policy: str | None = None,
-    constraints: TestConstraints | None = None,
-    image_workload: ImageWorkload | None = None,
-) -> str:
-    """Return the repo-local CLI command that checks this model/system/backend path."""
-    if constraints is None:
-        constraints = _get_test_constraints(model)
-    parts = [
-        "uv",
-        "run",
-        "aiconfigurator",
-        "cli",
-        "default",
-        "--model-path",
-        model,
-        "--total-gpus",
-        str(constraints.total_gpus),
-        "--system",
-        system,
-        "--backend",
-        backend,
-        "--backend-version",
-        version,
-        "--database-mode",
-        database_mode,
-        "--isl",
-        str(constraints.isl),
-        "--osl",
-        str(constraints.osl),
-        "--prefix",
-        str(constraints.prefix),
-        "--ttft",
-        str(constraints.ttft),
-        "--tpot",
-        str(constraints.tpot),
-        "--top-n",
-        "1",
-        "--no-color",
-        # Mirror the executed path: the matrix pins the compiled engine, so
-        # the replay command must too.
-        "--engine-step-backend",
-        "rust",
-    ]
-    if image_workload is not None:
-        parts.extend(image_workload.command_args())
-    if transfer_policy:
-        parts.extend(["--transfer-policy", transfer_policy])
-    return " ".join(shlex.quote(str(part)) for part in parts)
-
-
-def _encoder_preflight_row_command(
-    *,
-    model: str,
-    system: str,
-    backend: str,
-    version: str,
-    mode: str,
-    expect_status: str,
-    expect_error_prefix: str,
-) -> str:
-    """Return a replay command for a deterministic support-matrix encoder preflight."""
-    parts = [
-        "uv",
-        "run",
-        "python",
-        "tools/support_matrix/generate_support_matrix.py",
-        "--model",
-        model,
-        "--system",
-        system,
-        "--backend",
-        backend,
-        "--backend-version",
-        version,
-        "--mode",
-        mode,
-        "--max-workers",
-        "1",
-        "--no-save",
-        "--expect-status",
-        expect_status,
-        "--expect-error-prefix",
-        expect_error_prefix,
-    ]
-    return " ".join(shlex.quote(str(part)) for part in parts)
-
-
-def _assert_encoder_evidence(
-    pareto_df: pd.DataFrame,
-    *,
-    mode: str,
-    workload: ImageWorkload,
-    engine_step_backend: str,
-) -> None:
-    """Reject a nominally successful run that silently skipped its encoder."""
-    memory_column = "encoder_memory" if mode == "agg" else "(e)memory"
-    required_columns = ("encoder_latency", memory_column)
-    missing_columns = [column for column in required_columns if column not in pareto_df.columns]
-    if missing_columns:
-        raise RuntimeError(
-            "ENCODER_NOT_EXERCISED: "
-            f"{mode} {engine_step_backend} results for the canonical "
-            f"{workload.num_images}x{workload.image_height}x{workload.image_width} image workload "
-            f"are missing encoder evidence column(s): {', '.join(missing_columns)}."
-        )
-
-    invalid_columns = []
-    for column in required_columns:
-        values = pd.to_numeric(pareto_df[column], errors="coerce")
-        if values.isna().any() or (values <= 0).any():
-            invalid_columns.append(column)
-    if invalid_columns:
-        raise RuntimeError(
-            "ENCODER_NOT_EXERCISED: "
-            f"{mode} {engine_step_backend} results for the canonical "
-            f"{workload.num_images}x{workload.image_height}x{workload.image_width} image workload "
-            f"contain non-positive encoder evidence in: {', '.join(invalid_columns)}."
-        )
 
 
 # Tiered constraints by model size (parameter count)
@@ -395,318 +358,6 @@ def _get_test_constraints(model_path: str) -> TestConstraints:
         _DEFAULT_TIER,
     )
     return _DEFAULT_TIER
-
-
-def _is_known_framework_incompatible_gap(
-    *,
-    model: str,
-    system: str,
-    system_spec: dict,
-    backend: str,
-    version: str,
-    error_message: str | None,
-) -> bool:
-    """Return True for deterministic framework/data gaps that should not stay plain FAIL."""
-    if not error_message:
-        return False
-
-    normalized = error_message.lower()
-
-    # MiMo-V2-Flash uses head_dim=192 attention, which the TRT-LLM kernel cannot run
-    # on Hopper/Blackwell (SM90/SM100): illegal-memory-access / cublas / OOM, so the
-    # attention data can't be collected on those GPUs. It collects fine on Ada (l40s,
-    # SM89) and on sglang/vllm. Treat MiMo+trtllm failures on the SM90+ datacenter GPUs
-    # as a framework gap; leave l40s (works) and a100 (Ampere, hardware-limited) alone.
-    if (
-        model == "XiaomiMiMo/MiMo-V2-Flash"
-        and backend == common.BackendName.trtllm.value
-        and system not in {"l40s", "a100_sxm"}
-        and (
-            "failed to query context attention data" in normalized
-            or "illegal memory access" in normalized
-            or "illegal-memory-access" in normalized
-            or "cublas" in normalized
-            or "out of memory" in normalized
-            or "cuda oom" in normalized
-        )
-    ):
-        return True
-
-    # vLLM has no consumable path for the native DeepSeek-V4
-    # w4a8_mxfp4_mxfp8 MoE label before 0.24.0 or outside the SM100
-    # capability family. On supported combinations, either error is a
-    # data-path regression and must remain FAIL rather than being rescued by
-    # HYBRID. Keep this expectation capability- and minimum-version-based so
-    # future database versions fail closed if their native data regresses.
-    parsed_version = common.parse_support_matrix_version(version)
-    sm_version = (system_spec.get("gpu") or {}).get("sm_version")
-    native_dsv4_w4a8_expected = (
-        parsed_version is not None
-        and parsed_version >= _DSV4_VLLM_NATIVE_W4A8_MIN_VERSION
-        and sm_version is not None
-        and 100 <= sm_version < 110
-    )
-    if (
-        backend == common.BackendName.vllm.value
-        and "DeepSeek-V4" in model
-        and not native_dsv4_w4a8_expected
-        and (
-            "unsupported moe quant mode 'w4a8_mxfp4_mxfp8'" in normalized
-            or "deepseek-v4 mhc module data not loaded" in normalized
-            or "no mhc module rows loaded" in normalized
-        )
-    ):
-        return True
-
-    if "unsupported gemm quant mode 'fp8_static'" in normalized:
-        return True
-
-    # W4A16 NVFP4 MoE is intentionally data-less: its scale-aware profile is
-    # estimated through XPROFILE from a collected sibling. A SILICON run must
-    # therefore fail admission, while the standard HYBRID retry is the
-    # supported execution path.
-    if "unsupported moe quant mode 'w4a16_nvfp4'" in normalized:
-        return True
-
-    if system == "rtx_pro_6000_server":
-        if (
-            "rtx_pro_6000_server/nccl/" in normalized
-            or "failed to query context attention data" in normalized
-            or "failed to query moe data" in normalized
-        ):
-            return True
-        if backend == common.BackendName.sglang.value and version == "0.5.10":
-            return (
-                "unsupported gemm quant mode 'fp8_block'" in normalized
-                or "unsupported moe quant mode 'nvfp4'" in normalized
-                or (
-                    model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
-                    and "unsupported moe quant mode 'w4a16_mxfp4'" in normalized
-                )
-                or "dsa_context_module_perf.txt" in normalized
-            )
-        if backend == common.BackendName.trtllm.value and version == "1.3.0rc10":
-            return (
-                "unsupported moe quant mode 'fp8_block'" in normalized
-                or ("DeepSeek-V4" in model and "unsupported moe quant mode 'w4a8_mxfp4_mxfp8'" in normalized)
-                or (
-                    model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
-                    and "unsupported moe quant mode 'w4a16_mxfp4'" in normalized
-                )
-                or (model == "moonshotai/Kimi-K2.5" and "unsupported moe quant mode 'int4_wo'" in normalized)
-                or "dsa_context_module_perf.txt" in normalized
-            )
-        if backend == common.BackendName.vllm.value and version == "0.19.0":
-            return "unsupported moe quant mode 'nvfp4'" in normalized or "dsa_context_module_perf.txt" in normalized
-
-    return (
-        model == "moonshotai/Kimi-K2.5"
-        and system == "b200_sxm"
-        and backend == common.BackendName.trtllm.value
-        and version == "1.3.0rc10"
-        and "unsupported moe quant mode 'int4_wo'" in normalized
-    )
-
-
-def _is_known_hw_incompatible_gap(
-    *,
-    system: str,
-    error_message: str | None,
-) -> bool:
-    """Return True for deterministic runtime errors caused by GPU capability gaps."""
-    if not error_message:
-        return False
-
-    normalized = error_message.lower()
-    return system == "l40s" and (
-        "unsupported gemm quant mode 'fp8_block'" in normalized
-        or "unsupported moe quant mode 'fp8_block'" in normalized
-        or "unsupported moe quant mode 'w4a16_mxfp4'" in normalized
-        or "unsupported moe quant mode 'w4a8_mxfp4_mxfp8'" in normalized
-        or "unsupported context_attention quant mode 'fp8'" in normalized
-        or "unsupported generation_attention quant mode 'fp8'" in normalized
-        or "ampere/ada cards only supports fp16 and bf16 data type" in normalized
-        or "dsa_context_module_perf.parquet" in normalized
-        or "dsa_generation_module_perf.parquet" in normalized
-        or "quant_mode=<gemmquantmode.fp8_block" in normalized
-        or "quant_mode=<moequantmode.fp8_block" in normalized
-        or "quant_mode=<moequantmode.w4a16_mxfp4" in normalized
-        or "quant_mode=<moequantmode.w4a8_mxfp4_mxfp8" in normalized
-    )
-
-
-def _enum_name(value: object | None) -> str | None:
-    if value is None:
-        return None
-    return value.name if hasattr(value, "name") else str(value)
-
-
-def _format_datatype_list(datatypes: tuple[str, ...]) -> str:
-    if len(datatypes) == 1:
-        return datatypes[0]
-    return ", ".join(datatypes[:-1]) + f" or {datatypes[-1]}"
-
-
-def _gpu_label(system: str, system_spec: dict) -> str:
-    sm_version = (system_spec.get("gpu") or {}).get("sm_version")
-    if sm_version is None:
-        return system
-    return f"{system} (SM{sm_version})"
-
-
-def _gpu_supports_datatype(system: str, system_spec: dict, datatype: str) -> bool:
-    gpu_spec = system_spec.get("gpu") or {}
-    sm_version = gpu_spec.get("sm_version")
-    if datatype == "FP8":
-        # Intel Arc Pro B60 can run FP8 PyTorch/vLLM model paths by converting
-        # FP8 to BF16. Do not model it as native FP8 throughput in b60.yaml.
-        if system.lower() in _FP8_SOFTWARE_FALLBACK_SYSTEMS:
-            return True
-        return "fp8_tc_flops" in gpu_spec or (sm_version is not None and sm_version >= 89)
-    if datatype == "FP4":
-        return "fp4_tc_flops" in gpu_spec or (sm_version is not None and sm_version >= 100)
-    return True
-
-
-def _required_datatypes_for_model(model: str, backend: str) -> tuple[str, ...]:
-    """Infer hardware datatypes required by a model's quantization metadata."""
-    model_info = dict(_get_model_info(model))
-    raw_config = model_info.get("raw_config", {}) or {}
-    architecture = model_info["architecture"]
-    model_config = sdk_config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1)
-    _apply_model_quant_defaults(model_config, raw_config, architecture, backend)
-
-    quant_mode_names = {
-        _enum_name(model_config.gemm_quant_mode),
-        _enum_name(model_config.moe_quant_mode),
-        _enum_name(model_config.kvcache_quant_mode),
-        _enum_name(model_config.fmha_quant_mode),
-    }
-    quant_mode_names.discard(None)
-
-    raw_quant_algo = str(raw_config.get("quant_algo") or "").lower()
-    raw_kv_cache_algo = str(raw_config.get("kv_cache_quant_algo") or "").lower()
-    expert_dtype = str(raw_config.get("expert_dtype") or "").lower()
-
-    required: set[str] = set()
-    if quant_mode_names & _NATIVE_FP4_QUANT_MODE_NAMES or raw_quant_algo == "nvfp4" or expert_dtype == "fp4":
-        required.add("FP4")
-    if quant_mode_names & _FP8_QUANT_MODE_NAMES or raw_quant_algo in {"fp8", "fp8_block"}:
-        required.add("FP8")
-    if raw_kv_cache_algo == "fp8":
-        required.add("FP8")
-
-    # Keep FP4 first so FP4 model failures on older GPUs read as FP4 incompatibility
-    # even when the model also uses FP8 scales or KV cache.
-    return tuple(datatype for datatype in ("FP4", "FP8") if datatype in required)
-
-
-def get_hardware_incompatibility(
-    *,
-    model: str,
-    system: str,
-    backend: str,
-    system_spec: dict,
-) -> HardwareIncompatibility | None:
-    """Return a deterministic hardware/model datatype incompatibility, if any."""
-    model_info = dict(_get_model_info(model))
-    gpu_spec = system_spec.get("gpu") or {}
-    sm_version = gpu_spec.get("sm_version")
-    if (
-        backend == common.BackendName.sglang.value
-        and model_info["architecture"] in {"DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"}
-        and sm_version is not None
-        and sm_version < 90
-    ):
-        return HardwareIncompatibility(
-            missing_datatypes=(),
-            reason=(
-                f"{_gpu_label(system, system_spec)} does not support SGLang DSA/NSA module collectors "
-                f"required by {model}; SGLang DSA/NSA module collectors require SM90+."
-            ),
-        )
-
-    required_datatypes = _required_datatypes_for_model(model, backend)
-    missing = tuple(dt for dt in required_datatypes if not _gpu_supports_datatype(system, system_spec, dt))
-    if not missing:
-        return None
-
-    datatype_text = _format_datatype_list(missing)
-    return HardwareIncompatibility(
-        missing_datatypes=missing,
-        reason=f"{_gpu_label(system, system_spec)} does not support {datatype_text} required by {model}",
-    )
-
-
-def _format_exception_for_csv(error_message: str | None) -> str | None:
-    if not error_message:
-        return None
-    cwd = os.getcwd() + os.sep
-    return error_message.replace(cwd, "").replace("\n", "\\n")
-
-
-# Per-process SupportMatrix instance for ProcessPoolExecutor workers.
-# Set in the parent before forking; children inherit via copy-on-write.
-# We explicitly use a "fork" mp context (see _run_parallel_combinations) so
-# this works on macOS too, where the default start method is "spawn".
-_worker_matrix: "SupportMatrix | None" = None
-_worker_modes_to_test: tuple[str, ...] | None = None
-
-_fork_ctx = multiprocessing.get_context("fork")
-
-
-def _process_combination_worker(
-    combo: tuple[str, str, str, str],
-) -> list[tuple[str, ...]]:
-    """
-    Run a single combination in a worker process. Uses the process-local SupportMatrix.
-    Must be a module-level function for pickling by ProcessPoolExecutor.
-    """
-    assert _worker_matrix is not None
-    model, system, backend, version = combo
-    status_dict, error_dict, command_dict, provenance_dict = _worker_matrix.run_single_test(
-        model=model,
-        system=system,
-        backend=backend,
-        version=version,
-        modes_to_test=_worker_modes_to_test,
-        include_commands=True,
-    )
-    architecture = _worker_matrix.get_architecture(model)
-    image_values = _image_workload_csv_values(model)
-    return [
-        (
-            model,
-            architecture,
-            system,
-            backend,
-            version,
-            mode,
-            status_dict[mode],
-            error_dict[mode],
-            command_dict[mode],
-            provenance_dict.get(mode, ""),
-            *image_values,
-        )
-        for mode in status_dict
-    ]
-
-
-def _terminate_process_pool(executor: ProcessPoolExecutor) -> None:
-    """Stop active workers before shutting down a pool after a fatal error.
-
-    Python 3.10-3.13 do not expose ``terminate_workers()``, so use the
-    executor-owned process table rather than terminating unrelated active
-    children. The normal completion path continues to use graceful shutdown.
-    """
-    processes = list((getattr(executor, "_processes", None) or {}).values())
-    for process in processes:
-        try:
-            if process.is_alive():
-                process.terminate()
-        except Exception:
-            logger.exception("Failed to terminate support-matrix worker process %s", process.pid)
-    executor.shutdown(wait=True, cancel_futures=True)
 
 
 # Models whose experts TRT-LLM runs as MXFP4 weights with MXFP8 activations on Blackwell.
@@ -1136,15 +787,10 @@ class SupportMatrix:
         backend: str,
         version: str,
         constraints: TestConstraints,
-        image_workload: ImageWorkload | None = None,
         database_mode: str | None = None,
-        task_type: type | None = None,
     ) -> MatrixTask:
-        # ``task_type`` is the legacy AIC Task for _run_mode; the FPE planner takes the default.
-        task_type = task_type or MatrixTask
-        # ``database_mode`` is supplied per-pass by run_single_test's silicon-first /
-        # hybrid-rescue two-pass ("SILICON" then "HYBRID"); the env is only a fallback
-        # default for any direct caller.
+        # The FPE planner passes ``database_mode="SILICON"``; the env is only a
+        # fallback default for any other direct caller.
         resolved_mode = database_mode or os.environ.get("AIC_SM_DATABASE_MODE", "SILICON")
         common_kwargs = {
             "total_gpus": constraints.total_gpus,
@@ -1163,15 +809,9 @@ class SupportMatrix:
             # (e.g. AIC_SM_TRANSFERS="off" or "xshape,xquant"). None -> all kinds on.
             "transfer_policy": os.environ.get("AIC_SM_TRANSFERS") or None,
         }
-        if image_workload is not None:
-            common_kwargs.update(
-                image_height=image_workload.image_height,
-                image_width=image_workload.image_width,
-                num_images_per_request=image_workload.num_images,
-            )
         if mode == "disagg":
-            # v2 disagg forbids shared top-level worker fields; fan out to both roles.
-            return task_type(
+            # Disaggregated serving has no shared top-level worker fields; fan out to both roles.
+            return MatrixTask(
                 serving_mode="disagg",
                 prefill_model_path=model,
                 decode_model_path=model,
@@ -1183,7 +823,7 @@ class SupportMatrix:
                 decode_backend_version=version,
                 **common_kwargs,
             )
-        return task_type(
+        return MatrixTask(
             serving_mode="agg",
             model_path=model,
             system_name=system,
@@ -1191,787 +831,3 @@ class SupportMatrix:
             backend_version=version,
             **common_kwargs,
         )
-
-    @staticmethod
-    def _run_mode(
-        *,
-        mode: str,
-        model: str,
-        system: str,
-        backend: str,
-        version: str,
-        constraints: TestConstraints,
-        image_workload: ImageWorkload | None = None,
-        database_mode: str | None = None,
-    ) -> pd.DataFrame | None:
-        # The legacy AIC sweep: this runner and its Task go away together with that sweep.
-        from aisim.sdk.task_v2 import Task
-
-        task = SupportMatrix._create_task(
-            mode=mode,
-            model=model,
-            system=system,
-            backend=backend,
-            version=version,
-            constraints=constraints,
-            image_workload=image_workload,
-            database_mode=database_mode,
-            task_type=Task,
-        )
-        pareto_df = task.run()
-        if pareto_df is None:
-            raise RuntimeError("Task returned no result")
-        return pareto_df
-
-    @staticmethod
-    def run_single_test(
-        model: str,
-        system: str,
-        backend: str,
-        version: str,
-        *,
-        system_spec: dict | None = None,
-        modes_to_test: tuple[str, ...] | list[str] | None = None,
-        include_commands: bool = False,
-    ) -> tuple[dict[str, str], dict[str, str | None]] | tuple[dict[str, str], dict[str, str | None], dict[str, str]]:
-        """
-        Run a single configuration test for both agg and disagg modes.
-
-        Args:
-            model: Model name
-            system: System/hardware name
-            backend: Backend name
-            version: Backend version
-            system_spec: Optional system spec to avoid reloading the database for hardware preflight.
-
-        Returns:
-            Tuple of (dict with statuses, dict with error messages).
-            Status values are PASS, HYBRID_PASS, FAIL, HW_INCOMPATIBLE, or
-            FRAMEWORK_INCOMPATIBLE. PASS is reserved for a SILICON success;
-            HYBRID_PASS means SILICON failed but the HYBRID retry succeeded.
-            Both dicts have keys "agg" and "disagg".
-        """
-        if modes_to_test is None:
-            modes_to_test = ("agg", "disagg")
-        else:
-            modes_to_test = tuple(modes_to_test)
-            unsupported_modes = set(modes_to_test) - {"agg", "disagg"}
-            if unsupported_modes:
-                raise ValueError(f"Unsupported support-matrix mode(s): {sorted(unsupported_modes)}")
-        try:
-            constraints = _get_test_constraints(model)
-        except Exception as exc:
-            raise ModelMetadataError(f"Failed to load model sizing metadata for {model!r}: {exc}") from exc
-        encoder_coverage = _get_encoder_coverage(model)
-        image_workload = encoder_coverage.workload
-        statuses: dict[str, str] = {}
-        error_messages = {}
-        provenance: dict[str, str] = dict.fromkeys(modes_to_test, "")
-        transfer_policy = os.environ.get("AIC_SM_TRANSFERS") or None
-        commands = {
-            mode: _support_matrix_row_command(
-                model=model,
-                system=system,
-                backend=backend,
-                version=version,
-                database_mode="SILICON",
-                transfer_policy=transfer_policy,
-                constraints=constraints,
-                image_workload=image_workload,
-            )
-            for mode in modes_to_test
-        }
-
-        if encoder_coverage.checkpoint_declares_encoder and not encoder_coverage.aic_encoder_implemented:
-            reason = _encoder_unsupported_error(model, encoder_coverage)
-            statuses = dict.fromkeys(modes_to_test, STATUS_FAIL)
-            error_messages = dict.fromkeys(modes_to_test, reason)
-            commands = {
-                mode: _encoder_preflight_row_command(
-                    model=model,
-                    system=system,
-                    backend=backend,
-                    version=version,
-                    mode=mode,
-                    expect_status=STATUS_FAIL,
-                    expect_error_prefix=ENCODER_UNSUPPORTED_PREFIX,
-                )
-                for mode in modes_to_test
-            }
-            if include_commands:
-                return statuses, error_messages, commands, provenance
-            return statuses, error_messages
-
-        if system_spec is None:
-            database = perf_database.get_database(system, backend, version)
-            system_spec = database.system_spec if database is not None else None
-
-        if system_spec is not None:
-            try:
-                incompatibility = get_hardware_incompatibility(
-                    model=model,
-                    system=system,
-                    backend=backend,
-                    system_spec=system_spec,
-                )
-            except Exception:
-                logger.exception("Hardware compatibility preflight failed for %s on %s/%s", model, system, backend)
-                raise
-            if incompatibility is not None:
-                reason = _format_exception_for_csv(incompatibility.reason)
-                statuses = dict.fromkeys(modes_to_test, STATUS_HW_INCOMPATIBLE)
-                error_messages = dict.fromkeys(modes_to_test, reason)
-                if include_commands:
-                    return statuses, error_messages, commands, provenance
-                return statuses, error_messages
-
-        if image_workload is not None and _encoder_perf_data_available(system, backend, version) is False:
-            # The encoder is implemented, but this database has no encoder_attention
-            # table, so the image-bearing run can never be answered here. Classify
-            # deterministically instead of letting the sweep fail with a raw traceback,
-            # which the compare gate would treat as a PASS -> FAIL regression and
-            # Phase 2 would retry as if it were transient.
-            reason = _encoder_data_unavailable_error(model, system, backend, version, image_workload)
-            statuses = dict.fromkeys(modes_to_test, STATUS_FRAMEWORK_INCOMPATIBLE)
-            error_messages = dict.fromkeys(modes_to_test, reason)
-            commands = {
-                mode: _encoder_preflight_row_command(
-                    model=model,
-                    system=system,
-                    backend=backend,
-                    version=version,
-                    mode=mode,
-                    expect_status=STATUS_FRAMEWORK_INCOMPATIBLE,
-                    expect_error_prefix=ENCODER_DATA_UNAVAILABLE_PREFIX,
-                )
-                for mode in modes_to_test
-            }
-            if include_commands:
-                return statuses, error_messages, commands, provenance
-            return statuses, error_messages
-
-        # By default the matrix runs SILICON first (including declared shared-layer
-        # collected rows) and re-runs only structured data gaps (plus explicitly known
-        # framework/data gaps) in HYBRID. A successful rescue is recorded as
-        # HYBRID_PASS, never PASS, so SDK consumers cannot mistake estimability for
-        # measured-silicon support.
-        # Set AIC_SM_ALLOW_HYBRID to a falsey value (0/false/no/off) for a pure-silicon matrix.
-        allow_hybrid = os.environ.get("AIC_SM_ALLOW_HYBRID", "1").strip().lower() not in ("0", "false", "no", "off")
-
-        def _attempt(mode: str, db_mode: str | None) -> tuple[str, str | None, str, bool]:
-            """Return status, error, source tier, and whether HYBRID may rescue it."""
-            try:
-                # capture_provenance spans task.run() (the contextvar propagates down the
-                # call stack), so we learn the worst empirical transfer tier that fired.
-                with capture_provenance() as prov_tags:
-                    pareto_df = SupportMatrix._run_mode(
-                        mode=mode,
-                        model=model,
-                        system=system,
-                        backend=backend,
-                        version=version,
-                        constraints=constraints,
-                        image_workload=image_workload,
-                        database_mode=db_mode,
-                    )
-                # pareto_frontier_df is non-empty iff pareto_df is, so we only check pareto_df.
-                if pareto_df is None or pareto_df.empty:
-                    raise RuntimeError("Configuration returned no results, failed to catch traceback")
-                if image_workload is not None:
-                    _assert_encoder_evidence(
-                        pareto_df,
-                        mode=mode,
-                        workload=image_workload,
-                        engine_step_backend="rust",
-                    )
-                tier = worst_provenance(prov_tags)
-                if db_mode == "SILICON" and tier != "silicon":
-                    raise RuntimeError(
-                        "SILICON support run emitted empirical provenance "
-                        f"{tier!r}; PASS is reserved for collected silicon data."
-                    )
-                return STATUS_PASS, None, tier, False
-            except Exception as e:
-                raw_error = traceback.format_exc()
-                logger.warning(
-                    "Configuration failed: %s, %s, %s, %s, mode=%s - Error: %s",
-                    model,
-                    system,
-                    backend,
-                    version,
-                    mode,
-                    str(e),
-                )
-                if _is_known_hw_incompatible_gap(system=system, error_message=raw_error):
-                    return STATUS_HW_INCOMPATIBLE, raw_error, "", False
-                framework_gap = _is_known_framework_incompatible_gap(
-                    model=model,
-                    system=system,
-                    system_spec=system_spec,
-                    backend=backend,
-                    version=version,
-                    error_message=raw_error,
-                )
-                if framework_gap:
-                    # Some known framework gaps (for example Kimi INT4_WO on TRT-LLM)
-                    # are not SILICON-capable but are still estimable in HYBRID.
-                    return STATUS_FRAMEWORK_INCOMPATIBLE, raw_error, "", True
-                return STATUS_FAIL, raw_error, "", perf_database.has_perf_data_not_available_cause(e)
-            finally:
-                perf_database.clear_database_runtime_caches(system, backend, version)
-
-        for mode in modes_to_test:
-            status, raw_error, tier, rescuable = _attempt(mode, "SILICON")
-            # Programming errors and hardware incompatibilities must fail loudly instead
-            # of being hidden by a successful second implementation path.
-            if allow_hybrid and rescuable:
-                h_status, _h_error, h_tier, _ = _attempt(mode, "HYBRID")
-                if h_status == STATUS_PASS:
-                    status, raw_error = STATUS_HYBRID_PASS, None
-                    tier = h_tier if h_tier and h_tier != "silicon" else "empirical"
-                    commands[mode] = _support_matrix_row_command(
-                        model=model,
-                        system=system,
-                        backend=backend,
-                        version=version,
-                        database_mode="HYBRID",
-                        transfer_policy=transfer_policy,
-                        constraints=constraints,
-                        image_workload=image_workload,
-                    )
-
-            statuses[mode] = status
-            error_messages[mode] = _format_exception_for_csv(raw_error)
-            provenance[mode] = tier if status in {STATUS_PASS, STATUS_HYBRID_PASS} else ""
-
-        if include_commands:
-            return statuses, error_messages, commands, provenance
-        return statuses, error_messages
-
-    def _run_parallel_combinations(
-        self,
-        combinations: list[tuple[str, str, str, str]],
-        *,
-        max_workers: int,
-        pbar: tqdm,
-    ) -> tuple[list[tuple[str, ...]], set[tuple[str, str, str, str]]]:
-        group_results: list[tuple[str, ...]] = []
-        retry_combos: set[tuple[str, str, str, str]] = set()
-        processed_futures = set()
-
-        executor = ProcessPoolExecutor(
-            max_workers=min(max_workers, len(combinations)),
-            mp_context=_fork_ctx,
-        )
-        pool_terminated = False
-        try:
-            futures = {executor.submit(_process_combination_worker, combo): combo for combo in combinations}
-            for future in as_completed(futures):
-                combo = futures[future]
-                model, system, backend, version = combo
-                try:
-                    group_results.extend(future.result())
-                    processed_futures.add(future)
-                    pbar.update(1)
-                except ModelMetadataError:
-                    for remaining in futures:
-                        if remaining is not future:
-                            remaining.cancel()
-                    logger.exception(
-                        "Fatal model metadata failure for %s/%s/%s/%s; aborting matrix generation",
-                        model,
-                        system,
-                        backend,
-                        version,
-                    )
-                    pool_terminated = True
-                    try:
-                        _terminate_process_pool(executor)
-                    except Exception:
-                        logger.exception("Failed to cleanly terminate the support-matrix process pool")
-                    raise
-                except BrokenExecutor:
-                    logger.warning(
-                        "Process pool broken while running %s/%s/%s/%s. "
-                        "A worker was likely killed (OOM). "
-                        "Queuing this and remaining group combos for sequential retry.",
-                        model,
-                        system,
-                        backend,
-                        version,
-                    )
-                    unprocessed_futures = [remaining for remaining in futures if remaining not in processed_futures]
-                    for remaining in unprocessed_futures:
-                        remaining.cancel()
-                        retry_combos.add(futures[remaining])
-                    pbar.update(len(unprocessed_futures))
-                    break
-                except Exception:
-                    logger.exception(
-                        "Unexpected error retrieving result for %s/%s/%s/%s",
-                        model,
-                        system,
-                        backend,
-                        version,
-                    )
-                    retry_combos.add(combo)
-                    processed_futures.add(future)
-                    pbar.update(1)
-        finally:
-            if not pool_terminated:
-                executor.shutdown(wait=True)
-
-        return group_results, retry_combos
-
-    def test_support_matrix(
-        self,
-        max_workers: int | None = None,
-        *,
-        combinations: list[tuple[str, str, str, str]] | None = None,
-        modes_to_test: tuple[str, ...] | list[str] | None = None,
-    ) -> list[tuple[str, ...]]:
-        """
-        Test whether each combination is supported by AIC.
-        Tests both agg and disagg modes for each combination and captures error messages.
-
-        Runs in two phases:
-        1. Parallel execution with one ProcessPoolExecutor per (system, backend, version).
-        2. Sequential single-process retry of every combination that failed in phase 1
-           (including combos that never ran due to a broken process pool).
-
-        Args:
-            max_workers: Maximum number of worker processes for parallel execution.
-                         Defaults to None, which uses os.cpu_count() or 1.
-
-        Returns:
-            List of tuples (huggingface_id, architecture, system, backend, version, mode, status, err_msg, command).
-            Returns separate entries for each requested mode.
-        """
-        # Print configuration
-        print("\n" + "=" * 80)
-        print("AIConfigurator Support Matrix Test")
-        print("=" * 80)
-        print("Testing requested support-matrix modes for selected combinations")
-        print("Tiered constraints by model size:")
-        print(
-            f"  <10B:      GPUs={_SMALL.total_gpus}, ISL={_SMALL.isl}, OSL={_SMALL.osl}, "
-            f"PREFIX={_SMALL.prefix}, TTFT={_SMALL.ttft}ms, TPOT={_SMALL.tpot}ms"
-        )
-        print(
-            f"  10B-100B:  GPUs={_MEDIUM.total_gpus}, ISL={_MEDIUM.isl}, OSL={_MEDIUM.osl}, "
-            f"PREFIX={_MEDIUM.prefix}, TTFT={_MEDIUM.ttft}ms, TPOT={_MEDIUM.tpot}ms"
-        )
-        print(
-            f"  >100B:     GPUs={_LARGE.total_gpus}, ISL={_LARGE.isl}, OSL={_LARGE.osl}, "
-            f"PREFIX={_LARGE.prefix}, TTFT={_LARGE.ttft}ms, TPOT={_LARGE.tpot}ms"
-        )
-        if max_workers is None:
-            max_workers = os.cpu_count() or 1
-        print(f"Max workers: {max_workers}")
-        print("=" * 80 + "\n")
-
-        if modes_to_test is None:
-            modes_to_test = ("agg", "disagg")
-        else:
-            modes_to_test = tuple(modes_to_test)
-        combinations = (
-            self.generate_combinations() if combinations is None else sorted(combinations, key=_combination_sort_key)
-        )
-        # Validate deterministic model metadata in the parent before workers
-        # start. A missing/malformed checkpoint config invalidates every row for
-        # that model and must abort generation instead of becoming a retryable
-        # per-row failure.
-        for model in sorted({combo[0] for combo in combinations}):
-            self.get_architecture(model)
-            try:
-                _get_test_constraints(model)
-            except Exception as exc:
-                raise ModelMetadataError(f"Failed to load model sizing metadata for {model!r}: {exc}") from exc
-            _get_encoder_coverage(model)
-        print(f"Total combinations to test: {len(combinations)}")
-        print(f"Modes: {', '.join(modes_to_test)}")
-        results: list[tuple[str, ...]] = []
-        retry_combos: set[tuple[str, str, str, str]] = set()
-
-        global _worker_matrix, _worker_modes_to_test
-        _worker_matrix = self
-        _worker_modes_to_test = tuple(modes_to_test)
-
-        # -- Phase 1: parallel execution, one short-lived pool per database group --
-        with tqdm(total=len(combinations), desc="Phase 1: parallel testing", unit="config") as pbar:
-            for (system, backend, version), group_iter in groupby(combinations, key=_combination_group_key):
-                group_combinations = list(group_iter)
-                tqdm.write(
-                    f"Phase 1 group: {system}/{backend}/{version} ({len(group_combinations)} model combination(s))"
-                )
-                try:
-                    group_results, group_retry_combos = self._run_parallel_combinations(
-                        group_combinations,
-                        max_workers=max_workers,
-                        pbar=pbar,
-                    )
-                    results.extend(group_results)
-                    retry_combos.update(group_retry_combos)
-                finally:
-                    perf_database.unload_database(system, backend, version)
-
-        # Also collect combos whose Phase 1 results had any failure
-        for model, _arch, system, backend, version, _mode, status, err, _command, _source, *_image in results:
-            # Encoder-unsupported is a deterministic checkpoint/AIC contract,
-            # not a transient worker failure, so a sequential retry cannot help.
-            if status == STATUS_FAIL and not str(err or "").startswith(ENCODER_UNSUPPORTED_PREFIX):
-                retry_combos.add((model, system, backend, version))
-
-        # -- Phase 2: sequential single-process retry of all failures --
-        if retry_combos:
-            results = [r for r in results if (r[0], r[2], r[3], r[4]) not in retry_combos]
-
-            print(f"\n{'=' * 80}")
-            print(f"Phase 2: retrying {len(retry_combos)} failed combination(s) sequentially")
-            print(f"{'=' * 80}\n")
-
-            sorted_retry_combos = sorted(retry_combos, key=_combination_sort_key)
-            with tqdm(total=len(sorted_retry_combos), desc="Phase 2: sequential retry", unit="config") as pbar:
-                for (system, backend, version), group_iter in groupby(sorted_retry_combos, key=_combination_group_key):
-                    try:
-                        for combo in group_iter:
-                            model, system, backend, version = combo
-                            try:
-                                status_dict, error_dict, command_dict, provenance_dict = self.run_single_test(
-                                    model=model,
-                                    system=system,
-                                    backend=backend,
-                                    version=version,
-                                    modes_to_test=modes_to_test,
-                                    include_commands=True,
-                                )
-                                architecture = self.get_architecture(model)
-                                image_values = _image_workload_csv_values(model)
-                                for mode in status_dict:
-                                    results.append(
-                                        (
-                                            model,
-                                            architecture,
-                                            system,
-                                            backend,
-                                            version,
-                                            mode,
-                                            status_dict[mode],
-                                            error_dict[mode],
-                                            command_dict[mode],
-                                            provenance_dict.get(mode, ""),
-                                            *image_values,
-                                        )
-                                    )
-                            except ModelMetadataError:
-                                raise
-                            except Exception:
-                                logger.exception(
-                                    "Sequential retry also failed for %s/%s/%s/%s",
-                                    model,
-                                    system,
-                                    backend,
-                                    version,
-                                )
-                                architecture = self.get_architecture(model)
-                                image_workload = _get_encoder_coverage(model).workload
-                                image_values = _image_workload_csv_values(model)
-                                for mode in modes_to_test:
-                                    command = _support_matrix_row_command(
-                                        model=model,
-                                        system=system,
-                                        backend=backend,
-                                        version=version,
-                                        image_workload=image_workload,
-                                    )
-                                    results.append(
-                                        (
-                                            model,
-                                            architecture,
-                                            system,
-                                            backend,
-                                            version,
-                                            mode,
-                                            STATUS_FAIL,
-                                            traceback.format_exc().replace("\n", "\\n"),
-                                            command,
-                                            "",
-                                            *image_values,
-                                        )
-                                    )
-                            finally:
-                                pbar.update(1)
-                    finally:
-                        perf_database.unload_database(system, backend, version)
-
-        # Sort results by (huggingface_id, architecture, system, backend, version, mode)
-        results.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4], x[5]))
-
-        # Print results summary
-        self._print_results_summary(results)
-
-        return results
-
-    def _print_results_summary(self, results: list[tuple[str, ...]]) -> None:
-        """Print summary of test results."""
-        total_tests = len(results)
-        silicon_passed = sum(1 for r in results if r[6] == STATUS_PASS)
-        hybrid_passed = sum(1 for r in results if r[6] == STATUS_HYBRID_PASS)
-        failed = sum(1 for r in results if r[6] == STATUS_FAIL)
-        hw_incompatible = sum(1 for r in results if r[6] == STATUS_HW_INCOMPATIBLE)
-        framework_incompatible = sum(1 for r in results if r[6] == STATUS_FRAMEWORK_INCOMPATIBLE)
-
-        print("\n" + "=" * 80)
-        print("Test Results Summary")
-        print("=" * 80)
-        print(f"Total configurations tested: {total_tests}")
-        print(f"✓ Silicon supported: {silicon_passed} ({100 * silicon_passed / total_tests:.1f}%)")
-        print(f"≈ Hybrid estimable: {hybrid_passed} ({100 * hybrid_passed / total_tests:.1f}%)")
-        print(f"✗ Failed: {failed} ({100 * failed / total_tests:.1f}%)")
-        print(f"⚪ Hardware incompatible: {hw_incompatible} ({100 * hw_incompatible / total_tests:.1f}%)")
-        print(
-            f"⚪ Framework incompatible: {framework_incompatible} ({100 * framework_incompatible / total_tests:.1f}%)"
-        )
-        print("=" * 80)
-
-        # Group results by status
-        silicon_passed_configs = []
-        hybrid_passed_configs = []
-        failed_configs = []
-        hw_incompatible_configs = []
-        framework_incompatible_configs = []
-
-        source_by_config: dict[tuple, str] = {}
-        for (
-            huggingface_id,
-            architecture,
-            system,
-            backend,
-            version,
-            mode,
-            status,
-            _err,
-            _command,
-            source,
-            *_image,
-        ) in results:
-            config = (huggingface_id, architecture, system, backend, version, mode)
-            if status == STATUS_PASS:
-                silicon_passed_configs.append(config)
-                source_by_config[config] = source or "silicon"
-            elif status == STATUS_HYBRID_PASS:
-                hybrid_passed_configs.append(config)
-                source_by_config[config] = source or "empirical"
-            elif status == STATUS_FAIL:
-                failed_configs.append(config)
-            elif status == STATUS_HW_INCOMPATIBLE:
-                hw_incompatible_configs.append(config)
-            elif status == STATUS_FRAMEWORK_INCOMPATIBLE:
-                framework_incompatible_configs.append(config)
-
-        if silicon_passed_configs:
-            print(f"\n✓ Silicon-Supported Configurations ({len(silicon_passed_configs)}):")
-            for huggingface_id, architecture, system, backend, version, mode in sorted(silicon_passed_configs):
-                print(f"  • {huggingface_id} ({architecture}) on {system} with {backend} v{version} ({mode})")
-
-        if hybrid_passed_configs:
-            print(f"\n≈ Hybrid-Estimable Configurations ({len(hybrid_passed_configs)}):")
-            for huggingface_id, architecture, system, backend, version, mode in sorted(hybrid_passed_configs):
-                src = source_by_config.get((huggingface_id, architecture, system, backend, version, mode), "empirical")
-                print(
-                    f"  • {huggingface_id} ({architecture}) on {system} with {backend} "
-                    f"v{version} ({mode}) [hybrid:{src}]"
-                )
-
-        # Print failed configurations
-        if failed_configs:
-            print(f"\n✗ Failed Configurations ({len(failed_configs)}):")
-            for huggingface_id, architecture, system, backend, version, mode in sorted(failed_configs):
-                print(f"  • {huggingface_id} ({architecture}) on {system} with {backend} v{version} ({mode})")
-
-        if hw_incompatible_configs:
-            print(f"\n⚪ Hardware-Incompatible Configurations ({len(hw_incompatible_configs)}):")
-            for huggingface_id, architecture, system, backend, version, mode in sorted(hw_incompatible_configs):
-                print(f"  • {huggingface_id} ({architecture}) on {system} with {backend} v{version} ({mode})")
-
-        if framework_incompatible_configs:
-            print(f"\n⚪ Framework-Incompatible Configurations ({len(framework_incompatible_configs)}):")
-            for huggingface_id, architecture, system, backend, version, mode in sorted(framework_incompatible_configs):
-                print(f"  • {huggingface_id} ({architecture}) on {system} with {backend} v{version} ({mode})")
-
-    def save_results_to_csv(self, results: list[tuple[str, ...]], output_file: str) -> None:
-        """
-        Save test results to split CSV files, one per system.
-
-        Passing a path ending in ``.csv`` preserves the legacy single-file output
-        for ad hoc comparisons.
-
-        Args:
-            results: List of tuples
-                (huggingface_id, architecture, system, backend, version, mode,
-                status, err_msg, command, source, image_height, image_width, num_images)
-            output_file: Path to the output directory, or a legacy output CSV file
-        """
-        output_path = Path(output_file)
-
-        def _row_values(row: tuple[str, ...]) -> tuple[str, ...]:
-            source = ""
-            image_height = image_width = num_images = ""
-            legacy_source_row = len(row) in {8, 9}
-            if len(row) == 13:
-                (
-                    huggingface_id,
-                    architecture,
-                    system,
-                    backend,
-                    version,
-                    mode,
-                    status,
-                    err_msg,
-                    command,
-                    source,
-                    image_height,
-                    image_width,
-                    num_images,
-                ) = row
-            elif len(row) == 10:
-                huggingface_id, architecture, system, backend, version, mode, status, err_msg, command, source = row
-            elif len(row) == 9:
-                huggingface_id, architecture, system, backend, version, mode, status, err_msg, command = row
-            elif len(row) == 8:
-                huggingface_id, architecture, system, backend, version, mode, status, err_msg = row
-                command = _support_matrix_row_command(
-                    model=huggingface_id,
-                    system=system,
-                    backend=backend,
-                    version=version,
-                    constraints=_DEFAULT_TIER,
-                    image_workload=None,
-                )
-            else:
-                raise ValueError(f"Invalid support-matrix result row length: {len(row)}")
-
-            if len(row) != 13:
-                try:
-                    encoder_coverage = _get_encoder_coverage(huggingface_id)
-                except Exception:
-                    # Preserve generic legacy-row upgrades whose model config is
-                    # not locally available. Known multimodal roster entries are
-                    # resolvable and must never be upgraded without evidence.
-                    encoder_coverage = None
-                if encoder_coverage is not None and encoder_coverage.checkpoint_declares_encoder:
-                    raise ValueError(
-                        "Legacy multimodal rows cannot be upgraded without explicit "
-                        "ImageHeight, ImageWidth, and NumImages evidence; provide a 13-column row."
-                    )
-
-            if legacy_source_row:
-                if status == STATUS_PASS:
-                    # Legacy 8/9-column matrices predate Source. PASS meant a
-                    # successful SILICON run, so preserve that meaning when
-                    # upgrading the row to the current 10-column schema.
-                    source = "silicon"
-                elif status == STATUS_HYBRID_PASS:
-                    raise ValueError(
-                        "Legacy HYBRID_PASS rows cannot be upgraded without an explicit empirical Source; "
-                        "provide a 10- or 13-column row."
-                    )
-                else:
-                    source = ""
-            elif status == STATUS_PASS and source != "silicon":
-                raise ValueError("PASS support-matrix rows must use Source='silicon'")
-            elif status == STATUS_HYBRID_PASS and source not in VALID_PROVENANCE_SOURCES - {"silicon"}:
-                raise ValueError("HYBRID_PASS support-matrix rows require an empirical transfer Source")
-            elif status not in {STATUS_PASS, STATUS_HYBRID_PASS} and source:
-                raise ValueError(f"Non-pass support-matrix status {status} must not include Source={source!r}")
-
-            return (
-                huggingface_id,
-                architecture,
-                system,
-                backend,
-                version,
-                mode,
-                status,
-                err_msg or "",
-                command,
-                source or "",
-                image_height,
-                image_width,
-                num_images,
-            )
-
-        if output_path.suffix == ".csv":
-            with open(output_path, "w", newline="") as f:
-                writer = csv.writer(f, lineterminator="\n")
-                writer.writerow(SUPPORT_MATRIX_HEADER)
-                for row in results:
-                    values = _row_values(row)
-                    status = values[6]
-                    if status not in VALID_STATUSES:
-                        raise ValueError(f"Invalid support-matrix status: {status}")
-                    writer.writerow(values)
-            print(f"\nResults saved to: {output_file}")
-            return
-
-        output_path.mkdir(parents=True, exist_ok=True)
-        for stale_csv in output_path.glob("*.csv"):
-            stale_csv.unlink()
-
-        sorted_results = sorted(
-            (_row_values(row) for row in results),
-            key=lambda x: (common.get_support_matrix_system_sort_key(x[2]), x[0], x[1], x[3], x[4], x[5]),
-        )
-        # _row_values rows are now 13-wide (… command, source, image workload).
-        grouped_results = {
-            system: list(system_results) for system, system_results in groupby(sorted_results, key=lambda x: x[2])
-        }
-
-        manifest = {"files": []}
-        for system, system_results in grouped_results.items():
-            csv_path = output_path / f"{system}.csv"
-            manifest["files"].append(csv_path.name)
-            with open(csv_path, "w", newline="") as f:
-                writer = csv.writer(f, lineterminator="\n")
-                writer.writerow(SUPPORT_MATRIX_HEADER)
-                for (
-                    huggingface_id,
-                    architecture,
-                    system,
-                    backend,
-                    version,
-                    mode,
-                    status,
-                    err_msg,
-                    command,
-                    source,
-                    image_height,
-                    image_width,
-                    num_images,
-                ) in system_results:
-                    if status not in VALID_STATUSES:
-                        raise ValueError(f"Invalid support-matrix status: {status}")
-                    writer.writerow(
-                        [
-                            huggingface_id,
-                            architecture,
-                            system,
-                            backend,
-                            version,
-                            mode,
-                            status,
-                            err_msg,
-                            command,
-                            source,
-                            image_height,
-                            image_width,
-                            num_images,
-                        ]
-                    )
-
-        with open(output_path / "index.json", "w") as f:
-            json.dump(manifest, f, indent=2)
-            f.write("\n")
-
-        print(f"\nResults saved to: {output_file}")
-        print(f"Split support matrix files: {len(manifest['files'])}")

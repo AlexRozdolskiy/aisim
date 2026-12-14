@@ -126,7 +126,8 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger().setLevel(level)
     # Resolve before the naive generator can swallow a lookup failure and size
     # against its default GPU capacity instead of the requested system's spec.
-    perf_database.set_systems_paths(args.systems_paths)
+    # None only clears an override, so the default data is named when the flag is absent.
+    perf_database.set_systems_paths(args.systems_paths or "default")
     result = generate_naive_config(
         model_path=args.model_path,
         total_gpus=args.total_gpus,

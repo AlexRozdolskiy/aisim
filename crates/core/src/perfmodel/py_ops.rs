@@ -48,8 +48,8 @@ use crate::operators::attention::default_lane_order;
 use crate::operators::dsa::DsaProjectionQuants;
 use crate::operators::{
     ContextAttentionOp, ContextMlaOp, CustomAllReduceOp, ElementwiseOp, EmbeddingOp,
-    EncoderAttentionOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, MhcModuleOp, MlaBmmOp,
-    MlaModuleOp, NcclOp, Op, P2POp,
+    EncoderAttentionOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp,
+    MhcModuleOp, MlaBmmOp, MlaModuleOp, NcclOp, Op, P2POp,
 };
 
 // ---------------------------------------------------------------------------
@@ -132,6 +132,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
     match &op {
         Op::Gemm(_) => wrap!(PyGemm),
         Op::Embedding(_) => wrap!(PyEmbedding),
+        Op::HostEmbedding(_) => wrap!(PyHostEmbedding),
         Op::Elementwise(_) => wrap!(PyElementWise),
         Op::ContextAttention(_) => wrap!(PyContextAttention),
         Op::GenerationAttention(_) => wrap!(PyGenerationAttention),
@@ -230,6 +231,13 @@ inner_accessor!(
     Embedding,
     EmbeddingOp,
     "Embedding"
+);
+inner_accessor!(
+    host_embedding,
+    host_embedding_mut,
+    HostEmbedding,
+    HostEmbeddingOp,
+    "HostEmbedding"
 );
 inner_accessor!(
     elementwise,
@@ -578,6 +586,93 @@ impl PyEmbedding {
     #[setter(_seq_split)]
     fn set_seq_split(mut slf: PyRefMut<'_, Self>, value: u32) -> PyResult<()> {
         slf.as_super().embedding_mut()?.seq_split = value;
+        Ok(())
+    }
+}
+
+/// Pinned-host embedding gather: zero GPU resident weights, host-interconnect bandwidth.
+#[pyclass(
+    extends = PyOperation,
+    subclass,
+    name = "HostEmbedding",
+    module = "aisim_core._native"
+)]
+pub struct PyHostEmbedding;
+
+#[pymethods]
+impl PyHostEmbedding {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _CP_AWARE: bool = true;
+
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "tokens";
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, row_size, column_size, *, seq_split=1, quant_mode=None))]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        row_size: u32,
+        column_size: u32,
+        seq_split: u32,
+        quant_mode: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let inner = Op::HostEmbedding(HostEmbeddingOp {
+            name,
+            scale_factor,
+            vocab_size: row_size,
+            hidden_size: column_size,
+            quant_mode: match quant_mode {
+                Some(mode) => gemm_quant(mode)?,
+                None => GemmQuantMode::Bfloat16,
+            },
+            seq_split,
+        });
+        Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyHostEmbedding))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().host_embedding()?;
+        let args =
+            (o.name.clone(), o.scale_factor, o.vocab_size, o.hidden_size).into_pyobject(py)?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("seq_split", o.seq_split)?;
+        kwargs.set_item("quant_mode", enum_token(&o.quant_mode))?;
+        Ok((args, kwargs))
+    }
+
+    #[getter(_quant_mode)]
+    fn quant_mode<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py_enum_member(
+            py,
+            "GEMMQuantMode",
+            &enum_token(&slf.as_super().host_embedding()?.quant_mode),
+        )
+    }
+
+    #[getter(_row_size)]
+    fn row_size(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.vocab_size)
+    }
+
+    #[getter(_column_size)]
+    fn column_size(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.hidden_size)
+    }
+
+    #[getter(_seq_split)]
+    fn seq_split(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.seq_split)
+    }
+
+    #[setter(_seq_split)]
+    fn set_seq_split(mut slf: PyRefMut<'_, Self>, value: u32) -> PyResult<()> {
+        slf.as_super().host_embedding_mut()?.seq_split = value;
         Ok(())
     }
 }
@@ -4507,6 +4602,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOperation>()?;
     m.add_class::<PyGemm>()?;
     m.add_class::<PyEmbedding>()?;
+    m.add_class::<PyHostEmbedding>()?;
     m.add_class::<PyElementWise>()?;
     m.add_class::<PyContextAttention>()?;
     m.add_class::<PyGenerationAttention>()?;

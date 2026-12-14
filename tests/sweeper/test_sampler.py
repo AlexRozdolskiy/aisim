@@ -726,6 +726,26 @@ def test_bayesian_batch_exhausts_all_nine_points_once():
     assert sampler.suggest(16) == []
 
 
+def test_finite_bayesian_retry_limit_is_per_complete_configuration():
+    branch = replace(
+        _branch(),
+        knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    sampler = make_branch_sampler(branch, study_id="bounded-retries", algorithm="bayesian", first_batch_size=16)
+    suggestions = sampler.suggest(16)
+    expected = {(s.parallel_config, canonical_json(s.selection)) for s in suggestions}
+    assert len(expected) == 9
+    for suggestion in suggestions:
+        sampler.retry(suggestion)
+    retried = sampler.suggest(16)
+    assert len(retried) == 9
+    assert {(s.parallel_config, canonical_json(s.selection)) for s in retried} == expected
+    for suggestion in retried:
+        sampler.retry(suggestion)
+    assert sampler.exhausted
+    assert sampler.suggest(16) == []
+
+
 @pytest.mark.parametrize("first_batch_size", [12, 16])
 def test_finite_bayesian_batch_refills_skewed_conditional_arms(first_batch_size):
     branch = replace(

@@ -43,11 +43,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
     required = {
         "aisim/generator/api.py",
         "aisim/logging_utils.py",
-        "aisim/sdk/_compat.py",
-        "aisim/sdk/config_adapter/__init__.py",
-        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
-        "aisim/sdk/engine.py",
-        "aisim/sdk/task_v2.py",
+        "aisim_core/sdk/engine.py",
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in required:
@@ -86,11 +82,11 @@ def test_infra_scan_rejects_gap_skill_tool_dataset_report_and_web_payloads(verif
     assert verifier._infra_entries(names) == sorted(names)
 
 
-def test_config_adapter_readme_remains_repository_only(verifier):
+def test_source_payloads_hold_collector_files_and_no_released_config_adapter(verifier):
     payload = verifier._source_payloads()
 
-    assert "aisim/sdk/config_adapter/README.md" not in payload
-    assert "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json" in payload
+    # The estimate-request adapter that wheels up to 0.15.0 shipped is a test fixture now.
+    assert not any("sdk/config_adapter/" in name or "released_config_adapter" in name for name in payload)
     assert "collector/cases/base_ops/mla_module.yaml" in payload
     assert "collector/fpm_forward/runtime/fpm_exec.sh" in payload
 
@@ -151,7 +147,7 @@ def test_rust_crate_package_rejects_infra_roots(verifier, monkeypatch, root):
         verifier._verify_rust_crate_package()
 
 
-@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core"])
+@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core", "aisim/sdk"])
 def test_release_verifier_rejects_removed_import_packages(verifier, tmp_path, package):
     wheel = tmp_path / "aisim-1.2.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
@@ -177,7 +173,6 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
             "aisim/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
-            "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
             "aisim_core/sdk/engine.py",
@@ -196,9 +191,40 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
 
 
 def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(verifier, monkeypatch, tmp_path):
-    wheel = _release_wheel(tmp_path, verifier)
+    wheel = _release_wheel(
+        tmp_path,
+        verifier,
+        extra=["aisim/config_adapter.py", "aisim/config_adapter/config/server_knob_groups.yaml"],
+    )
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
+
+
+@pytest.mark.parametrize(
+    "retired",
+    [
+        "aisim/sdk/config_adapter/",
+        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
+        "aisim/sdk/config_adapter/native.so",
+        "aisim/sdk/inference_session.py",
+        "aisim/sdk/moe_comm_resolver.py",
+        "aisim/sdk/pareto_analysis.py",
+        "aisim/sdk/picking.py",
+        "aisim/sdk/predict.py",
+        "aisim/sdk/predictor.py",
+        "aisim/sdk/speculative.py",
+        "aisim/sdk/sweep.py",
+        "aisim/sdk/task_v1_compat.py",
+        "aisim/sdk/task_v2.py",
+        "aisim/generator/module_bridge.py",
+    ],
+)
+def test_release_verifier_rejects_retired_aic_archive_members(verifier, monkeypatch, tmp_path, retired):
+    wheel = _release_wheel(tmp_path, verifier, extra=[retired])
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="retired AIC payload") as exc:
+        verifier._verify_wheel(wheel, set())
+    assert retired in str(exc.value)
 
 
 def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch, tmp_path):

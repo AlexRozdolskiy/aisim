@@ -1570,7 +1570,7 @@ class BaseBackend:
     ) -> dict:
         """Fraction-based KV budget kwargs for the static path.
 
-        A user-configured ``free_gpu_memory_fraction`` (Task / estimate API)
+        A user-configured ``free_gpu_memory_fraction``
         always wins; the backend default — possibly version-dependent (vLLM
         0.14/0.19 ship 0.90, 0.22+ ship 0.92) or capacity-derived (SGLang) —
         is the fallback. Backends without any default return ``{}``, which
@@ -1767,9 +1767,8 @@ class BaseBackend:
 
         ``runtime_config.isl`` is the text-only isl; the visual context tokens
         implied by the config's image fields are added here, exactly as
-        ``run_static`` / ``run_agg`` do, so direct callers (e.g.
-        ``InferenceSession.run_mixed``) get the effective sequence length
-        without pre-adjusting the config.
+        ``run_static`` / ``run_agg`` do, so direct callers get the effective
+        sequence length without pre-adjusting the config.
         """
         isl = int(runtime_config.isl or 0)
         osl = int(runtime_config.osl or 0)
@@ -1978,8 +1977,7 @@ class BaseBackend:
         ctx_tokens = kwargs.get("ctx_tokens")
         assert ctx_tokens is not None, "ctx_tokens is required"
         # None (or an omitted kwarg) means the caller did not model speculative
-        # progress here; the summary then stays eligible for the upper-layer
-        # post-hoc projection (SpeculativeDecodingProfile.project_summary).
+        # progress here; the run then schedules one token per decode iteration.
         _explicit_progress = kwargs.pop("decode_tokens_per_iteration", None)
         speculative_scheduling = _explicit_progress is not None
         decode_tokens_per_iteration = float(_explicit_progress) if speculative_scheduling else 1.0
@@ -2375,9 +2373,8 @@ class BaseBackend:
         }
         if speculative_scheduling:
             # Recorded only when the caller explicitly supplied the progress:
-            # its presence tells SpeculativeDecodingProfile.project_summary
-            # that the scheduler already modeled it, so the post-hoc scalar
-            # projection must not be applied on top.
+            # its presence tells a reader of the summary that the scheduler
+            # already modeled it, so no scalar projection may be applied on top.
             per_ops_data["scheduling"]["decode_tokens_per_iteration"] = decode_tokens_per_iteration
         if encoder_latency_dict:
             per_ops_data["encoder"] = dict(encoder_latency_dict)
@@ -2411,8 +2408,8 @@ class BaseBackend:
 
         Note: this legacy sweep is not speculation-aware — it never forwards
         ``decode_tokens_per_iteration`` to :meth:`run_agg`, so its TPOT filter
-        compares unprojected values. Speculative workloads should use the
-        ``sweep.py`` path via ``predict_agg_worker``.
+        compares unprojected values. Speculative workloads should call
+        :meth:`run_agg` with ``decode_tokens_per_iteration`` instead.
 
         Args:
             model: the model to be tested

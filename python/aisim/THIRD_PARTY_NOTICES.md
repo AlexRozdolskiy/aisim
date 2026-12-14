@@ -525,7 +525,7 @@ NOTICE exists.
 
 The speculation SDK, compatibility exports, task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
 
-Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim/sdk/speculation/`, `python/aisim/src/aisim_core/sdk/speculation/`, `python/aisim/src/aisim/sdk/{speculative,task_v2}.py`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
+Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim_core/sdk/speculation/`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
 
 Upstream source:
 https://github.com/ai-dynamo/aiconfigurator/tree/6290c161a354da5250c391bd43372b2e9c6f4a51
@@ -3590,3 +3590,19 @@ https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d84
 
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
+
+## vLLM `nemotron_shortcut` model description
+
+`python/aisim/src/aisim_core/sdk/nemotron_shortcut.py` and
+`python/aisim/src/aisim_core/sdk/models/nemotron_shortcut.py` are modified adaptations of
+vLLM at immutable commit `418af607309d819bf091229bcc3d8ca8e5ce007f`:
+`vllm/models/nemotron_shortcut/nvidia/model.py`, `gdp.py` and `moe/layer.py`
+(layer kinds, GDP/attention/MoE parameter shapes and tensor-parallel sharding),
+and the module-exclusion rule in
+`vllm/model_executor/layers/quantization/modelopt.py`.
+Source: https://github.com/vllm-project/vllm/tree/418af607309d819bf091229bcc3d8ca8e5ce007f/vllm/models/nemotron_shortcut
+Copyright contributors to the vLLM project. Apache-2.0 (included in `LICENSE`).
+Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091229bcc3d8ca8e5ce007f/LICENSE
+
+Modified by NVIDIA to describe the configuration and resident weights without
+building layers; no GPU implementation or measured timing is copied.

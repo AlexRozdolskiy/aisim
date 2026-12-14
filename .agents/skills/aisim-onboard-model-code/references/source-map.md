@@ -12,9 +12,7 @@ and the package READMEs are the reference, and the rule files win over this page
 
 ## Model code
 
-Edit the canonical modules under `python/aisim/src/aisim_core/`. The modules under
-`python/aisim/src/aisim/sdk/` are compatibility aliases: a class added only there does not
-extend the model registry.
+Edit the canonical modules under `python/aisim/src/aisim_core/`.
 
 | Path under `python/aisim/src/aisim_core/` | What it holds |
 | --- | --- |

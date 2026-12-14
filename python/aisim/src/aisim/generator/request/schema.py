@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed public input contract for the generator (design: generator_request_design.md).
 
-`GeneratorRequest` is the boundary type every caller (CLI, SDK bridge, naive)
+`GeneratorRequest` is the boundary type every caller (CLI, Sweeper, naive)
 lowers into. It is a thin, validated, self-documenting contract; the adapter in
 `legacy.py` lowers it to the exact legacy params dict the render pipeline already
 consumes, so adopting the request changes nothing about generated output.

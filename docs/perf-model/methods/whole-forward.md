@@ -96,7 +96,9 @@ operation's `recurrent_state_dtype` field. The Python native binding exposes
 the recorded value as `KDAKernel._recurrent_state_dtype`. When upgrading
 from schema 31 or rolling back to it, regenerate saved binary engine specs
 from their model configuration using the destination version. Kimi K3.1
-appends fused all-reduce at tag 51 and fused MoE at tag 52.
+appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
+`HostEmbedding` appends at tag 53 while preserving existing v33 encodings
+(pre-tag-53 readers reject tag 53 on decode).
 
 ## Hybrid FPM/OP deprecation and migration
 

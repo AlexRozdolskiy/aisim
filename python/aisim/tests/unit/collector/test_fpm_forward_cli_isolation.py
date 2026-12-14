@@ -318,12 +318,13 @@ def test_generator_arguments_without_fpm_op_fail_closed(tmp_path):
 @pytest.mark.parametrize("limit", [0, -1])
 def test_run_inputs_refuse_a_cell_limit_below_one_before_a_plan_is_resolved(monkeypatch, limit):
     resolved = []
-    monkeypatch.setattr("collector.fpm_forward.entry.resolve_inputs", lambda *inputs: resolved.append(inputs) or "plan")
+    inputs = (object(), {})
+    monkeypatch.setattr("collector.fpm_forward.entry.resolve_inputs", lambda *args: resolved.append(args) or inputs)
     with pytest.raises(ValueError, match="^fpm_forward --limit must be a positive cell count$"):
         resolve_run_inputs(SimpleNamespace(limit=limit, smoke=True), None)
     assert resolved == []
     # A limit of one cell is the smallest that resolves.
-    assert resolve_run_inputs(SimpleNamespace(limit=1, smoke=True), None) == "plan"
+    assert resolve_run_inputs(SimpleNamespace(limit=1, smoke=True, resume=False), None) == inputs
     assert len(resolved) == 1
 
 

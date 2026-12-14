@@ -83,7 +83,6 @@ def _verify_payload() -> None:
             "aisimulate_core/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
-            "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
             "aisim_core/sdk/engine.py",
@@ -112,6 +111,8 @@ def _verify_payload() -> None:
             ".agents/",
             # AISim distributes no model configuration: a run downloads one or reads a local directory.
             "/model_configs/",
+            # AISim 0.15.0 is the last release that ships the aliases of the core SDK.
+            "aisim/sdk/",
         ),
     )
 
@@ -138,7 +139,7 @@ def _verify_imports() -> None:
     importlib.import_module("collector.fpm_forward")
     if core.AicEngine is not runtime.AicEngine or compatibility_runtime.AicEngine is not runtime.AicEngine:
         raise RuntimeError("AicEngine identity differs across canonical native bindings")
-    for name in ("aiconfigurator", "aiconfigurator_core"):
+    for name in ("aiconfigurator", "aiconfigurator_core", "aisim.sdk"):
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError(f"removed legacy import namespace is still installed: {name}")
 
@@ -167,11 +168,8 @@ def _verify_imports() -> None:
         ("rust_engine_step", "ForwardPassPerfOptions"),
     ):
         canonical = importlib.import_module(f"aisim_core.sdk.{module_name}")
-        legacy = importlib.import_module(f"aisim.sdk.{module_name}")
         if getattr(sdk, public_name) is not getattr(canonical, public_name):
             raise RuntimeError(f"SDK facade export {public_name} lost object identity")
-        if legacy is not canonical or getattr(legacy, public_name) is not getattr(canonical, public_name):
-            raise RuntimeError(f"legacy SDK alias for {module_name}.{public_name} lost object identity")
 
 
 def _exercise_engine() -> None:

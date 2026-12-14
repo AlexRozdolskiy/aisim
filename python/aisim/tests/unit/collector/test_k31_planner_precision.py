@@ -221,6 +221,16 @@ def inputs(tmp_path, monkeypatch, request):
     }
 
 
+def probe_context(inputs):
+    # The synthetic K31 fixture runs TP2 on one four-GPU GB300 node.
+    return {
+        "schema_version": runtime_probe.LAUNCH_SCHEMA,
+        "launch": inputs["runtime_launch"],
+        "bundle_sha256": inputs["runtime_instrumentation"].sha256,
+        "node_layout": {"nodes": 1, "gpus_per_node": 2},
+    }
+
+
 def bind(inputs):
     return planner._observed_k31_capability(**{**inputs, "profile": load_fpm_profile(inputs["profile"])})
 
@@ -413,6 +423,7 @@ def test_formal_plan_uses_observed_precision_and_keeps_final_launch_validation(
         fpm_profile=inputs["profile"],
         runtime_instrumentation=inputs["runtime_instrumentation"],
         runtime_launch=inputs["runtime_launch"],
+        runtime_probe_context=probe_context(inputs),
         generator_overrides=runtime_probe.probe_generator_overrides(inputs["runtime_launch"]),
     )
     plan = planner.build_collection_plan(**plan_args)
@@ -478,6 +489,7 @@ def test_formal_plan_freezes_the_bundle_used_for_precision_validation(inputs, mo
         fpm_profile=inputs["profile"],
         runtime_instrumentation=bundle.manifest_path,
         runtime_launch=inputs["runtime_launch"],
+        runtime_probe_context=probe_context(inputs),
         generator_overrides=runtime_probe.probe_generator_overrides(inputs["runtime_launch"]),
     )
     assert calls == [True]
@@ -867,6 +879,7 @@ def test_onboarding_capacity_override_preserves_measured_minimum(inputs, registe
             fpm_profile=inputs["profile"],
             runtime_instrumentation=inputs["runtime_instrumentation"],
             runtime_launch=inputs["runtime_launch"],
+            runtime_probe_context=probe_context(inputs),
             generator_overrides=runtime_probe.probe_generator_overrides(inputs["runtime_launch"]),
         )
         assert plan.fpm_profile.deployments[0].resources.runtime_memory.kv_cache_bytes == observed - page
@@ -958,6 +971,7 @@ def test_native_state_rendering_checks_decode_warmup_before_scheduling(inputs, s
         fpm_profile=inputs["profile"],
         runtime_instrumentation=inputs["runtime_instrumentation"],
         runtime_launch=inputs["runtime_launch"],
+        runtime_probe_context=probe_context(inputs),
         generator_overrides=base,
     )
     if switch is not None:

@@ -22,9 +22,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
-from tools.support_matrix.support_matrix import MatrixTask
+from tools.support_matrix.support_matrix import MatrixTask, a2a_covers_parallel, resolve_model_config_moe_comm
 
-from aisim.sdk.moe_comm_resolver import a2a_covers_parallel, resolve_model_config_moe_comm
 from aisim_core.sdk import common
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model

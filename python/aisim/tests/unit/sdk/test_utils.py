@@ -1427,6 +1427,16 @@ class TestGemma4MixModelBuilder:
         assert model.get_kvcache_max_tokens(saturated) == model._context_length == 262144
         assert model.get_kvcache_max_tokens(saturated * 1000) == model._context_length
 
+    def test_get_kvcache_max_tokens_saturated_without_context_length(self):
+        """A checkpoint with no declared context remains unknown, the same as zero,
+        instead of failing on the comparison."""
+        model = self._make_model(self._make_model_config(), layer_types=["sliding_attention"] * 6)
+        saturated = model.get_kvcache_bytes_per_sequence(model._context_length)
+        model._context_length = 0
+        unknown = model.get_kvcache_max_tokens(saturated)
+        model._context_length = None
+        assert model.get_kvcache_max_tokens(saturated) == unknown > 0
+
     def test_set_gemma4_config_rejects_wrong_type(self):
         """Passing a HybridMoEConfig (or any non-Gemma4MixConfig) raises."""
         model = Gemma4MixModel(

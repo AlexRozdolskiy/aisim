@@ -1821,6 +1821,8 @@ class Sweeper:
                         seed=_branch_sampler_seed(sweep.seed, branch.deployment_mode),
                     )
                     if sampler_factory is make_branch_sampler:
+                        # Fix sampler selection from the initial allocation;
+                        # later budget redistribution does not replace a study.
                         sampler_kwargs["first_batch_size"] = min(per_round, branch_budget)
                 branch_states.append(
                     _BranchSearchState(

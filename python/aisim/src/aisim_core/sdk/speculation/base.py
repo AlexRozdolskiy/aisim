@@ -21,9 +21,12 @@ automatically (same idiom as the model registry). Identity is content-based:
 parameters, and the draft checkpoint config — never a display name — so two
 same-named community drafts with different configs are mechanically distinct.
 
-Accepted-token progress deliberately stays OUT of this layer: aic-core owns
-iteration cost only; the upper prediction layer applies acceptance
-assumptions (see ``aisim.sdk.speculative``).
+Accepted-token progress deliberately stays OUT of this layer: the caller
+converts its accepted-draft-token assumption to output tokens per iteration
+when calling ``run_agg`` with
+``decode_tokens_per_iteration=model.spec_scheme.expected_progress(accepted_tokens)``.
+For three n-gram draft tokens and 1.5 accepted draft tokens, this is 2.5 output
+tokens per iteration, including the bonus/anchor token.
 """
 
 from __future__ import annotations

@@ -236,6 +236,15 @@ aisim predict --stack engine -c "$FPM_RUN/predict.yaml" \
 and 8 GPUs; `requests.jsonl` contains the two request records. Use a fresh
 output directory for another run.
 
+Kimi K3 keeps a KDA state for every request, and this YAML sets no
+`state_cache`. The prediction therefore reserves the
+[default estimate](../../replay/engine/kv-cache.md#default-estimate-for-kimi-k3)
+and prints a warning: 61,046,784 bytes per request per rank, which is three of
+the logical blocks. `prediction.json` reports it under `state_cache.aggregated`
+with `source: default_estimate`. The published profile records timing and the
+pool geometry below, not the state the engine allocated, so this run checks
+timing Replay. It does not validate cache capacity.
+
 The source engine reported 2,176 physical pool blocks, including one reserved
 null block. This example supplies 2,175 usable blocks and the **logical DCP
 block size 12,288**, derived from physical block size 1,536 × DCP8. The requested

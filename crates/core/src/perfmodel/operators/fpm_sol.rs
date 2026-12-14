@@ -70,7 +70,7 @@ use crate::operators::DsaModuleOp;
 use crate::operators::op::Op;
 use crate::operators::{
     ContextAttentionOp, CustomAllReduceOp, ElementwiseOp, EmbeddingOp, GemmOp,
-    GenerationAttentionOp, MoEDispatchOp, MoeOp, NcclOp, P2POp,
+    GenerationAttentionOp, HostEmbeddingOp, MoEDispatchOp, MoeOp, NcclOp, P2POp,
 };
 use crate::perf_database::PerfDatabase;
 use crate::perf_database::dsa::{
@@ -120,6 +120,7 @@ pub(crate) fn op_sol_latency_ms(
         )),
         Op::Gemm(o) => Ok(gemm_sol(o, spec, x)),
         Op::Embedding(o) => Ok(embedding_sol(o, spec, x)),
+        Op::HostEmbedding(o) => host_embedding_sol(o, spec, x),
         Op::Elementwise(o) => Ok(elementwise_sol(o, spec, x)),
         Op::ContextAttention(o) => Ok(context_attention_sol(o, spec, batch, s, prefix)),
         Op::GenerationAttention(o) => Ok(generation_attention_sol(o, spec, batch, s)),
@@ -258,6 +259,11 @@ fn embedding_sol(op: &EmbeddingOp, spec: &SystemSpec, x: f64) -> f64 {
         spec,
         tokens * op.hidden_size as f64 * op.quant_mode.mapping().memory,
     ) * op.scale_factor
+}
+
+fn host_embedding_sol(op: &HostEmbeddingOp, spec: &SystemSpec, x: f64) -> Result<f64, AicError> {
+    let tokens = ceil_div(x, op.seq_split.max(1) as f64);
+    op.sol_ms(spec, tokens)
 }
 
 /// elementwise.py:49-66 over the folded `bytes_per_token` wire form (see the

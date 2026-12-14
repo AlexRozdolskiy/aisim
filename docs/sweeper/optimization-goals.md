@@ -281,8 +281,8 @@ for [deployment generation](deployment-generation.md#3-render-the-selected-candi
   creates round-based Vizier studies. Its default algorithm is `DEFAULT`, subject
   to the [algorithm override](search-space.md#sampler-algorithm-override).
   When `sweep.max_trials` is set, `sweep.algorithm` selects the seeded Bayesian
-  or random sampler. A finite branch whose size bound fits in its first batch and
-  allocated budget uses sampling without replacement even with `bayesian`; see
+  or random sampler. A finite branch whose size bound fits in its initial batch
+  allocation and trial budget uses sampling without replacement even with `bayesian`; see
   [optimizer controls](search-space.md#optimizer-controls). Larger or continuous
   branches keep adaptive search. The unified CLI always supplies this total-trial budget
   from `optimizer.max_trials`; `optimizer.algorithm` selects `bayesian` or

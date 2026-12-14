@@ -742,6 +742,12 @@ def _safe_value(thunk) -> float | _ErrorSentinel:
 # Disagg surface definition, frozen with the goldens: the per-phase latency
 # correction scales of a single-point disagg estimate, and the TTFT correction
 # its rate-matching row applies to the prefill phase.
+# Source: the defaults of the AIC SDK that AISim 0.15.0 last shipped and that
+# is now removed (`python/aisim/src/aisim/sdk/`):
+# `Task.prefill_latency_correction` and `Task.decode_latency_correction`
+# (`task_v2.py`), and `Task.autoscale_ttft_correction_factor` (`task_v2.py`,
+# also `picking.py` and `sweep.py`). They are pinned here because the goldens
+# were captured with them; do not change them.
 DISAGG_PREFILL_LATENCY_CORRECTION_SCALE = 1.1
 DISAGG_DECODE_LATENCY_CORRECTION_SCALE = 1.08
 DISAGG_TTFT_CORRECTION_FACTOR = 1.8

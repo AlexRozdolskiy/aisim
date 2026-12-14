@@ -233,7 +233,7 @@ optimizer:
 
 | Knob | Default | Default Range | Preset | Rules |
 |---|---:|---|---|---|
-| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`; finite branches whose size bound fits in the first batch use sampling without replacement. |
+| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`; finite branches whose size bound fits in the initial batch allocation use sampling without replacement. |
 | `optimizer.max_trials` | `320` | `x` | `-` | Positive total trial budget. |
 | `optimizer.parallelism` | `16` | `x` | `-` | Positive. |
 | `optimizer.candidate_timeout_seconds` | `600` | `x` | `-` | Positive wall-clock limit per candidate. |
@@ -246,13 +246,17 @@ failures and timeouts. The summary separately reports actual evaluations and cac
 are being materialized or replayed. Suggestion time is reported at the end.
 
 `bayesian` normally selects the seeded Bayesian sampler. If a conservative bound
-on a finite branch's size fits in its first batch and allocated trial budget, it
+on a finite branch's size fits in its initial batch allocation and trial budget, it
 instead uses the random sampler to visit every legal point without replacement
-and then signals exhaustion.
+and then signals exhaustion. This fallback allows at most one retry per complete
+configuration after a timeout or host-resource refusal, within the trial budget.
 The bound includes supported backend/topology pairs, integer and adapter choices,
 and expanded conditional arms. The CLI first batch is bounded by
-`optimizer.parallelism` and the branch's share of `optimizer.max_trials`. Larger
-or continuous spaces keep adaptive Bayesian search.
+`optimizer.parallelism` and the branch's initial share of `optimizer.max_trials`.
+Sampler selection happens before any branch runs; trials inherited from an exhausted
+branch do not change that selection, even if they make the later branch's first
+ask large enough to cover its finite space. Larger or continuous spaces keep
+adaptive Bayesian search.
 
 `random` visits shuffled legal backend/topology pairs before returning to their scheduler
 and workload domains. Finite complete configurations are sampled without replacement,
