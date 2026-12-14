@@ -31,6 +31,10 @@ class _ExplicitSystemsPaths(list[str]):
     """Concrete SDK roots retain their precedence even when they name a composed default."""
 
 
+class _DefaultSystemsPaths(list[str]):
+    """Retain symbolic default discovery across revision and environment changes."""
+
+
 # A literal SDK ``default`` remains ambient discovery; a concrete root is pinned.
 _SYSTEMS_PATHS: list[str] | None = None
 _REQUEST_SYSTEM_SPECS: ContextVar[dict | None] = ContextVar("aisim_request_system_specs", default=None)
@@ -157,7 +161,7 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
         else [os.fspath(entry) for entry in raw_paths if entry is not None]
     )
     only_default = all(str(entry).strip().lower() == "default" for entry in entries)
-    _SYSTEMS_PATHS = resolved_paths if only_default else _ExplicitSystemsPaths(resolved_paths)
+    _SYSTEMS_PATHS = _DefaultSystemsPaths(resolved_paths) if only_default else _ExplicitSystemsPaths(resolved_paths)
     _drop_systems_caches()
 
 
@@ -179,7 +183,9 @@ def restore_systems_paths(previous: list[str] | None) -> None:
     global _SYSTEMS_PATHS
     if previous is not None:
         set_systems_paths(previous)
-        if not isinstance(previous, _ExplicitSystemsPaths):
+        if isinstance(previous, _DefaultSystemsPaths):
+            _SYSTEMS_PATHS = _DefaultSystemsPaths(_SYSTEMS_PATHS)
+        elif not isinstance(previous, _ExplicitSystemsPaths):
             _SYSTEMS_PATHS = list(_SYSTEMS_PATHS)
         return
     _SYSTEMS_PATHS = None
@@ -201,7 +207,15 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 def get_systems_paths() -> list[str]:
     # Resolving the default must not turn it into an override: later hardware-only lookups and staging
     # must not see it, and the default loader caches by request revision, which an override would bypass.
-    return [_default_systems_path()] if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+    from aisim_core.sdk.rust_engine_step import _is_default_systems_roots
+
+    if (
+        _SYSTEMS_PATHS is None
+        or isinstance(_SYSTEMS_PATHS, _DefaultSystemsPaths)
+        or (not isinstance(_SYSTEMS_PATHS, _ExplicitSystemsPaths) and _is_default_systems_roots(_SYSTEMS_PATHS))
+    ):
+        return [_default_systems_path()]
+    return list(_SYSTEMS_PATHS)
 
 
 def hardware_systems_paths() -> list[str]:

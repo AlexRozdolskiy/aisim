@@ -1353,22 +1353,22 @@ def _resolve_forward_pass_systems_paths(
     if not entries:
         from aisim_core.sdk import perf_database
 
+        active = perf_database.explicit_systems_paths()
+        if active is not None and (
+            isinstance(active, perf_database._DefaultSystemsPaths)
+            or (not isinstance(active, perf_database._ExplicitSystemsPaths) and _is_default_systems_roots(active))
+        ):
+            # set_systems_paths("default") is ambient discovery, even if a
+            # previous request expanded it at a different dataset revision.
+            active = None
         # Unset roots follow the SDK's configured roots. With no override held, an environment root is used before
         # the default dataset is composed (and, on a cold cache, fetched).
-        if env_root is not None and perf_database.explicit_systems_paths() is None:
+        if env_root is not None and active is None:
             entries = (env_root,)
         else:
-            if not resolve_default and perf_database.explicit_systems_paths() is None:
+            if not resolve_default and active is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-        if (
-            env_root is not None
-            and _is_default_systems_roots(entries)
-            and not isinstance(perf_database.explicit_systems_paths(), perf_database._ExplicitSystemsPaths)
-        ):
-            # Ambient discovery may replace an already composed default; roots
-            # explicitly supplied by this request remain pinned.
-            entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():

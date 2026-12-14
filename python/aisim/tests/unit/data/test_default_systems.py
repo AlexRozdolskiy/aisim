@@ -430,7 +430,8 @@ def test_default_policy_and_tables_share_the_requests_resolved_revision(tree, pu
         assert perf_database.get_systems_paths() == [str(new_root)]
 
 
-def test_replay_default_cannot_reuse_an_earlier_root_when_its_pin_is_missing(published, monkeypatch):
+@pytest.mark.parametrize("sdk_roots", ["unset", "default", "restored_default"])
+def test_replay_default_cannot_reuse_an_earlier_root_when_its_pin_is_missing(published, monkeypatch, sdk_roots):
     from aisim_core.sdk import perf_database
     from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
@@ -441,12 +442,35 @@ def test_replay_default_cannot_reuse_an_earlier_root_when_its_pin_is_missing(pub
     with data_download_budget(revisions=(("o/n", "main", SHA),)):
         root = _resolve_forward_pass_systems_paths(())
         assert Path(root[0], ds.MARKER).is_file()
+        if sdk_roots != "unset":
+            perf_database.set_systems_paths("default")
+    if sdk_roots == "restored_default":
+        previous = perf_database.explicit_systems_paths()
+        perf_database.set_systems_paths(None)
+        perf_database.restore_systems_paths(previous)
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     with (
         data_download_budget(revisions=(("o/n", "main", "c" * 40),)),
         pytest.raises(MissingDataError, match="offline.*no fallback"),
     ):
         _resolve_forward_pass_systems_paths(())
+
+
+def test_retained_sdk_default_does_not_fetch_during_schema_validation(published, monkeypatch):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    with data_download_budget(revisions=(("o/n", "main", SHA),)):
+        perf_database.set_systems_paths("default")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    with data_download_budget(revisions=(("o/n", "main", "c" * 40),)):
+        assert _resolve_forward_pass_systems_paths((), resolve_default=False) == []
+        with pytest.raises(MissingDataError, match="offline.*no fallback"):
+            perf_database.get_systems_paths()
 
 
 @pytest.mark.parametrize("revision", [SHA, "main"])

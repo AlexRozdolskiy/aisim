@@ -572,6 +572,28 @@ impl AicTimingConfig {
             })
     }
 
+    fn validate_capacity_backend_version(&self) -> Result<()> {
+        // Saved and learned identities may retain an alias or an unknown
+        // release. Ordinary timing and capacity must use the same selection.
+        if self
+            .estimator_config
+            .get("state_snapshot")
+            .is_none_or(serde_json::Value::is_null)
+            && !matches!(
+                self.estimation_mode,
+                Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
+            )
+            && let Some(version) = &self.capacity_backend_version
+        {
+            ensure!(
+                version == self.resolved_backend_version(),
+                "capacity_backend_version ({version}) conflicts with the ordinary timing backend_version ({})",
+                self.resolved_backend_version()
+            );
+        }
+        Ok(())
+    }
+
     fn resolved_memory_fraction(&self) -> Result<(&'static str, f64)> {
         for (name, value) in [
             ("gpu_memory_utilization", self.gpu_memory_utilization),
@@ -2631,6 +2653,9 @@ fn aic_capacity_kwargs<'py>(
     config: &AicTimingConfig,
     role: &ReplayRoleConfig,
 ) -> PyResult<Bound<'py, PyDict>> {
+    config
+        .validate_capacity_backend_version()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let (memory_fraction_kind, memory_fraction_value) = config
         .resolved_memory_fraction()
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -2826,6 +2851,7 @@ fn materialize_aic_capacity(
     capacity_is_explicit: bool,
     estimate: impl FnOnce(&AicTimingConfig, &ReplayRoleConfig) -> Result<usize>,
 ) -> Result<()> {
+    config.validate_capacity_backend_version()?;
     if let Some(speculation) = &config.speculation
         && let Some(message) = crate::engine::speculation::speculative_capacity_mismatch(
             &speculation.kind,
@@ -8504,6 +8530,7 @@ mod tests {
             let mut config = aic_config();
             config.backend_version = Some("current".into());
             config.capacity_backend_version = Some("1.0".into());
+            config.estimation_mode = Some(EstimationMode::FpmRegression);
             let role = aggregated_role(&ReplayEngineConfig::default());
             let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
             assert_eq!(
@@ -8526,7 +8553,44 @@ mod tests {
                 .get("capacity_backend_version")
                 .is_none()
             );
+            // An op-level snapshot can also retain an authored alias; the
+            // validated sizing release must not overwrite its timing identity.
+            config.estimation_mode = Some(EstimationMode::OpLevel);
+            config.estimator_config.insert(
+                "state_snapshot".into(),
+                serde_json::json!({"path": "saved-state"}),
+            );
+            assert!(aic_capacity_kwargs(py, &config, &role).is_ok());
+            assert_eq!(config.backend_version.as_deref(), Some("current"));
         });
+    }
+
+    #[test]
+    fn ordinary_capacity_rejects_conflicting_wire_release_before_estimation() {
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        for version in [None, Some("0.32.0"), Some("0.30.0")] {
+            let config: AicTimingConfig = serde_json::from_value(serde_json::json!({
+                "model": "test-model", "backend": "vllm", "system": "h200_sxm",
+                "backend_version": "0.32.0", "capacity_backend_version": version,
+                "estimation_mode": "op_level",
+            }))
+            .unwrap();
+            let result = materialize_aic_capacity(&config, &mut role, false, |config, _| {
+                assert_ne!(config.capacity_backend_version.as_deref(), Some("0.30.0"));
+                Ok(321)
+            });
+            if version == Some("0.30.0") {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("capacity_backend_version")
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(role.rank.num_gpu_blocks, 321);
+            }
+        }
     }
 
     #[test]

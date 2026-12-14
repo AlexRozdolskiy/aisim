@@ -1589,6 +1589,50 @@ def _snapshot_replay_request(native_dataset, tmp_path, *, saved_version):
     return raw
 
 
+@pytest.mark.parametrize("capacity_version", [None, "1.0", "2.0"])
+@pytest.mark.parametrize("null_snapshot", [False, True])
+def test_native_ordinary_timing_validates_capacity_release_before_sizing(
+    native_dataset, tmp_path, monkeypatch, capacity_version, null_snapshot
+):
+    from aisim import _runtime
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import _materialize_engine_execution_spec
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction
+
+    _, systems, _ = native_dataset
+    # Both releases are queryable and contain tables, so the conflicting
+    # release is not rejected merely because its measurements are absent.
+    for family in ("gemm", "attention"):
+        base = systems / f"data/h200_sxm/{family}/vllm"
+        shutil.copytree(base / "1.0", base / "2.0")
+    (systems / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "2.0", previous: "1.0"}}\noverrides: {}\n'
+    )
+    raw = _snapshot_replay_request(native_dataset, tmp_path, saved_version="1.0")
+    raw["engine"].update(backend_version="1.0", systems_paths=[str(systems)])
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+    prefill = wire.get("spec", wire)["engine"]["prefill"]
+    prefill["num_gpu_blocks_is_explicit"] = False
+    prefill["rank"]["timing_model"]["config"]["capacity_backend_version"] = capacity_version
+    if null_snapshot:
+        prefill["rank"]["timing_model"]["config"]["estimator_config"]["state_snapshot"] = None
+    calls = []
+
+    def estimate(*args, **kwargs):
+        calls.append(kwargs["backend_version"])
+        return 1024
+
+    monkeypatch.setattr("aisim_core.sdk.memory.estimate_num_gpu_blocks", estimate)
+    if capacity_version == "2.0":
+        with pytest.raises(RuntimeError, match=r"capacity_backend_version \(2.0\).*backend_version \(1.0\)"):
+            _runtime.run_replay_json(json.dumps(wire))
+        assert calls == []
+    else:
+        assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+        assert calls == ["1.0"]
+
+
 @pytest.mark.parametrize("saved_version", ["current", "1.0"])
 @pytest.mark.parametrize("ambient_version", ["1.0", "2.0"])
 def test_snapshot_alias_recommendation_export_replays_with_the_explicit_pin(
@@ -1619,14 +1663,20 @@ def test_snapshot_alias_recommendation_export_replays_with_the_explicit_pin(
     assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == direct.metrics["mean_tpot_ms"]
 
 
-def test_compiled_dataset_revision_survives_replay_process_handoff(native_dataset, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sdk_roots", ["unset", "default", "concrete", "restored_default"])
+def test_compiled_dataset_revision_survives_replay_process_handoff(native_dataset, tmp_path, monkeypatch, sdk_roots):
     import pickle
     import subprocess
     import sys
+    from copy import deepcopy
+    from dataclasses import replace
 
     from aisim.compiler import prediction_to_replay_spec
     from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.data import default_systems as ds
     from aisim_core.data import fetch as fetch_module
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.sdk import perf_database
     from tests.unit.test_recommend_state_snapshot import _alias_prediction
 
     from .test_fetch import SHA, SHA2, FakeTransport
@@ -1672,6 +1722,36 @@ def test_compiled_dataset_revision_survives_replay_process_handoff(native_datase
     assert report.metrics["completed_requests"] == 8
     assert transport.resolves == 1
     assert spec.data_revisions == (("org/dataset", "main", SHA),)
+    # The receiving process may already have expanded its SDK default at a
+    # different commit. Replay pins must still govern an omitted timing root;
+    # a concrete SDK root, however, remains an explicit override.
+    monkeypatch.delenv("AISIM_DATASET")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, "org/dataset@main")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    if sdk_roots != "unset":
+        with data_download_budget(revisions=(("org/dataset", "main", SHA2),)):
+            default = ds.default_systems_path()
+            perf_database.set_systems_paths([default] if sdk_roots == "concrete" else "default")
+        if sdk_roots == "restored_default":
+            previous = perf_database.explicit_systems_paths()
+            perf_database.set_systems_paths(None)
+            perf_database.restore_systems_paths(previous)
+    omitted = deepcopy(spec.backend_deployment.prefill_engine_args)
+    omitted["timing_model"]["config"]["systems_paths"] = []
+    replay_spec = replace(spec, backend_deployment=replace(spec.backend_deployment, prefill_engine_args=omitted))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        received = runner.run(replay_spec)
+    finally:
+        runner.close()
+    assert received.metrics["completed_requests"] == 8
+    # The synthetic model has one prefill attention op: 70 - 7 = 63 ms.
+    delta = 63.0 if sdk_roots == "concrete" else 0.0
+    assert received.metrics["mean_ttft_ms"] == pytest.approx(report.metrics["mean_ttft_ms"] + delta)
+    perf_database.set_systems_paths(None)
+    monkeypatch.setenv("AISIM_DATASET", "org/dataset@main")
     # A fresh interpreter has no ContextVar state. Only the serialized ReplaySpec
     # can keep main pinned, and the first commit is already fully cached.
     spec_path = tmp_path / "replay.pkl"
