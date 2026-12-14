@@ -23,6 +23,7 @@ from .capacity import (
     materialize_aic_num_gpu_blocks,
     reject_pipeline_parallelism,
     resolve_model_context_length,
+    resolve_model_context_length_from_config,
 )
 from .config.ais_perf_model import check_entry_identity
 from .config.cli import CorePredictionConfig
@@ -548,7 +549,7 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role, workload):
+def _afd_role(engine, worker, role, workload, *, model_config):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
@@ -591,9 +592,7 @@ def _afd_role(engine, worker, role, workload):
     if context_length == "max":
         # Reuse the checkpoint already resolved for this role. A second loader
         # can resolve a different Hub revision or misinterpret a local ~/ path.
-        default_context_length = facts.max_context
-        if default_context_length is None or default_context_length <= 0:
-            raise ValueError(f"model {engine.model!r} does not declare a maximum context length")
+        default_context_length = resolve_model_context_length_from_config(model_config["raw_config"], engine.model)
         fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
         if fixed_workload and "context_length" not in engine.model_fields_set:
             context_length = None
@@ -685,7 +684,7 @@ def _roles_with_afd_deployment(engine, *, workload):
             reject_pipeline_parallelism(role, worker.parallelism.pipeline)
         if not is_afd_worker(worker) and (_prefill_cp(worker.parallelism) != 1 or _decode_cp(worker.parallelism) != 1):
             raise ValueError(f"AFD companion ({role}) workers do not support context parallelism; set both to 1")
-    validate_afd_model(engine.model)
+    model_config = validate_afd_model(engine.model)
     # All role hardware uses one literal backend version. Check each unique data root.
     from .sweeper.forward_pass_estimator import resolve_afd_backend_version, resolve_systems_paths
 
@@ -745,7 +744,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role, workload)
+            raw, meta, topology = _afd_role(engine, worker, role, workload, model_config=model_config)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1

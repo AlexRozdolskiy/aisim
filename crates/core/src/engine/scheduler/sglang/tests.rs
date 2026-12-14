@@ -983,6 +983,46 @@ mod pd_admission_v0522 {
     }
 
     #[test]
+    fn decode_retraction_at_fresh_input_limit_restores_and_drains() {
+        let mut args = decode_args(37, 2);
+        args.max_model_len = Some(22);
+        args.sglang.as_mut().unwrap().num_reserved_decode_tokens = Some(0);
+        let mut core = SglangCore::new(args);
+        assert_eq!(core.config.max_input_len(), 16);
+        for id in 1..=2 {
+            assert!(reserve(&mut core, id, 16, 4));
+            activate(&mut core, id);
+        }
+        let mut now = 0.0;
+        let mut outputs = [0; 2];
+        let mut terminals = [0; 2];
+        let mut retractions = 0;
+        let mut restored = false;
+        for _ in 0..20 {
+            let pass = core.execute_hidden_pass(now);
+            now = pass.end_ms;
+            restored |= retractions > 0 && !pass.admissions.is_empty();
+            retractions += pass.pressure_events.len();
+            assert_eq!(pass.fpm.as_ref().unwrap().num_prefill_requests, 0);
+            for signal in pass.output_signals {
+                assert!(!signal.rejected);
+                let index = signal.uuid.as_u128() as usize - 1;
+                outputs[index] += usize::from(signal.token_id.is_some());
+                terminals[index] += usize::from(signal.completed);
+            }
+            if core.is_drained() {
+                break;
+            }
+        }
+        assert_eq!(retractions, 1);
+        assert!(restored);
+        assert!(core.is_drained());
+        assert_eq!(outputs, [4; 2]);
+        assert_eq!(terminals, [1; 2]);
+        assert_eq!(core.kv_manager.cache().available_tokens(), 37);
+    }
+
+    #[test]
     fn partially_restored_decode_requests_make_progress() {
         let mut args = decode_args(256, 8);
         args.sglang.as_mut().unwrap().num_reserved_decode_tokens = Some(16);
