@@ -302,7 +302,7 @@ def materialize_aic_num_gpu_blocks(
         resolve_estimator_policy_alias(policy, resolved["worker_type"])
         lowered["aic_backend_version"] = policy["backend_version"]
         roots = _snapshot_hardware_systems_paths(capacity_request)
-        capacity_systems_path = roots[0] if roots else None
+        capacity_systems_path = roots or None
         lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or roots
     elif (timing_system_roots and canonical_result is None) or (
         canonical_result is not None and not resolved["systems_paths"]
@@ -316,7 +316,7 @@ def materialize_aic_num_gpu_blocks(
             lowered["aic_backend_version"] = preflight["backend_version"]
         resolved_roots = preflight["systems_paths"]
         if resolved_roots:
-            capacity_systems_path = resolved_roots[0]
+            capacity_systems_path = resolved_roots
             if canonical_result is not None:
                 lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or resolved_roots
 

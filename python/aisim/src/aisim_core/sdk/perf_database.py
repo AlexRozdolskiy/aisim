@@ -24,7 +24,12 @@ from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
 
-# Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
+
+class _ExplicitSystemsPaths(list[str]):
+    """Concrete SDK roots retain their precedence even when they name a composed default."""
+
+
+# A literal SDK ``default`` remains ambient discovery; a concrete root is pinned.
 _SYSTEMS_PATHS: list[str] | None = None
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
@@ -120,7 +125,9 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     Override the system search paths for the current process.
 
     ``None`` clears the override without resolving default operation data.
-    Use ``"default"`` to select that data explicitly.
+    Use ``"default"`` for ambient default discovery, which can yield to the
+    environment. A concrete path remains pinned even when it names a composed
+    default root.
 
     Also evicts every Operation subclass's class-level CSV cache via
     ``clear_all_op_caches()`` — those caches are keyed by ``systems_root``
@@ -133,6 +140,7 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
         _SYSTEMS_PATHS = None
         _drop_systems_caches()
         return
+    raw_paths = raw_paths if isinstance(raw_paths, str) else list(raw_paths)
     resolved_paths = _normalize_systems_paths(raw_paths)
     invalid_paths = [path for path in resolved_paths if not os.path.isdir(path)]
     if invalid_paths:
@@ -140,7 +148,9 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
             "Invalid --systems-paths: each entry must be an existing directory. "
             f"Invalid entries: {', '.join(invalid_paths)}"
         )
-    _SYSTEMS_PATHS = resolved_paths
+    entries = raw_paths.split(",") if isinstance(raw_paths, str) else list(raw_paths)
+    only_default = all(str(entry).strip().lower() == "default" for entry in entries)
+    _SYSTEMS_PATHS = resolved_paths if only_default else _ExplicitSystemsPaths(resolved_paths)
     _drop_systems_caches()
 
 
@@ -154,7 +164,7 @@ def _drop_systems_caches() -> None:
 
 def explicit_systems_paths() -> list[str] | None:
     """The roots set by ``set_systems_paths()``, or ``None``; never composes the default."""
-    return None if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+    return None if _SYSTEMS_PATHS is None else copy.copy(_SYSTEMS_PATHS)
 
 
 def restore_systems_paths(previous: list[str] | None) -> None:
@@ -162,6 +172,8 @@ def restore_systems_paths(previous: list[str] | None) -> None:
     global _SYSTEMS_PATHS
     if previous is not None:
         set_systems_paths(previous)
+        if not isinstance(previous, _ExplicitSystemsPaths):
+            _SYSTEMS_PATHS = list(_SYSTEMS_PATHS)
         return
     _SYSTEMS_PATHS = None
     _drop_systems_caches()
@@ -188,11 +200,14 @@ def get_systems_paths() -> list[str]:
 def hardware_systems_paths() -> list[str]:
     """SDK or environment hardware roots, then packaged definitions; never initializes the operation dataset."""
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.rust_engine_step import _is_default_systems_roots
 
     active = explicit_systems_paths()
+    env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if active is None:
-        env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
         active = [] if env_root is None else [env_root]
+    elif env_root is not None and not isinstance(active, _ExplicitSystemsPaths) and _is_default_systems_roots(active):
+        active = [env_root]
     if any(not isinstance(p, str) or not p.strip() for p in active):
         raise ValueError("systems_paths entries must be nonempty strings")
     return list(

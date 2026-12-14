@@ -946,7 +946,6 @@ impl AicTimingModel {
         config.systems_path = provenance
             .selected_systems_root
             .as_ref()
-            .or_else(|| requested_systems_paths.first())
             .map(|path| path.to_string_lossy().into_owned());
         config.systems_paths = if provenance.config.systems_paths.is_empty() {
             requested_systems_paths
@@ -2716,6 +2715,17 @@ fn aic_capacity_kwargs<'py>(
         let database = PyModule::import(py, "aisim_core.sdk.perf_database")?;
         let roots = database.call_method1("resolve_deployment_systems_paths", ("default",))?;
         kwargs.set_item("systems_path", roots)?;
+    } else if config.systems_path.is_none() && !config.systems_paths.is_empty() {
+        // Fitted snapshots have no selected timing root. Hardware lookup must
+        // search all requested roots in order, for scalar and grouped sizing.
+        kwargs.set_item(
+            "systems_path",
+            config
+                .systems_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )?;
     } else {
         kwargs.set_item("systems_path", config.systems_path.as_deref())?;
     }
@@ -8471,6 +8481,27 @@ mod tests {
                 .unwrap()
                 .get("capacity_backend_version")
                 .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn fitted_capacity_keeps_all_ordered_hardware_roots() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut config = aic_config();
+            config.systems_path = None;
+            config.systems_paths = vec!["/policy-only".into(), "/hardware".into()];
+            let role = aggregated_role(&ReplayEngineConfig::default());
+            let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                kwargs
+                    .get_item("systems_path")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap(),
+                vec!["/policy-only", "/hardware"]
             );
         });
     }

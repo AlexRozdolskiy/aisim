@@ -293,6 +293,17 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     from aisim_core.data.default_systems import default_backend_version
 
     roots = config.get("systems_paths") or request_systems_paths(None)
+    if (
+        not roots
+        and config.get("estimation_mode") == "fpm_learned"
+        and not _carries_state_snapshot(config.get("estimator_config"))
+    ):
+        from aisim_core.data.default_systems import resolved_default_systems_path
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        # Reuse a composed policy without re-reading its raw dataset catalog.
+        # A cold unpinned fitted role needs only the packaged policy.
+        roots = [resolved_default_systems_path() or os.fspath(PACKAGED_SYSTEMS_DIR)]
     if not roots or [root.strip().lower() for root in roots] == ["default"]:
         # Match SDK discovery's effective fleet even before it initializes
         # its roots. Only policy/catalog inputs are needed for fitted timings.

@@ -176,24 +176,31 @@ def _count_http_body(response):
     responses = _HTTP_RESPONSES.get()
     if responses is not None:
         responses.append(response)
+        _hook_http_client()
 
 
-@contextmanager
-def _http_responses():
+def _hook_http_client():
+    """Attach accounting to the current client, including Hub replacements."""
     from huggingface_hub.utils import get_session
 
-    # Keep one inert hook on the shared client rather than adding/removing
-    # per-download hooks while other threads iterate the same hook list.
-    # ContextVar confines accounting to this download, including its retries.
     client = get_session()
     with _HTTP_HOOK_LOCK:
         hooks = client.event_hooks["response"]
         if _count_http_body not in hooks:
             hooks.append(_count_http_body)
+    return client
+
+
+@contextmanager
+def _http_responses():
+    # Keep one inert hook on the shared client rather than adding/removing
+    # per-download hooks while other threads iterate the same hook list.
+    # ContextVar confines accounting to this download, including its retries.
+    _hook_http_client()
     responses = []
     token = _HTTP_RESPONSES.set(responses)
     try:
-        yield responses, client
+        yield responses
     finally:
         _HTTP_RESPONSES.reset(token)
 
@@ -280,7 +287,7 @@ class HfTransport:
 
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
-        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as (responses, client):
+        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as responses:
             failure_charge = 0
             try:
                 local = hf_hub_download(
@@ -310,14 +317,10 @@ class HfTransport:
                     # Both HTTP callbacks report completed file chunks. A
                     # successful resume can still discard raw bytes before
                     # either callback; count the body, without charging twice.
-                    from huggingface_hub.utils import get_session
-
-                    if get_session() is not client:
-                        # Hub may recreate its client after a connection error.
-                        # Its responses may precede a hook another download
-                        # attaches, so discarded bytes remain unbounded even
-                        # after a successful resume.
-                        failure_charge = sys.maxsize
+                    # A successful reconnect is bounded by observed progress
+                    # and hooked bodies, not an unlimited terminal-failure
+                    # charge. Hook the replacement for subsequent responses.
+                    _hook_http_client()
                     received = max(received, sum(response.num_bytes_downloaded for response in responses))
                 with transport._received_lock:
                     transport.received_bytes += failure_charge + received

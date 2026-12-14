@@ -283,7 +283,9 @@ def _kv_geometry_args(
         "cp_size": resolved.get("cp_size", sample.get(f"{prefix}cp")) or 1,
         "dcp_size": resolved.get("dcp", sample.get(f"{prefix}dcp")) or 1,
         "worker_type": "aggregated" if role == "agg" else role,
-        "system": resolved.get("system", _role_hardware_sku(sample, role)),
+        "system": (
+            _role_hardware_sku(sample, role) if resolved.get("system", "unknown") == "unknown" else resolved["system"]
+        ),
         "backend": resolved.get("backend", sample["backend"]),
         "backend_version": version,
         "attention_backend": resolved.get("attention_backend", sample.get("attention_backend")),

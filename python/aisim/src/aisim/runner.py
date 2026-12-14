@@ -1896,7 +1896,7 @@ def _materialize_engine_role(
                 "systems_path"
             )
             roots = _timing_policy_systems_paths(identity, flat_root)
-            if fitted_timing:
+            if fitted_timing or (identity.get("estimator_config") or {}).get("state_snapshot") is not None:
                 policy = {**identity, "backend_version": value, "systems_paths": roots}
                 if policy.get("system") == UNKNOWN_IDENTITY:
                     policy["system"] = system
@@ -2203,7 +2203,15 @@ def _materialize_engine_role(
         ):
             from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
-            restored = {**restored, "systems_paths": _snapshot_hardware_systems_paths(timing_config)}
+            restored = {
+                **restored,
+                "systems_paths": _snapshot_hardware_systems_paths(
+                    {
+                        **timing_config,
+                        "systems_paths": _timing_policy_systems_paths(timing_config, timing_config.get("systems_path")),
+                    }
+                ),
+            }
         if restored is not timing_config:
             rank["timing_model"] = {**timing, "config": restored}
         if (

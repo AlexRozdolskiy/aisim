@@ -585,7 +585,7 @@ def test_hub_http_accounting_isolates_parallel_downloads(hub_http):
 
 
 @pytest.mark.parametrize("prehook_replacement", [False, True])
-def test_hub_replacement_client_cannot_erase_discarded_http_bytes(hub_http, prehook_replacement):
+def test_hub_successful_client_replacement_has_a_bounded_charge(hub_http, prehook_replacement):
     wire = hub_http(
         {"value.json": b"a" * 20},
         interrupted="value.json",
@@ -595,7 +595,48 @@ def test_hub_replacement_client_cannot_erase_discarded_http_bytes(hub_http, preh
     transport = HfTransport(token=False)
     assert b"".join(transport.open_file(REPO, SHA, "value.json")) == b"a" * 20
     assert sum(wire.received) == 27
-    # A replacement client cannot bound the raw bytes of its retry. Preserve
-    # the conservative charge rather than crediting only the 20 file bytes.
-    assert transport.received_bytes >= sum(wire.received)
-    assert transport.received_bytes >= sys.maxsize
+    # Before the new client is hooked, progress still bounds the charge.
+    # A successful reconnect must never exhaust an otherwise usable budget.
+    assert 20 <= transport.received_bytes <= sum(wire.received)
+    before = transport.received_bytes
+    assert b"".join(transport.open_file(REPO, SHA, "value.json")) == b"a" * 20
+    assert transport.received_bytes - before == 20
+
+
+def test_successful_concurrent_transfers_follow_a_replaced_shared_client(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    old = SimpleNamespace(event_hooks={"response": []})
+    replacement = SimpleNamespace(event_hooks={"response": []})
+    active = [old]
+    rendezvous = threading.Barrier(2)
+    monkeypatch.setattr("huggingface_hub.utils.get_session", lambda: active[0])
+    files = {"first": b"a" * 20, "second": b"b" * 31}
+
+    def download(*, filename, local_dir, tqdm_class, **_):
+        rendezvous.wait(timeout=10)
+        if filename == "first":
+            active[0] = replacement
+        rendezvous.wait(timeout=10)
+        # Both old-client responses remain in flight when the Hub reconnects.
+        for hook in old.event_hooks["response"]:
+            hook(SimpleNamespace(num_bytes_downloaded=7))
+        with tqdm_class(total=len(files[filename]), name="huggingface_hub.http_get", disable=True) as progress:
+            for hook in replacement.event_hooks["response"]:
+                hook(SimpleNamespace(num_bytes_downloaded=len(files[filename])))
+            progress.update(len(files[filename]))
+        local = Path(local_dir) / filename
+        local.write_bytes(files[filename])
+        return str(local)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    transport = HfTransport(token=False)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {path: pool.submit(lambda p: b"".join(transport.open_file(REPO, SHA, p)), path) for path in files}
+        assert {path: future.result() for path, future in futures.items()} == files
+    # Each response is attributed once to its own transfer, including the two
+    # discarded seven-byte tails. A subsequent request can still spend budget.
+    assert transport.received_bytes == 20 + 31 + 2 * 7
+    assert replacement.event_hooks["response"].count(fetch_module._count_http_body) == 1

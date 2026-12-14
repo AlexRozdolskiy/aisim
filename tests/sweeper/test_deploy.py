@@ -380,7 +380,8 @@ def test_disagg_auto_transfer_geometry_uses_prefill_source_shape(monkeypatch):
 
 
 @pytest.mark.parametrize("feature", ["transfer", "afd_decode_transfer", "host_offload"])
-def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
+@pytest.mark.parametrize("unknown_system", [False, True])
+def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch, unknown_system):
     from aisim.sweeper.replay import ForwardPassEstimatorSpec
 
     host_offload = {
@@ -459,6 +460,9 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
             "kvcache_quant_mode": "bfloat16",
         },
     }
+    if unknown_system:
+        for config in configs.values():
+            config["system"] = "unknown"
     calls = []
 
     def estimate(model, **identity):
@@ -493,7 +497,7 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
             "cp_size": expected["cp_size"] or 1,
             "dcp_size": expected["dcp"],
             "worker_type": identity["worker_type"],
-            "system": expected["system"],
+            "system": sample["hardware_sku"] if unknown_system else expected["system"],
             "backend": expected["backend"],
             "backend_version": expected["backend_version"],
             "attention_backend": expected["attention_backend"],

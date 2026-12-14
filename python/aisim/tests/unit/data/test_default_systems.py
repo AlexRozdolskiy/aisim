@@ -856,3 +856,23 @@ def test_mixed_root_next_uses_cached_default_catalog_and_custom_fleet(tree, tmp_
     resolve_estimator_policy_alias(config, "decode")
     assert config["backend_version"] == "9.0"
     assert not list((tmp_path / "cache").rglob(ds.MARKER))
+
+
+@pytest.mark.parametrize("concrete", [False, True])
+def test_restored_sdk_roots_keep_default_discovery_precedence(published, tmp_path, monkeypatch, concrete):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    root = ds.default_systems_path()
+    perf_database.set_systems_paths([root] if concrete else "default")
+    previous = perf_database.explicit_systems_paths()
+    perf_database.set_systems_paths(None)
+    perf_database.restore_systems_paths(previous)
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    expected = root if concrete else str(environment)
+    assert _resolve_forward_pass_systems_paths(()) == [expected]
+    assert perf_database.hardware_systems_paths()[0] == expected

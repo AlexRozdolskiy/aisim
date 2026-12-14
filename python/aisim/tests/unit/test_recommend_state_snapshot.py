@@ -3924,3 +3924,180 @@ def test_mixed_snapshot_policy_roots_do_not_compose_default_tables(
     spec = prediction_to_replay_spec(_alias_prediction(raw))
     assert spec.backend_deployment.backend_version == ("1.0" if default_first else "2.0")
     assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_snapshot_capacity_searches_ordered_hardware_roots(tmp_path, packed):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    if packed:
+        path = Path(model) / "config.json"
+        config = json.loads(path.read_text())
+        config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+        path.write_text(json.dumps(config))
+        perf = _native("aggregated", model=model, deployment_limits={})
+        try:
+            snapshot = tmp_path / "packed"
+            perf.save_state_snapshot(snapshot, include_perf_db=True)
+        finally:
+            perf.close()
+    else:
+        snapshot = _synthetic_alias_snapshot(
+            tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={}
+        )
+    saved = _snapshot_config(snapshot)
+    policy = tmp_path / "policy-only"
+    policy.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "query_versions.yaml", policy)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
+
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version=saved["backend_version"])
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker.update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+    capacities, results = [], []
+    for roots in ([str(hardware)], [str(policy), str(hardware)]):
+        raw["engine"]["systems_paths"] = roots
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+        capacities.append(materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args)["num_gpu_blocks"])
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            results.append(runner.run(spec).metrics)
+        finally:
+            runner.close()
+    assert capacities[0] == capacities[1] > 0
+    assert [result["completed_requests"] for result in results] == [8, 8]
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert results[0][metric] == results[1][metric]
+
+
+def test_heterogeneous_fixed_recommendation_keeps_the_authored_alias(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(
+        model=model, backend="vllm", backend_version="current", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]
+    )
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            hardware=_SYSTEM if role == "prefill" else "b200_sxm",
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    aliased = _planner_run(raw)
+    raw["engine"]["backend_version"] = "0.32.0"
+    literal = _planner_run(raw)
+    assert aliased.counts.feasible == literal.counts.feasible == 1
+    [candidate], [reference] = aliased.selected_candidates, literal.selected_candidates
+    assert candidate.prediction_config["engine"]["backend_version"] == "current"
+    assert candidate.metrics["completed_requests"] == reference.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert candidate.metrics[metric] == reference.metrics[metric]
+
+
+@pytest.mark.parametrize("retained_policy", [False, True])
+def test_rootless_heterogeneous_learned_replay_needs_no_raw_catalog(tmp_path, monkeypatch, retained_policy):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            hardware=_SYSTEM if role == "prefill" else "b200_sxm",
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                },
+            },
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    updates = {}
+    for role in ("prefill", "decode"):
+        args = deepcopy(getattr(spec.backend_deployment, f"{role}_engine_args"))
+        args["timing_model"]["config"]["systems_paths"] = []
+        updates[f"{role}_engine_args"] = args
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, **updates))
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if not retained_policy:
+        monkeypatch.setattr("aisim_core.data.default_systems._resolved", {})
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_backend_version",
+        lambda *a, **k: pytest.fail("rootless learned replay read the raw dataset catalog"),
+    )
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("rootless learned replay composed operation tables"),
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("plural", [False, True])
+def test_nested_snapshot_hardware_preserves_singular_root(tmp_path, plural):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={})
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0")
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    original = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=False)
+    rank = deepcopy(original["spec"]["engine"]["rank"])
+    rank["timing_model"]["config"].pop("systems_paths", None)
+    rank.pop("num_gpu_blocks", None)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
+    rank["systems_path"] = str(hardware)
+    if plural:
+        rank["timing_model"]["config"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args={"rank": rank}))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=False)
+    assert wire["spec"]["engine"]["rank"]["timing_model"]["config"]["systems_paths"] == [
+        str(PACKAGED_SYSTEMS_DIR if plural else hardware)
+    ]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+def test_replay_packed_role_uses_hardware_only_alias_policy(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    path = Path(model) / "config.json"
+    config = json.loads(path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    path.write_text(json.dumps(config))
+    perf = _native("decode", model=model, deployment_limits={})
+    try:
+        packed = tmp_path / "packed"
+        perf.save_state_snapshot(packed, include_perf_db=True)
+        version = perf.diagnostics()["provenance"]["config"]["backend_version"]
+    finally:
+        perf.close()
+    unknown = _synthetic_alias_snapshot(tmp_path, model, "prefill", "unknown", backend="vllm")
+    policy = _policy_root(tmp_path / "hardware-only", current=version)
+    raw = _planner_request(packed)
+    raw["engine"].update(model=model, backend="vllm", backend_version="current", systems_paths=[str(policy)])
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(unknown if role == "prefill" else packed)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8

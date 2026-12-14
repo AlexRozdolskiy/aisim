@@ -541,6 +541,13 @@ def _heterogeneous_disagg_configs(
     if backend_version in (None, "current", "previous", "next"):
         role_versions = {}
         for role, hardware in role_hardware.items():
+            if (
+                getattr(search_space, f"{role}_timing_model") is not None
+                and getattr(search_space, f"{role}_num_gpu_blocks") is not None
+            ):
+                # Fixed timing and fixed capacity consume no release-specific
+                # data. Preserve the authored version when every role is fixed.
+                continue
             snapshot = search_space.state_snapshot_role(role)
             if snapshot is not None and snapshot.identity["backend_version"] == "unknown":
                 # Unknown fitted identities leave release policy to known roles.
@@ -831,6 +838,9 @@ def _legal_parallel_configs(
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        # A self-contained snapshot can select hardware-only roots while its
+        # ordinary companion still needs operation-backed capacity preflight.
+        or any(search_space.state_snapshot_role(role) is not None for role in ("prefill", "decode"))
     ):
         return _heterogeneous_disagg_configs(
             search_space,
