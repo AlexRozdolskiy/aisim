@@ -4029,6 +4029,8 @@ def test_rootless_heterogeneous_learned_replay_needs_no_raw_catalog(tmp_path, mo
     monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     if not retained_policy:
+        monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+        monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
         monkeypatch.setattr("aisim_core.data.default_systems._resolved", {})
     monkeypatch.setattr(
         "aisim_core.data.default_systems.default_backend_version",

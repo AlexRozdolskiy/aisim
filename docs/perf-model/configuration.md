@@ -1668,8 +1668,9 @@ one shared authored alias with no policy roots needs no further operation-data
 lookup for agreement or replay. Rootless learned roles on different systems
 resolve that alias under each system's policy and reject different releases;
 this policy lookup does not require operation tables.
-Without a pin or explicit roots it reuses an already composed default policy,
-or reads the packaged hardware/version policy on a cold cache.
+Without a pin, an explicit default-dataset override, or explicit roots, it reuses
+an already composed default policy, or reads the packaged hardware/version
+policy on a cold cache.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
 resolve the original alias to the same version through their actual estimator

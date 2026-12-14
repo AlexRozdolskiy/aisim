@@ -302,8 +302,15 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
         # Reuse a composed policy without re-reading its raw dataset catalog.
-        # A cold unpinned fitted role needs only the packaged policy.
-        roots = [resolved_default_systems_path() or os.fspath(PACKAGED_SYSTEMS_DIR)]
+        cached = resolved_default_systems_path()
+        if cached is None and any(
+            os.environ.get(name) for name in ("AISIM_OP_LATENCY_LOCAL", "AISIM_OP_LATENCY_DATASET")
+        ):
+            # An explicit default-dataset source still owns release policy;
+            # only a cold, unpinned artifact uses the packaged policy.
+            config["backend_version"] = default_backend_version(system, backend, alias)
+            return
+        roots = [cached or os.fspath(PACKAGED_SYSTEMS_DIR)]
     if not roots or [root.strip().lower() for root in roots] == ["default"]:
         # Match SDK discovery's effective fleet even before it initializes
         # its roots. Only policy/catalog inputs are needed for fitted timings.
