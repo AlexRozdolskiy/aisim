@@ -202,8 +202,11 @@ def test_a_snapshot_reference_alone_pins_the_role_to_the_saved_engine(snapshots,
         "fallback_policy": "deny",
         "estimator_config": {"state_snapshot": {"path": str(snapshots[name])}},
     }
+    # The role keeps the request's own roots (none here). A packed snapshot serves its performance data and
+    # its capacity hardware itself; it is not turned into a systems root that would override them.
     packed_root = str(snapshots[name] / "perf_db" / "systems")
-    assert (space.systems_paths_for("agg") == [packed_root]) == (name == "packed")
+    assert space.systems_paths_for("agg") is None
+    assert space.state_snapshot_role("agg").packed_root == (packed_root if name == "packed" else None)
     # Derived values are ordinary settings: saving and reloading is a fixed point.
     saved = space.model_dump(mode="json")
     reloaded = SearchSpace.model_validate(deepcopy(saved))
@@ -225,7 +228,9 @@ def test_a_snapshot_pins_only_its_own_role(snapshots):
         "decode_moe_ep": [1],
     }
     assert space.role_estimator_controls.get("prefill", {}) == {}
-    assert space.systems_paths_for("decode") == [str(snapshots["decode"] / "perf_db" / "systems")]
+    assert space.state_snapshot_role("decode").packed_root == str(snapshots["decode"] / "perf_db" / "systems")
+    assert space.state_snapshot_role("prefill") is None
+    assert space.systems_paths_for("decode") is None
     assert space.systems_paths_for("prefill") is None
 
 
