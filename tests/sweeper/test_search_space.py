@@ -1226,7 +1226,10 @@ def test_heterogeneous_preflight_compares_releases_for_each_role(
         assert calls == ["1.0", "1.0"]
 
 
-def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "missing_policy, alias", [(False, "previous"), (True, "current"), (True, "previous"), (True, "next")]
+)
+def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch, missing_policy, alias):
     import yaml
 
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
@@ -1239,16 +1242,32 @@ def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch
             folder = root / "data" / system / "gemm" / backend / "1.0"
             folder.mkdir(parents=True)
             (folder / "gemm_perf.parquet").touch()
-    (root / "query_versions.yaml").write_text(
-        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0", "previous": "1.0"}, "sglang": {"current": "1.0"}}})
-    )
+    defaults = {"vllm": {"current": "1.0", "previous": "1.0"}}
+    if not missing_policy:
+        defaults["sglang"] = {"current": "1.0"}
+    (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": defaults}))
     config = _config(
         deployment_mode=["disagg"],
         backend=["sglang", "vllm"],
-        backend_version={"sglang": "previous", "vllm": "previous"},
+        backend_version={"sglang": alias, "vllm": alias},
         prefill_hardware_sku="h200_sxm",
         systems_paths=[str(root)],
     )
     monkeypatch.setattr(search_space_module, "parallel_configs_for", lambda *a, **k: [_AGG_CFG])
     (branch,) = enumerate_branches(config)
     assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
+
+
+@pytest.mark.parametrize("policy", ["defaults: [", "defaults: []", "defaults: {sglang: []}"])
+def test_heterogeneous_sweep_does_not_skip_malformed_policy(tmp_path, monkeypatch, policy):
+    (tmp_path / "query_versions.yaml").write_text(policy)
+    config = _config(
+        deployment_mode=["disagg"],
+        backend=["sglang", "vllm"],
+        backend_version={"sglang": "current", "vllm": "current"},
+        prefill_hardware_sku="h200_sxm",
+        systems_paths=[str(tmp_path)],
+    )
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", lambda *a, **k: [_AGG_CFG])
+    with pytest.raises(ValueError, match="invalid version policy"):
+        enumerate_branches(config)

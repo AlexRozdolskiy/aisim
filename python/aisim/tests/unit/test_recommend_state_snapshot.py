@@ -4031,6 +4031,55 @@ def test_snapshot_capacity_searches_ordered_hardware_roots(tmp_path, packed):
         assert results[0][metric] == results[1][metric]
 
 
+def test_snapshot_capacity_unset_roots_use_first_sdk_hardware(tmp_path, monkeypatch):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk import perf_database
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={})
+    first = _policy_root(tmp_path / "first", current="0.32.0")
+    later = _policy_root(tmp_path / "later", current="0.32.0")
+    hardware_path = first / f"{_SYSTEM}.yaml"
+    hardware = yaml.safe_load(hardware_path.read_text())
+    hardware["gpu"]["mem_capacity"] //= 2
+    hardware_path.write_text(yaml.safe_dump(hardware))
+    # Only the later root has real timing tables. Memory's database discovery
+    # would otherwise select it even though the first hardware definition wins.
+    (later / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    perf_database.set_systems_paths([str(first), str(later)])
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0", systems_paths=[str(first)])
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    capacities = []
+    for roots in ([str(first)], None, [str(first), str(later)], [str(later)]):
+        # The external timing API accepts a complete Core request with unset
+        # roots. Core normalization in materialize_aic_num_gpu_blocks validates
+        # this request before sizing; the unified compiler can pin roots earlier.
+        args = deepcopy(spec.backend_deployment.agg_engine_args)
+        args.pop("systems_path", None)
+        if roots is None:
+            args["timing_model"]["config"].pop("systems_paths", None)
+        else:
+            args["timing_model"]["config"]["systems_paths"] = roots
+        capacities.append(materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"])
+    assert capacities[0] == capacities[1] == capacities[2] > 0
+    assert capacities[3] > capacities[0]
+
+
+def test_unknown_saved_snapshot_identity_does_not_resolve_policy(tmp_path):
+    from aisim.sweeper.state_snapshot import resolve_snapshot_version
+
+    (tmp_path / "query_versions.yaml").write_text("defaults: {vllm: {current: unknown}}\n")
+    assert (
+        resolve_snapshot_version(
+            "current", "unknown", system=_SYSTEM, backend="vllm", roots=[str(tmp_path)], role="decode"
+        )
+        == "current"
+    )
+
+
 def test_heterogeneous_fixed_recommendation_keeps_the_authored_alias(tmp_path):
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)

@@ -588,13 +588,17 @@ def _heterogeneous_disagg_configs(
                     resolve_estimator_policy_alias(policy, role)
                     version = policy["backend_version"]
                 else:
-                    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
+                    from aisim_core.sdk.perf_database import (
+                        NoQueryableVersionsError,
+                        UnlistedQueryVersionError,
+                        resolve_query_version,
+                    )
 
                     try:
                         version = resolve_query_version(
                             hardware, backend, version, systems_paths=preflight[role]["systems_paths"]
                         )
-                    except UnlistedQueryVersionError as exc:
+                    except (NoQueryableVersionsError, UnlistedQueryVersionError) as exc:
                         raise NoPerfDatabase(str(exc)) from exc
             role_versions[role] = version
         if len(set(role_versions.values())) > 1:

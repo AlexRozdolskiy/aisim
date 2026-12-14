@@ -290,6 +290,10 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
+class NoQueryableVersionsError(ValueError):
+    """A version alias has no applicable policy or operation data."""
+
+
 def _request_cached(function):
     """Cache policy and fleet discovery only for one immutable prediction request."""
 
@@ -318,15 +322,18 @@ def _request_cached(function):
 
 @_request_cached
 def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
+    from aisim_core.data.ensure import _validate_version_policy
+
     for systems_root in systems_paths:
         path = os.path.join(systems_root, _QUERY_VERSIONS_BASENAME)
         if os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
-            except Exception as e:
-                logger.warning(f"failed to parse {path}: {e}; version slots disabled")
-                return None
+                    document = yaml.load(f, Loader=_SLOT_YAML_LOADER)
+                _validate_version_policy(document)
+                return document
+            except (OSError, ValueError, yaml.YAMLError) as e:
+                raise ValueError(f"invalid version policy {path}: {e}") from e
     return None
 
 
@@ -381,6 +388,11 @@ def get_version_slots(
     slots = {"current": str(entry["current"])}
     if entry.get("previous"):
         slots["previous"] = str(entry["previous"])
+    for slot, version in slots.items():
+        if version == "unknown":
+            raise ValueError(
+                f"invalid version policy for {backend} on {system}: {slot!r} resolves to reserved identity 'unknown'"
+            )
     # next is derived FLEET-WIDE per framework: systematic upgrades and
     # development drops land on typical hardware together, so the next version
     # is one label across every defaults-governed system — a system without
@@ -448,12 +460,14 @@ def resolve_query_version(
 ) -> str:
     """Map a requested version (or slot alias) onto the queryable slots.
 
-    Raises ValueError for versions outside the slots unless allow_unlisted.
+    Raises NoQueryableVersionsError for aliases without applicable policy/data.
+    Malformed policy and unlisted versions raise ValueError (unless allow_unlisted
+    admits the latter).
     """
     slots = get_version_slots(system, backend, systems_paths=systems_paths)
     if slots is None:
         if version in _SLOT_ALIASES:
-            raise ValueError(
+            raise NoQueryableVersionsError(
                 f"no queryable versions defined for {backend} on {system}; cannot resolve alias {version!r}"
             )
         return version

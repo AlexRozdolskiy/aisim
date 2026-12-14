@@ -1119,7 +1119,9 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     roots = tuple(config.get("systems_paths") or ())
     packed = _packed_snapshot_systems_root(config.get("estimator_config"))
     if not roots:
-        return [packed] if packed is not None else hardware_systems_paths()
+        if packed is not None:
+            return [packed]
+        roots = tuple(hardware_systems_paths())
     if packed is not None:
         # config.json retains the save-time absolute root. Core rebases packed
         # timing inputs on restore; capacity must rebase that same saved root

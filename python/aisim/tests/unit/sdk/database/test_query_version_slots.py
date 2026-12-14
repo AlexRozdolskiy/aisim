@@ -142,6 +142,44 @@ def test_absent_slots_file_disables_gate(tmp_path):
         pdb._load_query_slots_doc.cache_clear()
 
 
+@pytest.mark.parametrize("slot", ["current", "previous"])
+@pytest.mark.parametrize("override", [False, True])
+def test_snapshot_policy_rejects_unknown_slots(tmp_path, slot, override):
+    (tmp_path / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    entry = {"current": "1.0", slot: "unknown"}
+    policy = {"overrides": {"h200_sxm": {"vllm": entry}}} if override else {"defaults": {"vllm": entry}}
+    (tmp_path / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    with pytest.raises(ValueError, match=rf"{slot!r}.*reserved identity 'unknown'"):
+        pdb.get_version_slots("h200_sxm", "vllm", str(tmp_path), snapshot_backed=True)
+
+
+def test_snapshot_policy_needs_no_timing_tables(tmp_path):
+    (tmp_path / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    (tmp_path / "query_versions.yaml").write_text("defaults: {vllm: {current: '1.0'}}\n")
+    assert pdb.get_version_slots("h200_sxm", "vllm", str(tmp_path), snapshot_backed=True) == {
+        "current": "1.0",
+        "next": "1.0",
+    }
+    assert pdb.get_version_slots("h200_sxm", "vllm", str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("policy", [None, "defaults: {}\n", "defaults: {sglang: {current: '1.0'}}\n"])
+def test_alias_without_policy_has_typed_absence(tmp_path, policy):
+    if policy is not None:
+        (tmp_path / "query_versions.yaml").write_text(policy)
+    with pytest.raises(pdb.NoQueryableVersionsError, match="cannot resolve alias 'current'"):
+        pdb.resolve_query_version("h200_sxm", "vllm", "current", str(tmp_path))
+    assert pdb.resolve_query_version("h200_sxm", "vllm", "1.0", str(tmp_path)) == "1.0"
+
+
+@pytest.mark.parametrize("policy", ["defaults: [", "[]", "null", "defaults: []", "defaults: {vllm: []}"])
+def test_malformed_policy_is_not_absence(tmp_path, policy):
+    (tmp_path / "query_versions.yaml").write_text(policy)
+    with pytest.raises(ValueError, match="invalid version policy") as excinfo:
+        pdb.resolve_query_version("h200_sxm", "vllm", "current", str(tmp_path))
+    assert not isinstance(excinfo.value, pdb.NoQueryableVersionsError)
+
+
 def test_supported_databases_enumerate_slots(systems_root):
     sup = pdb.get_supported_databases(systems_paths=systems_root)
     assert sup["h200_sxm"]["trtllm"] == ["1.2.0rc5", "1.3.0rc20", "1.3.0rc23"]
