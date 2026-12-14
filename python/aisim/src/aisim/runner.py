@@ -2167,6 +2167,19 @@ def _materialize_engine_role(
         # reads only the snapshot's timing inputs, without composing a fleet.
         restored = _snapshot_restore_config(timing_config)
         if restored is not timing_config:
+            if (
+                capacity_materialized
+                and not num_gpu_blocks_is_explicit
+                and timing_config.get("fpm_profile") is None
+                and (timing_config.get("deployment_limits") or {}).get("max_kv_tokens", UNKNOWN_IDENTITY)
+                == UNKNOWN_IDENTITY
+            ):
+                from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+                # This snapshot needs analytical sizing again in Rust. Alias
+                # agreement is complete, so pass concrete hardware roots while
+                # stripping policy-only tokens from the restoration inputs.
+                restored = {**restored, "systems_paths": list(resolve_systems_paths(timing_config["systems_paths"]))}
             rank["timing_model"] = {**timing, "config": restored}
     return {
         "dp_size": dp_size,

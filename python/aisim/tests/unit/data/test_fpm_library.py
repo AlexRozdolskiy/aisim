@@ -3848,6 +3848,86 @@ def test_repin_drops_the_generated_roots_of_an_earlier_pin(root, profile, tmp_pa
     assert Path(first.config["systems_paths"][0]) not in map(Path, repinned.config["systems_paths"])
 
 
+def test_combined_pin_learned_staging_supplies_packaged_hardware(root, operation_tree, tmp_path, monkeypatch):  # noqa: F811
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from tests.unit.data.test_op_publish import _build
+    from tests.unit.test_recommend_state_snapshot import _frozen_forest
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"architectures": ["SyntheticStagingForCausalLM"]}))
+    resources = {
+        **RESOURCES,
+        "weights_bytes": 100,
+        "activations_bytes": 20,
+        "runtime_overhead_bytes": 30,
+        "comm_overhead_bytes": 50,
+    }
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": PROFILE_REVISION,
+        "architecture": "SyntheticStagingForCausalLM",
+        "context_length": 4096,
+        "num_experts": 64,
+        "provenance": "Synthetic staging fixture; not silicon data.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 4,
+                "dp": 1,
+                "moe_tp": 4,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8_block",
+                "moe_quant_mode": "fp8_block",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "resources": resources,
+            }
+        ],
+    }
+    make_entry(root, profile, resources=resources, model=str(checkpoint))
+    _write_entry_catalog(root)
+    operations = tmp_path / "published-operations"
+    _build(operation_tree, operations)
+    dataset = json.loads((root / "catalog/dataset.json").read_text())
+    shutil.copytree(operations, root, dirs_exist_ok=True)
+    dataset["categories"].update(json.loads((root / "catalog/dataset.json").read_text())["categories"])
+    (root / "catalog/dataset.json").write_text(json.dumps(dataset))
+    _active_systems_root(tmp_path, monkeypatch, "ambient")
+    config = {
+        **user_config(profile),
+        "estimation_mode": "fpm_learned",
+        "fallback_policy": "deny",
+        "estimator_config": {
+            "fpm_learned": {
+                "artifact_path": str(_frozen_forest(tmp_path / "forest.json", "aggregated")),
+                "adaptation": "frozen",
+            }
+        },
+    }
+    for categories in (("op-latency", "fpm"), ("fpm", "op-latency")):
+        result = ensure_data(config, DataPin(local_root=root, categories=categories, cache_dir=tmp_path / "cache"))
+        staged, *hardware = map(Path, result.config["systems_paths"])
+        assert all(path == PACKAGED_SYSTEMS_DIR for path in hardware)
+        assert (staged / "h200_sxm.yaml").read_bytes() == (PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes()
+        assert not (staged / "data/h200_sxm/vllm/0.25.1/packaged_only.txt").exists()
+        assert not list(staged.rglob("gemm_perf.parquet"))
+        assert result.datasets["op-latency"]["usage"] == "version-policy"
+        model = RustForwardPassPerfModel.best_available(result.config)
+        try:
+            # The authored forest's 5 ms baseline plus a zero-valued leaf.
+            assert model.estimate_forward_pass_time_ms(
+                [{"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}]
+            ) == pytest.approx(5.0)
+        finally:
+            model.close()
+
+
 def test_op_latency_pin_keeps_the_fpm_staging_off_other_roots(root, profile, tmp_path, monkeypatch):
     from aisim_core.data import ensure as ensure_mod
     from aisim_core.data.ensure import DataPin, ensure_data

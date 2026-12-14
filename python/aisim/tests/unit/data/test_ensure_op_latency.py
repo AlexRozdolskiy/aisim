@@ -2005,3 +2005,59 @@ def test_learned_policy_only_pin_supplies_hardware_and_validates_configuration_i
         assert all("/gemm/" not in name and "/attention/" not in name for name in transport.opened)
     with pytest.raises(MissingDataError, match="configuration cfg-missing.*op-latency catalog"):
         ensure_data(config, DataPin(**kwargs, configuration_id="cfg-missing"), transport=transport)
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("requested", [None, "current", "1.0"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_learned_pin_preflight_retains_release_for_agreement_and_inferred_capacity(
+    native_dataset, tmp_path, monkeypatch, command, requested, heterogeneous
+):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _frozen_forest,
+        _planner_request,
+        _planner_run,
+    )
+
+    published, _, config = native_dataset
+    raw = _planner_request(None)
+    raw["engine"].update(model=config.model, backend="vllm", backend_version=requested, estimation_mode="fpm_learned")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            hardware="b200_sxm" if heterogeneous and role == "decode" else "h200_sxm",
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            # No recorded or fixed capacity: enumeration must size it using the pin's release.
+            kv_cache={"block_size": 16},
+            timing={
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                }
+            },
+        )
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "1.0"
+        prediction = _alias_prediction(candidate.prediction_config)
+    else:
+        prediction = _alias_prediction(raw)
+    spec = prediction_to_replay_spec(prediction)
+    assert spec.backend_deployment.backend_version == "1.0"
+    for role in ("prefill", "decode"):
+        args = getattr(spec.backend_deployment, f"{role}_engine_args")
+        assert materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"] > 0
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()

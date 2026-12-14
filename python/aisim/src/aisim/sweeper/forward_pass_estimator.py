@@ -37,12 +37,28 @@ def resolve_systems_paths(
 ) -> tuple[str, ...]:
     """Expand and validate request-scoped system roots without setting globals."""
 
+    return tuple(
+        resolve_estimator_preflight(configured, require_directories=require_directories, dataset_config=dataset_config)[
+            "systems_paths"
+        ]
+    )
+
+
+def resolve_estimator_preflight(
+    configured: list[str] | None,
+    *,
+    require_directories: bool = True,
+    dataset_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the pin's resolved release beside its hardware roots for capacity sizing."""
+
     from aisim_core.sdk.rust_engine_step import (
         _carries_state_snapshot,
         _ensure_dataset,
         _resolve_forward_pass_systems_paths,
     )
 
+    resolved = dict(dataset_config or {})
     if dataset_config is not None:
         from aisim_core.data.ensure import ensure_data, pin_from_environment
 
@@ -101,8 +117,14 @@ def resolve_systems_paths(
                 ensured = _ensure_dataset(request, pin, op_latency_only=True)
             if ensured is not None:
                 configured = ensured.config["systems_paths"]
+                resolved = ensured.config
 
-    return tuple(_resolve_forward_pass_systems_paths(tuple(configured or ()), require_directories=require_directories))
+    return {
+        **resolved,
+        "systems_paths": list(
+            _resolve_forward_pass_systems_paths(tuple(configured or ()), require_directories=require_directories)
+        ),
+    }
 
 
 def request_systems_paths(configured: list[str] | None, *, require_directories: bool = True) -> tuple[str, ...]:

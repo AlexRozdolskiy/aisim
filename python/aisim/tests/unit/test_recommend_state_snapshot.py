@@ -1852,7 +1852,9 @@ def _synthetic_alias_model(tmp_path, *, moe=False):
     return str(path)
 
 
-def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang", block_size=_BLOCK, system=_SYSTEM):
+def _synthetic_alias_snapshot(
+    tmp_path, model, role, version, *, backend="sglang", block_size=_BLOCK, system=_SYSTEM, deployment_limits=_LIMITS
+):
     artifact = _frozen_forest(tmp_path / f"{role}-forest.json", role)
     perf = RustForwardPassPerfModel.best_available(
         ForwardPassPerfModelConfig(
@@ -1862,7 +1864,7 @@ def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang
             backend_version=version,
             worker_type=role,
             kv_block_size=block_size,
-            deployment_limits=_LIMITS,
+            deployment_limits=deployment_limits,
             estimation_mode="fpm_learned",
             estimator_config={"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
         )
@@ -1910,6 +1912,57 @@ def learned_default_policy(tmp_path, monkeypatch):
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(other)])
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other))
     return policy
+
+
+def test_snapshot_inferred_capacity_uses_explicit_default_hardware(tmp_path, learned_default_policy, monkeypatch):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk import memory, perf_database
+
+    capacity_roots = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record_hardware(*args, **kwargs):
+        capacity_roots.append(kwargs.get("systems_path"))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record_hardware)
+
+    # The ambient SDK root has half the selected fleet's memory. Timings are
+    # self-contained; only inferred KV capacity should depend on this choice.
+    ambient = Path(perf_database._SYSTEMS_PATHS[0])
+    spec = yaml.safe_load((ambient / "h200_sxm.yaml").read_text())
+    spec["gpu"]["mem_capacity"] //= 2
+    (ambient / "h200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "1.0", backend="vllm", deployment_limits={})
+    saved = saved_snapshot_config({"state_snapshot": {"path": str(snapshot)}})
+
+    def size(roots):
+        config = {
+            **saved,
+            "systems_paths": roots,
+            "estimator_config": {**saved["estimator_config"], "state_snapshot": {"path": str(snapshot)}},
+        }
+        args = materialize_aic_num_gpu_blocks(
+            {"block_size": _BLOCK, "timing_model": {"type": "external", "provider": "aic", "config": config}}
+        )
+        assert args["timing_model"]["config"]["systems_paths"] == roots
+        return args["num_gpu_blocks"]
+
+    default = size(["default"])
+    concrete = size([str(learned_default_policy)])
+    half_memory = size([str(ambient)])
+    assert default == concrete
+    assert default > half_memory
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="1.0", systems_paths=["default"])
+    raw["engine"]["workers"]["aggregated"]["parallelism"] = deepcopy(_DECODE_SHAPE)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args)["num_gpu_blocks"] == default
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    # The last call is Rust's repeated capacity estimate, after restoration.
+    native_roots = capacity_roots[-1]
+    assert (native_roots if isinstance(native_roots, list) else [native_roots]) == [str(learned_default_policy)]
 
 
 @pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])

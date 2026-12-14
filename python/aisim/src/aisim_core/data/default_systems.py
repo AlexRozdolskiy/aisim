@@ -117,8 +117,8 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
         return cached[1]
     out = EnsuredData(config={})
     _, _, transport = _resolve_source(pin.repo, pin.revision, transport, "op-latency")
-    counted = _FleetCountingTransport(transport) if transport is not None else None
     with _pin_download_budget(out, pin):
+        counted = _FleetCountingTransport(transport, out._reserve_download) if transport is not None else None
         try:
             root = _compose(
                 pin.repo,
@@ -299,11 +299,12 @@ def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: Planne
 class _FleetCountingTransport:
     """Count concurrent fleet downloads once, including a buffered transfer that fails before yielding."""
 
-    def __init__(self, transport: Transport):
+    def __init__(self, transport: Transport, reserve=None):
         self.transport = transport
         self._before = getattr(transport, "received_bytes", 0)
         self._yielded = 0
         self._lock = threading.Lock()
+        self._reserve = reserve
 
     def __getattr__(self, name):
         return getattr(self.transport, name)
@@ -314,6 +315,12 @@ class _FleetCountingTransport:
             return max(self._yielded, getattr(self.transport, "received_bytes", 0) - self._before)
 
     def open_file(self, repo, sha, path):
+        with self._lock:
+            if self._reserve is not None:
+                # Fleet transfers run in parallel threads. Persist the shared
+                # reservation once, before any thread opens the transport.
+                self._reserve()
+                self._reserve = None
         for chunk in self.transport.open_file(repo, sha, path):
             with self._lock:
                 self._yielded += len(chunk)

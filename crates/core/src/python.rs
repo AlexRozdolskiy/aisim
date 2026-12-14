@@ -908,6 +908,9 @@ impl AicTimingModel {
             Self::require_fitted_role(config, request.estimation_mode, vision)?;
         }
         config.resolved_memory_fraction()?;
+        // Fitted timings can omit operation roots in their provenance, but
+        // inferred capacity must retain the request's hardware selection.
+        let requested_systems_paths = request.systems_paths.clone();
         if vision {
             ensure!(
                 config.backend == "sglang"
@@ -940,8 +943,13 @@ impl AicTimingModel {
         config.systems_path = provenance
             .selected_systems_root
             .as_ref()
+            .or_else(|| requested_systems_paths.first())
             .map(|path| path.to_string_lossy().into_owned());
-        config.systems_paths = provenance.config.systems_paths.clone();
+        config.systems_paths = if provenance.config.systems_paths.is_empty() {
+            requested_systems_paths
+        } else {
+            provenance.config.systems_paths.clone()
+        };
         config.database_mode = provenance.config.database_mode;
         config.transfer_policy = provenance.config.transfer_policy.clone();
         config.estimation_mode = Some(provenance.selected_estimation_mode);
@@ -2688,7 +2696,20 @@ fn aic_capacity_kwargs<'py>(
     if config.fpm_profile.is_some() && config.nextn > 0 {
         kwargs.set_item("nextn", config.nextn)?;
     }
-    kwargs.set_item("systems_path", config.systems_path.as_deref())?;
+    if config
+        .systems_path
+        .as_deref()
+        .is_some_and(|root| root.eq_ignore_ascii_case("default"))
+    {
+        // An explicit default is a hardware/policy choice even when fitted
+        // timing restoration does not retain operation tables. Expand it for
+        // the SDK sizing call just as Python capacity materialization does.
+        let database = PyModule::import(py, "aisim_core.sdk.perf_database")?;
+        let roots = database.call_method1("resolve_deployment_systems_paths", ("default",))?;
+        kwargs.set_item("systems_path", roots)?;
+    } else {
+        kwargs.set_item("systems_path", config.systems_path.as_deref())?;
+    }
     Ok(kwargs)
 }
 

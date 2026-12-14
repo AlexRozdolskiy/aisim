@@ -140,6 +140,91 @@ def test_default_fleet_selects_operation_transport_before_counting(published, mo
     assert all(not p.startswith("data/fpm/") for p in transport.opened)
 
 
+def test_parallel_fleet_transfers_share_one_reservation():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    reservations = []
+
+    def reserve():
+        # Release the GIL as the real ledger's SQLite/file operations do.
+        time.sleep(0.01)
+        reservations.append(True)
+
+    class Transport:
+        def open_file(self, *args):
+            assert len(reservations) == 1
+            yield b"x" * 64
+
+    counted = ds._FleetCountingTransport(Transport(), reserve)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        assert list(pool.map(lambda i: b"".join(counted.open_file("o/n", SHA, str(i))), range(16))) == [b"x" * 64] * 16
+    assert counted.downloaded_bytes == 16 * 64
+    assert len(reservations) == 1
+
+
+def test_killed_fleet_replay_worker_keeps_shared_reservation(tmp_path, monkeypatch):
+    import pickle
+    import subprocess
+    import sys
+
+    from aisim.compiler import prediction_to_replay_spec
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _planner_request, _synthetic_alias_model
+
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=_synthetic_alias_model(tmp_path), backend_version="1.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        kv_cache={"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    payload = tmp_path / "spec.pkl"
+    payload.write_bytes(pickle.dumps(prediction_to_replay_spec(_alias_prediction(raw))))
+    received = tmp_path / "received"
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "100")
+    script = """
+import json, os, pickle, sys
+from pathlib import Path
+from aisim.runner import EngineReplayRunnerFactory
+from aisim.sweeper.search import _init_worker, _worker_eval
+from aisim_core.data import default_systems as ds
+from aisim_core.data import fetch
+
+class KilledTransport:
+    def resolve_revision(self, *args): return 'b' * 40
+    def open_file(self, *args):
+        with open(sys.argv[3], 'ab') as received: received.write(b'x' * 64)
+        os._exit(17)  # a timeout can kill a worker before any finally block
+        yield
+fetch.HfTransport = KilledTransport
+ds.op_latency_pin = lambda: ('o/n', 'b' * 40)
+ds.clear_default_systems_cache()
+class Runtime:
+    def run_replay_json(self, payload):
+        ds.default_systems_path()
+        raise AssertionError('transfer did not terminate the worker')
+spec = pickle.loads(Path(sys.argv[2]).read_bytes())
+_init_worker(EngineReplayRunnerFactory(runtime=Runtime()), data_budget=sys.argv[1])
+result = _worker_eval(spec)
+print(json.dumps({'reason': result.reason}))
+"""
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        for attempt in range(2):
+            worker = subprocess.run(
+                [sys.executable, "-c", script, ledger, str(payload), str(received)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if attempt == 0:
+                assert worker.returncode == 17, worker.stderr
+            else:
+                assert worker.returncode == 0, worker.stderr
+                assert "AISIM_DATA_MAX_BYTES" in json.loads(worker.stdout)["reason"]
+            assert sum(json.loads(Path(ledger).read_text()).values()) == 100
+            assert received.stat().st_size == 64
+
+
 @pytest.mark.parametrize("hit", [False, True])
 def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatch, hit):
     class Moving(DirTransport):

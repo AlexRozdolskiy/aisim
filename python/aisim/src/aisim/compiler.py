@@ -555,7 +555,7 @@ def _deployment(
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
-        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_estimator_preflight
 
         workers = (engine.workers.prefill, engine.workers.decode)
         resolve_role_versions = engine.backend_version is None and any(
@@ -563,6 +563,7 @@ def _deployment(
             for worker in workers
         )
         root_kwargs = {}
+        preflight_versions = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
@@ -587,6 +588,7 @@ def _deployment(
                     "backend": engine.backend,
                     "backend_version": _snapshot_backend_version(engine, worker, role),
                     "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+                    "fallback_policy": worker.timing.fallback_policy or engine.fallback_policy,
                     "estimator_config": worker.timing.estimator_config
                     if worker.timing.estimator_config is not None
                     else engine.estimator_config,
@@ -594,7 +596,9 @@ def _deployment(
                 # Dataset selection must honor the same shared-layer choice as construction.
                 if engine.enable_shared_layer is not None:
                     dataset_config["enable_shared_layer"] = engine.enable_shared_layer
-            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
+            preflight = resolve_estimator_preflight(paths, dataset_config=dataset_config)
+            root_kwargs[role] = {"systems_paths": preflight["systems_paths"]}
+            preflight_versions[role] = preflight.get("backend_version")
             if (
                 worker is not None
                 and worker.hardware is not None
@@ -603,7 +607,8 @@ def _deployment(
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
         if resolve_role_versions:
             versions = {
-                role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
+                role: preflight_versions.get(role)
+                or resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)
                 if worker is not None
             }

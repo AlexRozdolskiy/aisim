@@ -275,14 +275,30 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
-    if timing_system_roots and canonical_result is None:
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+    if (timing_system_roots and canonical_result is None) or (
+        canonical_result is not None and not resolved["systems_paths"]
+    ):
+        from .sweeper.forward_pass_estimator import resolve_estimator_preflight
 
-        resolved_roots = resolve_systems_paths(timing_system_roots)
+        # Fitted timing identities can omit roots after normalization. Recover
+        # the request's hardware selection, including an explicit pin's
+        # hardware-only roots, rather than falling through to ambient tables.
+        preflight = resolve_estimator_preflight(
+            timing_system_roots, dataset_config=request if canonical_result is not None and snapshot is None else None
+        )
+        if preflight.get("backend_version") not in (None, UNKNOWN_IDENTITY):
+            lowered["aic_backend_version"] = preflight["backend_version"]
+        resolved_roots = preflight["systems_paths"]
         if resolved_roots:
             # Native timing gives systems_paths precedence over systems_path;
-            # canonical lowering has already pinned the selected root above.
+            # canonical lowering pins the selected root when restoration retains
+            # one. A fitted snapshot can omit roots, so retain its authored choice.
             capacity_systems_path = resolved_roots[0]
+            if canonical_result is not None:
+                # Native replay repeats inferred sizing after construction.
+                # Keep these hardware inputs even when fitted timing needs no
+                # operation root; retain an authored default's policy spelling.
+                lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or resolved_roots
 
     speculative_profile_kwargs = {}
     if lowered.get("aic_fpm_profile") is not None:

@@ -579,7 +579,7 @@ def ensure_data(
                 # The op tree uses the package's hardware definitions beside
                 # its verified tables. Learned preflight needs those same
                 # definitions, without composing or fetching any tables.
-                if op_latency_only and not out.config.get("systems_paths"):
+                if not out.config.get("systems_paths"):
                     out.config["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
                 downloaded = policy_bytes + out.downloaded_bytes - catalog_start
                 out.datasets[category] = {

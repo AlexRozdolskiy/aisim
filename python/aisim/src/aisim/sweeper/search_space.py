@@ -460,8 +460,12 @@ def _engine_memory_kwargs(search_space):
 
 
 def _estimator_root_kwargs(search_space, role, backend):
+    return {"systems_paths": _estimator_preflight_kwargs(search_space, role, backend)["systems_paths"]}
+
+
+def _estimator_preflight_kwargs(search_space, role, backend):
     paths = search_space.systems_paths_for(role)
-    from .forward_pass_estimator import resolve_systems_paths
+    from .forward_pass_estimator import resolve_estimator_preflight
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {
@@ -470,6 +474,7 @@ def _estimator_root_kwargs(search_space, role, backend):
         "backend": backend,
         "backend_version": search_space.requested_backend_version(backend),
         "estimation_mode": controls.get("estimation_mode", search_space.estimation_mode),
+        "fallback_policy": controls.get("fallback_policy", search_space.fallback_policy),
         "estimator_config": controls.get("estimator_config", search_space.estimator_config),
     }
     # Dataset selection must honor the shared-layer choice a saved snapshot pins for construction.
@@ -477,7 +482,8 @@ def _estimator_root_kwargs(search_space, role, backend):
     pinned = snapshot.estimator_controls() if snapshot is not None else {}
     if "enable_shared_layer" in pinned:
         dataset_config["enable_shared_layer"] = pinned["enable_shared_layer"]
-    return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
+    resolved = resolve_estimator_preflight(paths, dataset_config=dataset_config)
+    return {name: resolved[name] for name in ("systems_paths", "backend_version")}
 
 
 def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
@@ -530,10 +536,12 @@ def _heterogeneous_disagg_configs(
 ) -> list[DisaggParallelConfig]:
     """Enumerate each P/D role against its own hardware, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
+    preflight = {role: _estimator_preflight_kwargs(search_space, role, backend) for role in role_hardware}
     backend_version = search_space.requested_backend_version(backend)
-    if backend_version is None:
+    if backend_version in (None, "current", "previous", "next"):
         role_versions = {
-            role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))
+            role: preflight[role]["backend_version"]
+            or resolve_backend_version(hardware, backend, systems_paths=preflight[role]["systems_paths"])
             for role, hardware in role_hardware.items()
         }
         if len(set(role_versions.values())) != 1:
@@ -565,7 +573,7 @@ def _heterogeneous_disagg_configs(
                     else None
                 ),
                 **_engine_memory_kwargs(search_space),
-                **_estimator_root_kwargs(search_space, role, backend),
+                systems_paths=preflight[role]["systems_paths"],
                 **(
                     {
                         "fpm_profile": search_space.fpm_profile,
@@ -809,14 +817,13 @@ def _legal_parallel_configs(
         gpu_budget=search_space.gpu_budget,
         deployment_mode=deployment_mode,
         backend=backend,
-        backend_version=search_space.requested_backend_version(backend),
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
         **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
-        **_estimator_root_kwargs(search_space, role, backend),
+        **_estimator_preflight_kwargs(search_space, role, backend),
         **(
             {
                 "fpm_profile": search_space.fpm_profile,
@@ -958,7 +965,6 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 ss.model_name,
                 ss.hardware_sku_for(legacy_role),
                 backend=backend,
-                backend_version=ss.requested_backend_version(backend),
                 deployment_mode="agg",
                 worker_type=legacy_role,
                 gpu_budget=ss.gpu_budget,
@@ -969,7 +975,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 if legacy_role != "agg"
                 else None,
                 **_engine_memory_kwargs(ss),
-                **_estimator_root_kwargs(ss, legacy_role, backend),
+                **_estimator_preflight_kwargs(ss, legacy_role, backend),
                 **({"candidate_configs": pinned} if pinned else {}),
             )
             if pinned:
