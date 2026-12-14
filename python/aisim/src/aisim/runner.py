@@ -883,7 +883,11 @@ def _timing_policy_systems_paths(identity, flat_systems_path):
     return [roots] if isinstance(roots, str) else roots
 
 
-def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions):
+def _materialize_deployment_role(
+    deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions, materialized_roles
+):
+    if role in materialized_roles:
+        return materialized_roles[role]
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
@@ -947,16 +951,20 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             ):
                 resolve_estimator_policy_alias(policy, other_role)
             else:
-                from aisim_core.sdk.perf_database import resolve_query_version
-
-                from .sweeper.forward_pass_estimator import resolve_systems_paths
-
-                policy["backend_version"] = resolve_query_version(
-                    policy["system"],
-                    policy["backend"],
-                    backend_version,
-                    systems_paths=list(resolve_systems_paths(policy_roots[other_role])),
-                )
+                # Core may skip an incomplete first root. Materialize the
+                # ordinary companion once and reuse its selected release and
+                # descriptor rather than resolving the first catalog again.
+                if other_role not in materialized_roles:
+                    materialized_roles[other_role] = _materialize_engine_role(
+                        deployment.backend,
+                        backend_version,
+                        deployment.parallel_config,
+                        dict(active_roles)[other_role],
+                        other_role,
+                        memory_diagnostics=memory_diagnostics,
+                        resolved_backend_versions=resolved_backend_versions,
+                    )
+                policy["backend_version"] = resolved_backend_versions[other_role]
             versions[other_role] = policy["backend_version"]
         require_agreed_backend_versions(versions)
         backend_version = next(iter(versions.values()), backend_version)
@@ -976,7 +984,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             for identity in identities.values()
         )
     )
-    return _materialize_engine_role(
+    materialized_roles[role] = _materialize_engine_role(
         deployment.backend,
         backend_version,
         deployment.parallel_config,
@@ -986,6 +994,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         resolved_backend_versions=resolved_backend_versions,
         authored_version=authored_version,
     )
+    return materialized_roles[role]
 
 
 def _materialize_engine_execution_spec(
@@ -1004,12 +1013,19 @@ def _materialize_engine_execution_spec(
     deployment = spec.backend_deployment
     deployment_mode = deployment.deployment_mode
     resolved_backend_versions = {}
+    materialized_roles = {}
     execution_model: str | None = None
     if deployment_mode == "agg":
         raw_engine_args = _required_engine_args(deployment.agg_engine_args, "aggregated")
         execution_model = _execution_target_model(deployment, "aggregated", raw_engine_args)
         engine = _materialize_deployment_role(
-            deployment, spec, raw_engine_args, "aggregated", memory_diagnostics, resolved_backend_versions
+            deployment,
+            spec,
+            raw_engine_args,
+            "aggregated",
+            memory_diagnostics,
+            resolved_backend_versions,
+            materialized_roles,
         )
         _require_parallel_match(
             deployment.parallel_config,
@@ -1032,10 +1048,10 @@ def _materialize_engine_execution_spec(
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
         prefill = _materialize_deployment_role(
-            deployment, spec, raw_prefill, "prefill", memory_diagnostics, resolved_backend_versions
+            deployment, spec, raw_prefill, "prefill", memory_diagnostics, resolved_backend_versions, materialized_roles
         )
         decode = _materialize_deployment_role(
-            deployment, spec, raw_decode, "decode", memory_diagnostics, resolved_backend_versions
+            deployment, spec, raw_decode, "decode", memory_diagnostics, resolved_backend_versions, materialized_roles
         )
         _require_parallel_match(
             deployment.parallel_config,

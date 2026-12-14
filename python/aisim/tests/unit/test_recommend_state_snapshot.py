@@ -4536,6 +4536,121 @@ def test_unknown_snapshot_inherits_release_from_ordinary_companion(tmp_path, exp
         runner.close()
 
 
+@pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
+def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknown_role):
+    model = _synthetic_alias_model(tmp_path)
+    path = Path(model) / "config.json"
+    config = json.loads(path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    path.write_text(json.dumps(config))
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, unknown_role, "unknown", backend="vllm")
+    incomplete = _policy_root(tmp_path / "incomplete", current="0.30.0")
+    complete = _policy_root(tmp_path / "complete", current="0.32.0", previous="0.30.0")
+    data = Path(default_systems_path()) / "data"
+    gemm = incomplete / "data" / _SYSTEM / "gemm" / "vllm" / "0.30.0"
+    gemm.parent.mkdir(parents=True)
+    gemm.symlink_to(data / _SYSTEM / "gemm" / "vllm" / "0.30.0", target_is_directory=True)
+    (complete / "data").symlink_to(data, target_is_directory=True)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.30.0")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(complete)]},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    raw["engine"]["workers"][unknown_role]["timing"]["estimator_config"] = {"state_snapshot": {"path": str(snapshot)}}
+    control = prediction_to_replay_spec(_alias_prediction(raw))
+    companion = "decode" if unknown_role == "prefill" else "prefill"
+    args = deepcopy(getattr(control.backend_deployment, f"{companion}_engine_args"))
+    args["timing_model"]["config"].update(backend_version="previous", systems_paths=[str(incomplete), str(complete)])
+    # Public ReplaySpec inputs can retain an alias and multiple candidate roots.
+    spec = replace(
+        control,
+        backend_deployment=replace(
+            control.backend_deployment, backend_version="previous", **{f"{companion}_engine_args": args}
+        ),
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        expected = runner.run(control)
+        result = runner.run(spec)
+    finally:
+        runner.close()
+    assert result.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert result.metrics[metric] == expected.metrics[metric]
+
+
+def test_snapshot_learned_companion_kv_load_uses_agreed_release(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    path = Path(model) / "config.json"
+    config = json.loads(path.read_text())
+    config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+    path.write_text(json.dumps(config))
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "0.5.23")
+    policy = _policy_root(tmp_path / "hardware-only", current="unused")
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
+    artifact = _frozen_forest(tmp_path / "companion.json", "decode")
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    for worker in raw["engine"]["workers"].values():
+        worker.update(
+            parallelism={**_DECODE_SHAPE, "moe_tensor": 1, "moe_expert": 1},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    raw["engine"]["workers"]["prefill"]["timing"] = {
+        "systems_paths": [str(policy)],
+        "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+    }
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "systems_paths": [str(policy)],
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    compiled = _compile_alias_request(raw, "predict")
+    config = {**compiled.decode_engine_args["timing_model"]["config"], "backend_version": "current"}
+    bound = json.loads(artifact.read_text())
+    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    artifact.write_text(json.dumps(bound))
+    raw["engine"]["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "default"}
+    concurrency = _planner_run(raw)
+    assert concurrency.counts.feasible == 1, [record.reason for record in concurrency.candidates]
+    raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.0001}
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "current"
+    replayed = _replay(json.loads(json.dumps(candidate.prediction_config)))
+    assert replayed.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert replayed.metrics[metric] == candidate.metrics[metric]
+    assert json.loads(artifact.read_text()) == bound
+    # A separately bound literal artifact supplies the capacity and timing control.
+    literal_artifact = tmp_path / "literal.json"
+    literal_artifact.write_text(json.dumps(bound))
+    literal_config = deepcopy(config)
+    literal_config["backend_version"] = "0.5.23"
+    source = literal_config["estimator_config"]["fpm_learned"]
+    source["artifact_path"] = str(literal_artifact)
+    source.pop("source_sha256", None)
+    literal_bound = deepcopy(bound)
+    literal_bound["metadata"]["identity"] = RustForwardPassPerfModel.learned_identity(literal_config)
+    literal_artifact.write_text(json.dumps(literal_bound))
+    raw["engine"]["workers"]["decode"]["timing"]["estimator_config"]["fpm_learned"]["artifact_path"] = str(
+        literal_artifact
+    )
+    raw["engine"]["backend_version"] = "0.5.23"
+    literal = _planner_run(raw)
+    assert literal.counts.feasible == 1, [record.reason for record in literal.candidates]
+    [control] = literal.selected_candidates
+    assert candidate.config["concurrency"] == control.config["concurrency"]
+    assert candidate.config["decode_kv_capacity_tokens"] == control.config["decode_kv_capacity_tokens"] > 0
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert candidate.metrics[metric] == control.metrics[metric]
+
+
 @pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
 def test_multiroot_custom_timing_capacity_needs_no_ready_estimator(tmp_path, timing_type):
     model = _synthetic_alias_model(tmp_path)

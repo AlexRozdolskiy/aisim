@@ -122,10 +122,10 @@ def _role_capacity_tokens(
             roots = sample_systems_paths(sample, role)
         snapshot = (resolved.get("estimator_config") or {}).get("state_snapshot") is not None
         capacity_version = resolved.get("backend_version") or backend_version
-        if snapshot:
+        if snapshot or resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}:
             from .forward_pass_estimator import require_agreed_backend_versions, resolve_estimator_policy_alias
 
-            # Ordinary snapshot roles already agreed on a release. External
+            # Self-contained timing roles already agreed on a release. External
             # timing configs also reach this path, so resolve and compare their
             # spellings under the authored policy before selecting hardware.
             saved_policy = {**resolved, "systems_paths": roots, "backend_version": capacity_version}
@@ -158,7 +158,7 @@ def _role_capacity_tokens(
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
             # Agreement has already resolved the deployment release under the
-            # authored policy. A snapshot keeps its saved timing alias, but its
+            # authored policy. Fitted timing keeps its saved alias, but its
             # hardware-only root must not reinterpret that alias for capacity.
             backend_version=capacity_version,
             # Snapshot provenance retains authored policy roots. Hardware for
