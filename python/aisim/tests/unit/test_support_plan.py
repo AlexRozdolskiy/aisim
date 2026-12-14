@@ -40,8 +40,8 @@ from .test_support_validation_workflow import quality_case  # noqa: F401
 pytestmark = pytest.mark.unit
 
 
-def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
-    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/plans-v2.json"
+def _frozen_plan(root: Path, case: str, fixture_name: str = "plans-v2.json") -> SupportRequest:
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / fixture_name
     frozen = json.loads(fixture.read_text())
     documents = frozen["cases"][case]
     root.mkdir(parents=True)
@@ -75,7 +75,7 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, c
     monkeypatch.setattr(fpm, "_resolve_execution", resolve)
 
     root = (tmp_path / "campaign").resolve()
-    request = _pre_rename_plan(root, case)
+    request = _frozen_plan(root, case)
     before = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     check_plan(request, root)
     assert (
@@ -90,7 +90,7 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, c
 @pytest.mark.parametrize("target", ["commands.json", "predict/pilot.yaml", "systems/h200_sxm.yaml", "plan"])
 def test_pre_rename_plan_still_rejects_tampering_with_rewritten_hashes(tmp_path, target):
     root = (tmp_path / "campaign").resolve()
-    request = _pre_rename_plan(root, "aggregated")
+    request = _frozen_plan(root, "aggregated")
     manifest = root / "support-plan.json"
     plan = json.loads(manifest.read_text())
     if target == "plan":
@@ -303,11 +303,16 @@ def test_plan_does_not_resolve_unknown_model_and_reloads_public_configs(tmp_path
 def test_plan_saved_with_the_old_estimator_fields_verifies_until_overwrite_writes_the_key(tmp_path):
     from aisim.support import plan as support_plan
 
-    request = _request()
-    root = tmp_path / "plan"
-    # The planner before this one stated the same estimator under engine and under the worker's timing.
-    earlier_planner = support_plan._PlannerVersion.BEFORE_AIS_PERF_MODEL
-    _, earlier = support_plan._plan_documents(request, root, planner=earlier_planner)
+    root = (tmp_path / "plan").resolve()
+    # Frozen output from d942d340, independent of the current planner and its legacy renderings.
+    request = _frozen_plan(root, "aggregated", "estimator-fields-v2.json")
+    earlier = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    manifest = json.loads(earlier[Path("support-plan.json")])
+    assert manifest["generated_files_sha256"] == {
+        str(path): hashlib.sha256(data).hexdigest()
+        for path, data in earlier.items()
+        if str(path) in manifest["generated_files_sha256"]
+    }
     _, current = support_plan._plan_documents(request, root)
     assert earlier.keys() == current.keys()
     assert sorted(str(path) for path in earlier if earlier[path] != current[path]) == [
@@ -324,10 +329,6 @@ def test_plan_saved_with_the_old_estimator_fields_verifies_until_overwrite_write
             "estimation_mode": "fpm_interpolation",
             "fallback_policy": "deny",
         }
-    for path, data in earlier.items():
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_bytes(data)
-
     # The saved plan verifies as it is, and verification leaves its bytes alone.
     check_plan(request, root)
     assert all((root / path).read_bytes() == data for path, data in earlier.items())

@@ -23,3 +23,15 @@ hardware YAML files. The fixed plan-root placeholder makes these outputs
 portable; tests substitute a temporary absolute root and recompute only the
 generated-file hashes affected by that substitution. They never regenerate
 the expected plan with the current writer.
+
+`estimator-fields-v2.json` captures the six aggregated-plan files emitted by
+`python/aisim/src/aisim/support/plan.py` at
+`d942d340ce5d19127ccb7b846e7eb60383035b56`, before the `ais_perf_model` writer
+migration. It uses the synthetic `_request()` input from
+`tests/unit/test_support_plan.py` at that commit and the fixed absolute root
+`/__aisim_historical_plan__`. The source module was loaded directly from
+`git show d942d340ce5d19127ccb7b846e7eb60383035b56:python/aisim/src/aisim/support/plan.py`
+and its `_plan_documents(request, root)` output was stored without conversion.
+The test relocates that root and rebinds the generated-file hashes, then checks
+the historical bytes against the real saved-plan reader, mixed-file rejection,
+and explicit overwrite. The fixture contains no measured data.
