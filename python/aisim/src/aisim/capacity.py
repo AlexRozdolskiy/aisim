@@ -66,7 +66,10 @@ def reject_pipeline_parallelism(role: str, *sizes: object, backend: str | None =
 
 
 def materialize_aic_num_gpu_blocks(
-    raw: dict[str, Any], *, memory_diagnostics: dict[str, Any] | None = None
+    raw: dict[str, Any],
+    *,
+    memory_diagnostics: dict[str, Any] | None = None,
+    deployment_backend_version: str | None = None,
 ) -> dict[str, Any]:
     """Return engine arguments with rank-local AIC KV capacity materialized."""
 
@@ -275,40 +278,46 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
-    if (timing_system_roots and canonical_result is None) or (
+    from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
+
+    if (
+        canonical_result is not None
+        and snapshot is not None
+        and (
+            resolved["estimation_mode"] in {"fpm_learned", "fpm_regression"}
+            or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
+        )
+    ):
+        from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+        from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+
+        # Restoration keeps its saved spelling. Memory uses the agreed release
+        # and hardware selection, including a legacy flat root when supplied.
+        capacity_request = {
+            **request,
+            "systems_paths": timing_system_roots or ([capacity_systems_path] if capacity_systems_path else []),
+        }
+        policy = {**capacity_request, "backend_version": deployment_backend_version or resolved["backend_version"]}
+        resolve_estimator_policy_alias(policy, resolved["worker_type"])
+        lowered["aic_backend_version"] = policy["backend_version"]
+        roots = _snapshot_hardware_systems_paths(capacity_request)
+        capacity_systems_path = roots[0] if roots else None
+        lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or roots
+    elif (timing_system_roots and canonical_result is None) or (
         canonical_result is not None and not resolved["systems_paths"]
     ):
         from .sweeper.forward_pass_estimator import resolve_estimator_preflight
 
-        # Fitted timing identities can omit roots after normalization. Recover
-        # the request's hardware selection, including an explicit pin's
-        # hardware-only roots, rather than falling through to ambient tables.
-        if (
-            canonical_result is not None
-            and snapshot is not None
-            and resolved["backend_version"] not in {"current", "previous", "next"}
-        ):
-            from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
-
-            preflight = {"systems_paths": _snapshot_hardware_systems_paths(request)}
-        else:
-            # An unpacked fitted identity can retain a saved alias. Its
-            # policy root must still resolve that release during sizing.
-            preflight = resolve_estimator_preflight(
-                timing_system_roots, dataset_config=request if canonical_result is not None else None
-            )
+        preflight = resolve_estimator_preflight(
+            timing_system_roots, dataset_config=request if canonical_result is not None else None
+        )
         if preflight.get("backend_version") not in (None, UNKNOWN_IDENTITY):
             lowered["aic_backend_version"] = preflight["backend_version"]
         resolved_roots = preflight["systems_paths"]
         if resolved_roots:
-            # Native timing gives systems_paths precedence over systems_path;
-            # canonical lowering pins the selected root when restoration retains
-            # one. A fitted snapshot can omit roots, so retain its authored choice.
             capacity_systems_path = resolved_roots[0]
             if canonical_result is not None:
-                # Native replay repeats inferred sizing after construction.
-                # Keep these hardware inputs even when fitted timing needs no
-                # operation root; retain an authored default's policy spelling.
                 lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots or resolved_roots
 
     speculative_profile_kwargs = {}

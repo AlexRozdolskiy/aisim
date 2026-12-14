@@ -193,7 +193,7 @@ def _http_responses():
     responses = []
     token = _HTTP_RESPONSES.set(responses)
     try:
-        yield responses
+        yield responses, client
     finally:
         _HTTP_RESPONSES.reset(token)
 
@@ -280,7 +280,7 @@ class HfTransport:
 
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
-        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as responses:
+        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as (responses, client):
             failure_charge = 0
             try:
                 local = hf_hub_download(
@@ -310,6 +310,14 @@ class HfTransport:
                     # Both HTTP callbacks report completed file chunks. A
                     # successful resume can still discard raw bytes before
                     # either callback; count the body, without charging twice.
+                    from huggingface_hub.utils import get_session
+
+                    if get_session() is not client:
+                        # Hub may recreate its client after a connection error.
+                        # Its responses may precede a hook another download
+                        # attaches, so discarded bytes remain unbounded even
+                        # after a successful resume.
+                        failure_charge = sys.maxsize
                     received = max(received, sum(response.num_bytes_downloaded for response in responses))
                 with transport._received_lock:
                     transport.received_bytes += failure_charge + received

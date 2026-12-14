@@ -59,54 +59,38 @@ def resolve_estimator_preflight(
     )
 
     resolved = dict(dataset_config or {})
+    from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
+
+    if _carries_state_snapshot(resolved.get("estimator_config")) and (
+        resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+        or _packed_snapshot_systems_root(resolved.get("estimator_config")) is not None
+    ):
+        from aisim_core.data.systems import is_system_spec
+        from aisim_core.sdk.perf_database import load_system_spec
+        from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+        # Self-contained timing needs hardware, not an unrelated operation pin.
+        # An unavailable hardware definition still needs the pin's normal
+        # hardware-only loader; do not treat an arbitrary directory as evidence.
+        hardware_roots = _snapshot_hardware_systems_paths(
+            {**resolved, "systems_paths": request_systems_paths(configured)}
+        )
+        if is_system_spec(load_system_spec(resolved.get("system"), hardware_roots)):
+            return {**resolved, "systems_paths": hardware_roots}
     if dataset_config is not None:
-        from aisim_core.data.ensure import ensure_data, pin_from_environment
+        from aisim_core.data.ensure import pin_from_environment
 
         pin = pin_from_environment()
-        # Hardware/version/capacity preflight precedes topology enumeration. An operation-data pin is already
-        # fully specified at that point; FPM pins need the complete candidate identity at best_available().
+        # Operation pins are complete before candidate topology enumeration.
         if pin is not None and "op-latency" in pin.categories:
             request = {**dataset_config, "systems_paths": request_systems_paths(configured)}
-            if _carries_state_snapshot(dataset_config.get("estimator_config")):
+            if _carries_state_snapshot(request.get("estimator_config")):
+                from aisim_core.data.ensure import ensure_data
                 from aisim_core.sdk.rust_engine_step import _names_systems_paths
 
-                # Snapshot restoration skips dataset selection, but preflight
-                # still needs hardware. Use the loader's hardware-only mode
-                # directly: the SDK intentionally skips saved sources for FPM
-                # construction. Explicit roots continue to outrank that source.
-                # A literal snapshot request with concrete hardware roots
-                # already has all preflight inputs, even under an explicit pin.
-                named_roots = _names_systems_paths(request)
-                hardware_roots = request["systems_paths"]
-                literal_version = request.get("backend_version") not in {
-                    None,
-                    UNKNOWN_IDENTITY,
-                    "current",
-                    "previous",
-                    "next",
-                }
-                if literal_version and (
-                    not hardware_roots or all(root.strip().lower() == "default" for root in hardware_roots)
-                ):
-                    from .state_snapshot import packed_systems_root
-
-                    packed = packed_systems_root(request.get("estimator_config"))
-                    if packed:
-                        hardware_roots = (packed,)
-                has_hardware = False
-                if hardware_roots and literal_version:
-                    from aisim_core.data.systems import is_system_spec
-                    from aisim_core.sdk.perf_database import load_system_spec
-
-                    # An explicit default selects hardware independently of an
-                    # otherwise unused dataset pin for self-contained timings.
-                    hardware_roots = _resolve_forward_pass_systems_paths(tuple(hardware_roots))
-                    has_hardware = is_system_spec(load_system_spec(request.get("system"), hardware_roots))
-                    if has_hardware:
-                        configured = list(hardware_roots)
                 ensured = (
                     None
-                    if (pin.saved_source and named_roots) or has_hardware
+                    if pin.saved_source and _names_systems_paths(request)
                     else ensure_data(
                         {**request, "estimation_mode": "fpm_learned", "fallback_policy": "deny"},
                         pin,
@@ -306,7 +290,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         if pinned is not None:
             config["backend_version"] = pinned
             return
-    from aisim_core.data.default_systems import default_backend_version, default_systems_path
+    from aisim_core.data.default_systems import default_backend_version
 
     roots = config.get("systems_paths") or request_systems_paths(None)
     if not roots or [root.strip().lower() for root in roots] == ["default"]:
@@ -314,14 +298,45 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         # its roots. Only policy/catalog inputs are needed for fitted timings.
         config["backend_version"] = default_backend_version(system, backend, alias)
         return
-    # Expand an explicit default only for this lookup, preserving the request
-    # token's precedence during dataset selection. Provenance's already
-    # resolved roots must not be reinterpreted as unset SDK defaults.
-    roots = [
-        default_systems_path() if root.strip().lower() == "default" else os.path.abspath(os.path.expanduser(root))
+    # Choose the first policy document, as the SDK does for ordinary root
+    # lists. A default token reads only verified catalog/policy inputs.
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    lookup_roots = [
+        os.fspath(PACKAGED_SYSTEMS_DIR)
+        if root.strip().lower() == "default"
+        else os.path.abspath(os.path.expanduser(root))
         for root in roots
     ]
-    slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
+    if alias == "next" and any(root.strip().lower() == "default" for root in roots):
+        from aisim_core.sdk.perf_database import _load_query_slots_doc
+
+        policy = None
+        for root in roots:
+            if root.strip().lower() == "default":
+                break
+            if os.path.isfile(os.path.join(os.path.expanduser(root), "query_versions.yaml")):
+                policy = _load_query_slots_doc((os.path.abspath(os.path.expanduser(root)),))
+                if policy is None:
+                    raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+                break
+        config["backend_version"] = default_backend_version(
+            system,
+            backend,
+            alias,
+            policy=policy,
+            extra_roots=tuple(
+                os.path.abspath(os.path.expanduser(root)) for root in roots if root.strip().lower() != "default"
+            ),
+        )
+        return
+    for root in roots:
+        if root.strip().lower() == "default":
+            config["backend_version"] = default_backend_version(system, backend, alias)
+            return
+        if os.path.isfile(os.path.join(os.path.expanduser(root), "query_versions.yaml")):
+            break
+    slots = get_version_slots(system, backend, lookup_roots, snapshot_backed=True) or {}
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
     config["backend_version"] = slots[alias]

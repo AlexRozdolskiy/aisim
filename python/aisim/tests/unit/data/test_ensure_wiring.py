@@ -850,3 +850,136 @@ def test_an_explicit_default_root_does_not_compose_the_default_before_pinned_sel
     compiled = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["timing_model"]["config"]
     materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
     assert compiled["systems_paths"] and all(Path(r).is_relative_to(materialized) for r in compiled["systems_paths"])
+
+
+@pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
+def test_unknown_snapshot_uses_implicit_aic_companions_previous_release(native_dataset, tmp_path, unknown_role):  # noqa: F811
+    import yaml
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _planner_request,
+        _policy_root,
+        _synthetic_alias_snapshot,
+    )
+
+    _, systems, config = native_dataset
+    (systems / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0", "previous": "1.0"}}})
+    )
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "batch_size": 1,
+                    "isl": 4,
+                    "step": 1,
+                    "num_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 4,
+                    "kv_cache_dtype": "bfloat16",
+                    "latency": 3.0,
+                }
+            ]
+        ),
+        systems / "data/h200_sxm/attention/vllm/1.0/generation_attention_perf.parquet",
+    )
+    raw = _planner_request(None)
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="1.0", systems_paths=[str(systems)])
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            kv_cache={"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+        if role == unknown_role:
+            snapshot = _synthetic_alias_snapshot(tmp_path, config.model, role, "unknown", backend="vllm")
+            policy = _policy_root(tmp_path / "unknown-policy", current="9.0")
+            worker["timing"] = {
+                "systems_paths": [str(policy)],
+                "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+            }
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    deployment = spec.backend_deployment
+    known = "decode" if unknown_role == "prefill" else "prefill"
+    args = dict(getattr(deployment, f"{known}_engine_args"))
+    args.pop("timing_model")
+    args.update(aic_model_path=config.model, aic_system="h200_sxm", aic_backend="vllm", systems_path=str(systems))
+    spec = replace(
+        spec, backend_deployment=replace(deployment, backend_version="previous", **{f"{known}_engine_args": args})
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+def test_predict_keeps_download_allowance_across_compile_and_replay(tmp_path, monkeypatch):
+    from aisim import predict
+    from aisim.config import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.data.ensure import DataPin, EnsuredData, _fetch_pinned, _pin_download_budget
+    from aisim_core.data.fetch import Selection
+    from tests.unit.data.test_fetch import build_repo
+
+    files = build_repo(tmp_path)
+    cap = sum(map(len, files.values())) - 1
+    pin = DataPin(repo=REPO, revision=SHA, cache_dir=tmp_path / "download-cache", max_bytes=cap)
+    transport = FakeTransport(files)
+
+    def prepare(model):
+        out = EnsuredData(config={})
+        with _pin_download_budget(out, pin):
+            _fetch_pinned(Selection(category="fpm", hardware="h200", model=model), pin, transport, out)
+
+    compile_prediction = predict.prediction_to_replay_spec
+
+    def compile_with_data(*args, **kwargs):
+        prepare("m1")
+        return compile_prediction(*args, **kwargs)
+
+    monkeypatch.setattr(predict, "prediction_to_replay_spec", compile_with_data)
+    factory = EngineReplayRunnerFactory()
+    create_runner = factory.create
+
+    class Runner:
+        def __init__(self, worker_id):
+            self.inner = create_runner(worker_id)
+
+        def run(self, spec, **kwargs):
+            prepare("m2")
+            return self.inner.run(spec, **kwargs)
+
+        def close(self):
+            self.inner.close()
+
+    monkeypatch.setattr(EngineReplayRunnerFactory, "create", lambda self, worker_id: Runner(worker_id))
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": "synthetic/model",
+                "hardware": "h200_sxm",
+                "context_length": 256,
+                "workers": {
+                    "aggregated": {
+                        "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
+                        "kv_cache": {"capacity": {"type": "fixed", "blocks": 1024}},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 2},
+            },
+        }
+    )
+    with pytest.raises(predict.PredictionExecutionError, match="DataTooLargeError"):
+        predict.run_prediction(config, stack="engine", runner_factory=factory)
+    # A new request starts its own allowance and reuses verified cached inputs.
+    assert predict.run_prediction(config, stack="engine", runner_factory=factory).summary["completed_requests"] == 2

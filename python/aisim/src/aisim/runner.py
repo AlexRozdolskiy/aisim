@@ -888,7 +888,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
         return _materialize_afd_engine_role(deployment, spec, role)
-    from aisim_core.sdk.rust_engine_step import _names_systems_paths
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _names_systems_paths
 
     identities = {}
     hardware = {}
@@ -907,6 +907,22 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 identities[other_role] = identity
                 hardware[other_role] = (args or {}).get("aic_system")
                 policy_roots[other_role] = _timing_policy_systems_paths(identity, rank.get("systems_path"))
+        elif isinstance(rank, Mapping) and timing is None and other_role not in deployment.afd_roles:
+            # The materializer defaults an omitted timing model to ordinary AIC.
+            # Include that companion under the same ordinary data policy.
+            identities[other_role] = {
+                "system": rank.get("aic_system")
+                or deployment.parallel_config.get(
+                    f"{other_role}_hardware_sku", deployment.parallel_config.get("hardware_sku")
+                )
+                or "h200_sxm",
+                "backend": deployment.backend,
+                "backend_version": rank.get("aic_backend_version")
+                or rank.get("backend_version")
+                or deployment.backend_version,
+            }
+            hardware[other_role] = identities[other_role]["system"]
+            policy_roots[other_role] = _timing_policy_systems_paths(identities[other_role], rank.get("systems_path"))
     backend_version = deployment.backend_version
     if (
         backend_version in {"current", "previous", "next"}
@@ -923,7 +939,21 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             policy = {**identity, "backend_version": backend_version, "systems_paths": policy_roots[other_role]}
             if policy.get("system") == UNKNOWN_IDENTITY:
                 policy["system"] = hardware[other_role]
-            resolve_estimator_policy_alias(policy, other_role)
+            if policy.get("estimation_mode") in {"fpm_learned", "fpm_regression"} or _carries_state_snapshot(
+                policy.get("estimator_config")
+            ):
+                resolve_estimator_policy_alias(policy, other_role)
+            else:
+                from aisim_core.sdk.perf_database import resolve_query_version
+
+                from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+                policy["backend_version"] = resolve_query_version(
+                    policy["system"],
+                    policy["backend"],
+                    backend_version,
+                    systems_paths=list(resolve_systems_paths(policy_roots[other_role])),
+                )
             versions[other_role] = policy["backend_version"]
         require_agreed_backend_versions(versions)
         backend_version = next(iter(versions.values()), backend_version)
@@ -1649,6 +1679,7 @@ def _materialize_engine_role(
                 role_config["aic_pp_size"] = pipeline_width
             role_config = materialize_aic_num_gpu_blocks(
                 role_config,
+                deployment_backend_version=deployment_backend_version,
                 **({"memory_diagnostics": role_memory} if role_memory is not None else {}),
             )
             if timing_only_width:
@@ -2161,40 +2192,37 @@ def _materialize_engine_role(
         f"engine provider {role} prefill context parallel size",
     )
     if timing_config:
-        from aisim_core.sdk.rust_engine_step import _snapshot_restore_config
+        from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root, _snapshot_restore_config
 
         # Alias agreement above uses the request policy. Native restoration
         # reads only the snapshot's timing inputs, without composing a fleet.
         restored = _snapshot_restore_config(timing_config)
+        if (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None and (
+            timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+            or _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
+        ):
+            from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+            restored = {**restored, "systems_paths": _snapshot_hardware_systems_paths(timing_config)}
         if restored is not timing_config:
-            if (
-                capacity_materialized
-                and not num_gpu_blocks_is_explicit
-                and timing_config.get("fpm_profile") is None
-                and (timing_config.get("deployment_limits") or {}).get("max_kv_tokens", UNKNOWN_IDENTITY)
-                == UNKNOWN_IDENTITY
-            ):
-                from aisim_core.sdk.rust_engine_step import (
-                    _packed_snapshot_systems_root,
-                    _snapshot_hardware_systems_paths,
-                )
-
-                # This snapshot needs analytical sizing again in Rust. Alias
-                # agreement is complete, so pass concrete hardware roots while
-                # stripping policy-only tokens from the restoration inputs.
-                if _packed_snapshot_systems_root(
-                    timing_config.get("estimator_config")
-                ) is not None or timing_config.get("backend_version") not in {"current", "previous", "next"}:
-                    roots = _snapshot_hardware_systems_paths(timing_config)
-                else:
-                    from .sweeper.forward_pass_estimator import resolve_systems_paths
-
-                    # Unlike packed snapshots, unpacked fitted identities
-                    # still use this policy to resolve a saved timing alias
-                    # when Rust repeats capacity sizing.
-                    roots = list(resolve_systems_paths(timing_config["systems_paths"]))
-                restored = {**restored, "systems_paths": roots}
             rank["timing_model"] = {**timing, "config": restored}
+        if (
+            not num_gpu_blocks_is_explicit
+            and (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+        ):
+            # Native construction restores the saved alias again. Keep the
+            # agreed memory release on the execution wire, outside its identity.
+            capacity_version = deployment_backend_version
+            if not capacity_version:
+                from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+
+                policy = dict(timing_config)
+                resolve_estimator_policy_alias(policy, role)
+                capacity_version = policy.get("backend_version")
+            rank["timing_model"] = {
+                **rank["timing_model"],
+                "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
+            }
     return {
         "dp_size": dp_size,
         "tensor_parallel_size": tensor_parallel_size,

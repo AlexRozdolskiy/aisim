@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from aisim_core.data.ensure import data_download_budget
 from aisim_core.sdk.errors import UnsupportedVisionFamilyError
 from aisim_core.sdk.perf_database import UnlistedQueryVersionError
 from aisim_core.sdk.utils import get_model_config_from_model_path
@@ -84,6 +85,7 @@ def compile_prediction_adapters(
     return compiled
 
 
+@data_download_budget()
 def run_prediction(
     config: CorePredictionConfig,
     *,

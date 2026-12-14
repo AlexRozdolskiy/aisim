@@ -3530,7 +3530,8 @@ def test_omitted_deployment_version_checks_snapshot_releases(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
-def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(tmp_path, unknown_role):
+@pytest.mark.parametrize("automatic_transfer", [False, True])
+def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(tmp_path, unknown_role, automatic_transfer):
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)
     raw["engine"].update(model=model, backend="vllm", backend_version="current")
@@ -3555,6 +3556,8 @@ def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(tmp_path, unk
             timing={**timing, "systems_paths": [str(policy)]},
             kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
         )
+    if automatic_transfer:
+        raw["engine"]["kv_transfer"] = {"bandwidth_gb_per_second": 50, "bytes_per_token": "auto"}
     expected = {role: "unknown" if role == unknown_role else "current" for role in ("prefill", "decode")}
     known_role = "decode" if unknown_role == "prefill" else "prefill"
     compiled = prediction_to_replay_spec(_alias_prediction(raw)).backend_deployment
@@ -3773,3 +3776,151 @@ def test_replay_unknown_snapshot_uses_learned_companions_flat_release_policy(tmp
     finally:
         runner.close()
     assert spec.backend_deployment == before
+
+
+@pytest.mark.parametrize("default_root", [False, True])
+def test_alias_snapshot_inferred_capacity_keeps_literal_release_in_both_estimators(
+    tmp_path, monkeypatch, learned_default_policy, default_root
+):
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm", deployment_limits={})
+    raw = _planner_request(snapshot, mode="aggregated")
+    roots = ["default"] if default_root else [str(learned_default_policy)]
+    raw["engine"].update(model=model, backend="vllm", backend_version="current", systems_paths=roots)
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("snapshot sizing composed operation tables"),
+    )
+    calls = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        calls.append((kwargs["backend_version"], kwargs["systems_path"]))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        result = runner.run(spec)
+        control_dir = tmp_path / "literal-control"
+        control_dir.mkdir()
+        literal = _synthetic_alias_snapshot(
+            control_dir, model, "aggregated", "1.0", backend="vllm", deployment_limits={}
+        )
+        control = deepcopy(raw)
+        control["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(
+            literal
+        )
+        expected = runner.run(prediction_to_replay_spec(_alias_prediction(control)))
+    finally:
+        runner.close()
+    assert result.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert result.metrics[metric] == expected.metrics[metric]
+    assert len(calls) >= 2  # Python preflight and the native repeated estimate
+    assert all(version == "1.0" for version, _ in calls)
+    hardware = str(PACKAGED_SYSTEMS_DIR) if default_root else str(learned_default_policy)
+    assert all((root if isinstance(root, list) else [root]) == [hardware] for _, root in calls)
+    assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "current"
+    assert not (tmp_path / "cold").exists()
+
+
+def test_snapshot_capacity_retains_flat_hardware_root(tmp_path, monkeypatch):
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "1.0", backend="vllm", deployment_limits={})
+    policy = _policy_root(tmp_path / "small-hardware", current="1.0")
+    hardware = yaml.safe_load((policy / "h200_sxm.yaml").read_text())
+    hardware["gpu"]["mem_capacity"] //= 2
+    (policy / "h200_sxm.yaml").write_text(yaml.safe_dump(hardware))
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="1.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    args["timing_model"]["config"].pop("systems_paths", None)
+    args["systems_path"] = str(policy)
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args=args))
+    calls = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["systems_path"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    assert wire["spec"]["engine"]["rank"]["timing_model"]["config"]["systems_paths"] == [str(policy)]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert calls and all((root if isinstance(root, list) else [root]) == [str(policy)] for root in calls)
+
+
+@pytest.mark.parametrize("roots", [None, ["default"]])
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_literal_disagg_snapshots_ignore_uncached_operation_pin(tmp_path, monkeypatch, roots, command):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="vllm", backend_version="1.0", systems_paths=roots)
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "1.0", backend="vllm")
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    monkeypatch.setenv("AISIM_DATASET", "test/uncached@" + "a" * 40)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("literal snapshot preflight composed operation tables"),
+    )
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        payload = result.selected_candidates[0].prediction_config
+    else:
+        payload = _alias_prediction(raw).model_dump(mode="json")
+    assert _replay(payload).metrics["completed_requests"] == 8
+    assert not (tmp_path / "cold").exists()
+
+
+@pytest.mark.parametrize("default_first", [False, True])
+def test_mixed_snapshot_policy_roots_do_not_compose_default_tables(
+    tmp_path, monkeypatch, learned_default_policy, default_first
+):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm")
+    custom = _policy_root(tmp_path / "custom-policy", current="2.0")
+    roots = ["default", str(custom)] if default_first else [str(custom), "default"]
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="current", systems_paths=roots)
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("mixed snapshot policy composed operation tables"),
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == ("1.0" if default_first else "2.0")
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8

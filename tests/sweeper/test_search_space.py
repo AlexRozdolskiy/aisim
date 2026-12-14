@@ -1116,3 +1116,71 @@ def test_explicit_pin_rejects_invalid_dimensions(field, value, role):
     pin = shape if mode == "agg" else {"prefill": {"tp": 1}, "decode": {"tp": 1}, role: shape}
     with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
         _config(deployment_mode=[mode], parallel_configs=[pin])
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("different", [False, True])
+@pytest.mark.parametrize("pinned_decode", [False, True])
+def test_heterogeneous_preflight_compares_releases_for_each_role(
+    tmp_path, monkeypatch, alias, different, pinned_decode
+):
+    import yaml
+
+    roots = {}
+    for role, system in (("prefill", "h200_sxm"), ("decode", "gb200")):
+        root = tmp_path / role
+        root.mkdir()
+        release = "2.0" if role == "decode" and different else "1.0"
+        (root / f"{system}.yaml").write_text(f"data_dir: data/{system}\n")
+        (root / "query_versions.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "defaults": {
+                        "trtllm": {
+                            "current": release if alias == "current" else "0.8",
+                            "previous": release,
+                        }
+                    }
+                }
+            )
+        )
+        # Minimal availability evidence; preflight does not read performance values.
+        versions = (release, "0.8") if alias != "next" else (release,)
+        for version in versions:
+            folder = root / "data" / system / "gemm" / "trtllm" / version
+            folder.mkdir(parents=True)
+            (folder / "gemm_perf.parquet").touch()
+        roots[role] = str(root)
+    config = _config(
+        deployment_mode=["disagg"],
+        prefill_hardware_sku="h200_sxm",
+        backend_version=alias,
+        role_estimator_controls={role: {"systems_paths": [root]} for role, root in roots.items()},
+    )
+    if pinned_decode:
+        # Saved-source staging can already have resolved decode while an
+        # explicit prefill root still carries the authored alias.
+        def preflight(configured, **kwargs):
+            return {
+                **kwargs["dataset_config"],
+                "systems_paths": configured,
+                "backend_version": ("2.0" if different else "1.0") if configured == [roots["decode"]] else alias,
+            }
+
+        monkeypatch.setattr("aisim.sweeper.forward_pass_estimator.resolve_estimator_preflight", preflight)
+    calls = []
+
+    def shapes(*args, **kwargs):
+        calls.append(kwargs["backend_version"])
+        return [_AGG_CFG]
+
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", shapes)
+    if different:
+        with pytest.raises(NoPerfDatabase, match="requires one common backend_version"):
+            search_space_module._heterogeneous_disagg_configs(config.search_space, backend="trtllm", max_seq_len=None)
+        assert calls == []
+    else:
+        assert search_space_module._heterogeneous_disagg_configs(
+            config.search_space, backend="trtllm", max_seq_len=None
+        )
+        assert calls == ["1.0", "1.0"]

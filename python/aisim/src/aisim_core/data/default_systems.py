@@ -156,11 +156,41 @@ def _default_pin(settings: tuple) -> DataPin:
     )
 
 
-def default_backend_version(system: str, backend: str, requested: str) -> str:
-    """Resolve a fitted estimator's alias from the default fleet without composing operation tables."""
+def default_backend_version(
+    system: str,
+    backend: str,
+    requested: str,
+    *,
+    extra_roots: tuple[str, ...] = (),
+    policy: Mapping | None = None,
+) -> str:
+    """Resolve fitted aliases from policy/catalog inputs, including mixed-root fleet ``next``."""
     from aisim_core.data.ensure import _backend_version_from_pin
 
-    return _backend_version_from_pin(_default_pin(_settings(os.environ)), system, backend, requested)
+    pin = _default_pin(_settings(os.environ))
+    if not extra_roots and policy is None:
+        return _backend_version_from_pin(pin, system, backend, requested)
+    from aisim_core.data.ensure import _slot_version, _version_policy
+    from aisim_core.sdk.perf_database import _derive_fleet_next, _version_sort_tuple
+
+    pin, transport = _resolved_pin(pin, None)
+    out = EnsuredData(config={})
+    with _pin_download_budget(out, pin):
+        index, default_policy = _version_policy(pin, transport, out)
+    document = default_policy if policy is None else policy
+    versions = {
+        (entry.identity.hardware, entry.identity.framework, entry.identity.framework_version) for entry in index.entries
+    }
+    version = _slot_version(system, backend, requested, versions, document, snapshot_backed=True)
+    if requested == "next":
+        # The catalog supplies default-fleet availability; explicit roots add
+        # their actual measured versions. Reuse the SDK's override exclusion
+        # and next derivation, without materializing placeholder tables.
+        frozen = frozenset(hw for hw, settings in (document.get("overrides") or {}).items() if settings.get(backend))
+        newer = _derive_fleet_next(extra_roots, backend, version, frozen)
+        if newer is not None:
+            version = max(version, newer, key=_version_sort_tuple)
+    return version
 
 
 def resolved_default_systems_path() -> str | None:

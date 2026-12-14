@@ -334,6 +334,9 @@ struct AicTimingConfig {
     tp: u32,
     #[serde(default)]
     backend_version: Option<String>,
+    /// Internal replay-wire sizing release, separate from the restored identity.
+    #[serde(default, skip_serializing)]
+    capacity_backend_version: Option<String>,
     #[serde(
         default = "one",
         alias = "pp_size",
@@ -2627,7 +2630,13 @@ fn aic_capacity_kwargs<'py>(
         .resolved_memory_fraction()
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let kwargs = PyDict::new(py);
-    kwargs.set_item("backend_version", config.resolved_backend_version())?;
+    kwargs.set_item(
+        "backend_version",
+        config
+            .capacity_backend_version
+            .as_deref()
+            .unwrap_or_else(|| config.resolved_backend_version()),
+    )?;
     kwargs.set_item("scheduler_block_size", role.rank.block_size)?;
     kwargs.set_item("max_num_tokens", role.rank.max_num_batched_tokens)?;
     kwargs.set_item("max_batch_size", role.rank.max_num_seqs)?;
@@ -8434,6 +8443,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn snapshot_capacity_release_is_separate_from_timing_identity() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut config = aic_config();
+            config.backend_version = Some("current".into());
+            config.capacity_backend_version = Some("1.0".into());
+            let role = aggregated_role(&ReplayEngineConfig::default());
+            let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                kwargs
+                    .get_item("backend_version")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "1.0"
+            );
+            assert_eq!(config.backend_version.as_deref(), Some("current"));
+            assert!(
+                serde_json::to_value(
+                    config
+                        .estimator_request(ForwardPassWorkerType::Aggregated)
+                        .unwrap()
+                )
+                .unwrap()
+                .get("capacity_backend_version")
+                .is_none()
+            );
+        });
+    }
+
     fn aic_config() -> AicTimingConfig {
         AicTimingConfig {
             model: "test-model".into(),
@@ -8441,6 +8482,7 @@ mod tests {
             system: "test-system".into(),
             tp: 1,
             backend_version: None,
+            capacity_backend_version: None,
             pp: 1,
             attention_dp: 1,
             dcp: None,

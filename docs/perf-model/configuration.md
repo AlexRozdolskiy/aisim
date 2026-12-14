@@ -899,10 +899,14 @@ each rank's `timing_model` block:
 | Native field | Default | Behavior |
 | --- | --- | --- |
 | `timing_model.config` with `type: external` | `{}` | Provider configuration. Grouped replay with `provider: ais` or `aic` requires a JSON object, including with an injected timing implementation. |
+| `timing_model.config.capacity_backend_version` | Unset | Internal AIC execution-wire input: the materializer's concrete deployment release for inferred snapshot capacity. It is separate from the saved timing identity and omitted from estimator serialization. |
 
 Omitting `config` preserves the provider defaults, and an empty object is valid.
 Grouped `ais` and `aic` validation rejects arrays, scalars and explicit `null`
-before resolving the profile identity. The public `predict` schema uses
+before resolving the profile identity. Snapshot capacity uses the resolved deployment
+release and hardware roots in both Python preflight and native replay, while restoration
+retains the snapshot's saved alias. Hardware-only snapshot preflight does not load
+operation tables or consult an unused operation-data pin for a literal release. The public `predict` schema uses
 `engine.workers.<role>.timing` and the [unified perf-model input](#unified-perf-model-input).
 
 Engine replay prices each forward pass of a worker with one

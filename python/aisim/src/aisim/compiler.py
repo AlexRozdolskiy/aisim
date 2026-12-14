@@ -1867,6 +1867,22 @@ def _kv_sizing_backend_version(engine, worker, role):
             saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
             if saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
                 versions.add(_snapshot_backend_version(engine, other, other_role, saved=saved))
+            elif not saved and (other.timing.estimation_mode or engine.estimation_mode) in {
+                "fpm_learned",
+                "fpm_regression",
+            }:
+                from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+
+                policy = {
+                    "system": other.hardware or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": version,
+                    "systems_paths": other.timing.systems_paths or engine.systems_paths,
+                    "estimation_mode": other.timing.estimation_mode or engine.estimation_mode,
+                    "estimator_config": controls if controls is not None else engine.estimator_config,
+                }
+                resolve_estimator_policy_alias(policy, other_role)
+                versions.add(policy["backend_version"])
         if len(versions) > 1:
             raise ValueError("estimator version alias resolves to different backend versions across snapshot roles")
         version = next(iter(versions)) if versions else _snapshot_backend_version(engine, worker, role)

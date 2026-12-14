@@ -442,11 +442,12 @@ def hub_http(monkeypatch):
 
     clients = []
 
-    def setup(files, *, interrupted=None, on_body=lambda: None):
+    def setup(files, *, interrupted=None, on_body=lambda: None, replace_client=False, prehook_replacement=False):
         received = []
         requests = []
         responses = []
         failed = set()
+        active = [None]
 
         class Body(http.SyncByteStream):
             def __init__(self, path, start):
@@ -462,6 +463,17 @@ def hub_http(monkeypatch):
                 received.append(len(content))
                 yield content
                 if fail:
+                    if replace_client:
+                        # Match Hub's client recreation after a connection error.
+                        from aisim_core.data.fetch import _count_http_body
+
+                        active[0] = http.Client(
+                            transport=http.MockTransport(respond),
+                            event_hooks={
+                                "response": [_count_http_body] if prehook_replacement else [],
+                            },
+                        )
+                        clients.append(active[0])
                     raise http.ReadTimeout("discard seven buffered bytes, then resume")
 
         def respond(request):
@@ -483,8 +495,9 @@ def hub_http(monkeypatch):
 
         client = http.Client(transport=http.MockTransport(respond), event_hooks={"response": [responses.append]})
         clients.append(client)
-        monkeypatch.setattr(_http, "get_session", lambda: client)
-        monkeypatch.setattr("huggingface_hub.utils.get_session", lambda: client)
+        active[0] = client
+        monkeypatch.setattr(_http, "get_session", lambda: active[0])
+        monkeypatch.setattr("huggingface_hub.utils.get_session", lambda: active[0])
         monkeypatch.setattr(file_download.time, "sleep", lambda _: None)
         monkeypatch.setattr(file_download.constants, "DOWNLOAD_CHUNK_SIZE", 8)
         return SimpleNamespace(client=client, received=received, requests=requests, responses=responses)
@@ -569,3 +582,20 @@ def test_hub_http_accounting_isolates_parallel_downloads(hub_http):
     assert first.received_bytes == 71 and second.received_bytes == 31
     assert sum(wire.received) == 102
     assert wire.client.event_hooks["response"].count(_count_http_body) == 1
+
+
+@pytest.mark.parametrize("prehook_replacement", [False, True])
+def test_hub_replacement_client_cannot_erase_discarded_http_bytes(hub_http, prehook_replacement):
+    wire = hub_http(
+        {"value.json": b"a" * 20},
+        interrupted="value.json",
+        replace_client=True,
+        prehook_replacement=prehook_replacement,
+    )
+    transport = HfTransport(token=False)
+    assert b"".join(transport.open_file(REPO, SHA, "value.json")) == b"a" * 20
+    assert sum(wire.received) == 27
+    # A replacement client cannot bound the raw bytes of its retry. Preserve
+    # the conservative charge rather than crediting only the 20 file bytes.
+    assert transport.received_bytes >= sum(wire.received)
+    assert transport.received_bytes >= sys.maxsize

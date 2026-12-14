@@ -273,7 +273,7 @@ def _kv_geometry_args(
     if version in {"current", "previous", "next", "unknown"}:
         # A fitted model's saved spelling belongs to its restoration identity;
         # geometry needs the release already validated for the deployment.
-        version = backend_version
+        version = sample.get("_kv_geometry_backend_version", backend_version)
     result = {
         "tp_size": int(sample[f"{prefix}tp"]),
         "pp_size": int(sample[f"{prefix}pp"]),
@@ -400,6 +400,14 @@ def build_backend_deployment(
 ) -> BackendDeploymentSpec:
     """Build the Dynamo-independent backend part of a :class:`ReplaySpec`."""
     forward_pass_estimators = dict(forward_pass_estimators or {})
+    if forward_pass_estimators and sample.get("kv_transfer_bytes_per_token") == "auto":
+        from .forward_pass_estimator import require_agreed_estimator_versions
+
+        release = require_agreed_estimator_versions(
+            {role: spec.config for role, spec in forward_pass_estimators.items()},
+            hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
+        )
+        sample = {**sample, "_kv_geometry_backend_version": release or backend_version}
     mode = sample["deployment_mode"]
     if encoder is not None and mode not in {"agg", "disagg"}:
         raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")

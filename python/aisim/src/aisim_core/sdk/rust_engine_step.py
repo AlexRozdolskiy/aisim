@@ -1312,11 +1312,6 @@ def _resolve_forward_pass_systems_paths(
             if not resolve_default and perf_database.explicit_systems_paths() is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-        if env_root is not None and _is_default_systems_roots(entries):
-            # Only default discovery may yield to the environment. A root
-            # supplied in the request stays pinned, even if this process
-            # previously composed it as a default for another request.
-            entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():

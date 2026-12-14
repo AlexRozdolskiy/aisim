@@ -539,18 +539,47 @@ def _heterogeneous_disagg_configs(
     preflight = {role: _estimator_preflight_kwargs(search_space, role, backend) for role in role_hardware}
     backend_version = search_space.requested_backend_version(backend)
     if backend_version in (None, "current", "previous", "next"):
-        role_versions = {
-            role: preflight[role]["backend_version"]
-            or resolve_backend_version(hardware, backend, systems_paths=preflight[role]["systems_paths"])
-            for role, hardware in role_hardware.items()
-        }
-        if len(set(role_versions.values())) != 1:
+        role_versions = {}
+        for role, hardware in role_hardware.items():
+            snapshot = search_space.state_snapshot_role(role)
+            if snapshot is not None and snapshot.identity["backend_version"] == "unknown":
+                # Unknown fitted identities leave release policy to known roles.
+                continue
+            version = preflight[role]["backend_version"] or resolve_backend_version(
+                hardware, backend, systems_paths=preflight[role]["systems_paths"]
+            )
+            if version in {"current", "previous", "next"}:
+                controls = search_space.role_estimator_controls.get(role, {})
+                mode = controls.get("estimation_mode", search_space.estimation_mode)
+                if snapshot is not None or mode in {"fpm_learned", "fpm_regression"}:
+                    from .forward_pass_estimator import resolve_estimator_policy_alias
+
+                    policy = {
+                        "system": hardware,
+                        "backend": backend,
+                        "backend_version": version,
+                        "systems_paths": search_space.systems_paths_for(role)
+                        if snapshot
+                        else preflight[role]["systems_paths"],
+                        "estimation_mode": mode,
+                        "estimator_config": controls.get("estimator_config", search_space.estimator_config),
+                    }
+                    resolve_estimator_policy_alias(policy, role)
+                    version = policy["backend_version"]
+                else:
+                    from aisim_core.sdk.perf_database import resolve_query_version
+
+                    version = resolve_query_version(
+                        hardware, backend, version, systems_paths=preflight[role]["systems_paths"]
+                    )
+            role_versions[role] = version
+        if len(set(role_versions.values())) > 1:
             raise NoPerfDatabase(
                 "heterogeneous P/D hardware requires one common backend_version; "
                 f"latest versions for backend={backend!r} are {role_versions}. "
                 "Set search_space.backend_version to a version supported by both SKUs."
             )
-        backend_version = role_versions["prefill"]
+        backend_version = next(iter(role_versions.values()), backend_version)
 
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():

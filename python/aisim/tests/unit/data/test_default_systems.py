@@ -708,6 +708,11 @@ def test_explicit_historical_default_roots_survive_environment_override(publishe
         expected = [root or str(environment)]
         assert json.loads(_forward_pass_config_json(config))["systems_paths"] == expected
         assert json.loads(_forward_pass_config_json(config.to_dict()))["systems_paths"] == expected
+    # An SDK override is explicit even when it names an old default root.
+    for root in (first, second):
+        perf_database.set_systems_paths([root])
+        config = ForwardPassPerfModelConfig(model="m", system="h200_sxm", backend="vllm", worker_type="decode")
+        assert json.loads(_forward_pass_config_json(config))["systems_paths"] == [root]
 
 
 def test_a_process_override_is_used_without_composing_the_default(cold_offline, tmp_path, monkeypatch):
@@ -786,3 +791,68 @@ def test_restoring_an_unresolved_state_never_composes_the_default(cold_offline, 
     cold_offline.set_systems_paths(str(custom))
     cold_offline.restore_systems_paths([str(other)])
     assert cold_offline.explicit_systems_paths() == [str(other)]
+
+
+def test_cached_default_policy_sizes_alias_snapshot_without_operation_artifacts(published, tmp_path, monkeypatch):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _planner_request,
+        _synthetic_alias_model,
+        _synthetic_alias_snapshot,
+    )
+
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+    policy_files = {"query_versions.parquet", "perf_data_reuse_manifest.parquet"}
+    assert all(not name.endswith(".parquet") or Path(name).name in policy_files for name in transport.opened)
+    before = list(transport.opened)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm", deployment_limits={})
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="current", systems_paths=["default"])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+        kv_cache={"block_size": 16, "capacity": {"type": "default"}},
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "2.0"
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert transport.opened == before
+    assert not list((tmp_path / "cache").rglob(ds.MARKER))
+
+
+@pytest.mark.parametrize("default_first", [False, True])
+def test_mixed_root_next_uses_cached_default_catalog_and_custom_fleet(tree, tmp_path, monkeypatch, default_first):
+    from aisim.sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import _policy_root
+
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    published = tmp_path / "next-published"
+    _build(tree, published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    custom = _policy_root(tmp_path / "custom", current="0.5")
+    newer = custom / "data/h200_sxm/gemm/vllm/9.0"
+    newer.mkdir(parents=True)
+    (newer / "gemm_perf.parquet").touch()  # presence evidence only; never priced
+    roots = ["default", str(custom)] if default_first else [str(custom), "default"]
+    config = {"system": "h200_sxm", "backend": "vllm", "backend_version": "next", "systems_paths": roots}
+    resolve_estimator_policy_alias(config, "decode")
+    assert config["backend_version"] == "9.0"
+    assert not list((tmp_path / "cache").rglob(ds.MARKER))
