@@ -1113,8 +1113,8 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     definitions. Other explicit roots keep their order and precedence.
     Callers retain policy roots for unpacked saved aliases during sizing.
     """
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk.perf_database import hardware_systems_paths
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, is_system_spec
+    from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
 
     roots = tuple(config.get("systems_paths") or ())
     if not roots:
@@ -1125,7 +1125,13 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
         roots = tuple(
             hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
         )
-    return _resolve_forward_pass_systems_paths(roots)
+    resolved = _resolve_forward_pass_systems_paths(roots)
+    # Memory's database discovery can prefer a later root with timing tables.
+    # Capacity instead belongs to the first applicable hardware definition.
+    for root in resolved:
+        if is_system_spec(load_system_spec(config.get("system"), [root])):
+            return [root]
+    return resolved
 
 
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})

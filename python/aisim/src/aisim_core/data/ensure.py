@@ -78,6 +78,8 @@ from aisim_core.data.fetch import (
     Selection,
     SelectionError,
     Transport,
+    _received_bytes,
+    _ReceivedStream,
     _resolve_source,
     fetch,
     fetch_support,
@@ -779,25 +781,37 @@ class _CountingTransport:
         return getattr(self.transport, name)
 
     def open_file(self, repo, sha, path):
+        counted = _ReceivedStream()
+        counted.iterator = self._open_file(repo, sha, path, counted.progress)
+        return counted
+
+    def _open_file(self, repo, sha, path, progress):
         if self.before_transfer is not None:
             self.before_transfer()
         before = getattr(self.transport, "received_bytes", None)
         yielded = charged = 0
+        stream = None
 
         def charge():
             nonlocal charged
-            received = yielded if before is None else max(yielded, self.transport.received_bytes - before)
+            received = _received_bytes(self.transport, stream, before, yielded)
+            progress.received_bytes = received
             self.downloaded_bytes += received - charged
             charged = received
 
         try:
-            for chunk in self.transport.open_file(repo, sha, path):
+            stream = self.transport.open_file(repo, sha, path)
+            for chunk in stream:
                 yielded += len(chunk)
                 charge()
                 yield chunk
         finally:
             # Hub downloads may fail before yielding their first chunk.
-            charge()
+            try:
+                if close := getattr(stream, "close", None):
+                    close()
+            finally:
+                charge()
 
 
 def _fetch_preselection(fetcher, category, pin, transport, out):

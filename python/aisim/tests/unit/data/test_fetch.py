@@ -219,6 +219,56 @@ class FakeTransport:
             yield data[i : i + 7]
 
 
+@pytest.mark.parametrize("phase", ["artifact", "metadata", "ensure"])
+def test_concurrent_requests_charge_only_their_own_transfers(tmp_path, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    from aisim_core.data.ensure import _CountingTransport
+    from aisim_core.data.fetch import _ReceivedStream
+
+    files = build_repo(tmp_path, models=("m1",))
+    selection = Selection(category="fpm", select_all=True)
+    caches = [Cache(tmp_path / f"cache-{i}") for i in range(2)]
+    if phase == "artifact":
+        for cache in caches:
+            plan(selection, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+        expected = len(files["fpm/m1/data.parquet"])
+    else:
+        expected = sum(map(len, files.values()))
+    barrier, lock = Barrier(2), Lock()
+
+    class Concurrent:
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            stream = _ReceivedStream()
+
+            def chunks():
+                stream.progress.received_bytes = len(files[path])
+                with lock:
+                    self.received_bytes += len(files[path])
+                barrier.wait(timeout=10)
+                yield files[path]
+
+            stream.iterator = chunks()
+            return stream
+
+    shared = Concurrent()
+
+    def download(cache):
+        transport = _CountingTransport(shared) if phase == "ensure" else shared
+        result = fetch(selection, repo=REPO, revision=SHA, transport=transport, cache=cache, max_bytes=expected)
+        charge = result.plan.metadata_bytes + result.downloaded_bytes
+        if phase == "ensure":
+            assert transport.downloaded_bytes == charge
+        return charge
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(download, caches)) == [expected, expected]
+    assert shared.received_bytes == expected * 2
+
+
 class NoNetwork:
     def resolve_revision(self, *a):
         raise AssertionError("network call in offline mode")

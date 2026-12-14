@@ -934,9 +934,6 @@ class SearchSpace(BaseModel):
         raise ValueError(f"unknown engine role {role!r}")
 
     def systems_paths_for(self, role: str) -> list[str] | None:
-        snapshot = self._state_snapshots.get(role)
-        if snapshot is not None and snapshot.packed_root is not None:
-            return [snapshot.packed_root]
         return self.role_estimator_controls.get(role, {}).get("systems_paths", self.systems_paths)
 
     def state_snapshot_role(self, role: str) -> Any:

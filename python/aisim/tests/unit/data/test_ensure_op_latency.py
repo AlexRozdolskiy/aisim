@@ -1818,7 +1818,15 @@ def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
     assert deployment.backend_version == "1.0"
     timing = deployment.prefill_engine_args["timing_model"]["config"]
     assert timing["backend_version"] == "1.0"
-    assert Path(timing["systems_paths"][0]).is_relative_to(snapshot)
+    # Deployment policy/hardware roots survive compilation. Core still reads
+    # timing tables from the packed snapshot independently of those roots.
+    assert timing["systems_paths"] == ([str(fleet)] if roots != "pin" else [])
+    restored = RustForwardPassPerfModel.best_available(timing)
+    try:
+        timing_root = restored.diagnostics()["provenance"]["selected_systems_root"]
+        assert Path(timing_root).is_relative_to(snapshot)
+    finally:
+        restored.close()
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8

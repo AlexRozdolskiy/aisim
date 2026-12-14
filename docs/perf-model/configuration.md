@@ -1693,9 +1693,9 @@ runs in another process. Preflight and construction share one
 replay workers share the coordinator's allowance. If a worker is terminated
 during a transfer, its unreported reservation remains charged conservatively.
 Bytes already cached before the request do not count. Xet downloads report
-network bytes when the Hub client provides `update_transfer`; older supported
-clients (including Hub 1.1.0) report reconstructed file bytes instead, so their
-Xet retry traffic can exceed the charged allowance. HTTP accounting includes
+network bytes when the Hub client provides `update_transfer`; supported clients
+without that hook (including the minimum, Hub 2.0.0) report reconstructed file
+bytes instead, so their Xet retry traffic can exceed the charged allowance. HTTP accounting includes
 observed response bytes and progress across retries. If the Hub replaces its
 shared client, responses before the replacement is hooked may report only file
 progress; a successful reconnect does not exhaust the allowance by itself. AFD

@@ -302,10 +302,10 @@ def _pin_estimator_version_aliases(
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         resolved = diagnostics["provenance"]["config"]
-        if config.get("estimator_config", {}).get("state_snapshot") and any(
-            root.strip().lower() == "default" for root in config.get("systems_paths", ())
-        ):
-            resolved = {**resolved, "systems_paths": config["systems_paths"]}
+        if config.get("estimator_config", {}).get("state_snapshot"):
+            # Packed timing provenance cannot replace deployment hardware or
+            # policy roots, including an explicitly rootless request.
+            resolved = {**resolved, "systems_paths": config.get("systems_paths", [])}
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:

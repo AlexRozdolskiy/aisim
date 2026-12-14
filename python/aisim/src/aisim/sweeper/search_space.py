@@ -538,9 +538,25 @@ def _heterogeneous_disagg_configs(
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     preflight = {role: _estimator_preflight_kwargs(search_space, role, backend) for role in role_hardware}
     backend_version = search_space.requested_backend_version(backend)
+    # A catalog at the first root need not describe a constructible estimator.
+    # Ordinary multi-root aliases must select through Core at each topology,
+    # before using the selected release and root for inferred capacity.
+    canonical_roles = {
+        role
+        for role in role_hardware
+        if backend_version in {"current", "previous", "next"}
+        and search_space.fpm_profile is None
+        and len(preflight[role]["systems_paths"]) > 1
+        and search_space.state_snapshot_role(role) is None
+        and search_space.role_estimator_controls.get(role, {}).get("estimation_mode", search_space.estimation_mode)
+        not in {"fpm_learned", "fpm_regression"}
+        and getattr(search_space, f"{role}_num_gpu_blocks") is None
+    }
     if backend_version in (None, "current", "previous", "next"):
         role_versions = {}
         for role, hardware in role_hardware.items():
+            if role in canonical_roles:
+                continue
             if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
                 # Fixed capacity needs no release preflight. Canonical estimators
                 # select their own root and compare concrete releases later.
@@ -588,16 +604,56 @@ def _heterogeneous_disagg_configs(
             )
         backend_version = next(iter(role_versions.values()), backend_version)
 
+    if canonical_roles:
+        from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+        from .kv_estimate import _TP_DIVISIBILITY, IllegalParallelShape, estimate_kv_tokens
+
+        estimator = ForwardPassEstimatorResolver(search_space)
+
+        @cache
+        def canonical_capacity(backend, role, shape):
+            if fixed_capacity_resolver is not None:
+                fixed = fixed_capacity_resolver(backend, role, shape)
+                if fixed is not None:
+                    return fixed
+            tokens, sequences, fraction, _ = _role_runtime(search_space, backend, role)
+            blocks = getattr(search_space, f"{role}_block_size")
+            block_size = min(blocks) if isinstance(blocks, list) else blocks
+            try:
+                selected = estimator.resolve_shape(backend, role, shape, block_size)
+                return (
+                    estimate_kv_tokens(
+                        shape,
+                        model_name=search_space.model_name,
+                        hardware_sku=role_hardware[role],
+                        backend=backend,
+                        backend_version=selected.backend_version,
+                        systems_paths=list(selected.systems_paths),
+                        max_num_tokens=tokens,
+                        max_batch_size=sequences,
+                        memory_fraction=fraction,
+                        **_engine_memory_kwargs(search_space),
+                    )
+                    or 0
+                )
+            except IllegalParallelShape:
+                return 0
+            except ForwardPassEstimatorResolutionError as exc:
+                if _TP_DIVISIBILITY.search(str(exc)):
+                    return 0
+                raise NoPerfDatabase(str(exc)) from exc
+
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():
         try:
+            capacity_resolver = canonical_capacity if role in canonical_roles else fixed_capacity_resolver
             configs = parallel_configs_for(
                 search_space.model_name,
                 hardware,
                 gpu_budget=search_space.gpu_budget,
                 deployment_mode="agg",
                 worker_type=role,
-                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+                **({"fixed_capacity_resolver": capacity_resolver} if capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,

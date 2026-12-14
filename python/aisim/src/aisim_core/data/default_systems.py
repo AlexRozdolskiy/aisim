@@ -58,6 +58,8 @@ from aisim_core.data.fetch import (
     Selection,
     SelectionError,
     Transport,
+    _received_bytes,
+    _ReceivedStream,
     _resolve_source,
     fetch,
     plan,
@@ -338,6 +340,15 @@ class _FleetCountingTransport:
         self._legacy_transfer_lock = threading.Lock()
         self._lock = threading.Lock()
         self._reserve = reserve
+        self._max_bytes = None
+        self._sizes = {}
+        self._reserved = 0
+
+    def limit(self, max_bytes, files):
+        """Reserve declared bytes as each queued file starts, beside completed charges."""
+        with self._lock:
+            self._max_bytes = max_bytes
+            self._sizes = {f.path: f.bytes or 0 for f in files}
 
     def __getattr__(self, name):
         return getattr(self.transport, name)
@@ -348,39 +359,80 @@ class _FleetCountingTransport:
             return self._downloaded
 
     def open_file(self, repo, sha, path):
+        counted = _ReceivedStream()
+        counted.iterator = self._open_file(repo, sha, path, counted.progress)
+        return counted
+
+    def _open_file(self, repo, sha, path, progress):
+        reservation = 0
         with self._lock:
+            reservation = self._sizes.get(path, 0)
+            required = self._downloaded + self._reserved + reservation
+            if self._max_bytes is not None and required > self._max_bytes:
+                raise DataTooLargeError(
+                    required,
+                    self._max_bytes,
+                    f"aisim data fetch --category op-latency --repo {repo}",
+                    already_downloaded=self._downloaded,
+                )
             if self._reserve is not None:
                 # Fleet transfers run in parallel threads. Persist the shared
                 # reservation once, before any thread opens the transport.
                 self._reserve()
                 self._reserve = None
+            self._reserved += reservation
         # Cover eager legacy openers too: their network I/O may happen before
         # they return an iterator. Local stream counters permit parallel reads.
         self._legacy_transfer_lock.acquire()
         locked = True
         before = getattr(self.transport, "received_bytes", None)
         stream = None
-        yielded = 0
+        yielded = charged = 0
+
+        def charge():
+            nonlocal charged, reservation
+            received = _received_bytes(self.transport, stream, before, yielded)
+            progress.received_bytes = received
+            with self._lock:
+                delta = received - charged
+                self._downloaded += delta
+                released = min(reservation, delta)
+                reservation -= released
+                self._reserved -= released
+            charged = received
+
         try:
+            # Legacy transfers waiting on the serialization lock may have
+            # been admitted before a preceding retry exhausted the allowance.
+            with self._lock:
+                required = self._downloaded + self._reserved
+                if self._max_bytes is not None and required > self._max_bytes:
+                    raise DataTooLargeError(
+                        required,
+                        self._max_bytes,
+                        f"aisim data fetch --category op-latency --repo {repo}",
+                        already_downloaded=self._downloaded,
+                    )
             stream = self.transport.open_file(repo, sha, path)
             if hasattr(stream, "received_bytes") or before is None:
                 self._legacy_transfer_lock.release()
                 locked = False
             for chunk in stream:
                 yielded += len(chunk)
-                with self._lock:
-                    self._downloaded += len(chunk)
+                charge()
                 yield chunk
         finally:
             try:
-                received = getattr(stream, "received_bytes", None)
-                if received is None:
-                    received = self.transport.received_bytes - before if locked and before is not None else yielded
-                with self._lock:
-                    self._downloaded += max(yielded, received) - yielded
+                if close := getattr(stream, "close", None):
+                    close()
             finally:
-                if locked:
-                    self._legacy_transfer_lock.release()
+                try:
+                    charge()
+                finally:
+                    with self._lock:
+                        self._reserved -= reservation
+                    if locked:
+                        self._legacy_transfer_lock.release()
 
 
 def _fetch_all(
@@ -390,14 +442,29 @@ def _fetch_all(
     selection = Selection(category="op-latency", select_all=True)
     common = {"repo": repo, "revision": sha, "transport": transport, "cache": cache}
     if not offline:
+        if not isinstance(transport, _FleetCountingTransport):
+            transport = _FleetCountingTransport(transport)
+            common["transport"] = transport
         # One fleet plan avoids re-reading shared metadata per hardware and
         # charges that metadata before admitting the concurrent table transfer.
         fleet = plan(selection, **common, max_bytes=max_bytes)
         fleet.metadata_bytes = max(fleet.metadata_bytes, getattr(transport, "downloaded_bytes", 0))
         if fleet.metadata_bytes + fleet.uncached_bytes > max_bytes:
             raise BudgetExceededError(fleet, max_bytes)
-        with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-            list(pool.map(lambda f: _download(transport, cache, repo, sha, f), fleet.uncached))
+        transport.limit(max_bytes, fleet.uncached)
+        try:
+            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+                list(pool.map(lambda f: _download(transport, cache, repo, sha, f), fleet.uncached))
+        except DataTooLargeError as exc:
+            # Workers that were already receiving must drain before reporting
+            # the actual charge; rejected reservations did not transfer bytes.
+            observed = transport.downloaded_bytes
+            raise DataTooLargeError(
+                observed if observed > max_bytes else exc.uncached_bytes,
+                max_bytes,
+                exc.command,
+                already_downloaded=observed,
+            ) from exc
         observed = getattr(transport, "downloaded_bytes", 0)
         if observed > max_bytes:
             raise DataTooLargeError(

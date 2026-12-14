@@ -934,6 +934,109 @@ def test_eager_fleet_transfers_keep_their_local_charge(interrupted):
     assert counted.downloaded_bytes == 230
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_fleet_stops_queued_files_after_retry_overage(published, tmp_path, monkeypatch, workers):
+    from aisim_core.data.fetch import Cache, Selection, plan
+
+    cache = Cache(tmp_path / "limited")
+    fleet = plan(
+        Selection(category="op-latency", select_all=True),
+        repo="o/n",
+        revision=SHA,
+        transport=DirTransport(published),
+        cache=cache,
+    )
+    cap = fleet.uncached_bytes
+    opened = []
+
+    class Retried(DirTransport):
+        received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            opened.append(path)
+            data = (self.root / path).read_bytes()
+            self.received_bytes += len(data) + cap
+            yield data
+
+    monkeypatch.setattr(ds, "_WORKERS", workers)
+    transport = Retried(published)
+    with pytest.raises(DataTooLargeError) as error:
+        ds._fetch_all("o/n", SHA, cache, offline=False, max_bytes=cap, transport=transport)
+    assert len(opened) == 1
+    assert opened[0] in {f.path for f in fleet.uncached}
+    assert error.value.uncached_bytes == transport.received_bytes > cap
+
+
+def test_fleet_closes_legacy_iterator_when_cache_rejects_chunk(tmp_path):
+    import subprocess
+    import sys
+
+    # A child process bounds the regression even if executor cleanup deadlocks.
+    script = r"""
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from aisim_core.data import default_systems as ds
+from aisim_core.data.fetch import Cache, IntegrityError, PlannedFile
+
+started = Event()
+
+class Legacy:
+    received_bytes = 0
+    def open_file(self, repo, sha, path):
+        data = b"oversized"
+        self.received_bytes += len(data)
+        started.set()
+        yield data
+
+cache = Cache(sys.argv[1])
+transport = ds._FleetCountingTransport(Legacy())
+try:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ds._download, transport, cache, "o/n", "b" * 40,
+                            PlannedFile("first", bytes=1, sha256=None, role="artifact", cached=False))
+        assert started.wait(timeout=5)
+        second = pool.submit(ds._download, transport, cache, "o/n", "b" * 40,
+                             PlannedFile("second", bytes=1, sha256=None, role="artifact", cached=False))
+        first.result()
+except IntegrityError as error:
+    assert "declared size" in str(error), error
+else:
+    raise AssertionError("oversized table was accepted")
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path / "cache")], check=True, timeout=20)
+
+
+def test_buffered_fleet_overage_blocks_admission_while_consumer_is_still_reading():
+    from aisim_core.data.fetch import PlannedFile, _ReceivedStream
+
+    opened = []
+
+    class Buffered:
+        def open_file(self, repo, sha, path):
+            opened.append(path)
+            stream = _ReceivedStream()
+
+            def chunks():
+                stream.progress.received_bytes = 250  # includes a retry, before the first disk chunk
+                yield b"x" * 100
+
+            stream.iterator = chunks()
+            return stream
+
+    counted = ds._FleetCountingTransport(Buffered())
+    counted.limit(200, [PlannedFile(path, 100, None, "artifact", False) for path in ("first", "second")])
+    stream = counted.open_file("o/n", SHA, "first")
+    try:
+        assert len(next(stream)) == 100
+        with pytest.raises(DataTooLargeError):
+            list(counted.open_file("o/n", SHA, "second"))
+    finally:
+        stream.close()
+    assert opened == ["first"]
+    assert counted.downloaded_bytes == 250
+
+
 def test_composed_policy_cache_matches_request_revision(monkeypatch):
     import os
 

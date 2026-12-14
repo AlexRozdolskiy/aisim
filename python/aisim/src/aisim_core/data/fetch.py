@@ -244,6 +244,18 @@ class _ReceivedStream:
     def __next__(self):
         return next(self.iterator)
 
+    def close(self):
+        if close := getattr(self.iterator, "close", None):
+            close()
+
+
+def _received_bytes(transport, stream, before, yielded):
+    """Prefer a transfer-local counter; legacy transports expose only an aggregate."""
+    received = getattr(stream, "received_bytes", None)
+    if received is None:
+        received = transport.received_bytes - before if before is not None else yielded
+    return max(yielded, received)
+
 
 class HfTransport:
     """Hugging Face dataset transport (``huggingface_hub`` is imported lazily).
@@ -570,6 +582,11 @@ class Cache:
             if isinstance(exc, Exception):
                 raise TransferError(f"{path}: transfer interrupted: {exc}") from exc
             raise
+        finally:
+            # Validation can stop a generator while it owns a transport lock.
+            # Tracebacks may retain it indefinitely, so release it explicitly.
+            if close := getattr(chunks, "close", None):
+                close()
         return target, written
 
     def discard(self, repo: str, sha: str, path: str) -> None:
@@ -712,15 +729,17 @@ class _Planner:
         chunks: list[bytes] = []
         before = getattr(self.transport, "received_bytes", None)
         yielded = charged = 0
+        stream = None
 
         def charge():
             nonlocal charged
-            received = yielded if before is None else max(yielded, self.transport.received_bytes - before)
+            received = _received_bytes(self.transport, stream, before, yielded)
             plan.metadata_bytes += received - charged
             charged = received
 
         try:
-            for chunk in self.transport.open_file(plan.repo, plan.revision, ref.path):
+            stream = self.transport.open_file(plan.repo, plan.revision, ref.path)
+            for chunk in stream:
                 yielded += len(chunk)
                 charge()
                 if yielded > limit:
@@ -732,7 +751,11 @@ class _Planner:
             # Buffered transports can receive more than they yield, including
             # transfers interrupted before their first chunk. Charge now so
             # every subsequent metadata/support/artifact admission sees it.
-            charge()
+            try:
+                if close := getattr(stream, "close", None):
+                    close()
+            finally:
+                charge()
         if self.budget is not None and plan.metadata_bytes > self.budget:
             raise BudgetExceededError(plan, self.budget)
         if validate is not None:
@@ -883,8 +906,9 @@ def fetch(
         ):
             raise BudgetExceededError(result_plan, max_bytes, downloaded_bytes=downloaded)
         before = getattr(transport, "received_bytes", None)
-        _, size = cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
-        downloaded += size if before is None else max(size, transport.received_bytes - before)
+        stream = transport.open_file(repo, sha, f.path)
+        _, size = cache.store(repo, sha, f.path, stream, f)
+        downloaded += _received_bytes(transport, stream, before, size)
         f.cached = True
         if max_bytes is not None and not allow_over_budget and result_plan.metadata_bytes + downloaded > max_bytes:
             raise BudgetExceededError(result_plan, max_bytes, downloaded_bytes=downloaded)

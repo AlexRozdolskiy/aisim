@@ -4155,7 +4155,9 @@ def test_replay_packed_role_uses_hardware_only_alias_policy(tmp_path):
     assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
 
 
-def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("include_default", [False, True])
+def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch, alias, include_default):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk import memory
 
@@ -4167,6 +4169,13 @@ def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch):
     perf = _native("aggregated", model=model, deployment_limits={})
     snapshot = tmp_path / "packed"
     try:
+        observations = []
+        for index in range(1, 13):
+            for args in ((1, 128 * index, 0, 0), (0, 0, index, 256 * index), (1, 128, index, 256 * index)):
+                rank = _scheduled(*args)
+                rank["wall_time"] = perf.estimate_forward_pass_time_ms([rank]) * _SLOWER / 1000
+                observations.append([rank])
+        perf.tune_with_fpms(observations)
         perf.save_state_snapshot(snapshot, include_perf_db=True)
         version = perf.diagnostics()["provenance"]["config"]["backend_version"]
     finally:
@@ -4177,7 +4186,12 @@ def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch):
     system["gpu"]["mem_capacity"] //= 2
     spec_path.write_text(yaml.safe_dump(system))
     raw = _planner_request(snapshot, mode="aggregated")
-    raw["engine"].update(model=model, backend="vllm", backend_version=version, systems_paths=[str(hardware)])
+    raw["engine"].update(
+        model=model,
+        backend="vllm",
+        backend_version="current" if alias else version,
+        systems_paths=[str(hardware), *(["default"] if include_default else [])],
+    )
     raw["engine"]["workers"]["aggregated"].update(
         parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
     )
@@ -4196,6 +4210,19 @@ def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch):
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    recommended = _planner_run(raw)
+    assert recommended.counts.feasible == 1
+    [candidate] = recommended.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert (
+        candidate.config["forward_pass_estimators"]["agg"]["config"]["systems_paths"] == raw["engine"]["systems_paths"]
+    )
+    exported = prediction_to_replay_spec(_alias_prediction(candidate.prediction_config))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(exported).metrics["completed_requests"] == 8
     finally:
         runner.close()
     assert len(capacities) >= 3  # Python lowering and native reconstruction both sized the rank.
@@ -4224,7 +4251,8 @@ def test_rootless_snapshot_capacity_does_not_author_hardware_policy(tmp_path, mo
     assert lowered["timing_model"]["config"]["backend_version"] == "current"
 
 
-def test_ordinary_disagg_fixed_capacity_uses_canonical_selected_policy(tmp_path):
+@pytest.mark.parametrize("inferred", [False, True])
+def test_ordinary_disagg_capacity_uses_canonical_selected_policy(tmp_path, inferred):
     model = _synthetic_alias_model(tmp_path)
     path = Path(model) / "config.json"
     config = json.loads(path.read_text())
@@ -4243,7 +4271,10 @@ def test_ordinary_disagg_fixed_capacity_uses_canonical_selected_policy(tmp_path)
         worker.update(
             parallelism=deepcopy(_DECODE_SHAPE),
             timing={"systems_paths": [str(incomplete), str(complete)] if role == "prefill" else [str(complete)]},
-            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+            kv_cache={
+                "block_size": _BLOCK,
+                "capacity": {"type": "default"} if inferred else {"type": "fixed", "blocks": 1024},
+            },
         )
     aliased = _planner_run(raw)
     raw["engine"]["backend_version"] = "0.32.0"

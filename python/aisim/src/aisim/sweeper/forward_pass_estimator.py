@@ -461,6 +461,21 @@ class ForwardPassEstimatorResolver:
         self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple | str, str] = {}
 
+    def resolve_shape(self, backend, role, shape, block_size=None) -> ForwardPassEstimatorSpec:
+        """Select the canonical role inputs before topology capacity pruning."""
+        prefix = _role_prefix(role)
+        sample = {
+            "backend": backend,
+            "hardware_sku": self._search_space.hardware_sku_for(role),
+            f"{prefix}tp": shape.tp,
+            f"{prefix}pp": shape.pp,
+            f"{prefix}attention_dp": shape.dp,
+            f"{prefix}moe_tp": shape.moe_tp,
+            f"{prefix}moe_ep": shape.moe_ep,
+            f"{role}_block_size": block_size,
+        }
+        return self._resolve(self._request(sample, role), role)
+
     def resolve_afd_version(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> str:
         """Resolve pool aliases once per hardware/root identity, before replay."""
         space = self._search_space
@@ -698,9 +713,7 @@ class ForwardPassEstimatorResolver:
                 "Core provenance must pin its selected systems root in the resolved config: "
                 f"config={resolved_config.get('systems_paths')!r}, selected={selected_root!r}"
             )
-        if request.estimator_config.get("state_snapshot") and any(
-            root.strip().lower() == "default" for root in request.systems_paths
-        ):
+        if request.estimator_config.get("state_snapshot"):
             # Native restore drops policy-only tokens. Agreement and replay
             # still need the authored policy, including its root precedence.
             resolved_config["systems_paths"] = list(request.systems_paths)
