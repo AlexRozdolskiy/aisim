@@ -1106,6 +1106,28 @@ def _snapshot_restore_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
+    """Resolve snapshot capacity inputs without initializing the operation fleet.
+
+    An explicit default uses packed hardware when present, otherwise packaged
+    definitions. Other explicit roots keep their order and precedence.
+    Callers retain policy roots for unpacked saved aliases during sizing.
+    """
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import hardware_systems_paths
+
+    roots = tuple(config.get("systems_paths") or ())
+    if not roots:
+        packed = _packed_snapshot_systems_root(config.get("estimator_config"))
+        return [packed] if packed is not None else hardware_systems_paths()
+    if any(isinstance(root, str) and root.strip().lower() == "default" for root in roots):
+        hardware = _packed_snapshot_systems_root(config.get("estimator_config")) or os.fspath(PACKAGED_SYSTEMS_DIR)
+        roots = tuple(
+            hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
+        )
+    return _resolve_forward_pass_systems_paths(roots)
+
+
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 

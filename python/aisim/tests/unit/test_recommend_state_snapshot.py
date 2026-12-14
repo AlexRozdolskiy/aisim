@@ -1962,7 +1962,45 @@ def test_snapshot_inferred_capacity_uses_explicit_default_hardware(tmp_path, lea
     assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
     # The last call is Rust's repeated capacity estimate, after restoration.
     native_roots = capacity_roots[-1]
-    assert (native_roots if isinstance(native_roots, list) else [native_roots]) == [str(learned_default_policy)]
+    assert (native_roots if isinstance(native_roots, list) else [native_roots]) == [str(PACKAGED_SYSTEMS_DIR)]
+
+
+def test_unpacked_snapshot_inferred_capacity_keeps_its_saved_alias_policy(tmp_path, learned_default_policy):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+
+    root = Path(default_systems_path())
+    version = resolve_query_version(_SYSTEM, "sglang", "current", systems_paths=[str(root)])
+    shutil.rmtree(learned_default_policy / "data")
+    (learned_default_policy / "data").symlink_to(root / "data", target_is_directory=True)
+    (learned_default_policy / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"sglang": {"current": version}}})
+    )
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", deployment_limits={})
+    saved = saved_snapshot_config({"state_snapshot": {"path": str(snapshot)}})
+
+    def size(roots):
+        config = {
+            **saved,
+            "systems_paths": roots,
+            "estimator_config": {**saved["estimator_config"], "state_snapshot": {"path": str(snapshot)}},
+        }
+        return materialize_aic_num_gpu_blocks(
+            {"block_size": _BLOCK, "timing_model": {"type": "external", "provider": "aic", "config": config}}
+        )["num_gpu_blocks"]
+
+    assert size(["default"]) == size([str(learned_default_policy)])
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="sglang", backend_version="current", systems_paths=["default"])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    aliased = _replay(_alias_prediction(raw).model_dump(mode="json"))
+    raw["engine"]["systems_paths"] = [str(learned_default_policy)]
+    concrete = _replay(_alias_prediction(raw).model_dump(mode="json"))
+    assert aliased.metrics["completed_requests"] == concrete.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert aliased.metrics[metric] == concrete.metrics[metric]
 
 
 @pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])
@@ -3132,6 +3170,82 @@ def test_cold_offline_explicit_default_is_not_composed_for_snapshot_timing(
         # loudly when its uncached pin cannot be loaded offline.
         with pytest.raises(MissingDataError, match="offline"):
             prediction_to_replay_spec(_alias_prediction(raw))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("default_token", ["default", "DEFAULT"])
+def test_cold_offline_snapshot_inferred_capacity_uses_only_hardware(tmp_path, monkeypatch, packed, default_token):
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    if packed:
+        # A small local checkpoint exercises native packed timing without a
+        # private model config or downloaded model metadata.
+        path = Path(model) / "config.json"
+        config = json.loads(path.read_text())
+        config.update(architectures=["LlamaForCausalLM"], model_type="llama")
+        path.write_text(json.dumps(config))
+        perf = _native("aggregated", model=model, deployment_limits={})
+        try:
+            _calibrate(perf, "aggregated")
+            snapshot = tmp_path / "packed"
+            perf.save_state_snapshot(snapshot, include_perf_db=True)
+            version = perf.diagnostics()["provenance"]["config"]["backend_version"]
+        finally:
+            perf.close()
+        hardware = str(snapshot / "perf_db" / "systems")
+    else:
+        version = "0.32.0"
+        snapshot = _synthetic_alias_snapshot(
+            tmp_path, model, "aggregated", version, backend="vllm", deployment_limits={}
+        )
+        hardware = str(PACKAGED_SYSTEMS_DIR)
+
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version=version, systems_paths=[default_token])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}}
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    args = spec.backend_deployment.agg_engine_args
+    assert args["timing_model"]["config"]["systems_paths"] == ["default"]
+    # Direct replay specifications also accept the case-insensitive token.
+    args["timing_model"]["config"]["systems_paths"] = [default_token]
+    assert (args["timing_model"]["config"].get("deployment_limits") or {}).get("max_kv_tokens", "unknown") == "unknown"
+
+    control_args = deepcopy(args)
+    control_args["timing_model"]["config"]["systems_paths"] = [hardware]
+    control = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args=control_args))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("snapshot capacity composed the default operation fleet"),
+    )
+    capacity_roots = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record_hardware(*args, **kwargs):
+        capacity_roots.append(kwargs.get("systems_path"))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record_hardware)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        expected = runner.run(control)
+        result = runner.run(spec)
+    finally:
+        runner.close()
+    assert expected.metrics["completed_requests"] == result.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert result.metrics[metric] == expected.metrics[metric]
+    assert capacity_roots
+    for roots in capacity_roots:
+        assert (roots if isinstance(roots, list) else [roots]) == [hardware]
+    assert not (tmp_path / "cold-cache").exists()
 
 
 @pytest.mark.parametrize("capacity", ["fixed", "default"])

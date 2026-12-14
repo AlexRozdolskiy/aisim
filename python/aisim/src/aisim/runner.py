@@ -2174,12 +2174,26 @@ def _materialize_engine_role(
                 and (timing_config.get("deployment_limits") or {}).get("max_kv_tokens", UNKNOWN_IDENTITY)
                 == UNKNOWN_IDENTITY
             ):
-                from .sweeper.forward_pass_estimator import resolve_systems_paths
+                from aisim_core.sdk.rust_engine_step import (
+                    _packed_snapshot_systems_root,
+                    _snapshot_hardware_systems_paths,
+                )
 
                 # This snapshot needs analytical sizing again in Rust. Alias
                 # agreement is complete, so pass concrete hardware roots while
                 # stripping policy-only tokens from the restoration inputs.
-                restored = {**restored, "systems_paths": list(resolve_systems_paths(timing_config["systems_paths"]))}
+                if _packed_snapshot_systems_root(
+                    timing_config.get("estimator_config")
+                ) is not None or timing_config.get("backend_version") not in {"current", "previous", "next"}:
+                    roots = _snapshot_hardware_systems_paths(timing_config)
+                else:
+                    from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+                    # Unlike packed snapshots, unpacked fitted identities
+                    # still use this policy to resolve a saved timing alias
+                    # when Rust repeats capacity sizing.
+                    roots = list(resolve_systems_paths(timing_config["systems_paths"]))
+                restored = {**restored, "systems_paths": roots}
             rank["timing_model"] = {**timing, "config": restored}
     return {
         "dp_size": dp_size,
