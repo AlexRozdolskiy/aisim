@@ -5,6 +5,7 @@
 
 import json
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -405,3 +406,144 @@ def test_hub_http_failure_before_yield_is_charged(monkeypatch, progress_bytes):
     # Progress omits any buffered tails lost across retries; file size cannot
     # bound those bytes either. Conservatively exhaust the current request.
     assert transport.received_bytes == sys.maxsize + progress_bytes
+
+
+@pytest.fixture
+def hub_http(monkeypatch):
+    """Run the installed Hub downloader against synthetic HTTP bodies, including real resume buffering."""
+    from huggingface_hub import file_download
+    from huggingface_hub.utils import _http
+
+    http = getattr(file_download, "httpx2", None)
+    if http is None:
+        import httpx as http
+
+    clients = []
+
+    def setup(files, *, interrupted=None, on_body=lambda: None):
+        received = []
+        requests = []
+        responses = []
+        failed = set()
+
+        class Body(http.SyncByteStream):
+            def __init__(self, path, start):
+                self.path, self.start = path, start
+
+            def __iter__(self):
+                on_body()
+                content = files[self.path][self.start :]
+                fail = self.path == interrupted and self.path not in failed
+                if fail:
+                    failed.add(self.path)
+                    content = content[:15]
+                received.append(len(content))
+                yield content
+                if fail:
+                    raise http.ReadTimeout("discard seven buffered bytes, then resume")
+
+        def respond(request):
+            path = request.url.path.split(f"/resolve/{SHA}/", 1)[1]
+            content = files[path]
+            headers = {"X-Repo-Commit": SHA, "ETag": _sha(content), "Content-Length": str(len(content))}
+            if request.method == "HEAD":
+                return http.Response(200, headers=headers)
+            start = int(request.headers.get("Range", "bytes=0-").split("=")[1].rstrip("-"))
+            requests.append((path, start))
+            if start:
+                headers.update(
+                    {
+                        "Content-Range": f"bytes {start}-{len(content) - 1}/{len(content)}",
+                        "Content-Length": str(len(content) - start),
+                    }
+                )
+            return http.Response(206 if start else 200, headers=headers, stream=Body(path, start))
+
+        client = http.Client(transport=http.MockTransport(respond), event_hooks={"response": [responses.append]})
+        clients.append(client)
+        monkeypatch.setattr(_http, "get_session", lambda: client)
+        monkeypatch.setattr("huggingface_hub.utils.get_session", lambda: client)
+        monkeypatch.setattr(file_download.time, "sleep", lambda _: None)
+        monkeypatch.setattr(file_download.constants, "DOWNLOAD_CHUNK_SIZE", 8)
+        return SimpleNamespace(client=client, received=received, requests=requests, responses=responses)
+
+    yield setup
+    for client in clients:
+        client.close()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("cap", [21, 26, 27])
+def test_hub_successful_http_resume_charges_discarded_bytes_to_request(tmp_path, hub_http, interrupted, cap):
+    from aisim_core.data.ensure import (
+        DataPin,
+        DataTooLargeError,
+        EnsuredData,
+        _fetch_pinned,
+        _pin_download_budget,
+        data_download_budget,
+    )
+
+    files = build_repo(tmp_path)
+    target = "fpm/m1/a.json"
+    files[target] = b" " * 18 + b"{}"
+    manifest = json.loads(files["fpm/m1/manifest.json"])
+    manifest["artifacts"] = [_artifact_json("a", target, files[target], format="json", schema="unversioned")]
+    files["fpm/m1/manifest.json"] = json.dumps(manifest).encode()
+    _repin(files, "fpm/m1/manifest.json")
+    cache = Cache(tmp_path / "cache")
+    plan(SEL, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+    wire = hub_http(files, interrupted=target if interrupted else None)
+    transport = HfTransport(token=False)
+    pin = DataPin(repo=REPO, revision=SHA, cache_dir=cache.root, max_bytes=cap)
+    expected = 27 if interrupted else 20
+    out = EnsuredData(config={})
+    with data_download_budget():
+        with _pin_download_budget(out, pin), pytest.raises(DataTooLargeError) if cap < expected else nullcontext():
+            _fetch_pinned(SEL, pin, transport, out)
+        assert out.downloaded_bytes == transport.received_bytes == sum(wire.received) == expected
+        # A later preparation sees all bytes spent, including the discarded
+        # tail, while the verified file remains free to read from the cache.
+        later = EnsuredData(config={})
+        with _pin_download_budget(later, pin):
+            assert later.downloaded_bytes == expected
+            assert _fetch_pinned(SEL, pin, transport, later).downloaded_bytes == 0
+        assert later.downloaded_bytes == 0
+    assert wire.requests == ([(target, 0), (target, 8)] if interrupted else [(target, 0)])
+    assert cache.path_for(REPO, SHA, target).read_bytes() == files[target]
+    # Existing client hooks survive; unscoped requests cannot keep charging a
+    # finished download through the shared client's accounting hook.
+    before = transport.received_bytes
+    wire.client.get(f"https://huggingface.co/datasets/{REPO}/resolve/{SHA}/{target}")
+    assert wire.responses and transport.received_bytes == before
+
+
+def test_hub_http_accounting_isolates_parallel_downloads(hub_http):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aisim_core.data.fetch import _count_http_body
+
+    rendezvous = threading.Barrier(2)
+    files = {"first.json": b"a" * 20, "second.json": b"b" * 31}
+    wire = hub_http(files, on_body=lambda: rendezvous.wait(timeout=10))
+    first, second = HfTransport(token=False), HfTransport(token=False)
+
+    def download(transport, path):
+        return b"".join(transport.open_file(REPO, SHA, path))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(download, first, "first.json")
+        b = pool.submit(download, second, "second.json")
+        assert a.result() == files["first.json"]
+        assert b.result() == files["second.json"]
+        assert (first.received_bytes, second.received_bytes) == (20, 31)
+        # Reusing one transport across fleet worker threads sums each body's
+        # bytes once, without retaining either earlier request's context.
+        a = pool.submit(download, first, "first.json")
+        b = pool.submit(download, first, "second.json")
+        assert a.result() == files["first.json"]
+        assert b.result() == files["second.json"]
+    assert first.received_bytes == 71 and second.received_bytes == 31
+    assert sum(wire.received) == 102
+    assert wire.client.event_hooks["response"].count(_count_http_body) == 1

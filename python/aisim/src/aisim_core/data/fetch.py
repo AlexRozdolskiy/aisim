@@ -32,7 +32,10 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -164,6 +167,37 @@ class OfflineMissingError(DataFetchError):
 # --------------------------------------------------------------------------- transport
 
 
+_HTTP_RESPONSES: ContextVar[list[Any] | None] = ContextVar("aisim_http_responses", default=None)
+_HTTP_HOOK_LOCK = threading.Lock()
+
+
+def _count_http_body(response):
+    """Keep each response's raw-byte counter, including discarded retry tails."""
+    responses = _HTTP_RESPONSES.get()
+    if responses is not None:
+        responses.append(response)
+
+
+@contextmanager
+def _http_responses():
+    from huggingface_hub.utils import get_session
+
+    # Keep one inert hook on the shared client rather than adding/removing
+    # per-download hooks while other threads iterate the same hook list.
+    # ContextVar confines accounting to this download, including its retries.
+    client = get_session()
+    with _HTTP_HOOK_LOCK:
+        hooks = client.event_hooks["response"]
+        if _count_http_body not in hooks:
+            hooks.append(_count_http_body)
+    responses = []
+    token = _HTTP_RESPONSES.set(responses)
+    try:
+        yield responses
+    finally:
+        _HTTP_RESPONSES.reset(token)
+
+
 class Transport(Protocol):
     """The only network surface. Both calls may be slow and may raise."""
 
@@ -192,6 +226,7 @@ class HfTransport:
     def __init__(self, token: str | bool | None = None):
         self._token = token
         self.received_bytes = 0
+        self._received_lock = threading.Lock()
 
     def resolve_revision(self, repo: str, revision: str) -> str:
         from huggingface_hub import HfApi
@@ -215,6 +250,7 @@ class HfTransport:
 
         transport = self
         progress_bytes = 0
+        transfer_bytes = 0
         has_transfer_progress = False
         http_transfer = False
 
@@ -230,16 +266,18 @@ class HfTransport:
                 return super().update(n)
 
             def update_transfer(self, n):
-                nonlocal has_transfer_progress
+                nonlocal has_transfer_progress, transfer_bytes
                 has_transfer_progress = True
-                transport.received_bytes += max(n, 0)
+                with transport._received_lock:
+                    transfer_bytes += max(n, 0)
 
             def set_transfer_postfix_str(self, value, refresh=True):
                 self.set_postfix_str(value, refresh=refresh)
 
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
-        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as responses:
+            failure_charge = 0
             try:
                 local = hf_hub_download(
                     repo_id=repo,
@@ -252,21 +290,25 @@ class HfTransport:
                 )
             except Exception:
                 if http_transfer or not has_transfer_progress:
-                    # HTTP reports completed chunks, even via update_transfer.
-                    # Each retry can discard an unreported buffered tail, so
-                    # neither progress nor file size bounds the failed traffic.
-                    # Exhaust this request's allowance rather than admit more
-                    # downloads on an unknowable remaining balance. Xet's
-                    # separate network-byte callback remains measurable.
-                    transport.received_bytes += sys.maxsize
+                    # Retain the conservative terminal-failure charge: HTTP
+                    # progress cannot bound discarded tails if a custom client
+                    # bypasses body accounting. Xet's separate network-byte
+                    # callback remains measurable.
+                    failure_charge = sys.maxsize
                 raise
             finally:
                 # Xet reports reconstruction and network traffic separately.
                 # Plain HTTP (and older Hub clients) only report file progress.
                 # Count failed attempts too, without charging reconstruction
                 # again when Xet has already reported the network bytes.
-                if not has_transfer_progress:
-                    transport.received_bytes += progress_bytes
+                received = transfer_bytes if has_transfer_progress else progress_bytes
+                if http_transfer:
+                    # Both HTTP callbacks report completed file chunks. A
+                    # successful resume can still discard raw bytes before
+                    # either callback; count the body, without charging twice.
+                    received = max(received, sum(response.num_bytes_downloaded for response in responses))
+                with transport._received_lock:
+                    transport.received_bytes += failure_charge + received
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):
                     yield chunk
