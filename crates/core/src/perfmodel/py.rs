@@ -2834,6 +2834,11 @@ impl PyForwardPassPerfModel {
             .map_err(|e| PyValueError::new_err(format!("diagnostics serialize: {e}")))
     }
 
+    /// GPU SM pinned by the selected native estimator, without rereading YAML.
+    fn gpu_sm_version(&self) -> Option<u32> {
+        self.inner.gpu_sm_version()
+    }
+
     /// Bounded direct-FPM native lookup evidence, or JSON null when disabled.
     fn fpm_query_coverage(&self) -> PyResult<String> {
         let coverage = self.inner.fpm_query_coverage().map_err(aic_to_py)?;

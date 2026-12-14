@@ -3756,6 +3756,17 @@ def _probe_backed_glm_plan(
         labels["kvcache_quant_mode"],
     ]
     overrides = {"K8sConfig": {"k8s_image": image}}
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+    from collector.fpm_forward.runtime_probe import normalize_probe_launch
+
+    # Synthetic placement follows the packaged four-GPU GB300 nodes.
+    nodes = (tp + 3) // 4
+    probe_context = {
+        "schema_version": "aisimulate-runtime-probe-launch/v1",
+        "launch": normalize_probe_launch(launch),
+        "bundle_sha256": load_instrumentation(manifest).sha256,
+        "node_layout": {"nodes": nodes, "gpus_per_node": tp // nodes},
+    }
     if damage == "manifest":
         manifest.write_text("[")
     elif damage == "file":
@@ -3777,6 +3788,7 @@ def _probe_backed_glm_plan(
         generator_overrides=overrides,
         runtime_instrumentation=str(manifest),
         runtime_launch=launch if with_launch else None,
+        runtime_probe_context=probe_context,
         runtime_configuration=f"gb300-tp{tp}",
     )
     return plan, overrides

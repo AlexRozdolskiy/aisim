@@ -543,6 +543,9 @@ def stage_fpm_library(
     (the active systems roots follow as a fallback unless ``include_active_roots`` is false, which keeps a pinned
     operation-data root from falling back to other tables), so operation data stays reachable while the FPM
     directory is isolated.
+    Dataset-pin preparation supplies its complete root set with ``include_active_roots=False``: an FPM-only pin
+    never implicitly composes the default operation dataset. Operation tables stay reachable only when the pin or
+    explicitly configured roots supply them; packaged hardware and lookup policies are its final fallback.
     Sources outside the destination are linked, never modified; a schema-6 sidecar that needs recovery is
     rewritten in the staged copy. A recovered sidecar inside the destination is copied before replacement;
     the Parquet input must resolve outside the destination. ``output_dir`` is created (a previous staging there

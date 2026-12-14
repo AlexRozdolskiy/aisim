@@ -14,6 +14,7 @@ from aisim.generator.naive import (
     _ENGINE_LIMIT_KEYS,
     _calculate_min_tp,
     _estimate_model_weight_bytes,
+    _get_system_config,
     _sanitize_rfc1123,
     build_naive_generator_params,
 )
@@ -33,6 +34,155 @@ _UNSUPPORTED_MOE_CONFIG = {
     "architectures": ["UnsupportedMoeForCausalLM"],
     "num_local_experts": 8,
 }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("root_source", ["sdk", "env", "packaged"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_system_config_reads_hardware_without_operation_data(tmp_path, monkeypatch, root_source, has_yaml):
+    from aisim_core.sdk import perf_database
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("hardware lookup opened the operation dataset")
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    monkeypatch.setattr(perf_database, "get_database", forbidden)
+    if root_source == "sdk":
+        perf_database.set_systems_paths([str(tmp_path)])
+    elif root_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    if has_yaml:
+        (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    expected = {"gpus_per_node": 4, "vram_per_gpu": 123456789}
+    if root_source == "packaged" or not has_yaml:
+        expected = {"gpus_per_node": 8, "vram_per_gpu": 80 << 30}
+    assert _get_system_config("h100_sxm") == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env", "frozen"])
+def test_capacity_only_gb200_override_keeps_four_gpu_nodes(tmp_path, monkeypatch, source):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    capacity = 80 * 1024**3
+    (tmp_path / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {capacity}}}\n")
+    spec = {"gpu": {"mem_capacity": capacity}} if source == "frozen" else None
+    assert _get_system_config("gb200", system_spec=spec) == {"gpus_per_node": 4, "vram_per_gpu": capacity}
+
+
+@pytest.mark.unit
+def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text("gpu: [")
+    with pytest.raises(yaml.YAMLError):
+        _get_system_config("h100_sxm")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env"])
+def test_topology_enumeration_rejects_duplicate_node_counts(tmp_path, monkeypatch, source):
+    from aisim.generator import enumerate as enumeration
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu: {mem_capacity: 80000000000}\nnode:\n  num_gpus_per_node: 4\n  num_gpus_per_node: 8\n"
+    )
+    monkeypatch.setattr(enumeration, "check_is_moe", lambda *a: pytest.fail("corrupt hardware reached model lookup"))
+    with pytest.raises(ValueError, match="duplicate YAML key.*num_gpus_per_node"):
+        enumeration.enumerate_profiling_configs(
+            model_path="synthetic/model", system="h100_sxm", backend="vllm", total_gpus=8
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("spec", [[1], 1, "invalid", True])
+@pytest.mark.parametrize("source", ["env", "frozen"])
+def test_generator_rejects_non_mapping_hardware(tmp_path, monkeypatch, spec, source):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError, match="invalid hardware specification"):
+        build_naive_generator_params(
+            "MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", **({"system_spec": spec} if source == "frozen" else {})
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["trtllm", "vllm", "sglang"])
+def test_generator_rejects_explicit_empty_hardware_without_reading_ambient(tmp_path, monkeypatch, backend):
+    from aisim_core.sdk import perf_database
+
+    (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("explicit hardware must not read ambient roots")
+
+    monkeypatch.setattr(perf_database, "hardware_systems_paths", forbidden)
+    monkeypatch.setattr(perf_database, "load_hardware_spec", forbidden)
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/model", 8, "h100_sxm", backend, system_spec={})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gpu", [None, {}, {"mem_capacity": 0}, {"mem_capacity": -1}, {"mem_capacity": True}])
+def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monkeypatch, gpu):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    spec = {"node": {"num_gpus_per_node": 8}}
+    if gpu is not None:
+        spec["gpu"] = gpu
+    (tmp_path / "h100_sxm.yaml").write_text(yaml.safe_dump(spec))
+    # An incomplete H100 override must never inherit the generic 141 GiB capacity.
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
+def test_selected_hardware_rejects_duplicate_capacities(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu:\n  mem_capacity: 80000000000\n  mem_capacity: 160000000000\n"
+        "  sm_version: 90\nnode: {num_gpus_per_node: 8}\n"
+    )
+    with pytest.raises(ValueError, match="duplicate YAML key.*mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
+def test_hardware_yaml_preserves_merge_overrides_and_numeric_keys():
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    spec = parse_system_spec_yaml(
+        "defaults: &gpu {mem_capacity: 80000000000, sm_version: 90}\n"
+        "gpu: {<<: *gpu, mem_capacity: 160000000000}\n"
+        "misc: {nccl_mem: {1: 0, 2: 1234}}\n"
+    )
+    assert spec["gpu"] == {"mem_capacity": 160000000000, "sm_version": 90}
+    assert spec["misc"]["nccl_mem"] == {1: 0, 2: 1234}
 
 
 @pytest.mark.unit

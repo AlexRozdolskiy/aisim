@@ -1066,7 +1066,7 @@ def test_ensure_library_isolates_effective_systems_roots(root, profile, tmp_path
         if explicit_roots:
             config["systems_paths"] = [str(systems)]
         else:
-            monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [str(systems)])
+            monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(systems)])
         result = ensure_data(config, pin)
         staged = Path(result.config["systems_paths"][0])
         inode = (staged / ".staged.json").stat().st_ino
@@ -3413,7 +3413,7 @@ def _active_systems_root(tmp_path, monkeypatch, marker):
     (active / "data/h200_sxm/vllm/0.25.1").mkdir(parents=True)
     (active / "data/h200_sxm/vllm/0.25.1/packaged_only.txt").write_text("packaged")
     yaml = (_stageable_roots(["default"], None)[0] / "h200_sxm.yaml").read_text()
-    monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [str(active)])
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(active)])
 
     def write(tag):
         (active / "h200_sxm.yaml").write_text(yaml + f"\n# fixture active root: {tag}\n")
@@ -3520,11 +3520,12 @@ def test_the_key_and_the_staging_read_the_same_active_roots(root, profile, tmp_p
         reads.append(1)
         return [str(first if len(reads) == 1 else second)]
 
-    monkeypatch.setattr(perf_database, "get_systems_paths", changing_roots)
+    monkeypatch.setattr(perf_database, "explicit_systems_paths", changing_roots)
     out = ensure_data(user_config(profile), DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "c"))
     staged = Path(out.config["systems_paths"][0])
     assert (staged / "data/h200_sxm/gemm/vllm/0.25.1/a.txt").exists()  # the roots the key describes
     assert not (staged / "data/h200_sxm/gemm/vllm/0.25.1/b.txt").exists()  # not a root read after it
+    assert reads == [1]
 
 
 def test_a_malformed_timing_draft_leaves_the_previous_staging_intact(root, profile, tmp_path):
@@ -3537,6 +3538,174 @@ def test_a_malformed_timing_draft_leaves_the_previous_staging_intact(root, profi
         load(root, draft, tmp_path)
     assert marker.stat().st_ino == inode and first._staged.parquet_path.exists()
     assert load(root, user_config(profile), tmp_path).kind == "library"  # a valid draft still loads for timing
+
+
+@pytest.mark.parametrize("active_source", ["none", "sdk", "env", "env-default", "config"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
+    root, profile, tmp_path, monkeypatch, active_source, has_yaml
+):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
+    active = tmp_path / ("default" if active_source == "env-default" else "active")
+    table = active / "data/h200_sxm/vllm/0.25.1/operation.txt"
+    table.parent.mkdir(parents=True)
+    table.write_text("only intentionally configured operation tables are staged")
+    hardware = (PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text()
+    if has_yaml:
+        (active / "h200_sxm.yaml").write_text(hardware + "\n# active hardware\n")
+    policy = "groups: []\n# active policy\n"
+    (active / "perf_data_reuse_manifest.yaml").write_text(policy)
+    config = user_config(profile)
+    if active_source == "sdk":
+        perf_database.set_systems_paths([str(active)])
+    elif active_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+    elif active_source == "env-default":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    elif active_source == "config":
+        config["systems_paths"] = [str(active)]
+    pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "empty-cache")
+    result = ensure_data(config, pin)
+    staged = Path(result.config["systems_paths"][0])
+    assert (staged / "h200_sxm.yaml").read_text() == (
+        hardware + "\n# active hardware\n" if has_yaml and active_source != "none" else hardware
+    )
+    operation = staged / "data/h200_sxm/vllm/0.25.1/operation.txt"
+    assert operation.exists() == (active_source != "none")
+    assert (staged / "perf_data_reuse_manifest.yaml").read_text() == (
+        policy if active_source != "none" else (PACKAGED_SYSTEMS_DIR / "perf_data_reuse_manifest.yaml").read_text()
+    )
+
+
+@pytest.mark.parametrize("reset_sdk", [False, True])
+def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_path, monkeypatch, reset_sdk):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    default = tmp_path / "default"
+    table = default / "data/h200_sxm/vllm/0.25.1/default_only.txt"
+    table.parent.mkdir(parents=True)
+    table.write_text("must not leak from a previous lookup")
+    pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "empty-cache")
+    before = ensure_data(user_config(profile), pin)
+    with monkeypatch.context() as patch:
+        patch.setattr(perf_database, "_default_systems_path", lambda: str(default))
+        assert perf_database.get_systems_paths() == [str(default)]
+        if reset_sdk:
+            perf_database.set_systems_paths([str(default)])
+            perf_database.set_systems_paths(None)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
+    after = ensure_data(user_config(profile), pin)
+    assert after.config == before.config
+    staged = Path(after.config["systems_paths"][0])
+    assert not (staged / "data/h200_sxm/vllm/0.25.1/default_only.txt").exists()
+
+
+@pytest.mark.parametrize("sdk", [False, True])
+def test_fpm_pin_can_explicitly_request_default_operation_data(root, profile, tmp_path, monkeypatch, sdk):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    default = tmp_path / "default"
+    table = default / "data/h200_sxm/vllm/0.25.1/operation.txt"
+    table.parent.mkdir(parents=True)
+    table.write_text("explicitly requested default operation data")
+    hardware = (PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text() + "\n# requested default root\n"
+    (default / "h200_sxm.yaml").write_text(hardware)
+    policy = "groups: []\n# requested default policy\n"
+    (default / "perf_data_reuse_manifest.yaml").write_text(policy)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(default))
+    config = user_config(profile)
+    if sdk:
+        perf_database.set_systems_paths("default")
+    else:
+        config["systems_paths"] = ["default"]
+    result = ensure_data(config, DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "cache"))
+    staged = Path(result.config["systems_paths"][0])
+    assert (staged / "h200_sxm.yaml").read_text() == hardware
+    assert (staged / "perf_data_reuse_manifest.yaml").read_text() == policy
+    assert (staged / "data/h200_sxm/vllm/0.25.1/operation.txt").read_text() == table.read_text()
+
+
+@pytest.mark.parametrize("command", ["check", "predict"])
+def test_fpm_only_pin_offline_cli(root, profile, tmp_path, monkeypatch, capsys, command):
+    from aisim.main import main
+    from aisim_core.sdk import perf_database
+
+    resources = {
+        **RESOURCES,
+        "weights_bytes": 100,
+        "activations_bytes": 20,
+        "runtime_overhead_bytes": 30,
+        "comm_overhead_bytes": 50,
+    }
+    make_entry(root, profile, resources=resources)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(root))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    cache = tmp_path / "empty-cache"
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
+    assert not cache.exists()
+    entry = user_config(profile, **resources)
+    if command == "check":
+        assert main(["perf-model", "check", json.dumps(entry), "--format", "json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+    else:
+        request = {
+            "engine": {
+                "model": profile["model"],
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "context_length": 4096,
+                "ais_perf_model": entry,
+                "workers": {
+                    "aggregated": {
+                        "parallelism": {"tensor": 4, "moe_tensor": 4},
+                        "scheduler": {"max_batched_tokens": 16, "max_sequences": 1},
+                        "kv_cache": {"prefix_caching": False},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 1, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+        config = tmp_path / "predict.json"
+        config.write_text(json.dumps(request))
+        output = tmp_path / "prediction"
+        assert (
+            main(["predict", "--stack", "engine", "-c", str(config), "--output-dir", str(output), "--format", "json"])
+            == 0
+        )
+        report = json.loads((output / "prediction.json").read_text())
+        summary = report.get("summary", report)
+        assert summary["completed_requests"] == 1
+        assert summary["total_output_tokens"] == 2
 
 
 def test_repin_drops_the_generated_roots_of_an_earlier_pin(root, profile, tmp_path, monkeypatch):
@@ -3889,3 +4058,79 @@ def test_library_without_profile_builds_through_the_default_estimator_search(roo
         assert "fpm_parquet_path" not in explicit.config.get("estimator_config", {}).get("fpm_interpolation", {})
     interpolation = load(root, {**CONFIG, "estimation_mode": "fpm_interpolation"}, root.parent / "out-fpm")
     assert interpolation.config["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"].endswith(".parquet")
+
+
+@pytest.mark.parametrize("absent_fallback", [False, True])
+def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(
+    root, profile, tmp_path, monkeypatch, absent_fallback
+):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.sdk import perf_database
+
+    make_entry(
+        root,
+        profile,
+        resources=RESOURCES,
+        sidecar_extra={"configuration_selector": {"tp": 4, "dp": 1, "moe_tp": 4}},
+    )
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if absent_fallback:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unmounted-fallback"))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    config = {**CONFIG, "estimation_mode": "auto"}
+    if absent_fallback:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        explicit = tmp_path / "explicit-systems"
+        explicit.mkdir()
+        shutil.copyfile(PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml", explicit / "h200_sxm.yaml")
+        config["systems_paths"] = [str(explicit)]
+    result = ensure_data(
+        config, DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "cold")
+    )
+    assert Path(result.config["systems_paths"][0]).is_dir()
+    assert "fpm_interpolation" in result.config["estimator_config"]
+
+
+@pytest.mark.parametrize("invalid_root", ["missing", "file"])
+@pytest.mark.parametrize("caller", ["loader", "sdk"])
+def test_invalid_explicit_roots_reject_before_staging(root, profile, tmp_path, monkeypatch, invalid_root, caller):
+    from aisim_core.data.ensure import DataPin, MissingDataError
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    invalid = tmp_path / invalid_root
+    if invalid_root == "file":
+        invalid.write_text("not a directory")
+    config = {**CONFIG, "systems_paths": [str(invalid)]}
+    if caller == "loader":
+        # A rejected replacement must leave both the previous links and the
+        # staging marker untouched, even when the new library would be valid.
+        first = load(root, CONFIG, tmp_path, systems_paths=(str(PACKAGED_SYSTEMS_DIR),), isolate_systems_roots=True)
+        parquet = first._staged.parquet_path
+        previous_target = parquet.resolve()
+        marker = first.systems_root / ".staged.json"
+        previous_marker = (marker.read_bytes(), marker.stat().st_ino)
+        replacement = root / ENTRY / "fpm/replacement.parquet"
+        shutil.copyfile(root / ENTRY / "fpm/fpm_forward_perf.parquet", replacement)
+        document = json.loads((root / MANIFEST).read_text())
+        document["artifacts"][0]["path"] = str(replacement.relative_to(root))
+        document["artifacts"][0].update(sha256=_sha(replacement.read_bytes()), bytes=replacement.stat().st_size)
+        (root / MANIFEST).write_text(json.dumps(document))
+        with pytest.raises(ValueError, match="systems path is not a directory"):
+            load(root, config, tmp_path, systems_paths=(str(invalid), str(PACKAGED_SYSTEMS_DIR)))
+        assert parquet.resolve() == previous_target
+        assert (marker.read_bytes(), marker.stat().st_ino) == previous_marker
+    else:
+        cache = tmp_path / "cache"
+        pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=cache)
+        with pytest.raises(MissingDataError, match="systems path is not a directory"):
+            RustForwardPassPerfModel.best_available(config, dataset=pin)
+        assert not list(cache.rglob(".staged.json"))

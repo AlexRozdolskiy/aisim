@@ -769,8 +769,12 @@ def _config_only_backend_version(
         return None
 
 
-def _config_only_system_spec(system: str | None, systems_path: str | list[str] | None) -> dict:
+def _config_only_system_spec(
+    system: str | None, systems_path: str | list[str] | None, system_spec: dict | None = None
+) -> dict:
     """Load the named platform offline, including non-CUDA targets without an SM version."""
+    if system_spec is not None:
+        return system_spec
     try:
         return (
             perf_database.load_system_spec(system, perf_database.resolve_deployment_systems_paths(systems_path))
@@ -1763,7 +1767,7 @@ class NaiveKVCacheEstimator:
         self._transformers_wrapper = False
         self._vllm_check_model_dtype = False
         self._vllm_model_dtype: str | None = None
-        self._vllm_dtype_target: tuple[str | None, str | list[str] | None] = (None, None)
+        self._vllm_dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None)
         self._checkpoint_dir: Path | None = None
         self._vllm_sparse_auto_precision: tuple[float, bool] | None = None
         self._vllm_packed_sparse = False
@@ -1782,6 +1786,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
     ) -> NaiveKVCacheEstimator:
         """Build from an HF ``config.json`` (local dir / pre-cached / optional download).
 
@@ -1789,7 +1794,8 @@ class NaiveKVCacheEstimator:
         also unwraps registered wrappers; a config that the parse refuses is refused
         here with its message. A config of an unsupported architecture, the target of
         this fallback, is read from its raw keys, through its text decoder when it
-        nests one. Raises ``ValueError`` when no config can be obtained offline.
+        nests one. ``system_spec`` freezes dtype selection independently of ambient
+        hardware roots. Raises ``ValueError`` when no config can be obtained offline.
         """
         hf_config, files = cls._load_config(model_path, allow_hf_config_download)
         if hf_config is None:
@@ -1835,7 +1841,11 @@ class NaiveKVCacheEstimator:
             backend=backend,
             backend_version=backend_version,
             checkpoint_dir=Path(model_path) if os.path.isdir(model_path) else None,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
         )
 
         if backend == "vllm" and gemma4 and estimator.architecture not in _VLLM_DENSE_DECODERS:
@@ -1875,6 +1885,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
         checkpoint_dir: Path | None = None,
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
@@ -1883,7 +1894,8 @@ class NaiveKVCacheEstimator:
         Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
         to retain sidecar/path-based evidence without loading vision metadata.
         ``include_vision=False`` is for token-only geometry; whole-rank memory
-        sizing keeps the full processor validation enabled.
+        sizing keeps the full processor validation enabled. ``system_spec`` freezes
+        dtype selection independently of ambient hardware roots.
         """
         # Match from_model_path: registered, release-independent geometry does
         # not need a timing catalog merely because a deployment names a GPU.
@@ -1906,7 +1918,11 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
             backend=backend,
             backend_version=backend_version,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
             checkpoint_dir=checkpoint_dir,
             include_vision=include_vision,
         )
@@ -1929,7 +1945,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None,
         resolve_bare: bool = True,
         checkpoint_dir: Path | None = None,
-        dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+        dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None),
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         architectures = hf_config.get("architectures") or ()

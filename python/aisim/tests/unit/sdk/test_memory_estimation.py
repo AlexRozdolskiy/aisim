@@ -5236,6 +5236,47 @@ def test_naive_generator_resolves_mxfp8_on_its_target(tmp_path):
         _estimate_model_weight_bytes(model, backend_version="0.32.0")
 
 
+@pytest.mark.parametrize("ambient_sm", [75, 90])
+@pytest.mark.parametrize("selected_sm", [75, 90])
+@pytest.mark.parametrize("model_source", ["local", "loaded"])
+def test_naive_generator_frozen_hardware_controls_raw_config_dtype(
+    tmp_path, monkeypatch, ambient_sm, selected_sm, model_source
+):
+    from aisim.generator import naive
+    from aisim_core.sdk import perf_database
+
+    doc = _synthetic_multimodal_w8()
+    doc.update(torch_dtype="float32", quantization_config={"quant_method": "modelopt_mxfp8"})
+    model = _write_config(tmp_path, doc)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    (hardware / "h100_sxm.yaml").write_text(
+        f"gpu: {{mem_capacity: {80 << 30}, sm_version: {ambient_sm}}}\nnode: {{num_gpus_per_node: 8}}\n"
+    )
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)])
+    spec = {"gpu": {"mem_capacity": 80 << 30, "sm_version": selected_sm}, "node": {"num_gpus_per_node": 8}}
+    if model_source == "loaded":
+        model = "synthetic/already-loaded"
+        monkeypatch.setattr(naive, "_load_model_config_from_model_path", lambda _: doc)
+    if selected_sm == 75:
+        with pytest.raises(RuntimeError, match="MXFP8 requires bfloat16"):
+            naive.build_naive_generator_params(model, 8, "h100_sxm", "vllm", backend_version="0.32.0", system_spec=spec)
+    else:
+        params = naive.build_naive_generator_params(
+            model, 8, "h100_sxm", "vllm", backend_version="0.32.0", system_spec=spec
+        )
+        assert params["params"]["agg"]["tensor_parallel_size"] == 1
+        # The fixed hardware must select the same independent estimator result
+        # even when the ambient root would reject the checkpoint's dtype.
+        expected = NaiveKVCacheEstimator.from_hf_config(
+            doc, tp_size=1, pp_size=1, backend_version="0.32.0", system_spec=spec
+        )
+        assert (
+            naive._estimate_model_weight_bytes(model, backend_version="0.32.0", system="h100_sxm", system_spec=spec)
+            == expected.weight_bytes()
+        )
+
+
 def test_profiling_weight_estimate_receives_the_target_system(mocker):
     from aisim.generator import enumerate as profiling
 

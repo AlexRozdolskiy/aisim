@@ -201,6 +201,12 @@ selection.
 
 ### Diagnostic source values
 
+`model.gpu_sm_version()` returns the SM from the hardware specification owned by
+the selected native estimator. It does not reread hardware files or consult the
+Python hardware cache. It returns `None` for non-native estimators or hardware
+without an SM. Saved Sweeper candidates retain this value so deployment kernel
+selection uses the hardware that scored the candidate.
+
 `model.diagnostics()["source"]` identifies the selected model and its current
 calibration state. The Rust API serializes the same values that the Python SDK
 returns:

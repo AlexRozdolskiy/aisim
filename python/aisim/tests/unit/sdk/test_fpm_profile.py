@@ -1928,8 +1928,12 @@ def test_json_schema_states_the_checkpoint_bounds_that_the_validator_checks():
     assert integer("prefill_checkpoint_alignment") == {"type": "integer", "exclusiveMinimum": 0, "maximum": 2**32 - 1}
 
 
-def test_grouped_budget_canonical_identity_and_bounds(grouped_profile):
-    config = _request(grouped_profile)
+@pytest.mark.parametrize("roots", [[], ["default"], ["~/hardware"], ["/missing/timing-root"]])
+def test_grouped_budget_canonical_identity_and_bounds(grouped_profile, monkeypatch, roots):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("capacity fetched timing data"))
+    config = {**_request(grouped_profile), "systems_paths": roots}
     budget = {
         "total_gpu_capacity_bytes": 1000,
         "memory_fraction_kind": "of_total",
