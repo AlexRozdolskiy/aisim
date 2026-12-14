@@ -178,7 +178,8 @@ class Transport(Protocol):
         file that declares none, before any transfer starts.
 
         A buffered transport may expose a monotonic ``received_bytes`` counter
-        to account for bytes received before yielding, including failed transfers.
+        to account for bytes received before yielding, including conservative
+        charges when a failed buffered transfer cannot be measured.
         """
 
 
@@ -215,8 +216,14 @@ class HfTransport:
         transport = self
         progress_bytes = 0
         has_transfer_progress = False
+        http_transfer = False
 
         class TransferProgress(tqdm):
+            def __init__(self, *args, **kwargs):
+                nonlocal http_transfer
+                http_transfer |= kwargs.get("name") == "huggingface_hub.http_get"
+                super().__init__(*args, **kwargs)
+
             def update(self, n=1):
                 nonlocal progress_bytes
                 progress_bytes += max(n, 0)
@@ -244,11 +251,14 @@ class HfTransport:
                     tqdm_class=TransferProgress,
                 )
             except Exception:
-                if not has_transfer_progress and not progress_bytes:
-                    # HTTP can discard its buffered tail before the first
-                    # progress update. Reserve the whole file on that failure;
-                    # an unavailable size must exhaust any practical allowance.
-                    transport.received_bytes += self.file_size(repo, sha, path) or sys.maxsize
+                if http_transfer or not has_transfer_progress:
+                    # HTTP reports completed chunks, even via update_transfer.
+                    # Each retry can discard an unreported buffered tail, so
+                    # neither progress nor file size bounds the failed traffic.
+                    # Exhaust this request's allowance rather than admit more
+                    # downloads on an unknowable remaining balance. Xet's
+                    # separate network-byte callback remains measurable.
+                    transport.received_bytes += sys.maxsize
                 raise
             finally:
                 # Xet reports reconstruction and network traffic separately.

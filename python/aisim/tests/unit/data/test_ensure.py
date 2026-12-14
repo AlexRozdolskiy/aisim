@@ -6,7 +6,7 @@
 import hashlib
 import json
 import shutil
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -270,9 +270,80 @@ def test_hub_failure_before_yield_keeps_the_request_download_allowance(
             ensure_data(CONFIG, limited, transport=transport)
         with pytest.raises(DataTooLargeError) as error:
             ensure_data(CONFIG, limited, transport=transport)
-        assert f"{received} bytes of this pin were already charged" in str(error.value)
+        assert transport.received_bytes >= received
+        assert f"{transport.received_bytes} bytes of this pin were already charged" in str(error.value)
         assert received <= cap
     # A new request can finish using the files verified before the failure.
+    ensure_data(CONFIG, limited, transport=transport)
+
+
+def test_interrupted_hub_http_buffer_exhausts_the_request_allowance(tmp_path, files, monkeypatch):
+    from huggingface_hub import file_download
+
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import HfTransport, TransferError
+
+    http_client = getattr(file_download, "httpx2", None)
+    if http_client is None:
+        import httpx as http_client
+
+    total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    target = "fpm/m1/data.parquet"
+    received = 0
+    interrupted = False
+
+    class Body(http_client.SyncByteStream):
+        def __init__(self, content, fail):
+            self.content, self.fail = content, fail
+
+        def __iter__(self):
+            nonlocal received
+            content = self.content[:15] if self.fail else self.content
+            received += len(content)
+            yield content
+            if self.fail:
+                raise OSError("HTTP buffered tail lost after progress")
+
+    @contextmanager
+    def response(*, url, **_):
+        nonlocal interrupted
+        content = files[url]
+        fail = url == target and not interrupted
+        interrupted |= fail
+        with closing(
+            http_client.Response(
+                200,
+                request=http_client.Request("GET", "https://example.invalid/" + url),
+                headers={"Content-Length": str(len(content))},
+                stream=Body(content, fail),
+            )
+        ) as stream:
+            yield stream
+
+    def download(*, filename, local_dir, tqdm_class, **_):
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as stream:
+            file_download.http_get(filename, stream, expected_size=len(files[filename]), tqdm_class=tqdm_class)
+        return str(path)
+
+    monkeypatch.setattr(file_download.constants, "DOWNLOAD_CHUNK_SIZE", 8)
+    monkeypatch.setattr(file_download, "http_stream_backoff", response)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
+    transport = HfTransport(token=False)
+    # The first 8 bytes trigger progress; 7 more arrive but are discarded.
+    # Charging only progress would wrongly admit the second preparation.
+    limited = pin(tmp_path / "limited", max_bytes=total + 9)
+    with data_download_budget():
+        with pytest.raises(TransferError, match="buffered tail"):
+            ensure_data(CONFIG, limited, transport=transport)
+        assert transport.received_bytes >= received
+        before = received
+        with pytest.raises(DataTooLargeError):
+            ensure_data(CONFIG, limited, transport=transport)
+        assert received == before
+    # The conservative charge belongs only to the failed request.
     ensure_data(CONFIG, limited, transport=transport)
 
 

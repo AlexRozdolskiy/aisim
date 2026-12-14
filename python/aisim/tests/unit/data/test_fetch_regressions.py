@@ -391,8 +391,7 @@ def test_hub_xet_counts_network_progress_without_reconstruction(
 
 
 @pytest.mark.parametrize("progress_bytes", [0, 40])
-@pytest.mark.parametrize("known_size", [False, True])
-def test_hub_http_failure_before_yield_is_charged(monkeypatch, progress_bytes, known_size):
+def test_hub_http_failure_before_yield_is_charged(monkeypatch, progress_bytes):
     def download(*, tqdm_class, **_):
         with tqdm_class(total=100, disable=True) as progress:
             if progress_bytes:
@@ -400,8 +399,9 @@ def test_hub_http_failure_before_yield_is_charged(monkeypatch, progress_bytes, k
             raise OSError("HTTP buffered tail lost")
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
-    monkeypatch.setattr(HfTransport, "file_size", lambda *args: 100 if known_size else None)
     transport = HfTransport(token=False)
     with pytest.raises(OSError, match="buffered tail"):
         list(transport.open_file(REPO, SHA, "file"))
-    assert transport.received_bytes == (progress_bytes or (100 if known_size else sys.maxsize))
+    # Progress omits any buffered tails lost across retries; file size cannot
+    # bound those bytes either. Conservatively exhaust the current request.
+    assert transport.received_bytes == sys.maxsize + progress_bytes
