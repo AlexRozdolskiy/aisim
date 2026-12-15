@@ -382,11 +382,16 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
-The served tokenizer must hold at least 4,096 ordinary token ids, neither special
-nor added (`MIN_VOCAB_SIZE` in `runtime/sglbench_content.py`), and enough of them
-for the run's distinct first tokens: the slots of a batch plus the prompts it
-starts with nothing cached. A smaller range fails the cell with
-`token_range_too_small` once the engine is up.
+The launcher selects the longest contiguous run of ordinary token IDs below the
+smaller of the model and tokenizer vocabulary sizes, excluding special, added
+and additional stop IDs (`ordinary_token_range()` in `runtime/sglbench_driver.py`).
+That single run must hold at least 4,096 IDs (`MIN_VOCAB_SIZE` in
+`runtime/sglbench_content.py`) and cover the per-attention-DP-rank first-token
+budget: batch slots, zero-cached prefill prompts, warm-up, self-test and the
+restaging reserve. For example, excluding IDs 3,000 and 6,000 from a vocabulary
+of 8,192 leaves 8,190 usable IDs, but its longest contiguous run has only 3,000.
+An insufficient range fails the cell with `token_range_too_small` after engine
+construction.
 
 An SGLang plan measures no power. The launcher has no power window, so
 `--fpm-measure-power` is off by default for this backend, where it is on by
@@ -400,12 +405,14 @@ ignored so that a saved plan never names a measurement its rows do not hold.
 #### Serving settings the launcher refuses
 
 A cell measures one SGLang engine as the launcher resolves it, not a serving
-deployment's own settings. Once SGLang has resolved its arguments, the launcher
-refuses a cell whose engine has any of the settings below other than the value
+deployment's own settings. During pod startup, after SGLang has resolved its
+arguments and before engine construction or model load, the launcher refuses
+a cell with any of the settings below other than the value
 shown (`_RESOLVED_CHECKS` in `runtime/sglbench_launcher.py`, whose comments say
 why). A deployment that serves with one of them measures here without it, or not
 at all. Compare the deployment's flags with this table before asking for GPU
-time: the refusal comes only once the engine is up in the pod.
+time: `--plan-only` does not run these startup checks. The tokenizer range check
+above happens after engine construction.
 
 | Serving feature | Resolved settings | Accepted value |
 |---|---|---|

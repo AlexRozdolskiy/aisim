@@ -214,9 +214,9 @@ Hub, each needs the offline route in its row; none falls back to other data.
 
 | What | When it downloads | Offline route |
 |---|---|---|
-| Operation-latency tables (`ai-dynamo/aisim-data`, `data/op-latency/`) | The first default prediction, or `aisim init` / `aisim data fetch` | Prefetch, copy the cache, then set `AISIM_DATA_OFFLINE=1` (steps below, and [Default operation data](#default-operation-data)); or name a complete root with `--systems-paths` and leave `AISIM_DATASET` and `AISIM_DATA_LOCAL` unset, since they apply even to a named root |
-| Model configs (`config.json` and companions) | A model the cache does not hold yet | `aisim data fetch --category model-config` or `aisim init --all` while connected ([Hugging Face model configs](#model-configs)) |
-| Published FPM profiles (`data/fpm/`) | Explicit materialization only | Materialize while connected, then `--local-files-only` with the same `--cache-dir` ([Reuse a published profile](../perf-model/fpm-self-service/README.md#reuse-a-published-profile)) |
+| Operation-latency tables (`ai-dynamo/aisim-data`, `data/op-latency/`) | The first default prediction, or `aisim init` / `aisim data fetch` | Prefetch, copy the cache, then set `AISIM_DATA_OFFLINE=1` (steps below, and [Default operation data](#default-operation-data)); or name a complete root with `--set 'engine.systems_paths=[/mnt/systems]'` on `predict` / `recommend` and leave `AISIM_DATASET` and `AISIM_DATA_LOCAL` unset, since they apply even to a named root |
+| Model configs (`config.json` and companions) | A model the cache does not hold yet | `aisim data fetch --category model-config` or `aisim init --all` while connected; use `aisim data fetch --category model-config --model ID` for models outside the shipped manifest, and fetch again with `--revision REV` if a profile also needs a revision besides `main` ([Hugging Face model configs](#model-configs)) |
+| Published FPM profiles (`data/fpm/`) | Profile materialization, or model construction with a dataset pin selecting `fpm` | For the profile materializer, materialize while connected, then use `--local-files-only` with the same `--cache-dir` ([Reuse a published profile](../perf-model/fpm-self-service/README.md#reuse-a-published-profile)). For pinned model construction, prepare the `ensure_data` cache as below with `AISIM_DATA_CATEGORIES=fpm` (or `op-latency,fpm`) |
 | Host-cost data (`data/host-cost/`) | Replay with [measured CPU overhead](../replay/engine/README.md#measured-cpu-overhead), an opt-in | Run it once while connected with the same `AISIM_DATA_CACHE`, then set `AISIM_DATA_OFFLINE=1` |
 | SGLang MoE text warm-up (ShareGPT) | Inside the pod of an SGLang MoE text cell | A file in the pod or a cache folder, through `DYN_BENCH_KV_WARMUP_DATASET` / `DYN_BENCH_KV_WARMUP_CACHE_DIR` ([MoE cells](../../python/aisim/collector/README.md#moe-cells)) |
 | Published native captures in the FPM examples | `hf download` in the recipe | Download once and copy the files |
@@ -225,6 +225,11 @@ Historical full-SHA references to `nvidia/aisimulate-fpm-dataset` preserve their
 commit; they are never silently rewritten. Historical layouts without `catalog/dataset.json` are unsupported
 by `ensure_data` and the unified fetch planner, even when those commits and artifacts remain available.
 Re-record the pin against a commit of `ai-dynamo/aisim-data`, whose FPM files live under `data/fpm/`.
+
+The profile materializer's digest-keyed directory and the dataset cache at `AISIM_DATA_CACHE` are
+separate. `--local-files-only` applies only to the materializer; it does not populate or select the
+cache used by `ensure_data`. For a pinned FPM run, use the following connected preparation with
+`fpm` selected and the real configuration, then copy `AISIM_DATA_CACHE` and set `AISIM_DATA_OFFLINE=1`.
 
 ```bash
 # 1. Connected: check the size of the selected version, then prepare the whole closure of the real run.

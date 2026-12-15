@@ -958,7 +958,9 @@ before planning. It names the cells a plan can hold (the tensor-parallel cells
 of a dense model, and the one-GPU, pure TP, TEP and DEP cells of an MoE model,
 each on one node), the options an SGLang plan requires and refuses, the
 [serving settings the launcher refuses](../../../python/aisim/collector/README.md#serving-settings-the-launcher-refuses)
-once the engine is up, and the scope of the decode rows. Complete
+during pod startup after argument resolution and before engine construction or
+model load, and the scope of the decode rows. The tokenizer range check happens
+after engine construction; `--plan-only` does not run either check. Complete
 [environment setup](implementation.md#prepare-the-environment) first; its
 `onboard` checks are not needed here.
 

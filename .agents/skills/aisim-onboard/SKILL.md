@@ -95,11 +95,16 @@ Pick the FPM route in these cases and the op route in every other case; record w
   maps it onto the six stages, and record the guided steps it lacks (repeatability validation,
   runtime probe, memory finalization, guided Replay and serving validation) as not available.
   A passing `--plan-only` does not show that a cell can run: the cell builder can still refuse
-  a flag of the rendered command, and the launcher refuses an engine with a serving setting it
+  a flag of the rendered command, and the launcher refuses a serving setting it
   does not admit (`_RESOLVED_CHECKS` in
-  `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`) only once the engine is up.
+  `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`) during pod startup, after
+  SGLang resolves its arguments and before engine construction or model load. The tokenizer
+  range check happens after engine construction.
   Before asking for the go-ahead, compare the deployment's serving flags with those refusals and
-  record each the cell would hit; then run `--smoke` before the full collection.
+  record each the cell would hit. For a generated grid, run `--smoke` before the full collection.
+  A user-supplied `--fpm-benchmark-points-file` has no smoke subset and cannot be combined with
+  `--smoke`, including when resuming a frozen plan. Keep the file and record smoke as unavailable;
+  removing it would exercise a different grid.
 - The user runs the deployment themselves with native capture on its Dynamo workers, and agrees
   to train a GBDT from their own workload's captures on the CPU: start at step 1 of the
   [collection and GBDT chapter](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#1-collect).

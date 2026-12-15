@@ -9,7 +9,7 @@ import copyreg
 
 try:
     from aisim import _runtime
-except ImportError as exc:  # every estimator, the FPM planner and its CLI start here, even for --help
+except ImportError as exc:
     raise ImportError(
         "AISim's compiled extension aisim._runtime cannot be imported. Install a platform wheel, or build this "
         "checkout (docs/getting-started/installation.md#use-current-source); check with "
