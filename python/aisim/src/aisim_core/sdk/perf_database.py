@@ -603,6 +603,18 @@ def _get_capacity_database(system: str, backend: str, version: str, systems_path
         # or mutate a prediction template carrying an older hardware definition.
         if version in _SLOT_ALIASES:
             raise ValueError("snapshot capacity requires an agreed concrete backend version")
+        for root in paths:
+            if any(
+                not _version_dir_unusable_for_request(directory, data_dir, strict=_strict_provenance_enabled(None))
+                for directory, data_dir in _iter_database_version_paths(system, backend, version, root)
+            ):
+                # Hardware and observed runtime evidence may live in different
+                # roots. Keep the frozen hardware but use the first usable
+                # release's data layout for model/runtime validation.
+                metadata = _read_system_spec_from_paths((root,), system)
+                return PerfDatabase(
+                    system, backend, version, root, _system_spec={**spec, "data_dir": metadata["data_dir"]}
+                )
         return PerfDatabase(system, backend, version, paths[0], _system_spec=spec)
     return get_database(system, backend, version, systems_paths=systems_paths, allow_missing_data=True)
 

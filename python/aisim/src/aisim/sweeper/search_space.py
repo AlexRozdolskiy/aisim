@@ -779,6 +779,22 @@ def _heterogeneous_disagg_configs(
                         continue
                     if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
                         return 0
+                    # Core wraps Python builder errors during timing selection.
+                    # Let the memory probe classify a refusal with its original
+                    # cause so enumeration can distinguish automatic shapes
+                    # from authored pins and an entirely unsupported request.
+                    estimate_kv_tokens(
+                        shape,
+                        model_name=search_space.model_name,
+                        hardware_sku=role_hardware[role],
+                        backend=backend,
+                        backend_version=backend_version,
+                        systems_paths=role_roots(role)["systems_paths"],
+                        max_num_tokens=tokens,
+                        max_batch_size=sequences,
+                        memory_fraction=fraction,
+                        **_engine_memory_kwargs(search_space),
+                    )
                     raise NoPerfDatabase(str(exc)) from exc
             return max(capacities, default=0)
 

@@ -1105,6 +1105,13 @@ def _snapshot_restore_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _rebase_packed_snapshot_roots(roots, packed: str) -> tuple[str, ...]:
+    """Recognize save-time packed roots even after their original mount disappears."""
+    saved_config = Path(packed).parents[1] / "config.json"
+    saved_roots = json.loads(saved_config.read_text()).get("systems_paths") or ()
+    return tuple(packed if root in saved_roots else root for root in roots)
+
+
 def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
     """Rebase packed roots and expand defaults for snapshot policy/hardware."""
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
@@ -1120,10 +1127,7 @@ def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
         # config.json retains the save-time absolute root. Core rebases packed
         # timing inputs on restore; capacity must rebase that same saved root
         # before checking directories, while keeping authored hardware overrides.
-        saved_config = Path(packed).parents[1] / "config.json"
-        if saved_config.is_file():
-            saved_roots = json.loads(saved_config.read_text()).get("systems_paths") or ()
-            roots = tuple(packed if root in saved_roots else root for root in roots)
+        roots = _rebase_packed_snapshot_roots(roots, packed)
     if any(isinstance(root, str) and root.strip().lower() == "default" for root in roots):
         hardware = packed or os.fspath(PACKAGED_SYSTEMS_DIR)
         roots = tuple(
@@ -1152,7 +1156,11 @@ def _first_snapshot_hardware_root(roots: list[str], system: str, *, fallback_roo
         spec = _read_system_spec_from_paths((root,), system)
         if not isinstance(spec, dict) or not is_system_spec(spec):
             raise ValueError(f"invalid hardware YAML {path}: expected gpu and node mappings")
-        return [root]
+        # Keep runtime/collection metadata in the other roots available to
+        # memory sizing, while freezing hardware from this first definition.
+        return list(
+            dict.fromkeys([root, *(candidate for candidate in roots if (Path(candidate) / f"{system}.yaml").is_file())])
+        )
     return roots
 
 

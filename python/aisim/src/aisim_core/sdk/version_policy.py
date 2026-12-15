@@ -77,7 +77,12 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
         if ensured is not None and ensured.config.get("backend_version") not in {None, "current", "previous", "next"}:
             config["backend_version"] = ensured.config["backend_version"]
             return
+    from aisim_core.sdk.rust_engine_step import _rebase_packed_snapshot_roots
+
+    packed_root = _packed_snapshot_systems_root(config.get("estimator_config"))
     requested_roots = tuple(config.get("systems_paths") or ())
+    if packed_root is not None:
+        requested_roots = _rebase_packed_snapshot_roots(requested_roots, packed_root)
     configured_roots = _alias_policy_roots(requested_roots)
     if not configured_roots:
         from aisim_core.data.ensure import pin_from_environment, pinned_backend_version
@@ -99,6 +104,8 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
 
     if not configured_roots:
         requested_roots = (*requested_roots, *request_systems_paths(None))
+        if packed_root is not None:
+            requested_roots = _rebase_packed_snapshot_roots(requested_roots, packed_root)
     roots = configured_roots or _alias_policy_roots(requested_roots)
     if (
         not roots
@@ -163,7 +170,6 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
             break
     # Packed roots still supply hardware for policy-only overrides. They must
     # never contribute their copied policy or single-system measurements.
-    packed_root = _packed_snapshot_systems_root(config.get("estimator_config"))
     hardware_roots = list(
         dict.fromkeys(
             [

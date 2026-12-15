@@ -31,6 +31,7 @@ from typing import Any
 
 from aisim.generator.naive import _estimate_model_weight_bytes
 from aisim_core.sdk import perf_database
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.models import check_is_moe
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
@@ -38,6 +39,7 @@ from .kv_estimate import (
     DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_NUM_TOKENS,
     DEFAULT_MEMORY_FRACTION,
+    IllegalParallelShape,
     ShapeTokenEstimates,
     feasible_shape_tokens,
 )
@@ -341,14 +343,23 @@ def parallel_configs_for(
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
         if fixed_capacity_resolver is not None:
-            capacities = {
-                shape: fixed_capacity_resolver(backend, profile_role, shape) for shape in dict.fromkeys(shapes)
-            }
+            capacities = {}
+            for shape in dict.fromkeys(shapes):
+                try:
+                    capacities[shape] = fixed_capacity_resolver(backend, profile_role, shape)
+                except (IllegalParallelShape, ModelBuildRefusal) as exc:
+                    # Apply the same pinned/automatic refusal policy as the
+                    # ordinary memory path, after all shapes have been probed.
+                    capacities[shape] = exc
             if any(value is not None for value in capacities.values()):
                 if any(value is None for value in capacities.values()):
                     raise ValueError("fixed capacity must resolve every topology of a worker role")
-                return {shape for shape, value in capacities.items() if value > role_seq_len}
-        if fixed_tokens is not None:
+                shape_estimates = capacities
+            else:
+                shape_estimates = None
+        else:
+            shape_estimates = None
+        if fixed_tokens is not None and shape_estimates is None:
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
             shapes,
@@ -372,7 +383,9 @@ def parallel_configs_for(
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),
             **(
-                {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
+                {"shape_estimates": shape_estimates}
+                if shape_estimates is not None
+                else {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
                 if shape_estimates_by_role is not None
                 else {}
             ),

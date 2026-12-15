@@ -4714,7 +4714,10 @@ def test_packed_snapshot_capacity_uses_requested_memory(tmp_path, monkeypatch, a
         runner.close()
     assert len(capacities) >= 3  # Python lowering and native reconstruction both sized the rank.
     assert all(blocks == expected for _, blocks in capacities)
-    assert all((root if isinstance(root, list) else [root]) == [str(hardware)] for root, _ in capacities)
+    # The explicit default can still supply runtime metadata from the packed
+    # root. Every sizing path must keep the hardware override first.
+    expected_roots = [str(hardware), *([str(snapshot / "perf_db" / "systems")] if include_default else [])]
+    assert all((root if isinstance(root, list) else [root]) == expected_roots for root, _ in capacities), capacities
 
 
 def test_rootless_snapshot_capacity_does_not_author_hardware_policy(tmp_path, monkeypatch, learned_default_policy):
@@ -5419,7 +5422,10 @@ def test_fixed_capacity_packed_snapshot_ignores_old_host_roots(packed_capacity_r
 
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("override", [False, True])
-def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path, monkeypatch, fixed, override):
+@pytest.mark.parametrize("version", ["0.32.0", "current"])
+def test_replay_relocated_packed_timing_config(
+    packed_capacity_request, tmp_path, monkeypatch, fixed, override, version
+):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
@@ -5440,7 +5446,10 @@ def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path
     original.rename(moved)
     saved = _snapshot_config(moved)
     assert saved["systems_paths"] == [str(original / "perf_db" / "systems")]
+    policy = _policy_root(tmp_path / "ambient-policy", current="0.32.0")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(policy))
     raw = deepcopy(raw)
+    raw["engine"]["backend_version"] = version
     raw["engine"]["workers"]["aggregated"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(moved)}}}
     if fixed:
         raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
@@ -5458,7 +5467,9 @@ def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path
     expected = _materialize_engine_execution_spec(control, trace_block_size=_BLOCK, record_per_request=True)
     args = deepcopy(control.backend_deployment.agg_engine_args)
     args["timing_model"]["config"] = saved
-    spec = replace(control, backend_deployment=replace(control.backend_deployment, agg_engine_args=args))
+    spec = replace(
+        control, backend_deployment=replace(control.backend_deployment, backend_version=version, agg_engine_args=args)
+    )
     if fixed:
         monkeypatch.setattr(
             "aisim_core.sdk.rust_engine_step._snapshot_hardware_systems_paths",
@@ -5495,6 +5506,68 @@ def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("capacity", ["default", "fixed"])
+def test_learned_replay_capacity_keeps_later_runtime_metadata(tmp_path, capacity):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    hardware = _policy_root(tmp_path / "hardware", current="0.30.0")
+    path = hardware / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["gpu"]["mem_capacity"] //= 2
+    path.write_text(yaml.safe_dump(spec))
+    metadata = Path(default_systems_path())
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.30.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={
+            "estimation_mode": "fpm_learned",
+            "systems_paths": [str(hardware), str(metadata)],
+            "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+        },
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "default"}},
+    )
+    replay = prediction_to_replay_spec(_alias_prediction(raw))
+    # Independent reference: ordinary metadata lookup with the same explicit
+    # hardware capacity override must produce the identical block count.
+    from aisim_core.sdk import memory
+
+    expected = memory.estimate_num_gpu_blocks(
+        model,
+        _SYSTEM,
+        "vllm",
+        "0.30.0",
+        scheduler_block_size=_BLOCK,
+        max_num_tokens=8192,
+        max_batch_size=1,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        systems_path=[str(metadata)],
+        gpu_memory_capacity_bytes_override=spec["gpu"]["mem_capacity"],
+    )
+    assert materialize_aic_num_gpu_blocks(replay.backend_deployment.agg_engine_args)["num_gpu_blocks"] == expected > 0
+    if capacity == "fixed":
+        args = {**replay.backend_deployment.agg_engine_args, "num_gpu_blocks": expected}
+        replay = replace(replay, backend_deployment=replace(replay.backend_deployment, agg_engine_args=args))
+    wire = _materialize_engine_execution_spec(replay, trace_block_size=_BLOCK, record_per_request=True)
+    assert wire["spec"]["engine"]["rank"]["num_gpu_blocks"] == expected
+    from aisim import _runtime
+
+    if capacity == "default":
+        # The native public wire must also size from both roots, without
+        # relying on the scalar capacity Python just materialized.
+        wire["spec"]["engine"]["rank"].pop("num_gpu_blocks")
+    assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(replay).metrics["completed_requests"] == 8
     finally:
         runner.close()
 

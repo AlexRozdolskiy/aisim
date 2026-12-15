@@ -1731,6 +1731,74 @@ def dp1_only_builder(monkeypatch):
     return cause
 
 
+@pytest.mark.parametrize("backend,version", [("vllm", "0.32.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("topology", ["automatic", "mixed", "refused-only", "pinned"])
+def test_multiroot_alias_capacity_preserves_builder_refusals(
+    tmp_path, monkeypatch, dp1_only_builder, backend, version, topology
+):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    monkeypatch.setattr(search_space_module, "resolve_backend_version", lambda *a, **k: version)
+    monkeypatch.setattr("aisim_core.sdk.perf_database.resolve_query_version", lambda *a, **k: version)
+    visited = []
+
+    def resolve(self, backend, role, shape, block_size):
+        visited.append((role, shape))
+        if shape.dp != 1:
+            # Core erases the Python builder's exception type during timing
+            # construction. The real memory probe below retains its cause.
+            raise ForwardPassEstimatorResolutionError("Core cannot construct: model requires attention_dp_size=1")
+        return SimpleNamespace(backend_version=version, systems_paths=roots)
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    common = dict(
+        model_name="model",
+        hardware_sku="gb300",
+        backend=[backend],
+        deployment_mode=["disagg"],
+        gpu_budget=6,
+        systems_paths=roots,
+        role_estimator_controls={"prefill": {"systems_paths": roots}, "decode": {"systems_paths": roots[:1]}},
+    )
+    common["parallel_independent_by_mode"] = {
+        "disagg": {
+            "prefill_tp": [1, 2],
+            "prefill_attention_dp": [1, 2],
+            "prefill_moe_tp": [1],
+            "prefill_moe_ep": [2, 4],
+            "prefill_replicas": [1],
+        }
+    }
+    if topology == "refused-only":
+        common["parallel_independent_by_mode"]["disagg"].update(prefill_tp=[1], prefill_attention_dp=[2])
+    elif topology == "pinned":
+        common.pop("parallel_independent_by_mode")
+        common["parallel_custom_configs_by_mode"] = {"disagg": {"prefill": [{"tp": 1, "attention_dp": 2, "moe_ep": 2}]}}
+    elif topology == "mixed":
+        common["parallel_custom_configs_by_mode"] = {
+            "disagg": {"decode": [{"tp": 1, "replicas": count} for count in range(1, 6)]}
+        }
+    literal = _config(**common, backend_version=version)
+    aliased = _config(**common, backend_version="current")
+    if topology not in {"automatic", "mixed"}:
+        for request in (literal, aliased):
+            with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
+                enumerate_branches(request)
+            assert error.value.__cause__ is dp1_only_builder
+    else:
+        [control], [actual] = enumerate_branches(literal), enumerate_branches(aliased)
+        assert actual.parallel_configs == control.parallel_configs
+        assert actual.parallel_configs
+        assert all(pair.prefill.shape.dp == pair.decode.shape.dp == 1 for pair in actual.parallel_configs)
+    assert any(shape.dp == 2 for role, shape in visited)
+    assert len(visited) == len(set(visited))
+
+
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
 @pytest.mark.parametrize("peer_replicas", [1, {"choices": [1, 3]}, {"range": {"min": 1, "max": 1, "scale": "log"}}])

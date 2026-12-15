@@ -42,7 +42,7 @@ from .parallel_enum import ParallelShape
 
 # One immutable role's raw sizing outcomes, shared only across its budget probes.
 # Feasibility and authored/automatic refusal policy are reapplied on every call.
-ShapeTokenEstimates = dict[ParallelShape, int | None | ValueError]
+ShapeTokenEstimates = dict[ParallelShape, int | float | None | ValueError]
 
 # Runtime knobs the estimate needs; defaults mirror AIC's memory-estimation tests.
 DEFAULT_MAX_NUM_TOKENS = 8192
@@ -303,8 +303,6 @@ def feasible_shape_tokens(
     Widths without a backend activation-memory coefficient are likewise skipped
     and logged as :class:`IllegalParallelShape`, without inventing a coefficient.
     """
-    if backend_version is None:
-        backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
     feasible: dict[ParallelShape, int] = {}
     illegal: dict[ParallelShape, str] = {}
     short: list[ParallelShape] = []
@@ -319,6 +317,8 @@ def feasible_shape_tokens(
                     # per replica group. Preserve its identity and cause.
                     raise tokens.with_traceback(None)
             else:
+                if backend_version is None:
+                    backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
                 tokens = estimate_kv_tokens(
                     shape,
                     model_name=model_name,
