@@ -34,59 +34,65 @@ pub(super) struct HeldPrefix {
     len: usize,
     /// Whether any of the `len` keys was pending.
     pending: bool,
-    /// What the keys after these `len` came to in G3 at that stage, unless
-    /// it met a block to promote.
+    /// Refreshing the G2 prefix also clears the cached G3 walk.
     rest: Option<RestWalk>,
 }
 
-/// A walk of [`VllmG3OffloadAdapter::stage`] over the keys after the ones
-/// G2 holds that met no block G3 could promote. A request waiting for a
-/// sibling rank's write-through stages again on every wake, and such a walk
-/// only counts its probes and notes whether a key is pending, so while
-/// neither tier has changed the next one comes to the same.
+/// Before the first promotion, staging only counts probes and tracks pending
+/// keys. These results hold while the G2 and G3 lookup epochs stay the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RestWalk {
     /// The [`G3Tier::probe_epoch`] the keys were probed at.
     epoch: u64,
-    /// How many keys G2 lacked, each one probe of G3.
+    /// Index of the first block to promote, or `keys.len()` if there is none.
+    resume_at: usize,
+    /// G3 probes before promotion, including a final miss.
     probes: u64,
-    /// How many of those G3 held pending.
+    /// How many of those probes found a pending write.
     pending: u64,
-    /// Whether a key was pending in either tier, the held ones included.
+    /// Whether either tier had a pending key, including the G2 prefix.
     deferred: bool,
 }
 
 impl RestWalk {
-    /// Walk `keys` after the `held` ones without touching LRU or stats.
-    /// `None` when G3 holds a block to promote.
+    /// Scan past the G2 prefix without touching LRU or stats.
     fn read(
         tier: &HostTier,
         g3: &G3Tier,
         worker: usize,
+        epoch: u64,
         keys: &[HostBlockKey],
         held: &HeldPrefix,
-    ) -> Option<Self> {
+    ) -> Self {
         let mut walk = Self {
-            epoch: g3.probe_epoch(worker),
+            epoch,
+            resume_at: keys.len(),
             probes: 0,
             pending: 0,
             deferred: held.pending,
         };
-        for key in &keys[held.len..] {
-            match tier.lookup(*key) {
+        for (index, &key) in keys.iter().enumerate().skip(held.len) {
+            match tier.lookup(key) {
                 Lookup::Hit => {}
                 Lookup::Pending { .. } => walk.deferred = true,
-                Lookup::Miss => {
-                    walk.probes += 1;
-                    match g3.peek(worker, *key) {
-                        Probe::Resident => return None,
-                        Probe::Pending => (walk.pending, walk.deferred) = (walk.pending + 1, true),
-                        Probe::Miss => break,
+                Lookup::Miss => match g3.peek(worker, key) {
+                    Probe::Resident => {
+                        walk.resume_at = index;
+                        break;
                     }
-                }
+                    Probe::Pending => {
+                        walk.probes += 1;
+                        walk.pending += 1;
+                        walk.deferred = true;
+                    }
+                    Probe::Miss => {
+                        walk.probes += 1;
+                        break;
+                    }
+                },
             }
         }
-        Some(walk)
+        walk
     }
 }
 
@@ -213,26 +219,34 @@ impl VllmG3OffloadAdapter {
             self.attempted_at = now;
             self.attempted.clear();
         }
-        let (held_len, mut deferred) = held.refresh(tier, keys);
+        held.refresh(tier, keys);
         let mut registry = self.registry.lock().unwrap();
         let epoch = registry.probe_epoch(self.worker);
-        if let Some(walk) = held.rest.filter(|walk| walk.epoch == epoch) {
-            debug_assert_eq!(
-                Some(walk),
-                RestWalk::read(tier, &registry, self.worker, keys, held)
-            );
-            registry.stats.lookup_probes += walk.probes;
-            registry.stats.lookup_pending += walk.pending;
+        let read = || RestWalk::read(tier, &registry, self.worker, epoch, keys, held);
+        let walk = match held.rest.filter(|walk| walk.epoch == epoch) {
+            Some(walk) => {
+                debug_assert_eq!(walk, read());
+                walk
+            }
+            None => {
+                let walk = read();
+                held.rest = Some(walk);
+                walk
+            }
+        };
+        registry.stats.lookup_probes += walk.probes;
+        registry.stats.lookup_pending += walk.pending;
+        if walk.resume_at == keys.len() {
             return walk.deferred;
         }
-        let (mut plan, mut no_room) = (None::<ExternalPlan>, None);
-        let stats = &registry.stats;
-        let counted = (stats.lookup_probes, stats.lookup_pending, stats.lookup_hits);
+        // Re-probe the resident block on every retry. Releasing a G2 pin can
+        // make room for it without changing either lookup epoch.
+        let (mut plan, mut no_room, mut deferred) = (None::<ExternalPlan>, None, walk.deferred);
         // Like vLLM's tiering manager, which reserves each promoted block with
         // its own `prepare_write([key])`, a promotion protects only the blocks
         // it reserves: it may evict a later G2 hit of this same prefix, which
         // the walk then sees as missing.
-        for key in keys[held_len..].iter().copied() {
+        for key in keys[walk.resume_at..].iter().copied() {
             match tier.planned_lookup(plan.as_ref(), key) {
                 Lookup::Hit => {}
                 Lookup::Pending { .. } => deferred = true,
@@ -273,18 +287,6 @@ impl VllmG3OffloadAdapter {
                 },
             }
         }
-        // A walk that met no resident block has only counted its probes.
-        let stats = &registry.stats;
-        held.rest = (stats.lookup_hits == counted.2).then(|| RestWalk {
-            epoch,
-            probes: stats.lookup_probes - counted.0,
-            pending: stats.lookup_pending - counted.1,
-            deferred,
-        });
-        debug_assert_eq!(
-            held.rest,
-            RestWalk::read(tier, &registry, self.worker, keys, held)
-        );
         let plan = plan.filter(|plan| !plan.reserved().is_empty());
         let missing = plan
             .as_ref()
@@ -478,6 +480,11 @@ mod tests {
         now
     }
 
+    fn lookup_counts(registry: &SharedG3Tier) -> (u64, u64, u64) {
+        let stats = &registry.lock().unwrap().stats;
+        (stats.lookup_probes, stats.lookup_pending, stats.lookup_hits)
+    }
+
     #[test]
     fn partial_admission_survives_later_miss_and_pending_deduplicates_across_requests() {
         let (mut g3, mut tier, registry) = fixture(2);
@@ -610,30 +617,60 @@ mod tests {
             let mut r = registry.lock().unwrap();
             r.submit(0, Direction::Write, &[key], 0.0).unwrap()
         };
-        let lookups = || {
-            let stats = registry.lock().unwrap().snapshot();
-            (stats.lookup_probes, stats.lookup_pending, stats.lookup_hits)
-        };
 
         write(a);
         for stages in 1..=2 {
             // A is pending and B is missing.
             assert!(stage(&mut g3, &mut tier, 0.0));
-            assert_eq!(lookups(), (2 * stages, stages, 0));
+            assert_eq!(lookup_counts(&registry), (2 * stages, stages, 0));
         }
         let b_write = write(b);
         assert!(stage(&mut g3, &mut tier, 0.0));
-        assert_eq!(lookups(), (6, 4, 0));
+        assert_eq!(lookup_counts(&registry), (6, 4, 0));
         registry.lock().unwrap().cancel(b_write, 0.0);
         assert!(stage(&mut g3, &mut tier, 0.0));
-        assert_eq!(lookups(), (8, 5, 0));
+        assert_eq!(lookup_counts(&registry), (8, 5, 0));
         write(b);
         registry.lock().unwrap().take_completed(0, 10.0);
         tier.tick(C, 10.0);
         // Both writes landed: promote A and B.
         assert!(stage(&mut g3, &mut tier, 10.0));
-        assert_eq!(lookups(), (10, 5, 2));
+        assert_eq!(lookup_counts(&registry), (10, 5, 2));
         assert_eq!(g3.stages.len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_request_s_repeated_stage_retries_the_block_g2_has_no_room_for() {
+        // H is the G2 prefix. X is a G2 hit between two pending G3 writes,
+        // so the walk resumes at index 4 (B) after only two G3 probes.
+        let (mut g3, mut tier, registry) = fixture(2);
+        let keys = [1, 2, 3, 4, 5].map(HostBlockKey::new);
+        let [h, a, x, c, b] = keys;
+        seed(&mut tier, h);
+        seed(&mut tier, x);
+        tier.pin_external(&[h, x]);
+        let now = seed_secondary(&registry, &mut tier, &[b]);
+        registry
+            .lock()
+            .unwrap()
+            .submit(0, Direction::Write, &[a, c], now)
+            .unwrap();
+        let mut held = HeldPrefix::default();
+        let mut stage = |g3: &mut VllmG3OffloadAdapter, tier: &mut HostTier| {
+            let restore = &mut Default::default();
+            g3.stage(tier, C, Uuid::nil(), restore, &mut held, &keys, None, now)
+        };
+
+        for stages in 1..=2 {
+            assert!(stage(&mut g3, &mut tier));
+            assert_eq!(lookup_counts(&registry), (3 * stages, 2 * stages, stages));
+            assert!(g3.stages.is_empty());
+        }
+        tier.unpin_external(&[x]);
+        assert!(stage(&mut g3, &mut tier));
+        assert_eq!(lookup_counts(&registry), (9, 6, 3));
+        assert_eq!(g3.stages.len(), 1);
+        assert!(matches!(tier.lookup(b), Lookup::Pending { .. }));
     }
 
     #[test]
