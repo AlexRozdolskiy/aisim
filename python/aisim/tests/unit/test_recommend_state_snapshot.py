@@ -5487,14 +5487,16 @@ def test_replay_relocated_packed_timing_config(
         raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
     if override:
         roots = [str(_policy_root(tmp_path / "override", current="0.32.0"))]
-        configured = [*saved["systems_paths"], *roots] if authored_roots else roots
+        configured = [*roots, *saved["systems_paths"]] if authored_roots else roots
         raw["engine"]["systems_paths"] = configured
         saved["systems_paths"] = configured
     if not fixed:
         from aisim.sweeper.forward_pass_estimator import resolve_estimator_preflight
 
         preflight = resolve_estimator_preflight(saved["systems_paths"], dataset_config=saved)
-        assert preflight["systems_paths"] == (roots if override else [str(moved / "perf_db" / "systems")])
+        packed_root = str(moved / "perf_db" / "systems")
+        expected_roots = [*roots, *([packed_root] if authored_roots else [])] if override else [packed_root]
+        assert preflight["systems_paths"] == expected_roots
 
     control = prediction_to_replay_spec(_alias_prediction(raw))
     expected = _materialize_engine_execution_spec(control, trace_block_size=_BLOCK, record_per_request=True)
@@ -6133,6 +6135,7 @@ def test_default_custom_companion_uses_hardware_without_composition(tmp_path, mo
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setattr(
         "aisim_core.data.default_systems.default_systems_path",
         lambda: pytest.fail("snapshot companion composed operation tables"),
@@ -6145,14 +6148,20 @@ def test_default_custom_companion_uses_hardware_without_composition(tmp_path, mo
         return estimate(*args, **kwargs)
 
     monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
-    expected_root = str(custom) if roots == "custom-default" else str(PACKAGED_SYSTEMS_DIR)
+    expected_roots = (
+        [str(custom), str(PACKAGED_SYSTEMS_DIR)] if roots == "custom-default" else [str(PACKAGED_SYSTEMS_DIR)]
+    )
+    # Recommend executes in a supervised child, so observe the real sizing
+    # call in the parent as well as checking the child's cold offline replay.
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.decode_engine_args["num_gpu_blocks"] > 0
     if command == "predict":
         assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
     else:
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
         assert result.selected_candidates[0].metrics["completed_requests"] == 8
-    assert seen and all(version == "0.32.0" and paths == [expected_root] for version, paths in seen)
+    assert seen and all(version == "0.32.0" and paths == expected_roots for version, paths in seen)
 
 
 def test_standalone_fitted_capacity_preserves_flat_hardware_root(tmp_path, monkeypatch):
