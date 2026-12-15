@@ -466,6 +466,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False

@@ -175,6 +175,7 @@ class EngineReplayRunnerFactory:
             supports_kvcr_g3=True,
             supported_engine_model_controls=ENGINE_MODEL_CONTROL_FIELDS,
             supports_state_cache=True,
+            uses_compiler_state_cache_estimate=True,
             supports_grouped_kv_cache=True,
             supports_tokenization=True,
             supports_detokenization=True,
