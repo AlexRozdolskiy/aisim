@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import pytest
+
 from collector import skips
 from collector.case_generator import without_models
 from collector.op_plans import OP_PLANS, GemmCase, ModuleCase, OpPlan, _Run, _runners, plan, summarize
@@ -515,7 +516,12 @@ def test_summary_counts_per_dtype_and_hashes_the_planned_ids():
     assert summary["by_dtype"] == {"bfloat16": shapes, "fp8": shapes, "fp8_block": shapes}
     assert summary["groups"] == len({(case.gemm_type, case.n, case.k) for case in op_plan.cases})
     assert summary["removed"] == [
-        {"region": "dtype=nvfp4", "cases": shapes, "reason": repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))}
+        {"region": "dtype=nvfp4", "cases": shapes, "reason": repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))},
+        {
+            "region": "model=Nemotron4ForConditionalGeneration",
+            "cases": 31 * 74 * 4,
+            "reason": repr(_entry(model="Nemotron4ForConditionalGeneration")),
+        },
     ]
     assert summary["plan_hash"] == case_plan_hash([f"sglang.gemm:run_gemm:{case}" for case in op_plan.cases])
     assert "rows" not in summary
@@ -545,7 +551,14 @@ def test_plan_only_reports_op_plans_and_writes_the_table(tmp_path, monkeypatch):
     shapes = gemm["by_dtype"]["bfloat16"]
     assert gemm["by_dtype"] == {"bfloat16": shapes, "fp8": shapes, "fp8_block": shapes}
     nvfp4 = repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))
-    assert gemm["removed"] == [{"region": "dtype=nvfp4", "cases": shapes, "reason": nvfp4}]
+    assert gemm["removed"] == [
+        {"region": "dtype=nvfp4", "cases": shapes, "reason": nvfp4},
+        {
+            "region": "model=Nemotron4ForConditionalGeneration",
+            "cases": 31 * 74 * 4,
+            "reason": repr(_entry(model="Nemotron4ForConditionalGeneration")),
+        },
+    ]
     rows = (tmp_path / "vllm_sm89_gemm.csv").read_text().splitlines()
     assert rows[0] == "gemm_type,m,n,k"
     assert len(rows) == 1 + gemm["cases"]
@@ -573,6 +586,9 @@ for op in OP_PLANS:
     for backend in ("sglang", "trtllm", "vllm"):
         if op in {"kimi_k31_dsa_context_module", "kimi_k31_dsa_generation_module"}:
             assert bool(plan(op, backend, 103).cases) == (backend == "sglang"), (op, backend)
+            continue
+        if op in {"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"}:
+            assert bool(plan(op, backend, 100).cases) == (backend == "trtllm"), (op, backend)
             continue
         assert plan(op, backend, 100).cases, (op, backend)
 """

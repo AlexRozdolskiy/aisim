@@ -1226,6 +1226,8 @@ struct EngineBuildRequest {
         crate::ForwardPassWorkerType,
     )>,
     cuda_graph_batch_sizes: Vec<u32>,
+    sparse_kv_offload: Option<crate::perfmodel::config::OpLevelSparseKvOffload>,
+    spec_state_mode: Option<crate::engine::SpecStateMode>,
     moe_tp_size: Option<u32>,
     moe_ep_size: Option<u32>,
     cp_size: Option<u32>,
@@ -1288,6 +1290,8 @@ impl AicEngineBuilder {
                 fpm_options: crate::FpmInterpolationConfig::default(),
                 execution_profile: None,
                 cuda_graph_batch_sizes: Vec::new(),
+                sparse_kv_offload: None,
+                spec_state_mode: None,
                 moe_tp_size: None,
                 moe_ep_size: None,
                 cp_size: None,
@@ -1722,6 +1726,19 @@ fn compile_engine_from_request(
         kwargs.set_item("enable_eplb", request.enable_eplb)?;
         kwargs.set_item("wideep_num_slots", request.wideep_num_slots)?;
         kwargs.set_item("moe_kernel_source", request.moe_kernel_source.as_deref())?;
+        if let Some(offload) = &request.sparse_kv_offload {
+            let encoded =
+                serde_json::to_string(offload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let value = PyModule::import(py, "json")?.call_method1("loads", (encoded,))?;
+            kwargs.set_item("sparse_kv_offload", value)?;
+        }
+        if let Some(mode) = request.spec_state_mode {
+            let value = match mode {
+                crate::engine::SpecStateMode::IntermediatePromotion => "intermediate_promotion",
+                crate::engine::SpecStateMode::StateReplay => "state_replay",
+            };
+            kwargs.set_item("spec_state_mode", value)?;
+        }
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("fpm_profile", request.fpm_profile.as_deref())?;
         if let Some(worker_type) = request.worker_type.as_deref() {
@@ -1959,6 +1976,8 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         } else {
             Vec::new()
         },
+        sparse_kv_offload: config.estimator_config.op_level.sparse_kv_offload.clone(),
+        spec_state_mode: config.estimator_config.op_level.spec_state_mode,
         moe_tp_size: config.moe_tp_size,
         moe_ep_size: config.moe_ep_size,
         cp_size: config.cp_size,
@@ -2063,6 +2082,30 @@ pub(crate) fn compile_engine_to_engine(
             ));
         }
         request.fpm_options = controls.fpm_interpolation.clone();
+        if let Some(nested) = controls.op_level.sparse_kv_offload.clone() {
+            if let Some(existing) = &request.sparse_kv_offload {
+                if existing != &nested {
+                    return Err(AicError::InvalidEngineConfig(
+                        "conflicting top-level and estimator_config.op_level.sparse_kv_offload"
+                            .into(),
+                    ));
+                }
+            } else {
+                request.sparse_kv_offload = Some(nested);
+            }
+        }
+        if let Some(nested) = controls.op_level.spec_state_mode {
+            if let Some(existing) = request.spec_state_mode {
+                if existing != nested {
+                    return Err(AicError::InvalidEngineConfig(
+                        "conflicting top-level and estimator_config.op_level.spec_state_mode"
+                            .into(),
+                    ));
+                }
+            } else {
+                request.spec_state_mode = Some(nested);
+            }
+        }
         request.fpm_interpolation = match controls.fpm_interpolation.method {
             crate::FpmInterpolationMethod::Auto => None,
             method => Some(method.as_str().to_owned()),
@@ -2124,6 +2167,8 @@ fn engine_build_request(
         fpm_options: crate::FpmInterpolationConfig::default(),
         execution_profile: None,
         cuda_graph_batch_sizes: config.cuda_graph_batch_sizes.clone(),
+        sparse_kv_offload: config.sparse_kv_offload.clone(),
+        spec_state_mode: config.spec_state_mode,
         moe_tp_size: config.parallel.moe_tp_size,
         moe_ep_size: config.parallel.moe_ep_size,
         cp_size: config.parallel.cp_size,
@@ -3103,6 +3148,8 @@ mod tests {
             database_mode: Default::default(),
             transfer_policy: None,
             cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
         }
     }

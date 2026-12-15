@@ -237,6 +237,12 @@ def get_model(
     raw_config = model_info.get("raw_config", {})
     architecture = model_info["architecture"]
     model_family = _architecture_to_model_family(architecture)
+    if (model_config.sparse_kv_offload is not None or model_config.spec_state_mode is not None) and (
+        backend_name != "trtllm" or forward_model != "op_level" or model_family != "NEMOTRONSHORTCUT"
+    ):
+        raise InvalidEngineConfigurationError(
+            "sparse_kv_offload and spec_state_mode require Nemotron Shortcut TRT-LLM op-level timing"
+        )
 
     # Preserve caller intent before checkpoint defaults fill unset modes.
     # Model-specific mixed-precision splitters use this provenance rather than
@@ -380,6 +386,7 @@ from aisim_core.sdk.models.mistral3 import Mistral3Model
 from aisim_core.sdk.models.moe import MOEModel
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
 from aisim_core.sdk.models.nemotron_nas import NemotronNas
+from aisim_core.sdk.models.nemotron_shortcut import NemotronShortcutModel
 from aisim_core.sdk.models.qwen3vl import Qwen3VLModel, Qwen3VLMoEModel
 from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
 from aisim_core.sdk.models.qwen35 import Qwen35Model
@@ -397,6 +404,7 @@ __all__ = [
     "Mistral3Model",
     "NemotronHModel",
     "NemotronNas",
+    "NemotronShortcutModel",
     "Qwen3VLMoEModel",
     "Qwen3VLModel",
     "Qwen4ExpModel",

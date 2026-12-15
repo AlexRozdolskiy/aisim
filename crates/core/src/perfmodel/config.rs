@@ -153,7 +153,47 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   engine::spec::tests::v33_engine_spec_matches_frozen_bytes pins a v33
 //   encoding, and that v32 is refused.
 //   HostEmbedding appends tag 53 under v33 (same append-only positional rule).
+//   TRT-LLM Nemotron Shortcut appends Gdp (tag 54), NvsaContext (tag 55), and
+//   NvsaGeneration (tag 56) under v33; prior v33 encodings remain byte-identical
+//   and pre-tag-54 readers reject tags 54-56 on decode.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpLevelSparseKvOffload {
+    pub miss_rate: f64,
+    pub fetch_overlap: f64,
+}
+
+pub(crate) fn validate_trtllm_op_controls(
+    offload: Option<&OpLevelSparseKvOffload>,
+    mode: Option<crate::engine::SpecStateMode>,
+    backend: &BackendKind,
+    nextn: u32,
+) -> Result<(), crate::AicError> {
+    let invalid = |message: &str| crate::AicError::InvalidEngineConfig(message.into());
+    if (offload.is_some() || mode.is_some()) && *backend != BackendKind::Trtllm {
+        return Err(invalid(
+            "sparse_kv_offload and spec_state_mode require backend=trtllm",
+        ));
+    }
+    if let Some(offload) = offload {
+        if nextn > 0 {
+            return Err(invalid(
+                "sparse_kv_offload does not support speculative decoding",
+            ));
+        }
+        if ![offload.miss_rate, offload.fetch_overlap]
+            .into_iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        {
+            return Err(invalid(
+                "sparse_kv_offload miss_rate and fetch_overlap must be finite and in [0, 1]",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].
@@ -257,6 +297,11 @@ pub struct EngineConfig {
     /// logical request counts). Empty disables CUDA-graph batch padding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuda_graph_batch_sizes: Vec<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_kv_offload: Option<OpLevelSparseKvOffload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_state_mode: Option<crate::engine::SpecStateMode>,
 
     #[serde(default)]
     pub extra: BTreeMap<String, String>,

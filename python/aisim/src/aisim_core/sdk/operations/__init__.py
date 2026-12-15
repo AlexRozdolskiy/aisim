@@ -36,7 +36,7 @@ from aisim_core.sdk.operations.elementwise import ElementWise
 from aisim_core.sdk.operations.embedding import Embedding, HostEmbedding
 from aisim_core.sdk.operations.fpm_forward import FPMForwardOp
 from aisim_core.sdk.operations.gemm import GEMM
-from aisim_core.sdk.operations.mamba import GDNKernel, KDAKernel, Mamba2Kernel
+from aisim_core.sdk.operations.mamba import GDNKernel, GDPKernel, KDAKernel, Mamba2Kernel
 from aisim_core.sdk.operations.mla import (
     ContextMLA,
     GenerationMLA,
@@ -48,6 +48,7 @@ from aisim_core.sdk.operations.mla import (
 from aisim_core.sdk.operations.moe import MoE, MoEDispatch
 from aisim_core.sdk.operations.moe_comm import MoEAllToAll, MoEExpertCompute
 from aisim_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
+from aisim_core.sdk.operations.nvsa import ContextNVSAModule, GenerationNVSAModule
 from aisim_core.sdk.operations.overlap import FallbackOp, OverlapOp
 
 # Re-export commonly-imported names that the prior monolithic operations.py
@@ -64,6 +65,7 @@ __all__ = [
     "ContextDeepSeekV4AttentionModule",
     "ContextMLA",
     "ContextMSAModule",
+    "ContextNVSAModule",
     "CustomAllReduce",
     "DeepSeekV4MHCModule",
     "DeepSeekV4MegaMoEModule",
@@ -73,11 +75,13 @@ __all__ = [
     "FPMForwardOp",
     "FallbackOp",
     "GDNKernel",
+    "GDPKernel",
     "GenerationAttention",
     "GenerationDSAModule",
     "GenerationDeepSeekV4AttentionModule",
     "GenerationMLA",
     "GenerationMSAModule",
+    "GenerationNVSAModule",
     "HostEmbedding",
     "KDAKernel",
     "MLABmm",

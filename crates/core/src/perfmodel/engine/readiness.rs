@@ -613,6 +613,30 @@ impl Availability<'_> {
             _ => {}
         }
         match op {
+            NvsaContext(_) | NvsaGeneration(_)
+                if self.db.database_mode == DatabaseMode::Empirical =>
+            {
+                Err(AicError::EmpiricalNotImplemented("NVSA".into()))
+            }
+            NvsaContext(_) => self.any(&["nvsa_context_module_perf.parquet"]),
+            NvsaGeneration(_) => self.any(&["nvsa_generation_module_perf.parquet"]),
+            Gdp(o) => {
+                if self.db.database_mode == DatabaseMode::Empirical {
+                    return Err(AicError::EmpiricalNotImplemented("GDP".into()));
+                }
+                if self.db.state_space.gdp_has_kernel(
+                    &o.kernel_source,
+                    &o.phase,
+                    o.write_intermediate_state,
+                )? {
+                    Ok(())
+                } else {
+                    Err(AicError::PerfDatabase(format!(
+                        "GDP missing gdp_perf.parquet kernel {} phase {}",
+                        o.kernel_source, o.phase
+                    )))
+                }
+            }
             Gemm(gemm) => {
                 self.any(&["gemm_perf.parquet"])?;
                 if gemm.quant_mode == GemmQuantMode::Fp8Static {
@@ -901,6 +925,38 @@ mod tests {
                     "{mode:?}: {error}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn nvsa_nvfp4_readiness_uses_its_own_tables() {
+        let root = systems();
+        let data = root.path().join("data/b200_sxm/vllm/0.24.0");
+        let module: crate::operators::NvsaModuleOp = serde_json::from_value(serde_json::json!({
+            "name": "nvsa", "scale_factor": 1.0, "architecture": "test",
+            "num_heads": 32, "num_kv_heads": 1, "head_dim": 256,
+            "index_n_heads": 1, "index_kv_heads": 1, "index_head_dim": 128,
+            "index_topk": 2048, "kv_cache_dtype": "nvfp4",
+            "fmha_quant_mode": "bfloat16", "verify_width": 1,
+        }))
+        .unwrap();
+        let context = Op::NvsaContext(module.clone());
+        let generation = Op::NvsaGeneration(module);
+        let db = || {
+            PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Silicon, TransferPolicy::ALL)
+        };
+        for op in [&context, &generation] {
+            let error = validate(&db(), [op].into_iter()).unwrap_err();
+            assert!(error.is_missing_perf_data());
+            assert!(error.to_string().contains("nvsa_"), "{error}");
+            assert!(!error.to_string().contains("no op-level attention data"));
+        }
+        table(&data.join("nvsa_context_module_perf.parquet"));
+        table(&data.join("nvsa_generation_module_perf.parquet"));
+        for op in [&context, &generation] {
+            validate(&db(), [op].into_iter()).unwrap();
         }
     }
 

@@ -784,6 +784,24 @@ pub(crate) mod tests {
     /// `Vec` build forces the compiler to flag any newly added variant that
     /// this round-trip suite forgot to cover.
     pub(crate) fn all_op_variants() -> Vec<OpSpec> {
+        let nvsa = || crate::operators::NvsaModuleOp {
+            name: "nvsa".into(),
+            scale_factor: 1.0,
+            architecture: "test".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 4,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: crate::common::enums::KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: crate::common::enums::FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: false,
+            sparse_kv_miss_rate: 0.0,
+            sparse_kv_fetch_overlap: 0.0,
+        };
         let ops = vec![
             OpSpec::Gemm(gemm()),
             OpSpec::Embedding(embedding()),
@@ -1026,6 +1044,23 @@ pub(crate) mod tests {
                 2560,
                 GemmQuantMode::Fp8Static,
             )),
+            OpSpec::Gdp(crate::operators::GdpOp {
+                name: "gdp".into(),
+                scale_factor: 1.0,
+                kernel_source: "gdp_decode".into(),
+                phase: "generation".into(),
+                d_model: 5632,
+                d_conv: 4,
+                num_heads: 40,
+                num_groups: 40,
+                head_v_dim: 64,
+                head_k_dim: 128,
+                num_householder: 3,
+                verify_width: 1,
+                write_intermediate_state: false,
+            }),
+            OpSpec::NvsaContext(nvsa()),
+            OpSpec::NvsaGeneration(nvsa()),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1085,6 +1120,9 @@ pub(crate) mod tests {
                 | OpSpec::AfdFReduceScatter(_)
                 | OpSpec::AfdCombine(_)
                 | OpSpec::HostEmbedding(_)
+                | OpSpec::Gdp(_)
+                | OpSpec::NvsaContext(_)
+                | OpSpec::NvsaGeneration(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1127,6 +1165,8 @@ pub(crate) mod tests {
             tolerate_dirless_version: false,
             transfer_policy: None,
             cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
         }
     }
@@ -1236,8 +1276,19 @@ pub(crate) mod tests {
             53,
             "HostEmbedding index moved"
         );
+        assert_eq!(index_of(&all_op_variants()[54]), 54, "GDP index moved");
         assert_eq!(
-            54,
+            index_of(&all_op_variants()[55]),
+            55,
+            "NVSA context index moved"
+        );
+        assert_eq!(
+            index_of(&all_op_variants()[56]),
+            56,
+            "NVSA generation index moved"
+        );
+        assert_eq!(
+            57,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

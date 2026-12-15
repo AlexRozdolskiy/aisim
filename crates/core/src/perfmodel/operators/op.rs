@@ -24,10 +24,10 @@ use crate::operators::{
     AfdCombineOp, AfdFCollectiveOp, AfdTransferOp, ContextAttentionOp, ContextMlaOp,
     CustomAllReduceOp, DsaModuleOp, Dsv4MegaMoeOp, Dsv4ModuleOp, Dsv41AttentionOp, Dsv41EngramOp,
     Dsv41LinearOp, Dsv41MhcOp, Dsv41StageOp, ElementwiseOp, EmbeddingOp, EncoderAttentionOp,
-    FpmForwardOp, GdnOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp, KdaOp,
-    Mamba2Op, MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp,
-    MoeOp, MsaModuleOp, NcclOp, P2POp, PerformanceResult, Source, VisionEncoderOp,
-    WideEpContextMlaOp, WideEpGenerationMlaOp,
+    FpmForwardOp, GdnOp, GdpOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp,
+    KdaOp, Mamba2Op, MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp,
+    MoeExpertComputeOp, MoeOp, MsaModuleOp, NcclOp, NvsaModuleOp, P2POp, PerformanceResult, Source,
+    VisionEncoderOp, WideEpContextMlaOp, WideEpGenerationMlaOp,
 };
 use crate::perf_database::PerfDatabase;
 
@@ -72,6 +72,10 @@ pub struct RuntimeContext {
     /// `op.query`. For context: `batch_size * effective_isl`. For
     /// generation: `batch_size * beam_width`.
     pub num_tokens: u32,
+    /// Total scheduled tokens across attention-DP ranks for ragged iterations.
+    pub global_num_tokens: Option<u32>,
+    /// Decode executes outside a CUDA graph above the captured batch sizes.
+    pub eager_decode: bool,
     /// Sequence-imbalance correction multiplier for context attention.
     pub seq_imbalance_correction_scale: f64,
     /// Sequence-imbalance correction multiplier for generation attention.
@@ -87,6 +91,8 @@ impl Default for RuntimeContext {
             s: 1,
             prefix: 0,
             num_tokens: 1,
+            global_num_tokens: None,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -233,6 +239,15 @@ pub enum Op {
     /// Pinned-host embedding gather (zero GPU resident weight bytes, priced over host interconnect).
     /// Appended at tail (tag 53) to preserve existing v33 bincode indices.
     HostEmbedding(HostEmbeddingOp),
+    /// Gated Delta Product recurrence op (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 54) to preserve existing v33 bincode indices.
+    Gdp(GdpOp),
+    /// NVSA context-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 55) to preserve existing v33 bincode indices.
+    NvsaContext(NvsaModuleOp),
+    /// NVSA generation-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 56) to preserve existing v33 bincode indices.
+    NvsaGeneration(NvsaModuleOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -392,6 +407,9 @@ impl Op {
             | Op::Mamba2(_)
             | Op::Gdn(_)
             | Op::Kda(_)
+            | Op::Gdp(_)
+            | Op::NvsaContext(_)
+            | Op::NvsaGeneration(_)
             | Op::WideEpContextMla(_)
             | Op::WideEpGenerationMla(_)
             // Python AFD comm ops carry `_weights = 0.0` (orchestration ops
@@ -491,6 +509,8 @@ impl Op {
             Op::Fallback(o) => &o.name,
             Op::Dsv4MegaMoe(o) => &o.name,
             Op::Kda(o) => &o.name,
+            Op::Gdp(o) => &o.name,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => &o.name,
             Op::MoeAllToAll(o) => &o.name,
             Op::MoeExpertCompute(o) => &o.name,
             Op::AfdTransfer(o) => &o.name,
@@ -553,6 +573,8 @@ impl Op {
             Op::Fallback(o) => o.name = name,
             Op::Dsv4MegaMoe(o) => o.name = name,
             Op::Kda(o) => o.name = name,
+            Op::Gdp(o) => o.name = name,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => o.name = name,
             Op::MoeAllToAll(o) => o.name = name,
             Op::MoeExpertCompute(o) => o.name = name,
             Op::AfdTransfer(o) => o.name = name,
@@ -615,6 +637,8 @@ impl Op {
             | Op::Glm53Primitive(_) => {}
             Op::Dsv4MegaMoe(o) => o.scale_factor = scale_factor,
             Op::Kda(o) => o.scale_factor = scale_factor,
+            Op::Gdp(o) => o.scale_factor = scale_factor,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => o.scale_factor = scale_factor,
             Op::MoeAllToAll(o) => o.scale_factor = scale_factor,
             Op::MoeExpertCompute(o) => o.scale_factor = scale_factor,
             Op::AfdTransfer(o) => o.scale_factor = scale_factor,
@@ -656,14 +680,20 @@ impl Op {
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
     pub fn is_context_attention(&self) -> bool {
-        self.is_glm53_attention(true) || self.name() == "context_attention"
+        self.is_glm53_attention(true)
+            || matches!(self, Op::NvsaContext(_))
+            || matches!(self, Op::Gdp(o) if o.phase == "context")
+            || self.name() == "context_attention"
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`), or it is a
-    /// generation-phase GLM-5.3-Flash attention op.
+    /// generation-phase GLM-5.3-Flash, NVSA, or GDP op.
     pub fn is_generation_attention(&self) -> bool {
-        self.is_glm53_attention(false) || self.name() == "generation_attention"
+        self.is_glm53_attention(false)
+            || matches!(self, Op::NvsaGeneration(_))
+            || matches!(self, Op::Gdp(o) if o.phase != "context")
+            || self.name() == "generation_attention"
     }
 
     /// GLM-5.3-Flash per-layer attention of the given phase. Mixed steps must
@@ -686,8 +716,8 @@ impl Op {
     }
 
     /// The one runtime field [`Self::query`] reads for this op, when it reads
-    /// only one: its result is then a pure function of that field, so equal
-    /// values price identically whatever the rest of the context holds. A
+    /// only one apart from a possible global token count: its result is a
+    /// pure function of those values. A
     /// composite qualifies when every member reads the same field: an overlap
     /// or fallback queries its members at its own context, and a token scale
     /// queries its op at a scaled one. A token scale that scales up has no
@@ -725,6 +755,45 @@ impl Op {
             Op::Overlap(op) => common(op.group_a.iter().chain(&op.group_b)),
             Op::Fallback(op) => common(std::iter::once(op.primary.as_ref()).chain(&op.fallback)),
             _ => None,
+        }
+    }
+
+    pub(crate) fn uses_global_num_tokens(&self) -> bool {
+        match self {
+            Op::Moe(op) => op.attention_dp_size > 1,
+            Op::MoeExpertCompute(op) => op.attention_dp_size > 1,
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_global_num_tokens),
+            Op::TokenScale(op) => op.op.uses_global_num_tokens(),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Op::uses_global_num_tokens),
+            Op::Fallback(op) => {
+                op.primary.uses_global_num_tokens()
+                    || op.fallback.iter().any(Op::uses_global_num_tokens)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if this op has a masked-MoE CUDA-graph lane that must switch to
+    /// eager execution for an uncaptured decode batch.
+    pub(crate) fn uses_eager_decode_lane(&self) -> bool {
+        match self {
+            Op::Moe(op) => op.moe_kernel_source.as_deref() == Some("flashinfer_masked_nvfp4_graph"),
+            Op::TokenScale(op) => op.op.uses_eager_decode_lane(),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Op::uses_eager_decode_lane),
+            Op::Fallback(op) => {
+                op.primary.uses_eager_decode_lane()
+                    || op.fallback.iter().any(Op::uses_eager_decode_lane)
+            }
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_eager_decode_lane),
+            _ => false,
         }
     }
 
@@ -781,6 +850,10 @@ impl Op {
                 let scaled = RuntimeContext {
                     batch_size: op.scale_tokens(ctx.batch_size)?,
                     num_tokens: op.scale_tokens(ctx.num_tokens)?,
+                    global_num_tokens: ctx
+                        .global_num_tokens
+                        .map(|n| op.scale_tokens(n))
+                        .transpose()?,
                     ..*ctx
                 };
                 op.op.query_with_decode_history(db, &scaled, past)
@@ -812,7 +885,12 @@ impl Op {
             // op's per-request count, which is `batch_size`). Pass
             // `ctx.batch_size`, not `ctx.num_tokens`.
             Op::MlaBmm(op) => op.query(db, ctx.batch_size),
-            Op::Moe(op) => op.query(db, ctx.num_tokens),
+            Op::Moe(op) => op.query_with_execution_lane(
+                db,
+                ctx.num_tokens,
+                ctx.global_num_tokens,
+                ctx.eager_decode,
+            ),
             Op::MoeDispatch(op) => op.query(db, ctx.num_tokens),
             Op::CustomAllReduce(op) => op.query(db, ctx.num_tokens),
             Op::Nccl(op) => op.query(db, ctx.num_tokens),
@@ -924,13 +1002,18 @@ impl Op {
             // Like Gdn: the op derives its phase coordinates internally
             // (verify divides the (nextn+1)-scaled batch by draft_tokens).
             Op::Kda(op) => op.query(db, ctx.batch_size, ctx.s),
+            Op::Gdp(op) => op.query(db, ctx.batch_size, ctx.s),
+            Op::NvsaContext(op) => op.query(db, true, ctx.batch_size, ctx.s, ctx.prefix),
+            Op::NvsaGeneration(op) => op.query(db, false, ctx.batch_size, ctx.s, 0),
             // Both large-EP ops take Python's `x` (moe_comm.py:657, :1291) —
             // the same per-rank token count every other compute/comm op gets.
             // The per-op token rescaling (`// attention_tp_size` for the comm
             // side, `* attention_dp_size` for the compute side) happens INSIDE
             // each `query`, exactly where Python does it.
             Op::MoeAllToAll(op) => op.query(db, ctx.num_tokens),
-            Op::MoeExpertCompute(op) => op.query(db, ctx.num_tokens),
+            Op::MoeExpertCompute(op) => {
+                op.query_with_global_tokens(db, ctx.num_tokens, ctx.global_num_tokens)
+            }
             // AFD comm ops: `num_tokens` is Python's kwargs `x` — the token
             // count held by a single A-rank (the session/model layer passes
             // `afd_a_batch_tokens`, not a per-rank GEMM token count).

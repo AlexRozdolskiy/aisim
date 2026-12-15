@@ -66,15 +66,33 @@ class NemotronShortcutConfig:
     moe_latent_size: int
     moe_shared_expert_intermediate_size: int
     wide_residual_num_streams: int
-    tie_word_embeddings: bool
-    wide_residual_learned_retention: bool
-    moe_use_norm_before_up_proj: bool
-    moe_shortcut_post_norm: bool
-    sparse_attention: bool
+    tie_word_embeddings: bool | None = None
+    wide_residual_learned_retention: bool | None = None
+    moe_use_norm_before_up_proj: bool | None = None
+    moe_shortcut_post_norm: bool | None = None
+    sparse_attention: bool = True
     index_head_dim: int = INDEXER_HEAD_DIM
+    index_topk: int | None = None
+    topk: int = 0
+    num_experts: int = 0
+    moe_inter_size: int = 0
+    residual_in_fp32: bool = False
+    num_nextn_predict_layers: int = 0
+    mtp_use_repeated_layer: bool = False
+    moe_shortcut_disable_mtp: bool = False
+    vision_config: object | None = None
 
     @classmethod
-    def from_text_config(cls, config: dict) -> NemotronShortcutConfig:
+    def from_text_config(
+        cls,
+        config: dict,
+        *,
+        require_vllm_flags: bool = True,
+        topk: int = 0,
+        num_experts: int = 0,
+        moe_inter_size: int = 0,
+        vision_config: object | None = None,
+    ) -> NemotronShortcutConfig:
         layer_types = config.get("layer_types")
         if not isinstance(layer_types, list) or not layer_types:
             raise ValueError("Nemotron shortcut config needs a non-empty layer_types list")
@@ -105,11 +123,14 @@ class NemotronShortcutConfig:
             raise ValueError("Nemotron shortcut GDP needs gdp_num_groups equal to gdp_num_heads, as vLLM does")
         flags = {name: config.get(name) for name in REQUIRED_FLAGS}
         for name, flag in flags.items():
-            if not isinstance(flag, bool):
+            if (require_vllm_flags or name in config) and not isinstance(flag, bool):
                 raise ValueError(f"Nemotron shortcut text_config must declare {name} as true or false")
         index_topk = config.get("index_topk")
-        if index_topk is not None and (type(index_topk) is not int or index_topk < 1):
-            raise ValueError(f"Nemotron shortcut index_topk must be a positive integer or null, got {index_topk!r}")
+        if index_topk is not None:
+            if type(index_topk) is not int or index_topk < 1:
+                raise ValueError(f"Nemotron shortcut index_topk must be a positive integer or null, got {index_topk!r}")
+            if index_topk % 4 != 0:
+                raise ValueError(f"Nemotron shortcut index_topk must be a multiple of 4, got {index_topk!r}")
         sparse_attention = index_topk is not None
         index_head_dim = config.get("index_head_dim")
         if index_head_dim is None:
@@ -120,12 +141,30 @@ class NemotronShortcutConfig:
         kv_heads = config.get("num_key_value_heads", config.get("num_attention_heads"))
         if sparse_attention and any(kind in ATTENTION_LAYER_KINDS for kind in layer_types) and kv_heads != 1:
             raise ValueError(f"vLLM's Nemotron shortcut sparse attention needs num_key_value_heads 1, got {kv_heads!r}")
+        optional_bools = {}
+        for name in ("residual_in_fp32", "mtp_use_repeated_layer", "moe_shortcut_disable_mtp"):
+            value = config.get(name, False)
+            if type(value) is not bool:
+                raise ValueError(f"Nemotron shortcut {name} must be a boolean, got {value!r}")
+            optional_bools[name] = value
+        num_nextn = config.get("num_nextn_predict_layers", 0)
+        if type(num_nextn) is not int or num_nextn < 0:
+            raise ValueError(
+                f"Nemotron shortcut num_nextn_predict_layers must be a non-negative integer, got {num_nextn!r}"
+            )
         return cls(
             layer_types=tuple(layer_types),
             **values,
             **flags,
             sparse_attention=sparse_attention,
             index_head_dim=index_head_dim,
+            index_topk=index_topk,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            **optional_bools,
+            num_nextn_predict_layers=num_nextn,
+            vision_config=vision_config,
         )
 
     def count(self, kinds: frozenset[str]) -> int:

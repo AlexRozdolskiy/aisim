@@ -125,6 +125,9 @@ pub(crate) fn op_sol_latency_ms(
         Op::ContextAttention(o) => Ok(context_attention_sol(o, spec, batch, s, prefix)),
         Op::GenerationAttention(o) => Ok(generation_attention_sol(o, spec, batch, s)),
         Op::Kda(o) => o.fpm_sol_latency_ms(db, batch, s),
+        Op::Gdp(o) => Ok(o.sol_latency_ms(db, batch, s)? * o.scale_factor),
+        Op::NvsaContext(o) => o.sol_latency_ms(db, true, batch, s, prefix),
+        Op::NvsaGeneration(o) => o.sol_latency_ms(db, false, batch, s, 0.0),
         Op::Dsv41Attention(o) => Ok(o.sol(spec, batch, s, prefix)?.latency_ms),
         Op::Glm53Primitive(o) => {
             o.validate()?;

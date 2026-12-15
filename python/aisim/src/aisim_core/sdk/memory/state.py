@@ -21,6 +21,9 @@ def estimate_state_cache(
     indexer_cache_dtype: str = "auto",
     num_speculative_tokens: int = 0,
     dcp_size: int = 1,
+    max_batch_size: int = 1,
+    max_seq_len: int | None = None,
+    spec_state_mode: str = "intermediate_promotion",
 ) -> dict[str, Any]:
     """Resolve token/state cache geometry and ONE state copy per rank.
 
@@ -36,7 +39,12 @@ def estimate_state_cache(
     For Kimi K3, ``block_size`` takes and returns logical token counts. The
     requested granularity defaults to ``64 * dcp_size`` logical tokens
     (64 tokens per rank).
-    It must satisfy the attention kernel's alignment. Automatic sizing follows
+
+    Nemotron Shortcut: TRT-LLM returns separate token, index and recurrent
+    state geometry. ``max_batch_size`` and ``max_seq_len`` size the indexer
+    buffers; the latter defaults to the model's maximum context.
+
+    Kimi's block size must satisfy the attention kernel's alignment. Automatic sizing follows
     the pinned vLLM KDA none/align layout and Triton MLA's 16-token minimum;
     supply a larger granularity for kernels requiring it (e.g. 128 for CUTLASS).
     The returned logical block size grows to fit a recurrent state. An explicit token
@@ -49,7 +57,8 @@ def estimate_state_cache(
     CP stripes token KV, so ``block_size`` is the logical block and each rank
     stores ``block_size / dcp_size`` of its tokens. The automatic token byte
     rate is then the per-rank rate, and a KDA state pads to that per-rank
-    page. DeepSeek V4 sizing does not model decode CP and ignores this width.
+    page. DeepSeek V4 sizing does not model decode CP and ignores this width;
+    Nemotron Shortcut requires a width of one.
     """
     from ..models import _architecture_to_model_family, _get_model_info
     from .deepseek_v4 import BLOCK_SIZE, deepseek_v4_state_cache
@@ -61,6 +70,40 @@ def estimate_state_cache(
             "Kimi K3.1 automatic vLLM physical-state sizing is not qualified; supply manual state geometry"
         )
     family = _architecture_to_model_family(info["architecture"])
+    if family == "NEMOTRONSHORTCUT":
+        from .nemotron_shortcut import nemotron_shortcut_state_cache
+
+        if backend != "trtllm" or pp_size != 1:
+            raise ValueError("Nemotron Shortcut automatic state sizing requires trtllm and PP=1")
+        if spec_state_mode not in ("intermediate_promotion", "state_replay"):
+            raise ValueError("invalid spec_state_mode")
+        if block_size is not None or kv_bytes_per_token is not None:
+            raise ValueError("Nemotron Shortcut state sizing requires automatic token geometry")
+        if mamba_cache_dtype != "auto" or indexer_cache_dtype != "auto":
+            raise ValueError("Nemotron Shortcut uses FP32 GDP state and BF16 index keys")
+        for name, value, minimum in (
+            ("tp_size", tp_size, 1),
+            ("dcp_size", dcp_size, 1),
+            ("num_speculative_tokens", num_speculative_tokens, 0),
+            ("max_batch_size", max_batch_size, 1),
+        ):
+            _integer(name, value, minimum)
+        if dcp_size != 1:
+            raise ValueError("Nemotron Shortcut automatic state sizing requires dcp_size=1")
+        if max_seq_len is None:
+            max_seq_len = info["context"]
+        _integer("max_seq_len", max_seq_len, 1)
+        return nemotron_shortcut_state_cache(
+            info,
+            tp_size=tp_size,
+            kvcache_quant_mode=kvcache_quant_mode,
+            nextn=num_speculative_tokens,
+            max_batch_size=max_batch_size,
+            max_seq_len=max_seq_len,
+            spec_state_mode=spec_state_mode,
+        )
+    if spec_state_mode != "intermediate_promotion":
+        raise ValueError("spec_state_mode applies only to Nemotron Shortcut")
     if family not in ("KIMIK3", "DEEPSEEKV4"):
         raise ValueError("automatic state sizing supports Kimi K3 and DeepSeek V4; supply manual state geometry")
     if backend != "vllm" or pp_size != 1:

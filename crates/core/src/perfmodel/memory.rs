@@ -238,6 +238,20 @@ impl std::error::Error for KvCacheEstimateError {}
 pub fn estimate_kv_cache(
     req: KvCacheEstimateRequest,
 ) -> Result<KvCacheEstimate, KvCacheEstimateError> {
+    crate::perfmodel::config::validate_trtllm_op_controls(
+        req.engine.sparse_kv_offload.as_ref(),
+        req.engine.spec_state_mode,
+        &req.engine.backend,
+        req.engine
+            .speculative
+            .as_ref()
+            .and_then(|s| s.nextn)
+            .unwrap_or(0),
+    )
+    .map_err(|error| KvCacheEstimateError::BadConfig {
+        field: "sparse_kv_offload/spec_state_mode".into(),
+        reason: error.to_string(),
+    })?;
     fetch_python_estimate(&req)
 }
 
@@ -297,7 +311,7 @@ fn estimate_kwargs<'py>(
     py: pyo3::Python<'py>,
     req: &KvCacheEstimateRequest,
 ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
-    use pyo3::types::{PyDict, PyDictMethods};
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 
     let engine = &req.engine;
     let parallel = &engine.parallel;
@@ -335,6 +349,21 @@ fn estimate_kwargs<'py>(
         kwargs.set_item("scheduler_block_size", block_size)?;
     }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
+    if let Some(offload) = &engine.sparse_kv_offload {
+        let json = serde_json::to_string(offload)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let value = pyo3::types::PyModule::import(py, "json")?.call_method1("loads", (json,))?;
+        kwargs.set_item("sparse_kv_offload", value)?;
+    }
+    if let Some(mode) = engine.spec_state_mode {
+        kwargs.set_item(
+            "spec_state_mode",
+            match mode {
+                crate::engine::SpecStateMode::IntermediatePromotion => "intermediate_promotion",
+                crate::engine::SpecStateMode::StateReplay => "state_replay",
+            },
+        )?;
+    }
     // EngineConfig's extensible identity carries backend choices that are not
     // typed fields on the legacy Mocker request. Preserve explicit choices:
     // attention backend, in particular, determines the physical MLA KV layout.
@@ -594,6 +623,8 @@ mod tests {
                 database_mode: Default::default(),
                 transfer_policy: None,
                 cuda_graph_batch_sizes: Vec::new(),
+                sparse_kv_offload: None,
+                spec_state_mode: None,
                 extra: BTreeMap::new(),
             },
             max_num_tokens: 8192,
@@ -739,6 +770,11 @@ mod tests {
         .expect("absent scalar cache options must stay absent");
         req.engine.parallel.dcp_size = Some(4);
         req.engine.moe_kernel_source = Some("cutlass".into());
+        req.engine.sparse_kv_offload = Some(crate::OpLevelSparseKvOffload {
+            miss_rate: 0.5,
+            fetch_overlap: 0.25,
+        });
+        req.engine.spec_state_mode = Some(crate::engine::SpecStateMode::StateReplay);
         for (name, value) in [
             ("attention_backend", "flashmla"),
             ("moe_backend", "deepep_moe"),
@@ -751,6 +787,21 @@ mod tests {
         Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
             assert_eq!(kwargs.get_item("dcp_size")?.unwrap().extract::<u32>()?, 4);
+            assert_eq!(
+                kwargs
+                    .get_item("spec_state_mode")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "state_replay"
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("sparse_kv_offload")?
+                    .unwrap()
+                    .get_item("miss_rate")?
+                    .extract::<f64>()?,
+                0.5
+            );
             assert_eq!(
                 kwargs
                     .get_item("attention_backend")?

@@ -134,6 +134,11 @@ frameworks:
       sparse_attention: *trtllm_140rc2_runtime
       msa: *trtllm_140rc2_runtime
       mhc: *trtllm_140rc2_runtime
+    models:
+      "nvidia/nemotron4-super-nvfp4-aggressive-nvsa-20261118":
+        version: "1.4.0rc7.dev202612120007"
+        images:
+          default: "nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7.dev202612120007@sha256:f490dbcd3693e407050f15045bab1f93c558617a823396f2db0fae6882687358"
   vllm:
     source_repo: "https://github.com/vllm-project/vllm.git"
     default:

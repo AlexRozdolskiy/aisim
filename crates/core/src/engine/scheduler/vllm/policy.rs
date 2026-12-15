@@ -370,6 +370,18 @@ pub(super) fn destination_capacity_error<S: PolicySequence>(
     exceeds.then_some(message)
 }
 
+pub(super) fn prefill_eager_sync_overhead_ms(
+    policy: SchedulingPolicy,
+    config: Option<&crate::engine::TrtllmHybridSnapshotConfig>,
+    has_large_prefill: bool,
+) -> f64 {
+    if policy == SchedulingPolicy::TrtllmGuaranteedNoEvict && has_large_prefill {
+        crate::engine::kv_manager::trtllm_kvcm_v2::prefill_eager_sync_overhead_ms(config, true)
+    } else {
+        0.0
+    }
+}
+
 /// TRT-LLM reserves through completion, so admission uses the realizable output
 /// budget. vLLM keeps its requested budget and enforces the limit during decode.
 pub(super) fn cap_output_for_model_len(
@@ -627,7 +639,7 @@ pub(super) fn blocks_needed_to_finish<S: PolicySequence>(
 /// `running` yields the active sequence of each currently-running request;
 /// `num_gpu_blocks` is the KV pool size and `kv_manager` supplies the count of
 /// physically allocated blocks.
-fn available_blocks<'a, S: PolicySequence + 'a>(
+pub(super) fn available_blocks<'a, S: PolicySequence + 'a>(
     running: impl Iterator<Item = &'a S>,
     num_gpu_blocks: usize,
     block_size: usize,

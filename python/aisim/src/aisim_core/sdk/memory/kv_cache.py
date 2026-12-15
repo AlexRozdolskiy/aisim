@@ -1401,6 +1401,8 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        sparse_kv_offload: dict[str, float] | None = None,
+        spec_state_mode: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1471,6 +1473,8 @@ class KVCacheEstimator:
             dcp_size=dcp_size,
             **encoder_layout,
         )
+        model_config.sparse_kv_offload = sparse_kv_offload
+        model_config.spec_state_mode = spec_state_mode
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
         # the capacity activation by (nextn+1); that multiplier is suppressed below
@@ -3872,6 +3876,8 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    sparse_kv_offload: dict[str, float] | None = None,
+    spec_state_mode: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -3996,6 +4002,8 @@ def estimate_kv_cache(
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.
@@ -4162,6 +4170,8 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            sparse_kv_offload=sparse_kv_offload,
+            spec_state_mode=spec_state_mode,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4175,6 +4185,8 @@ def estimate_kv_cache(
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("sparse_kv_offload and spec_state_mode require native memory estimation") from exc
         if isinstance(exc, NotImplementedError) and (int(cp_size) > 1 or int(dcp_size) > 1):
             # A context-parallel capability rejection must not degrade into the
             # naive estimator, which knows neither knob and would return an

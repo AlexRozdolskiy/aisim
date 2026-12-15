@@ -88,8 +88,10 @@ preserving existing op encodings. An older v32 reader rejects an unknown tag dur
 Tag 52 stores the fitted standalone expert time in every cell. Recompile specs from
 the pre-release tag-52 preview that omitted this reference.
 
-Schema 33 appends `HostEmbedding` (tag 53) for pinned-host embedding tables while
-preserving existing v33 op encodings. A pre-tag-53 reader rejects tag 53 during decoding.
+Schema 33 appends `HostEmbedding` (tag 53) for pinned-host embedding tables, plus
+TRT-LLM Nemotron Shortcut `Gdp` (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration`
+(tag 56), while preserving existing v33 op encodings. Older v33 readers reject unknown
+tail tags during decoding.
 
 Schema 29 adds an optional `vision` section to `EngineSpec`: the vision tower
 compiled under `ForwardPassPerfModelConfig::encoder_parallel`, priced by
