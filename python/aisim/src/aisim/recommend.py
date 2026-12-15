@@ -11,6 +11,7 @@ import logging
 import math
 from collections.abc import Mapping
 from copy import deepcopy
+from functools import cache
 from typing import Any
 
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
@@ -18,7 +19,7 @@ from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS
-from .config.engine import is_afd_worker, resolve_block_size
+from .config.engine import PREFILL_INTERVAL_FIELDS, MtpDepthSearch, StateCacheConfig, is_afd_worker, resolve_block_size
 from .config.traffic import TrafficPredictionConfig
 from .config_adapter import (
     CompiledSweepProvider,
@@ -28,6 +29,8 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
+from .sweeper.forward_pass_estimator import request_systems_paths
+from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
 from .sweeper.result import SweepResult
@@ -116,7 +119,7 @@ def _run_recommendation(
     if config.engine.workers.encoder is not None and (stack != "engine" or adapter_configs):
         raise ValueError("encoder pools require --stack engine without adapters")
     if config.engine.speculation is not None and (stack != "engine" or adapter_configs):
-        raise ValueError("ngram speculation requires --stack engine without adapters")
+        raise ValueError(f"{config.engine.speculation.kind} speculation requires --stack engine without adapters")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
     if config.traffic is None:
         workload = smart.workload
@@ -167,6 +170,7 @@ def _run_recommendation(
         prediction_config_factory=lambda sample, spec: _candidate_prediction(
             config, sample, spec, adapter_sections=adapter_sections
         ),
+        fixed_capacity_resolver=_state_capacity_resolver(config, smart),
     )
     output_callbacks = resolve_output_callbacks(
         output_configs or {},
@@ -192,6 +196,85 @@ def _run_recommendation(
                 )
         raise
     return result
+
+
+def _state_capacity_resolver(
+    config: CoreRecommendationConfig, smart: SmartSearchConfig
+) -> FixedCapacityResolver | None:
+    """Resolve hybrid pages before topology pruning, using the prediction sizing API.
+
+    A topology survives if any searched depth/block size holds a longest sequence.
+    Exact candidate compilation still validates the selected geometry. Cache only
+    within this recommendation: replicas, DP/EP shapes and interval arms share
+    rank-local sizing at the same TP/PP widths.
+    """
+    engine = config.engine
+    workers = {
+        role: worker
+        for role in ("aggregated", "prefill", "decode")
+        if (worker := getattr(engine.workers, role)) is not None
+        and not is_afd_worker(worker)
+        and worker.kv_cache.state_cache is not None
+    }
+    if not workers:
+        return None
+    assert isinstance(engine.speculation, MtpDepthSearch)
+
+    @cache
+    def capacity(backend: str, role: str, tp: int, pp: int) -> int | float | None:
+        from .capacity import estimate_state_cache
+
+        if role not in workers:
+            return None
+        worker = workers[role]
+        state = worker.kv_cache.state_cache
+        prefix = "agg" if role == "aggregated" else role
+        block_sizes = getattr(smart.search_space, f"{prefix}_block_size")
+        block_sizes = block_sizes if isinstance(block_sizes, list) else [block_sizes]
+        # Inferred page rounding need not be monotone in the requested size.
+        # Avoid expanding a potentially huge integer domain or dropping a legal
+        # interior size: exact candidate compilation checks these capacities.
+        if bounds := smart.search_space.engine_integer_log_ranges.get(f"{prefix}_block_size"):
+            if state.bytes_per_request is None:
+                return math.inf
+            block_sizes = [bounds[1]]
+        capacities = []
+        for block_size, depth in itertools.product(block_sizes, engine.speculation.depth.choices):
+            if state.bytes_per_request is None:
+                size = estimate_state_cache(
+                    engine.model,
+                    backend=backend,
+                    tp_size=tp,
+                    pp_size=pp,
+                    block_size=block_size,
+                    kv_bytes_per_token=(
+                        None if worker.kv_cache.bytes_per_token == "auto" else worker.kv_cache.bytes_per_token
+                    ),
+                    kvcache_quant_mode=worker.timing.kvcache_quant_mode or engine.kvcache_quant_mode,
+                    mamba_cache_dtype=state.mamba_cache_dtype,
+                    indexer_cache_dtype=state.indexer_cache_dtype,
+                    num_speculative_tokens=depth,
+                )
+                page_tokens, token_bytes = size["block_size"], size["kv_bytes_per_token"]
+                state_bytes = size["bytes_per_request"]
+            else:
+                page_tokens, token_bytes = resolve_block_size(backend, block_size), worker.kv_cache.bytes_per_token
+                if page_tokens < 2:
+                    continue
+                state_bytes = state.bytes_per_request
+            state_pages = StateCacheConfig(bytes_per_request=state_bytes).state_blocks(page_tokens, token_bytes)
+            # Explicit recurrent geometry reserves the selected scratch copies,
+            # exactly as _candidate_prediction does. Inferred sizing includes its
+            # own speculative window and leaves scratch policy to native replay.
+            copies = (
+                1 + depth
+                if state.bytes_per_request is not None and state.sliding_window_lookahead_tokens is None
+                else 1
+            )
+            capacities.append(max(0, worker.kv_cache.capacity.blocks - state_pages * copies) * page_tokens)
+        return max(capacities, default=0)
+
+    return lambda backend, role, shape: capacity(backend, role, shape.tp, shape.pp)
 
 
 def recommendation_to_sweeper(
@@ -434,6 +517,10 @@ def _role_search_space(
         scheduler = raw.get("scheduler") or {}
         if not isinstance(scheduler, dict):
             raise ValueError(f"engine.workers.{public_role}.scheduler must be a mapping")
+        if legacy_role == "agg":
+            intervals = {field: scheduler[field] for field in PREFILL_INTERVAL_FIELDS.values() if field in scheduler}
+            if intervals:
+                result["agg_prefill_intervals"] = intervals
         tokens_default = [8192] if legacy_role == "decode" else [8192, 16384, 32768]
         sequences_default = [1, 2, 4, 8, 16, 32, 64, 128, 256] if legacy_role == "prefill" else [256, 512, 1024]
         tokens_name = f"{legacy_role}_max_num_batched_tokens"
@@ -1054,13 +1141,13 @@ def _candidate_prediction(
             }
             # Per-role roots can differ; preserve them next to the role's timing.
             # A packed snapshot's own root moves with the snapshot, which the
-            # timing already names. A regression or learned model reads no
-            # performance data, so its prediction names no root to relocate.
-            if (
-                resolved["systems_paths"]
-                and resolved["estimation_mode"] not in _FITTED_MODES
-                and packed_systems_root(resolved["estimator_config"]) is None
-            ):
+            # timing already names. Fitted models need only the hardware
+            # definitions the caller selected for deployment.
+            if resolved["estimation_mode"] in _FITTED_MODES:
+                configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                if configured:
+                    timing["systems_paths"] = list(request_systems_paths(configured))
+            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
@@ -1100,6 +1187,21 @@ def _candidate_prediction(
             kv_cache["bytes_per_token"] = role_args["kv_cache_bytes_per_token"]
         if sample.get(f"{role}_native_host_offload") is not None:
             kv_cache["host_offload"] = deepcopy(sample[f"{role}_native_host_offload"])
+        source_cache = raw_worker.get("kv_cache", {})
+        if source_cache.get("state_cache") is not None:
+            state = deepcopy(source_cache["state_cache"])
+            if (
+                state.get("bytes_per_request") is not None
+                and state.get("sliding_window_lookahead_tokens") is None
+                and sample["mtp_depth"]
+            ):
+                state["num_speculative_states"] = sample["mtp_depth"]
+            kv_cache["state_cache"] = state
+            kv_cache["bytes_per_token"] = source_cache.get("bytes_per_token", "auto")
+            if source_cache.get("block_size") is None:
+                kv_cache.pop("block_size", None)
+            if source_cache.get("prefix_match_unit") is not None:
+                kv_cache["prefix_match_unit"] = source_cache["prefix_match_unit"]
         worker_config = {
             "parallelism": {
                 "replicas": sample[f"{prefix}replicas"],
@@ -1117,6 +1219,11 @@ def _candidate_prediction(
             "scheduler": {
                 "max_batched_tokens": sample[f"{role}_max_num_batched_tokens"],
                 "max_sequences": sample[f"{role}_max_num_seqs"],
+                **{
+                    field: sample[field]
+                    for field in PREFILL_INTERVAL_FIELDS.values()
+                    if role == "agg" and field in sample
+                },
             },
             "kv_cache": kv_cache,
             "timing": timing,

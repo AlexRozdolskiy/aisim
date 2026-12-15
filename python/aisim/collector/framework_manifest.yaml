@@ -223,6 +223,13 @@ frameworks:
       # transformers Glm5NextConfig; the 0.31.0 tables stay under their key.
       "zai-org/GLM-5.3-Flash": *vllm_0320_runtime
       "nvidia/GLM-5.3-Flash-NVFP4": *vllm_0320_runtime
+      # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) has no model pin:
+      # its QSA route shares the `msa` module with MiniMax-M3, whose family pin
+      # is 0.32.0, and one release per collector file means the Qwen run moves
+      # with the family (pin-consolidation rule, as the GLM-5.3 pin did). Its
+      # existing rows were collected on 0.31.0 (tag commit
+      # db9527a46873454610df6dbedf79a36d6bf1a7f6, the release shipping
+      # vllm/models/qwen4_exp/) and stay under that version key.
   vllm_xpu:
     base_framework: vllm
     data_backend: vllm

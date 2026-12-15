@@ -1,0 +1,14 @@
+{
+  "gpu_uuid": "gpu-1",
+  "serving_config": {
+    "beam_width": 1,
+    "cuda_graph_config": null,
+    "disable_overlap_scheduler": true,
+    "enable_block_reuse": false,
+    "enable_chunked_prefill": false,
+    "enable_iter_perf_stats": true,
+    "max_batch_size": 4,
+    "max_num_tokens": 8192,
+    "speculation_enabled": false
+  }
+}

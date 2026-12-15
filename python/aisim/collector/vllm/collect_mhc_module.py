@@ -18,7 +18,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import torch
-from collector.helper import benchmark_with_power, get_sm_version, log_perf
+from collector.helper import (
+    MODEL_CONFIG_FETCH_HINT,
+    benchmark_with_power,
+    get_sm_version,
+    log_perf,
+    model_config_path,
+)
 from collector.op_plans import plan_cases
 from collector.registry_types import PerfFile
 from collector.version_resolver import _check_compat
@@ -167,10 +173,14 @@ def get_mhc_module_test_cases() -> list[dict]:
 
 
 def _read_packaged_model_config(model_path: str) -> dict:
-    """Load AIC's packaged ``model_configs/<id>_config.json`` (no HF download)."""
-    config_file = _MODEL_CONFIG_DIR / (model_path.replace("/", "--") + "_config.json")
+    """Load the model's ``config.json``: the copy restored into the checkout, else the downloaded one (no HF
+    download here)."""
+    config_file = Path(model_config_path(model_path, directory=_MODEL_CONFIG_DIR))
     if not config_file.is_file():
-        raise FileNotFoundError(f"AIC packaged config not found for model_path={model_path!r}: expected {config_file}")
+        raise FileNotFoundError(
+            f"AIC packaged config not found for model_path={model_path!r}: expected {config_file}. "
+            f"{MODEL_CONFIG_FETCH_HINT}"
+        )
     return json.loads(config_file.read_text(encoding="utf-8"))
 
 

@@ -21,6 +21,7 @@ from aisim_core.quantization import QuantMapping as QuantMapping
 from aisim_core.sdk.deepseek_v41 import DeepSeekV41Config as DeepSeekV41Config
 from aisim_core.sdk.errors import MissingSystemFlopsError
 from aisim_core.sdk.glm53flash import Glm53FlashConfig as Glm53FlashConfig
+from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig as NemotronShortcutConfig
 
 
 def parse_support_matrix_version(version: str | None) -> Version | None:
@@ -384,6 +385,76 @@ class Qwen35Config:
 
 
 @dataclass(frozen=True)
+class Qwen4ExpConfig:
+    """Config for Qwen3.8-Flash-Next (Qwen4-Exp): GDN + QSA hybrid with PLE.
+
+    Shares the Qwen3.5 GDN contract (``linear_*``) but replaces the full-attention
+    layers with Qwen Sparse Attention (QSA), a compressed-indexer block-sparse
+    attention, and adds gated residual ("hyper-connection") and n-gram PLE
+    branches that have no Qwen3.5 equivalent.
+
+    layer_types: per-layer "linear_attention" (GDN) or "full_attention" (QSA).
+    indexer_*: QSA compressed indexer. ``block_topk`` (selected block count) is
+        ``indexer_budget // indexer_compress_ratio``; the runtime only accepts
+        512 or 2048 block top-k widths.
+    hc_count/hc_lowrank: gated-residual branch count and the low-rank width of
+        the per-branch down/up mix GEMMs.
+    ple_layer_ids: **1-based** decoder layer ids carrying an n-gram PLE branch.
+        This matches the runtime test ``(layer_id + 1) in ple_layer_ids`` and the
+        checkpoint's ``model.language_model.layers.<id-1>.ple.*`` tensor names;
+        storing 0-based ids here would silently move the branch one layer down.
+    ngram_*: n-gram embedding table geometry. ``ple_embed_dim`` is the per-layer
+        PLE embedding width and ``heads_per_ngram`` counts heads added per n-gram
+        slot; ``split_ngram_parts`` is the table shard count.
+    mtp_num_hidden_layers: native MTP draft depth (this checkpoint spells it
+        ``mtp_num_hidden_layers`` rather than ``num_nextn_predict_layers``).
+    output_gate_type: sigmoid head-wise output gate (shape-neutral).
+    """
+
+    layer_types: tuple[str, ...]  # per-layer: "linear_attention" (GDN) or "full_attention" (QSA)
+    linear_num_key_heads: int
+    linear_key_head_dim: int
+    linear_num_value_heads: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+    indexer_n_heads: int
+    indexer_kv_heads: int
+    indexer_head_dim: int
+    indexer_budget: int
+    indexer_compress_ratio: int
+    hc_count: int
+    hc_lowrank: int
+    ple_layer_ids: tuple[int, ...]
+    ple_embed_dim: int
+    ple_conv_kernel_size: int
+    ngram_size: int
+    heads_per_ngram: int
+    ngram_vocab_size_base: int
+    split_ngram_parts: int
+    topk: int = 0
+    num_experts: int = 0
+    moe_inter_size: int = 0
+    shared_expert_inter_size: int = 0
+    mtp_num_hidden_layers: int = 0
+    vision_config: VisionEncoderConfig | None = None
+    image_token_id: int = 0
+    video_token_id: int = 0
+    # Explicit PLE table placement ("resident" or "pinned") from config
+    # offload settings; None defers to each backend's default.
+    ple_placement: str | None = field(default=None, kw_only=True)
+
+    @property
+    def qsa_block_topk(self) -> int:
+        """Blocks selected per query row (``indexer_budget // compress_ratio``)."""
+        return self.indexer_budget // self.indexer_compress_ratio
+
+    @property
+    def ple_layer_indices(self) -> tuple[int, ...]:
+        """0-based decoder layer indices carrying a PLE branch."""
+        return tuple(idx - 1 for idx in self.ple_layer_ids)
+
+
+@dataclass(frozen=True)
 class KimiK31DSAConfig:
     """Indexer identity for K3.1's gated sparse-attention layers."""
 
@@ -691,7 +762,7 @@ def get_default_models() -> set[str]:
 
     Returns:
         set[str]: Set of unique HuggingFace model IDs from the support matrix
-            plus locally cached default model configs.
+            plus the supported default models.
     """
     models = {row["HuggingFaceID"] for row in get_support_matrix()}
     models.update(DefaultHFModels)
@@ -699,7 +770,12 @@ def get_default_models() -> set[str]:
 
 
 """
-Cached HuggingFace model configs - these are pre-downloaded and stored in model_configs/
+Supported HuggingFace models. AISim distributes no configuration file for any of them: no copy of
+`config.json` or its quantization sidecar ships in the repository or the wheel. A configuration is read
+from the model's own Hugging Face repository through the model-metadata cache (`aisim init` prefetches
+it; `AISIM_DATA_OFFLINE=1` reads only the cache), from a user-supplied local directory, or from the
+model_configs directory when a file was placed there (Full CI restores reviewed copies; see
+docs/ci/release.md). Do not add a configuration file to the repository.
 Model parameters are parsed from these configs via get_model_config_from_model_path() in utils.py
 The list of default models for testing is derived from the support matrix CSV files
 and this set via get_default_models()
@@ -737,19 +813,15 @@ DefaultHFModels = {
     "nvidia/GLM-5.2-NVFP4",
     # GLM-5.3: Z.AI ships the FP8-block weights under the plain repository
     # and the BF16 weights under -BF16 (the reverse of the GLM-5.2 naming;
-    # no zai-org/GLM-5.3-FP8 repository exists). The zai-org bundles are
-    # unmodified copies of zai-org/GLM-5.3@ba32f8c1 and
-    # zai-org/GLM-5.3-BF16@abf42e6c (see THIRD_PARTY_NOTICES.md).
+    # no zai-org/GLM-5.3-FP8 repository exists). Modeled from
+    # zai-org/GLM-5.3@ba32f8c1 and zai-org/GLM-5.3-BF16@abf42e6c.
     "zai-org/GLM-5.3",
     "zai-org/GLM-5.3-BF16",
-    # Unmodified copy of nvidia/GLM-5.3-NVFP4@e3b8f9f2 (ModelOpt
+    # Modeled from nvidia/GLM-5.3-NVFP4@e3b8f9f2 (ModelOpt
     # MIXED_PRECISION; unlisted attention and shared experts run BF16).
-    # See model_configs/GLM53_NVFP4_PROVENANCE.md.
     "nvidia/GLM-5.3-NVFP4",
-    # GLM-5.3-Flash: bundled configs are byte-identical to the pinned
-    # checkpoint revisions in aisim_core.sdk.glm53flash.MODEL_REVISIONS.
-    # Registration keeps resolution offline so live Hugging Face `main`
-    # edits cannot change the frozen checkpoint identity.
+    # GLM-5.3-Flash: modeled from the checkpoint revisions in
+    # aisim_core.sdk.glm53flash.MODEL_REVISIONS.
     "zai-org/GLM-5.3-Flash",
     "nvidia/GLM-5.3-Flash-NVFP4",
     # DeepSeek V4
@@ -766,6 +838,7 @@ DefaultHFModels = {
     "Qwen/Qwen3-235B-A22B-FP8",
     "Qwen/Qwen3-Coder-480B-A35B-Instruct",
     "nvidia/Qwen3-235B-A22B-NVFP4",
+    # Hugging Face does not serve this repository: a run reads its configuration from a local directory.
     "Qwen/Qwen3-32B-FP8-Static-PerTensor",
     "Qwen/Qwen3-VL-2B-Instruct",
     "Qwen/Qwen3-VL-4B-Instruct",
@@ -793,10 +866,9 @@ DefaultHFModels = {
     "Qwen/Qwen3.5-397B-A17B",
     "nvidia/Qwen3.5-122B-A10B-NVFP4",
     "nvidia/Qwen3.5-397B-A17B-NVFP4",
-    # Unmodified copy of nvidia/Qwen3.5-397B-A17B-NVFP4-V2@8f590eae (ModelOpt
+    # Modeled from nvidia/Qwen3.5-397B-A17B-NVFP4-V2@8f590eae (ModelOpt
     # MIXED_PRECISION: static FP8 GDN, full-attention and shared-expert
-    # projections, NVFP4 routed experts). See
-    # model_configs/QWEN35_397B_NVFP4_V2_PROVENANCE.md.
+    # projections, NVFP4 routed experts).
     "nvidia/Qwen3.5-397B-A17B-NVFP4-V2",
     # Qwen 3.6 Models
     "nvidia/Qwen3.6-27B-NVFP4",
@@ -804,21 +876,29 @@ DefaultHFModels = {
     # Qwen3.8-Max Models
     "Qwen/Qwen3.8-2.4T-A95B",
     "Qwen/Qwen3.8-2.4T-A95B-FP8",
+    # Qwen3.8-Flash-Next: modeled against the checkpoint revisions recorded in
+    # sdk/models/QWEN38_FLASH_NEXT_PROVENANCE.md. AISim distributes no copy of a
+    # config, so a download follows the repository's `main`; the tests read the
+    # recorded revisions from the restored copies.
+    # nvidia/Qwen3.8-Flash-Next-NVFP4@fc694b54 is intentionally NOT listed: it is
+    # Blackwell-only and no Blackwell system is qualified for this model yet.
+    "Qwen/Qwen3.8-Flash-Next",
+    "Qwen/Qwen3.8-Flash-Next-FP8",
     # MiMo Models
     "XiaomiMiMo/MiMo-V2-Flash",
     "XiaomiMiMo/MiMo-7B-Base",
     # NVIDIA Nemotron
     "nvidia/Llama-3_3-Nemotron-Super-49B-v1",
     "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
-    # Unmodified copy of nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650
-    # (ModelOpt MIXED_PRECISION, text path only). See
-    # model_configs/NEMOTRON35_SUPER_VL_NVFP4_PROVENANCE.md.
+    # Modeled from nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650
+    # (ModelOpt MIXED_PRECISION, text path only).
     "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
     "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
     "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
     "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8",
     "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
     "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+    # Hugging Face does not serve this repository: a run reads its configuration from a local directory.
     "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8",
     "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
     "nvidia/Nemotron-H-56B-Base-8K",
@@ -833,10 +913,10 @@ DefaultHFModels = {
     "nvidia/Gemma-4-31B-IT-NVFP4",
 }
 
-# Bundled model configs and the default support-matrix roster intentionally have
+# The supported models and the default support-matrix roster intentionally have
 # different lifecycles. A model can leave the generated matrix when a newer
-# release supersedes it while its cached config remains available for explicit
-# SDK/CLI use and for loading historical support-matrix rows.
+# release supersedes it while it stays supported for explicit SDK/CLI use and
+# for loading historical support-matrix rows.
 RetiredSupportMatrixHFModels = frozenset(
     {
         "zai-org/GLM-5",
@@ -891,8 +971,10 @@ ModelFamily = {
     "KIMIK3",
     "NEMOTRONNAS",
     "NEMOTRONH",
+    "NEMOTRONSHORTCUT",
     "HYBRIDMOE",
     "QWEN35",
+    "QWEN4EXP",
     "QWEN3VL",
     "QWEN3VL_MOE",
     "GEMMA4MIX",
@@ -919,6 +1001,7 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     "KimiK3ForConditionalGeneration": "KIMIK3",
     "KimiK31ForConditionalGeneration": "KIMIK3",
     "NemotronForCausalLM": "NEMOTRONNAS",
+    "Nemotron4ForConditionalGeneration": "NEMOTRONSHORTCUT",
     "DeciLMForCausalLM": "NEMOTRONNAS",
     "NemotronHForCausalLM": "NEMOTRONH",
     "NemotronH_Omni_Reasoning_V3": "NEMOTRONH",
@@ -944,6 +1027,11 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     # Qwen3.8-Max: FLAT config (no text_config nesting) -- do NOT add to
     # MULTIMODAL_TEXT_CONFIG_KEY below, unlike the two VLM classes above.
     "Qwen3_5MoeForCausalLM": "QWEN35",
+    # Qwen3.8-Flash-Next: Qwen4-Exp text decoder (GDN + QSA hybrid with QSA's
+    # compressed indexer, gated residual and n-gram PLE). The checkpoint nests
+    # the decoder under text_config, so this entry is also listed in
+    # MULTIMODAL_TEXT_CONFIG_KEY below.
+    "Qwen4ExpForConditionalGeneration": "QWEN4EXP",
     "Gemma4ForConditionalGeneration": "GEMMA4MIX",
     "MuseGlimmerForConditionalGeneration": "MUSEGLIMMER",
     "Mistral3ForConditionalGeneration": "MISTRAL3",
@@ -961,8 +1049,7 @@ MULTIMODAL_TEXT_CONFIG_KEY = {
 # speculative BLOCK SIZE served by a standalone trained draft model (block
 # proposal, verified at width nextn+1), NOT a chained target-shaped MTP
 # module. Their checkpoints carry no num_nextn_predict_layers, so
-# nextn="auto" cannot enable speculation and the MTP mismatch warning does
-# not apply (see Task._resolve_model_identity).
+# nextn="auto" cannot enable speculation.
 DSPARK_ARCHITECTURES = frozenset({"KimiK3ForConditionalGeneration"})
 
 # Block size (draft tokens proposed per step) for each DSPARK architecture.

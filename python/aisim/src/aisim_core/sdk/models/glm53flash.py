@@ -4,7 +4,7 @@
 
 Architecture adapted from Z.AI MIT configuration eb9eb208eb0d988989d07a6a12d0fdeb5f52574a.
 Execution grouping follows the pinned vLLM/SGLang files listed in
-model_configs/GLM53FLASH_PROVENANCE.md and THIRD_PARTY_NOTICES.md.
+GLM53FLASH_PROVENANCE.md in this directory and THIRD_PARTY_NOTICES.md.
 """
 
 from __future__ import annotations

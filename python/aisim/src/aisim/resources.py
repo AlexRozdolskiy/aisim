@@ -843,11 +843,15 @@ _TRACE_SCANNERS = {
 }
 
 
-def _trace_files(workload: Mapping[str, Any], format_name: str) -> list[Path] | None:
+def _trace_files(
+    workload: Mapping[str, Any], format_name: str, *, reject_symlink_roots: bool = False
+) -> list[Path] | None:
     """Return inspected files in scan order, or None when a symlink hides the resource identity."""
     files = []
     for raw_path in workload.get("trace_paths") or [workload["trace_path"]]:
         source = Path(raw_path)
+        if reject_symlink_roots and source.is_symlink():
+            return None
         for path in source.rglob("*") if source.is_dir() else (source,):
             if path.is_symlink():
                 return None
@@ -1282,6 +1286,28 @@ class GuardedRunnerFactory:
 
     def create(self, worker_id):
         return GuardedRunner(self.factory.create(worker_id), self.stack, self.policy, self.factory)
+
+    def wave_reuse_key(self, specs):
+        """Return a key for compatible waves, or None to release workers after each wave."""
+        from .runner import EngineReplayRunnerFactory
+
+        if type(self.factory) is not EngineReplayRunnerFactory:
+            reuse_key = getattr(self.factory, "wave_reuse_key", None)
+            return reuse_key(specs) if callable(reuse_key) else None
+        if self.factory.runtime is not None or not self.factory.trace_graph_cache:
+            return None
+        workload = specs[0].workload
+        if workload.get("trace_format") != "weka" or not (workload.get("trace_paths") or workload.get("trace_path")):
+            return None
+        if any(spec.workload != workload for spec in specs[1:]):
+            return None
+        # Profiled Weka workloads can be reused, even though they cannot supply
+        # a finite-trace memory estimate. Keep both decisions independent.
+        try:
+            files = _trace_files(workload, "weka", reject_symlink_roots=True)
+            return (len(specs), workload, _trace_scan_identity(files)) if files else None
+        except OSError:
+            return None
 
     def record_peak(self, spec: Any, peak_bytes: int) -> None:
         """Remember the largest RSS that a completed replay of this trace reached."""

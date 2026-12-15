@@ -130,11 +130,11 @@ pub(crate) struct GroupedBlockPool {
     /// See `GroupedKvPool::retry_epoch`.
     retry_epoch: u64,
     #[cfg(test)]
-    pub(super) key_probes: std::cell::Cell<usize>,
+    pub(super) key_probes: std::sync::atomic::AtomicUsize,
     /// The most active blocks seen since the last reset, for tests that
     /// observe a step's peak after the step.
     #[cfg(test)]
-    peak_active_blocks: std::cell::Cell<usize>,
+    peak_active_blocks: std::sync::atomic::AtomicUsize,
 }
 
 impl GroupedBlockPool {
@@ -151,23 +151,24 @@ impl GroupedBlockPool {
 
     #[cfg(test)]
     pub(crate) fn peak_active_blocks(&self) -> usize {
-        self.peak_active_blocks.get()
+        self.peak_active_blocks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) fn reset_peak_active_blocks(&self) {
-        self.peak_active_blocks.set(self.pool.num_active());
+        self.peak_active_blocks
+            .store(self.pool.num_active(), Ordering::Relaxed);
     }
 
     fn note_peak(&self) {
         #[cfg(test)]
         self.peak_active_blocks
-            .set(self.peak_active_blocks.get().max(self.pool.num_active()));
+            .fetch_max(self.pool.num_active(), Ordering::Relaxed);
     }
 
     pub(crate) fn key_hit(&self, group: u16, hash: SequenceHash) -> Option<PrefixHit> {
         #[cfg(test)]
-        self.key_probes.set(self.key_probes.get() + 1);
+        self.key_probes.fetch_add(1, Ordering::Relaxed);
         self.pool.key_hit(CacheKey::Grouped { group, hash })
     }
 
@@ -390,9 +391,9 @@ impl GroupedKvPool {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
                 retry_epoch: 0,
                 #[cfg(test)]
-                peak_active_blocks: std::cell::Cell::new(0),
+                peak_active_blocks: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
-                key_probes: std::cell::Cell::new(0),
+                key_probes: std::sync::atomic::AtomicUsize::new(0),
             }),
             ..Self::new(groups, capacity_bytes)
         }

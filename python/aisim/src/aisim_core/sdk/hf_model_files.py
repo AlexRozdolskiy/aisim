@@ -3,8 +3,8 @@
 
 """Hugging Face model metadata files (``config.json`` and friends) behind an on-disk cache.
 
-AISim bundles the configs of a fixed set of models. Every other model falls back to the small JSON files in its
-Hugging Face repository. This module is that fallback, and it guarantees four things:
+AISim distributes no model config. A model's metadata is the small JSON files in its Hugging Face repository.
+This module reads them, and it guarantees four things:
 
 * **A branch is resolved to one commit.** ``main`` (or any branch or tag) is resolved to a full commit SHA once; the
   SHA is recorded in the cache and every later run of that model reads the same commit until the pin is refreshed.
@@ -128,6 +128,13 @@ def _auth_hint() -> str:
         "(2) set the HUGGING_FACE_HUB_TOKEN environment variable, or "
         f"(3) run `aisim init` or `hf auth login` (token stored at {hf_token_path()})"
     )
+
+
+def _prefetch_command(repo: str, revision: str = DEFAULT_REVISION) -> str:
+    command = f"aisim data fetch --category model-config --model {repo}"
+    if revision != DEFAULT_REVISION:
+        command += f" --revision {revision}"
+    return command
 
 
 # --------------------------------------------------------------------------- transport
@@ -257,6 +264,11 @@ class UrllibTransport:
             message += f" Hugging Face is rate limiting this client.{wait} To raise the limit, {_auth_hint()}."
         elif exc.code in (401, 403):
             message += f" If this is a gated or private model, accept its terms on huggingface.co and {_auth_hint()}."
+        if exc.code in (401, 403, 404):
+            message += (
+                " Alternatively, set the model path to a local directory containing the checkpoint's config.json "
+                "and hf_quant_config.json (when the checkpoint supplies that file)."
+            )
         error_code = exc.headers.get("X-Error-Code") if exc.headers is not None else None
         return HuggingFaceHTTPError(message, exc.code, error_code)
 
@@ -457,10 +469,21 @@ class ModelFiles:
             self._transport = make_transport()
         return self._transport
 
+    @contextmanager
+    def _download_errors(self) -> Iterator[None]:
+        """Build recovery hints here: the transport's file reads know only the commit, not the requested ref."""
+        try:
+            yield
+        except HuggingFaceHTTPError:
+            raise  # preserve HTTP status, error code and the transport's authentication/retry guidance
+        except HuggingFaceDownloadError as exc:
+            raise HuggingFaceDownloadError(
+                f"{exc}. While online, run `{_prefetch_command(self.repo, self.revision)}`, "
+                f"then retry with {OFFLINE_ENV}=1."
+            ) from exc
+
     def _missing(self, filename: str, why: str) -> ModelFileMissingError:
-        fetch = f"aisim data fetch --category model-config --model {self.repo}"
-        if self.revision != DEFAULT_REVISION:
-            fetch += f" --revision {self.revision}"
+        fetch = _prefetch_command(self.repo, self.revision)
         return ModelFileMissingError(
             f"offline ({OFFLINE_ENV}=1): {self.repo}'s {filename} at revision {self.revision!r} {why} in the AISim "
             f"data cache ({self.cache.root}). While online, run `{fetch}`, or unset {OFFLINE_ENV}."
@@ -476,7 +499,8 @@ class ModelFiles:
                 if self.offline:
                     raise self._missing("config.json", "has no pinned commit")
                 self.downloaded = True
-                self._sha = self._network().resolve_revision(self.repo, self.revision)
+                with self._download_errors():
+                    self._sha = self._network().resolve_revision(self.repo, self.revision)
                 self._unrecorded = True  # recorded with the first file the commit yields, never for an unreadable repo
         return self._sha
 
@@ -508,7 +532,8 @@ class ModelFiles:
             if self.offline:
                 raise self._missing(filename, "is not cached")
             self.downloaded = True
-            raw = self._network().read_file(self.repo, sha, filename)
+            with self._download_errors():
+                raw = self._network().read_file(self.repo, sha, filename)
             if raw is not None:
                 try:
                     data = json.loads(raw)
@@ -573,7 +598,7 @@ def load_manifest(path: Path | None = None) -> tuple[str, ...]:
 class PrefetchEntry:
     """What prefetching one model did.
 
-    ``status``: ``bundled`` (AISim ships its config, nothing to fetch), ``cached`` (already complete), ``fetched``
+    ``status``: ``bundled`` (a file for it is in the model_configs directory, nothing to fetch), ``cached``, ``fetched``
     (downloaded now), ``skipped`` (gated, denied or not found: a warning, not a failure), ``failed`` (rate limit,
     network/server error, invalid metadata or missing required processor) or ``missing`` (offline and not cached).
     """

@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import pytest
+from tests.private_configs import require_model_config
 from tests.unit.sdk import test_fpm_phase_readiness as phase_fixtures
 
 import aisim_core
@@ -744,6 +745,7 @@ def test_canonical_context_attention_keeps_included_rope_and_kv_write_inside_tab
 
 
 def test_state_memory_api_is_standalone_in_a_fresh_interpreter() -> None:
+    require_model_config("moonshotai/Kimi-K3")
     script = """
 import sys
 from aisim_core.sdk import estimate_state_cache
@@ -756,7 +758,6 @@ assert not {"aisim.config.engine", "vllm"}.intersection(sys.modules)
 
 def test_state_memory_public_paths_share_one_implementation() -> None:
     from aisim import capacity
-    from aisim.sdk.memory import estimate_state_cache as legacy
     from aisim_core.sdk.memory.state import estimate_state_cache as canonical
 
-    assert sdk.estimate_state_cache is estimate_state_cache is legacy is capacity.estimate_state_cache is canonical
+    assert sdk.estimate_state_cache is estimate_state_cache is capacity.estimate_state_cache is canonical

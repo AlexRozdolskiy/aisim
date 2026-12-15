@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -52,18 +53,49 @@ class _Measured:
 
 
 def _measured(evaluate, spec) -> _Measured:
-    # Each wave starts a fresh pool, so the high-water mark covers this
-    # worker's setup and at most this wave's evaluations.
+    # A retained worker's lifetime peak is a conservative bound for the same trace.
     return _Measured(evaluate(spec), _peak_rss_bytes())
 
 
-def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeout: float | None):
-    """Yield indexed results. Retry interrupted work at most twice, at fewer workers.
+class WavePool:
+    """Own one admitted pool and its initialization markers for one sweep."""
 
-    One admitted wave owns the workers at a time. Workers are reaped before
-    admission of the next wave, so retained runtime allocations cannot overlap
-    a replacement's reservation. Completed results are yielded before recovery.
-    """
+    def __init__(self):
+        self.executor = None
+        self.ready = None
+        self.key = None
+        self.width = 0
+
+    def start(self, key, size, factory, initializer):
+        if self.executor is None:
+            self.ready = tempfile.TemporaryDirectory(prefix="aisim-wave-")
+            self.executor = ProcessPoolExecutor(
+                max_workers=size,
+                mp_context=mp.get_context("spawn"),
+                initializer=_initialize,
+                initargs=(factory, initializer, self.ready.name),
+            )
+            self.key = key
+            self.width = size
+        return self.executor
+
+    def close(self, *, interrupted=False):
+        try:
+            if self.executor is not None:
+                (terminate_pool if interrupted else close_pool)(self.executor)
+        finally:
+            self.executor = None
+            self.key = None
+            self.width = 0
+            if self.ready is not None:
+                self.ready.cleanup()
+                self.ready = None
+
+
+def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeout: float | None, pool_state=None):
+    """Admit each wave, drain completed results, and retry resource interruptions at fewer workers."""
+    state = pool_state if pool_state is not None else WavePool()
+    reuse_key = getattr(factory, "wave_reuse_key", None) if pool_state is not None else None
     pending = list(range(len(specs)))
     attempts = dict.fromkeys(pending, 0)
     capacity = max(1, workers)
@@ -73,18 +105,26 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
     while pending:
         wave = pending[:capacity]
         while True:
+            candidates = [specs[index] for index in wave]
             try:
-                plan = factory.admit_wave([specs[index] for index in wave])
+                plan = factory.admit_wave(candidates)
                 break
-            except _SerialAdmissionRequired:
-                # This is a mode constraint, not transient memory pressure.
-                # Do not reparse candidates while halving an impossible wave.
-                capacity = 1
-                wave = wave[:1]
-                awaiting_observation = True
             except ResourceLimitError as exc:
+                if isinstance(exc, _SerialAdmissionRequired):
+                    capacity = 1
+                    wave = wave[:1]
+                    awaiting_observation = True
+                    continue
+                # Keep a matching smaller pool while probing narrower waves.
+                # If its own width cannot fit, retry the full request cold.
+                if state.executor is not None and (
+                    len(wave) <= state.width or reuse_key is None or reuse_key(candidates[: state.width]) != state.key
+                ):
+                    state.close()
+                    wave = pending[:capacity]
+                    continue
                 if len(wave) > 1:
-                    wave = wave[: max(1, len(wave) // 2)]
+                    wave = wave[: max(state.width, len(wave) // 2)]
                     continue
                 index = wave[0]
                 pending.remove(index)
@@ -94,22 +134,29 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
         if not wave:
             continue
         share = plan.get("profile_worker_rss_limit_bytes")
+        key = reuse_key(candidates) if reuse_key is not None else None
+        if state.executor is not None and (state.width != len(wave) or state.key != key):
+            state.close()
         checkpoint("wave_admitted", plan)
         pending = pending[len(wave) :]
         for index in wave:
             attempts[index] += 1
-        ready = tempfile.TemporaryDirectory(prefix="aisim-wave-")
-        pool = ProcessPoolExecutor(
-            max_workers=len(wave),
-            mp_context=mp.get_context("spawn"),
-            initializer=_initialize,
-            initargs=(factory, initializer, ready.name),
-        )
         active = {}
         interrupted = None
+        healthy = False
+        retained = state.executor is not None
+        retry_cold = []
         try:
+            pool = state.start(key, len(wave), factory, initializer)
             measured = partial(_measured, evaluate)
-            active = {pool.submit(measured, specs[index]): index for index in wave}
+            for offset, index in enumerate(wave):
+                try:
+                    active[pool.submit(measured, specs[index])] = index
+                except BrokenProcessPool:
+                    if not retained:
+                        raise
+                    retry_cold.extend(wave[offset:])
+                    break
             started = time.monotonic()
             initialized = False
             initialization_timeout = getattr(getattr(factory, "policy", None), "initialization_timeout_seconds", 60.0)
@@ -121,6 +168,11 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
                     index = active[future]
                     try:
                         result = future.result()
+                    except BrokenProcessPool:
+                        if not retained:
+                            raise
+                        retry_cold.append(active.pop(future))
+                        continue
                     except ResourceLimitError as exc:
                         interrupted = InterruptedEvaluation(str(exc), True, exc.plan)
                         continue
@@ -135,7 +187,7 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
             while active:
                 if not initialized:
                     worker_pids = {str(pid) for pid in (getattr(pool, "_processes", None) or {})}
-                    ready_pids = {path.name for path in Path(ready.name).iterdir()}
+                    ready_pids = {path.name for path in Path(state.ready.name).iterdir()}
                     initialized = bool(worker_pids) and worker_pids <= ready_pids
                     if initialized:
                         mark_execution_ready()
@@ -177,10 +229,14 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
                 if deadline is not None and time.monotonic() >= deadline:
                     interrupted = InterruptedEvaluation(f"exceed runtime: replay > {timeout:g}s", False, {})
                     break
+            if retry_cold:
+                # The retained pool died. Re-admit uncompleted work on a fresh pool.
+                for index in retry_cold:
+                    attempts[index] -= 1
+                pending = sorted(retry_cold) + pending
             if interrupted:
                 unfinished = [active[future] for future in active]
-                terminate_pool(pool)
-                pool = None
+                state.close(interrupted=True)
                 capacity = max(1, len(wave) // 2)
                 retry = []
                 for index in unfinished:
@@ -195,9 +251,10 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
                     {"reason": interrupted.reason, "retry_candidates": retry, "next_parallelism": capacity},
                 )
                 pending = retry + pending
-            else:
-                close_pool(pool)
-                pool = None
+            elif not retry_cold:
+                healthy = True
+                if key is None:
+                    state.close()
                 # Unknown peaks run one at a time until a completed replay of
                 # each upcoming candidate's trace has been measured.
                 if (
@@ -209,6 +266,5 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
                     awaiting_observation = False
                     capacity = max(1, workers)
         finally:
-            if pool is not None:
-                terminate_pool(pool)
-            ready.cleanup()
+            if not healthy:
+                state.close(interrupted=True)

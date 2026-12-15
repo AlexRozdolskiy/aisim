@@ -194,6 +194,8 @@ def saved_plan_sha256(payload: dict[str, Any]) -> str:
         canonical["topology_memory_admission"] = admissions
         if "fpm_profile" in payload:
             canonical["fpm_profile"] = payload["fpm_profile"]
+        if "system_spec" in payload:
+            canonical["system_spec"] = payload["system_spec"]
         if "runtime_memory_policy" in payload:
             canonical["runtime_memory_policy"] = payload["runtime_memory_policy"]
         if "runtime_backend_version" in payload:

@@ -1,0 +1,17 @@
+{
+  "attempt_id": "5d803b1f799e40549a08da222d2dd991",
+  "cell_id": "trtllm-decode-5c1c2a3b75d9f9da",
+  "grid_digest": "6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20",
+  "plan_sha256": "5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940",
+  "rank_artifacts": {
+    "benchmark.json": "9c25b103a22e3a11c7fad28b02392c28fe2e75f249a5950680f79d7dc1a8bd95"
+  },
+  "run_id": "slurm-7333135-5d803b1f799e40549a08da222d2dd991",
+  "runtime": {
+    "backend": "trtllm",
+    "backend_version": "1.3.0rc29",
+    "image_digest": "sha256:e9dab9fccc550dcc04356962ff152908d692e0e47ba143f57402a24a4ad64b77"
+  },
+  "schema_name": "aic_fpm_collector_provenance",
+  "schema_version": 1
+}

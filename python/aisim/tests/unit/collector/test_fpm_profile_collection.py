@@ -60,6 +60,47 @@ def _profile():
     }
 
 
+@pytest.fixture
+def hardware_profile(tmp_path):
+    """Independent synthetic metadata for hardware tests; no private model files."""
+    model = tmp_path / "synthetic-hardware-model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["GlmMoeDsaForCausalLM"],
+                "torch_dtype": "bfloat16",
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 256,
+                "vocab_size": 1024,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 2,
+                "max_position_embeddings": 8192,
+                "q_lora_rank": 64,
+                "kv_lora_rank": 64,
+                "qk_nope_head_dim": 16,
+                "qk_rope_head_dim": 16,
+                "v_head_dim": 16,
+                "index_head_dim": 16,
+                "index_n_heads": 8,
+                "index_topk": 32,
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "NVFP4",
+                    "kv_cache_quant_algo": "FP8",
+                },
+            }
+        )
+    )
+    profile = _profile()
+    profile["model"] = str(model)
+    return profile
+
+
 def _argv(profile):
     return [
         "--model-path",
@@ -92,6 +133,171 @@ def _plan(profile, **overrides):
     return planner.build_collection_plan(**kwargs)
 
 
+@pytest.mark.parametrize("change", ["root", "add", "edit"])
+def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypatch, no_models_or_timing_data, change):
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runtime_memory import validate_saved_plan
+
+    profile = _profile()
+    override = tmp_path / "override"
+    override.mkdir()
+    if change != "root":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    if change == "edit":
+        (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 193273528320}\nnode: {num_gpus_per_node: 8}\n")
+    packaged = _plan(profile)
+    spec = packaged.system_spec
+    assert spec["node"]["num_gpus_per_node"] == 8
+    spec["node"]["num_gpus_per_node"] = 4
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    four_gpu_nodes = _plan(profile)
+    assert four_gpu_nodes.sha256 != packaged.sha256
+    assert four_gpu_nodes.system_spec["node"]["num_gpus_per_node"] == 4
+    saved = four_gpu_nodes.to_dict()
+    validate_saved_plan(saved)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "collection-plan.json").write_text(json.dumps(saved))
+    reloaded = load_repeatability_source(archive)
+    assert reloaded.to_dict() == saved
+    tampered = copy.deepcopy(saved)
+    tampered["system_spec"]["node"]["num_gpus_per_node"] = 8
+    with pytest.raises(ValueError, match="SHA-256"):
+        validate_saved_plan(tampered)
+
+    # Render both frozen plans with an unusable current hardware root. The plan,
+    # including its archived/reloaded form, owns the Pod versus multi-node layout.
+    (override / "b200_sxm.yaml").write_text("gpu: [")
+    for name, plan, kind in (("eight", packaged, "Pod"), ("four", reloaded, "LeaderWorkerSet")):
+        cell_dir = tmp_path / name
+        cell_dir.mkdir()
+        runner._render_cell(plan, plan.cells[0], cell_dir, {})
+        rendered = list(yaml.safe_load_all((cell_dir / "k8s_deploy.yaml").read_text()))
+        assert kind in {item["kind"] for item in rendered if item}
+    # A newly selected corrupt YAML must fail rather than reuse a cached spec.
+    with pytest.raises(ValueError, match="invalid hardware YAML.*b200_sxm.yaml"):
+        _plan(profile)
+
+
+def test_explicit_hardware_requires_profile(no_models_or_timing_data):
+    with pytest.raises(ValueError, match="--fpm-system-spec requires --fpm-model-profile"):
+        _plan(_profile(), fpm_profile=None, system_spec={"gpu": {"mem_capacity": 180 << 30}})
+
+
+def test_malformed_explicit_hardware_is_a_cli_input_error(tmp_path, monkeypatch, capsys, hardware_profile):
+    hardware = tmp_path / "hardware.yaml"
+    hardware.write_text("gpu: [")
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setattr(cli, "run_resolved", lambda *_: pytest.fail("collection execution started"))
+    with pytest.raises(SystemExit) as error:
+        cli.main([*_argv(hardware_profile), "--fpm-system-spec", str(hardware), "--plan-only"])
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "--fpm-system-spec" in diagnostic
+    assert str(hardware) in diagnostic
+    assert "YAML" in diagnostic
+
+
+@pytest.mark.parametrize("source", ["sdk", "env"])
+@pytest.mark.parametrize("content", ["gpu: [", "gpu:\n\tmem_capacity: 1\n"])
+def test_malformed_selected_hardware_is_a_cli_input_error(
+    tmp_path, monkeypatch, capsys, hardware_profile, source, content
+):
+    from aisim_core.sdk import perf_database
+
+    empty = tmp_path / "empty"
+    selected = tmp_path / "selected"
+    empty.mkdir()
+    selected.mkdir()
+    hardware = selected / "b200_sxm.yaml"
+    hardware.write_text(content)
+    roots = [str(empty), str(selected)]
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", roots if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(selected))
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps(hardware_profile))
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setattr(cli, "run_resolved", lambda *_: pytest.fail("collection execution started"))
+    with pytest.raises(SystemExit) as error:
+        cli.main([*_argv(hardware_profile), "--fpm-model-profile", str(profile), "--plan-only"])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert str(hardware) in output.err
+    assert "YAML" in output.err
+    assert "Traceback" not in output.err
+    assert not output.out
+
+
+def test_onboard_collection_uses_saved_hardware_despite_environment(
+    tmp_path, monkeypatch, no_models_or_timing_data, capsys
+):
+    from aisim.support.fpm import _resolve_execution, fpm_cli_args, run_fpm
+    from aisim.support.plan import create_plan
+    from aisim.support.schema import SupportRequest
+
+    profile = _profile()
+    for deployment in profile["deployments"]:
+        deployment["resources"]["weights_bytes"] = 165_000_000_000
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 180000000000}\nnode: {num_gpus_per_node: 4}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    campaign = tmp_path / "campaign"
+    plan = create_plan(request, campaign)
+    # Independent capacity/budget oracle: packaged B200 is 180 GiB; 168 GB of
+    # declared non-KV bytes fit at 90%, but would exceed 90% of the 180 GB override.
+    capacity = 180 << 30
+    assert plan["resources"]["total_gpu_capacity_bytes"] == capacity
+    command = fpm_cli_args(request, output_dir=campaign, plan_only=True)
+    frozen, _ = _resolve_execution(command)[1]
+    assert frozen.system_spec["gpu"]["mem_capacity"] == capacity
+    assert frozen.system_spec["node"]["num_gpus_per_node"] == 8
+    estimate = frozen.topology_memory_admission[0].estimates[0]
+    assert estimate.gpu_capacity_bytes == capacity
+    assert estimate.gpu_memory_budget_bytes == int(capacity * 0.9)
+    assert estimate.estimated_non_kv_bytes == 168_000_000_000
+    assert estimate.disposition == "admitted"
+    assert run_fpm(request, output_dir=campaign) == 0
+    assert "--plan-only" in capsys.readouterr().out
+    cell_dir = tmp_path / "rendered"
+    cell_dir.mkdir()
+    runner._render_cell(frozen, frozen.cells[0], cell_dir, {})
+    assert "kind: Pod" in (cell_dir / "k8s_deploy.yaml").read_text()
+    execution = fpm_cli_args(request, output_dir=campaign, plan_only=False)
+    with pytest.raises(SystemExit):
+        _resolve_execution(execution, preview_request=request)
+    assert "in-memory preview inputs require --plan-only" in capsys.readouterr().err
+    hardware = campaign / "systems/b200_sxm.yaml"
+    hardware.unlink()
+    with pytest.raises(SystemExit):
+        _resolve_execution(execution)
+    assert str(hardware) in capsys.readouterr().err
+
+
 @pytest.fixture
 def no_models_or_timing_data(monkeypatch):
     def forbidden(*_args, **_kwargs):
@@ -105,6 +311,9 @@ def no_models_or_timing_data(monkeypatch):
     for module in (models, memory, engine):
         monkeypatch.setattr(module, "get_model", forbidden)
     monkeypatch.setattr(memory_admission.KVCacheEstimator, "from_request", forbidden)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     for module in (capabilities, perf_database):
         monkeypatch.setattr(module, "get_database", forbidden)
         monkeypatch.setattr(module, "get_latest_database_version", forbidden)
@@ -516,6 +725,121 @@ def test_frozen_profile_content_invalidates_resume_without_changing_cell_ids(tmp
         runner._load_checkpoint(checkpoint, second, resume=True)
 
 
+@pytest.mark.parametrize("architecture", ["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"])
+@pytest.mark.parametrize("worker_type", ["decode", "aggregated"])
+def test_qwen_profile_resume_preserves_role_cache_policy(
+    tmp_path, request, no_models_or_timing_data, architecture, worker_type
+):
+    from collector.fpm_forward.config import collection_phases
+    from collector.fpm_forward.runtime_memory import validate_saved_plan
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    from .test_fpm_forward import _layer_config
+
+    # Read hardware specs directly; profile-only collection needs no op-latency dataset.
+    previous = perf_database.explicit_systems_paths()
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous))
+    perf_database.set_systems_paths([str(PACKAGED_SYSTEMS_DIR)])
+    config = _layer_config(
+        tmp_path,
+        {
+            "architectures": [architecture],
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+        },
+    )
+    enabled = worker_type == "aggregated"
+    # Synthetic accepted profile: these bounds test launch compatibility, not measured H200 capacity.
+    profile = _profile()
+    profile.update(model=str(config), architecture=architecture, num_experts=0, context_length=4096)
+    deployment = profile["deployments"][0]
+    deployment.update(
+        system="h200_sxm",
+        backend_version="0.33.0",
+        worker_type=worker_type,
+        tp=2,
+        dp=1,
+        moe_tp=1,
+        moe_ep=1,
+        gemm_quant_mode="bfloat16",
+        moe_quant_mode="bfloat16",
+        fmha_quant_mode="bfloat16",
+        kv_cache_dtype="bfloat16",
+        resources={
+            "cache_layout": "grouped",
+            "cache_groups": [
+                dict(name="attention", kind="attention", num_layers=1, block_size_tokens=16, page_size_bytes=4096),
+                dict(
+                    name="gdn",
+                    kind="state",
+                    num_layers=1,
+                    block_size_tokens=16 if enabled else 4096,
+                    page_size_bytes=4096,
+                    blocks_per_request=1,
+                ),
+            ],
+            "max_num_tokens": 4096,
+            "max_batch_size": 16,
+            "provenance": "Synthetic role-specific hybrid cache geometry.",
+            "runtime_memory": {
+                "kv_cache_bytes": 1 << 24,
+                "gpu_memory_utilization": 0.9,
+                "max_model_len": 4096,
+                "enable_prefix_caching": enabled,
+                "mamba_cache_mode": "align" if enabled else "none",
+                "runtime_framework_version": "0.33.0",
+                "provenance": "Synthetic accepted probe settings.",
+            },
+        },
+    )
+    profile["deployments"] = [deployment]
+    options = replace(
+        FPMCollectionOptions.from_args(cli._parser().parse_args(_argv(profile))),
+        max_gpus=2,
+        gpu_counts=(2,),
+        parallel_presets=("tp",),
+        kv_cache_dtypes=("bfloat16",),
+        worker_type=worker_type,
+        max_num_batched_tokens=4096,
+        max_num_seqs=16,
+        vllm_max_model_len=4096,
+    )
+    kwargs = dict(
+        options=options,
+        system="h200_sxm",
+        selected_ops=set(),
+        model_config_path=str(config),
+        collector_config={"runtime_backend_version": "0.33.0"},
+    )
+    first = _plan(profile, **kwargs)
+    saved = json.loads(json.dumps(first.to_dict()))
+    validate_saved_plan(saved)
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": first.sha256, "cells": {}}))
+    resumed = _plan(saved["fpm_profile"], **kwargs)
+    assert runner._load_checkpoint(checkpoint, resumed, resume=True)["plan_sha256"] == first.sha256
+    assert {cell.workload_kind for cell in resumed.cells} == set(collection_phases(worker_type))
+    for cell in resumed.cells:
+        target = tmp_path / cell.cell_id
+        target.mkdir()
+        runner._render_cell(resumed, cell, target, {})
+        script = (target / "run.sh").read_text()
+        accepted = resumed.deployment_profile(cell).resources.runtime_memory
+        assert accepted.enable_prefix_caching is enabled
+        assert accepted.mamba_cache_mode == ("align" if enabled else "none")
+        assert ("--no-enable-prefix-caching" in script) is not enabled
+        if cell.workload_kind == "decode":
+            assert runner._configured_sampling_metadata(resumed, cell, smoke=False)["decode_prefix_caching"] == (
+                "enabled" if enabled else "disabled"
+            )
+
+
 @pytest.mark.parametrize(
     "controls",
     [
@@ -549,10 +873,76 @@ def test_runtime_graph_plan_defers_capture_axis_and_grid_counts(no_models_or_tim
     assert payload["counts"]["points"] == "runtime-determined"
 
 
-def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no_models_or_timing_data):
+@pytest.mark.parametrize("root_source", ["sdk", "env", "packaged"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_profile_admission_reads_real_hardware_yaml(
+    tmp_path, monkeypatch, no_models_or_timing_data, root_source, has_yaml
+):
+    from aisim_core.sdk import perf_database
+
+    if root_source == "sdk":
+        perf_database.set_systems_paths([str(tmp_path)])
+    elif root_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    if has_yaml:
+        (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    expected = 200_000_000_000 if has_yaml and root_source != "packaged" else 180 << 30
+    plan = _plan(_profile())
+    assert {e.gpu_capacity_bytes for d in plan.topology_memory_admission for e in d.estimates} == {expected}
+
+
+def test_profile_admission_reports_a_missing_gpu_section(tmp_path, monkeypatch, no_models_or_timing_data):
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text("node: {num_gpus_per_node: 8}\n")
+    with pytest.raises(ValueError, match=r"missing gpu.mem_capacity.*b200_sxm.*hardware roots"):
+        _plan(_profile())
+
+
+@pytest.mark.parametrize("plan_state", ["absent", "empty", "saved"])
+def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_models_or_timing_data, plan_state):
+    from aisim.main import main
+
+    profile = _profile()
+    profile["deployments"] = [profile["deployments"][1]]
+    request = {
+        "identity": {
+            "model": profile["model"],
+            "model_revision": profile["model_revision"],
+            "model_kind": "moe",
+            "framework_version": "0.25.1",
+            "runtime_framework_version": "0.25.1",
+            "gpu": "b200_sxm",
+            "interconnect": "NVLink",
+        },
+        "search": {"tensor_parallel": 8, "moe_tensor_parallel": 1, "moe_expert_parallel": 8, "context_length": 8192},
+        "fpm_profile": profile,
+    }
+    config = tmp_path / "request.json"
+    config.write_text(json.dumps(request))
+    cache = tmp_path / "empty-cache"
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "fpm-only-dataset"))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
+    root = tmp_path / "preview"
+    if plan_state == "saved":
+        assert main(["onboard", "plan", "-c", str(config), "--output-dir", str(root)]) == 0
+    elif plan_state == "empty":
+        root.mkdir()
+    before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    capsys.readouterr()
+    assert main(["onboard", "collect-fpm", "-c", str(config), "--output-dir", str(root)]) == 0
+    assert "--plan-only" in capsys.readouterr().out
+    assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert root.exists() == (plan_state != "absent")
+    assert not cache.exists()  # collection preview uses hardware, not performance data
+
+
+def test_profile_admission_honors_explicit_total_memory_fraction(tmp_path, monkeypatch, no_models_or_timing_data):
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000
-    monkeypatch.setattr(memory_admission, "load_system_spec", lambda _system: {"gpu": {"mem_capacity": 200e9}})
+    (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     options = FPMCollectionOptions.from_args(
         cli._parser().parse_args([*_argv(profile), "--fpm-gpu-memory-utilization", "0.5"])
     )
@@ -1137,11 +1527,12 @@ def test_profile_version_label_is_independent_of_observed_runtime(
     }
 
 
-def test_profile_input_is_not_valid_for_op_collection():
+@pytest.mark.parametrize("name", ["fpm_model_profile", "fpm_system_spec"])
+def test_profile_input_is_not_valid_for_op_collection(name):
     from argparse import Namespace
 
-    with pytest.raises(ValueError, match="--fpm-model-profile"):
-        reject_fpm_arguments_without_fpm(Namespace(ops=["gemm"], fpm_model_profile="profile.json"))
+    with pytest.raises(ValueError, match="--" + name.replace("_", "-")):
+        reject_fpm_arguments_without_fpm(Namespace(ops=["gemm"], **{name: "profile.yaml"}))
 
 
 def test_multiple_profile_runtime_versions_fail_explicitly(no_models_or_timing_data):
@@ -1269,3 +1660,754 @@ def test_declared_fp8_kv_metadata_does_not_override_vllm_027_selection(tmp_path,
         directory.mkdir()
         runner._render_cell(plan, cell, directory, {})
         assert f"--kv-cache-dtype {kv_dtype}" in (directory / "run.sh").read_text()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
+    tmp_path, monkeypatch, no_models_or_timing_data, changed
+):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    profile = _profile()
+    current = _plan(profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    completed = {cell.cell_id: {"status": "passed", "attempt_id": "historical"} for cell in current.cells}
+    checkpoint.write_text(
+        json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": completed})
+    )
+    for cell in current.cells:
+        directory = campaign / "cells" / cell.cell_id
+        directory.mkdir(parents=True)
+        runner._render_cell(current, cell, directory, {})
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("recollected completed cells"))
+    if changed:
+        profile["model_revision"] = "different-snapshot"
+        current = _plan(profile)
+        with pytest.raises(ValueError, match="checkpoint does not match"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                publish_database=False,
+            )
+    else:
+        assert (
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                publish_database=False,
+            )
+            == []
+        )
+        result = json.loads(checkpoint.read_text())
+        assert result["plan_sha256"] == saved["sha256"]
+        assert {key: value["attempt_id"] for key, value in result["cells"].items()} == dict.fromkeys(
+            completed, "historical"
+        )
+        assert json.loads((campaign / "collection-plan.json").read_text()) == saved
+
+
+@pytest.mark.parametrize("retained_nodes", [1, 2, None, "invalid"])
+@pytest.mark.parametrize("pending_status", [None, "running", "interrupted", "failed"])
+def test_legacy_resume_renders_pending_cells_with_verified_hardware(
+    tmp_path, monkeypatch, no_models_or_timing_data, retained_nodes, pending_status
+):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256, validate_saved_plan
+
+    original = _plan(_profile())
+    spec = original.system_spec
+    spec["node"]["num_gpus_per_node"] = 4
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    current = _plan(_profile())
+    assert current.system_spec["node"]["num_gpus_per_node"] == 4
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    plan_path = campaign / "collection-plan.json"
+    plan_path.write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    completed = {"status": "passed", "attempt_id": "historical"}
+    entries = {current.cells[0].cell_id: completed}
+    if pending_status is not None:
+        # Interrupted before _render_cell: the checkpoint exists, but the
+        # attempt has no manifest or measurements that could be reused.
+        entries[current.cells[1].cell_id] = {"status": pending_status, "attempt_id": "before-render"}
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "schema": runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": saved["sha256"],
+                "cells": entries,
+            }
+        )
+    )
+    retained = campaign / "cells" / current.cells[0].cell_id
+    retained.mkdir(parents=True)
+    if retained_nodes is not None:
+        if retained_nodes == "invalid":
+            (retained / runner.FPM_MANIFEST_FILENAME).write_text("not a workload\n")
+        else:
+            runner._render_cell(original if retained_nodes == 1 else current, current.cells[0], retained, {})
+            assert runner._expected_nodes(retained / runner.FPM_MANIFEST_FILENAME) == retained_nodes
+    if retained_nodes != 2:
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("launched incompatible legacy plan"))
+        with pytest.raises(ValueError, match="retained.*node layout"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=pending_status == "failed",
+                publish_database=False,
+            )
+        assert before == {path: path.read_bytes() for path in before}
+        return
+    # Later ambient changes must not alter the hardware already verified by
+    # the current plan or the matching two-node retained placement.
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(original.system_spec))
+    rendered = []
+
+    def stop_after_render(plan, cell, manifest, directory):
+        rendered.append(cell.cell_id)
+        assert plan.system_spec == current.system_spec
+        assert runner._expected_nodes(manifest) == 2
+        assert plan.to_dict() == saved
+        raise RuntimeError("synthetic stop before external execution")
+
+    monkeypatch.setattr(runner, "_cell_runner", stop_after_render)
+    errors = runner.run_collection(
+        current,
+        generator_overrides={},
+        checkpoint_dir=str(checkpoint_dir),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=pending_status == "failed",
+        publish_database=False,
+    )
+    assert rendered == [cell.cell_id for cell in current.cells[1:]]
+    assert len(errors) == len(rendered)
+    assert all(error["error_message"] == "synthetic stop before external execution" for error in errors)
+    result = json.loads(checkpoint.read_text())
+    assert result["plan_sha256"] == saved["sha256"]
+    assert result["cells"][current.cells[0].cell_id]["attempt_id"] == completed["attempt_id"]
+    assert result["cells"][current.cells[0].cell_id]["status"] == "passed"
+    assert result["cells"][current.cells[1].cell_id]["attempt_id"] != "before-render"
+    assert json.loads(plan_path.read_text()) == saved
+    validate_saved_plan(json.loads(plan_path.read_text()))
+
+
+@pytest.mark.parametrize("entry_point", ["cli", "runner", "guided_all"])
+@pytest.mark.parametrize("missing_cell", ["selected", "unselected"])
+def test_legacy_smoke_resume_checks_only_selected_cell_placement(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data, entry_point, missing_cell
+):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import entry
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(hardware_profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16] / "smoke"
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "retained"} for cell in current.cells[:2]}
+    checkpoint = {"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": entries}
+    path = checkpoint_dir / "fpm_forward_smoke.json"
+    path.write_text(json.dumps(checkpoint))
+    retained = current.cells[1] if missing_cell == "selected" else current.cells[0]
+    directory = campaign / "cells" / retained.cell_id
+    directory.mkdir(parents=True)
+    runner._render_cell(current, retained, directory, {})
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("resume must not launch workers"))
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *_: (current, {}))
+    args = SimpleNamespace(
+        limit=None if entry_point == "guided_all" else 1,
+        smoke=True,
+        resume=True,
+        checkpoint_dir=str(checkpoint_dir),
+        fpm_artifact_root=str(artifacts),
+    )
+
+    def resume():
+        if entry_point in {"cli", "guided_all"}:
+            plan, _ = entry.resolve_run_inputs(args, None, smoke_all_cells=entry_point == "guided_all")
+            assert plan.sha256 == saved["sha256"]
+        else:
+            assert (
+                runner.run_collection(
+                    current,
+                    generator_overrides={},
+                    checkpoint_dir=str(checkpoint_dir),
+                    artifact_root=str(artifacts),
+                    resume=True,
+                    retry_failed=False,
+                    smoke=True,
+                    cell_limit=1,
+                )
+                == []
+            )
+
+    if missing_cell == "selected" or entry_point == "guided_all":
+        with pytest.raises(ValueError, match="node layout cannot be verified"):
+            resume()
+    else:
+        resume()
+        assert json.loads(path.read_text())["cells"] == entries
+
+
+def test_profile_plan_rejects_duplicate_hardware_capacities(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data
+):
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text(
+        "gpu:\n  mem_capacity: 180000000000\n  mem_capacity: 360000000000\n"
+        "  sm_version: 100\nnode: {num_gpus_per_node: 8}\n"
+    )
+    with pytest.raises(ValueError, match="duplicate YAML key.*mem_capacity"):
+        _plan(hardware_profile)
+
+
+def test_explicit_hardware_rejects_duplicate_capacities_before_planning(tmp_path, hardware_profile):
+    from collector.fpm_forward import entry
+
+    hardware = tmp_path / "hardware.yaml"
+    hardware.write_text("gpu:\n  mem_capacity: 180000000000\n  mem_capacity: 360000000000\n")
+    args = cli._parser().parse_args([*_argv(hardware_profile), "--fpm-system-spec", str(hardware)])
+    with pytest.raises(ValueError, match="--fpm-system-spec.*duplicate YAML key.*mem_capacity"):
+        entry.resolve_inputs(args, None)
+
+
+@pytest.mark.parametrize("retained_nodes", [1, 2, None])
+def test_legacy_partial_publication_checks_unselected_passed_placement(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data, retained_nodes
+):
+    from collector.fpm_forward import database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(hardware_profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "retained"} for cell in current.cells[:2]}
+    checkpoint.write_text(
+        json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": entries})
+    )
+    previous_spec = current.system_spec
+    previous_spec["node"]["num_gpus_per_node"] = 4
+    previous_plan = replace(current, _system_spec_json=json.dumps(previous_spec))
+    for index, cell in enumerate(current.cells[:2]):
+        directory = campaign / "cells" / cell.cell_id
+        directory.mkdir(parents=True)
+        if index == 0 or retained_nodes is not None:
+            runner._render_cell(previous_plan if index == 1 and retained_nodes == 2 else current, cell, directory, {})
+            if index == 1 and retained_nodes == 2:
+                manifest = directory / runner.FPM_MANIFEST_FILENAME
+                assert runner._expected_nodes(manifest) == 2
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("must not execute unselected cells"))
+    aggregated = []
+
+    def aggregate(plan, cell, *args, **kwargs):
+        aggregated.append(cell.cell_id)
+        return []
+
+    monkeypatch.setattr(database, "aggregate_cell", aggregate)
+    monkeypatch.setattr(
+        database, "write_formal_database", lambda *a, **k: (_ for _ in ()).throw(ValueError("test stop"))
+    )
+    before = checkpoint.read_bytes()
+    if retained_nodes != 1:
+        with pytest.raises(ValueError, match="retained.*node layout"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                cell_limit=1,
+                publish_partial=True,
+            )
+        assert aggregated == []
+        assert checkpoint.read_bytes() == before
+    else:
+        runner.run_collection(
+            current,
+            generator_overrides={},
+            checkpoint_dir=str(checkpoint_dir),
+            artifact_root=str(artifacts),
+            resume=True,
+            retry_failed=False,
+            cell_limit=1,
+            publish_partial=True,
+        )
+        assert aggregated == [cell.cell_id for cell in current.cells[:2]]
+
+
+@pytest.mark.parametrize("observed_nodes", [None, 1, 2])
+def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
+    tmp_path, monkeypatch, no_models_or_timing_data, observed_nodes
+):
+    from collector.fpm_forward import runtime_probe
+
+    from aisim.support import plan, runtime
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = _profile()
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    override = tmp_path / "override"
+    override.mkdir()
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    spec["node"]["num_gpus_per_node"] = 4
+    hardware = override / "b200_sxm.yaml"
+    hardware.write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    root = tmp_path / "campaign"
+    root.mkdir()
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    monkeypatch.setattr(
+        runtime,
+        "runtime_probe_manifest",
+        lambda _: None if observed_nodes is None else {"observations_index": str(tmp_path / "observations.json")},
+    )
+    monkeypatch.setattr(runtime, "verify_runtime_profile", lambda _: {"provenance": {"verified": True}})
+    # The independently tested profile verifier supplies proof at this boundary;
+    # this regression isolates ambiguous hardware selection from cache geometry.
+    monkeypatch.setattr(plan, "_probe_observed_resources", lambda _: None)
+    commands = plan._commands
+
+    def render_commands(*args, **kwargs):
+        # This unit test supplies probe proof only to the hardware selector;
+        # command provenance is covered by the instrumented collection suite.
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "runtime_probe_manifest", lambda _: None)
+            return commands(*args, **kwargs)
+
+    monkeypatch.setattr(plan, "_commands", render_commands)
+    monkeypatch.setattr(runtime, "runtime_collection_inputs", lambda request, deployment, **kwargs: ([], deployment))
+    monkeypatch.setattr(
+        runtime_probe,
+        "probe_node_layout",
+        lambda proof, path, total: {"nodes": observed_nodes, "gpus_per_node": 8 // observed_nodes},
+    )
+    # Read-only archive consumers need no accepted probe to validate intact inputs.
+    assert plan.check_plan(request, root) is None
+    if observed_nodes is None:
+        with pytest.raises(ValueError, match="node layout is ambiguous"):
+            plan.check_plan(request, root, for_collection=True)
+    else:
+        assert plan.check_plan(request, root, for_collection=True) == (
+            hardware if observed_nodes == 2 else root / "systems/b200_sxm.yaml"
+        )
+
+
+@pytest.mark.parametrize("valid_database", [False, True, "lost-on-reread"])
+@pytest.mark.parametrize("retained_placement", ["pruned", "matching", "mismatched"])
+def test_legacy_terminal_publication_rechecks_placement_before_rebuild(
+    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, valid_database, retained_placement
+):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import database, entry
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(hardware_profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "fpm-artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "historical"} for cell in current.cells}
+    parquet, metadata = tmp_path / "committed.parquet", tmp_path / "committed.metadata.json"
+    checkpoint = {
+        "schema": runner.CHECKPOINT_SCHEMA,
+        "plan_sha256": saved["sha256"],
+        "cells": entries,
+        "database": {
+            "status": "passed",
+            "parquet": str(parquet),
+            "metadata": str(metadata),
+            "plan_cells": len(current.cells),
+            "missing_cells": [],
+        },
+    }
+    (checkpoints / "fpm_forward.json").write_text(json.dumps(checkpoint))
+    smoke = campaign / "smoke"
+    smoke.mkdir()
+    (smoke / "collection-plan.json").write_text(json.dumps(saved))
+    (checkpoints / "fpm_forward_smoke.json").write_text(
+        json.dumps({key: value for key, value in checkpoint.items() if key != "database"})
+    )
+    if retained_placement != "pruned":
+        spec = current.system_spec
+        spec["node"]["num_gpus_per_node"] = 4
+        mismatched = replace(current, _system_spec_json=json.dumps(spec))
+        for cell in current.cells:
+            directory = campaign / "cells" / cell.cell_id
+            directory.mkdir(parents=True)
+            differs = retained_placement == "mismatched" and cell == current.cells[-1]
+            runner._render_cell(mismatched if differs else current, cell, directory, {})
+    validated = []
+
+    def validate(parquet_path, metadata_path, plan, **kwargs):
+        assert (parquet_path, metadata_path) == (parquet, metadata)
+        assert plan.to_dict() == saved
+        assert kwargs["expected_attempt_ids"] == dict.fromkeys(entries, "historical")
+        validated.append(plan.sha256)
+        if not valid_database:
+            raise ValueError("synthetic invalid publication")
+        if valid_database == "lost-on-reread" and len(validated) > 1:
+            raise OSError("synthetic database read failure after preflight")
+
+    monkeypatch.setattr(database, "validate_formal_database_commit", validate)
+    aggregated = []
+
+    def aggregate(plan, cell, *args, **kwargs):
+        aggregated.append(cell.cell_id)
+        return []
+
+    monkeypatch.setattr(database, "aggregate_cell", aggregate)
+    monkeypatch.setattr(
+        database, "write_formal_database", lambda *a, **k: (_ for _ in ()).throw(ValueError("synthetic write stop"))
+    )
+    monkeypatch.setattr(runner, "_render_cell", lambda *a, **kw: pytest.fail("terminal resume rendered workers"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("terminal resume started workers"))
+    kwargs = dict(
+        generator_overrides={},
+        checkpoint_dir=str(checkpoints),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=False,
+    )
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *a: (current, {}))
+    args = SimpleNamespace(
+        limit=None, smoke=False, resume=True, checkpoint_dir=str(checkpoints), fpm_artifact_root=str(artifacts)
+    )
+    if valid_database:
+        resolved, _ = entry.resolve_run_inputs(args, None)
+        errors = runner.run_collection(resolved, **kwargs)
+        if valid_database == "lost-on-reread":
+            assert len(errors) == 1
+            assert errors[0]["classification"] == "formal_database_failed"
+            if retained_placement == "matching":
+                assert errors[0]["error_message"] == "synthetic write stop"
+                assert aggregated == [cell.cell_id for cell in current.cells]
+            else:
+                assert "legacy retained cell" in errors[0]["error_message"]
+                assert "node layout" in errors[0]["error_message"]
+                assert aggregated == []
+        else:
+            assert errors == []
+            assert aggregated == []
+        assert len(validated) == 2
+        assert json.loads((checkpoints / "fpm_forward.json").read_text())["cells"] == entries
+        assert json.loads((campaign / "run-manifest.json").read_text())["attempts"] == []
+    elif retained_placement != "matching":
+        with pytest.raises(ValueError, match="retained.*node layout"):
+            entry.resolve_run_inputs(args, None)
+        assert len(validated) == 1
+    else:
+        resolved, _ = entry.resolve_run_inputs(args, None)
+        assert resolved.sha256 == saved["sha256"]
+        assert len(validated) == 1
+    if retained_placement == "pruned":
+        assert not (campaign / "cells").exists()
+    if valid_database is True:
+        from aisim.support.plan import _retained_collector_hardware_matches
+
+        hardware = tmp_path / "b200_sxm.yaml"
+        hardware.write_text(yaml.safe_dump(current.system_spec))
+        # Guided collection selects hardware before reaching the runner. Smoke
+        # and formal placement may both be pruned after the verified commit.
+        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints, system=current.system) is (
+            retained_placement != "mismatched"
+        )
+
+
+@pytest.mark.parametrize("change", [None, "capacity", "placement", "bandwidth"])
+@pytest.mark.parametrize("memory_ready", [False, True])
+@pytest.mark.parametrize(
+    "checkpoint_name,checkpoint_subdir,published",
+    [
+        ("fpm_forward.json", "", False),
+        ("fpm_forward_smoke.json", "", False),
+        ("fpm_forward.json", "selected/formal", False),
+        ("fpm_forward_smoke.json", "selected/smoke", False),
+        ("fpm_forward.json", "", True),
+        ("fpm_forward.json", "selected/formal", True),
+    ],
+)
+@pytest.mark.parametrize("spec_bound", [False, True])
+def test_legacy_campaign_selects_retained_collector_hardware(
+    tmp_path,
+    monkeypatch,
+    no_models_or_timing_data,
+    hardware_profile,
+    change,
+    memory_ready,
+    checkpoint_name,
+    checkpoint_subdir,
+    published,
+    spec_bound,
+):
+    from collector.fpm_forward import database
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from aisim.support import fpm, plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = hardware_profile
+    if not memory_ready:
+        for deployment in profile["deployments"]:
+            for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+                deployment["resources"].pop(key)
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    assert request.profile_deployment().resources.memory_ready == memory_ready
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    if memory_ready:
+        # Equal capacity leaves placement as the only way to distinguish the
+        # retained two-node SDK hardware from the packaged single-node spec.
+        if change != "bandwidth":
+            spec["node"]["num_gpus_per_node"] = 4
+    else:
+        spec["gpu"]["mem_capacity"] *= 2
+    hardware = sdk / "b200_sxm.yaml"
+    hardware.write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    root = tmp_path / "campaign"
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=hardware)
+    _, (current, overrides) = fpm._resolve_execution(command)
+    saved = current.to_dict()
+    if not spec_bound:
+        saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    campaign = root / "fpm-artifacts" / saved["sha256"][:16]
+    if checkpoint_name == "fpm_forward_smoke.json":
+        campaign /= "smoke"
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    archived = load_repeatability_source(campaign)
+    cell = archived.cells[0]
+    rendered = campaign / "cells" / cell.cell_id
+    rendered.mkdir(parents=True)
+    runner._render_cell(archived, cell, rendered, overrides)
+    checkpoints = root / "fpm-checkpoint" / checkpoint_subdir
+    checkpoint = checkpoints / checkpoint_name
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "schema": runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": archived.sha256,
+                "cells": {
+                    value.cell_id: {"status": "passed", "attempt_id": "retained"}
+                    for value in (archived.cells if published else (cell,))
+                },
+                **(
+                    {"database": {"status": "passed", "plan_cells": len(archived.cells), "missing_cells": []}}
+                    if published
+                    else {}
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(database, "validate_formal_database_commit", lambda *a, **k: None)
+    retained = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if change is None:
+        refresh = request.model_copy(update={"search": request.search.model_copy(update={"seed": 42})})
+        assert refresh == request
+        # The generated packaged YAML and the retained SDK hardware may differ
+        # in a valid historical campaign. An unchanged overwrite must verify
+        # both bindings and preserve the original writer's complete output.
+        original = json.loads((root / "support-plan.json").read_text())
+        assert plan.create_plan(refresh, root, overwrite=True) == original
+        assert retained == {p: p.read_bytes() for p in retained}
+        if published and memory_ready and not spec_bound:
+            # Formal publication can reclaim every placement manifest. Repair
+            # still preserves the exact saved inputs; launching workers must
+            # disambiguate the equal-capacity, different-layout candidates.
+            manifest = rendered / runner.FPM_MANIFEST_FILENAME
+            manifest.unlink()
+            with pytest.raises(ValueError, match="hardware node layout is ambiguous"):
+                plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+            assert plan.create_plan(refresh, root, overwrite=True) == original
+            manifest.write_bytes(retained[manifest])
+            assert retained == {p: p.read_bytes() for p in retained}
+    if change == "capacity":
+        spec["gpu"]["mem_capacity"] += 1
+    elif change == "placement":
+        spec["node"]["num_gpus_per_node"] = 2 if memory_ready else 4
+    elif change == "bandwidth":
+        spec["node"]["inter_node_bw"] = 1
+    hardware.write_text(yaml.safe_dump(spec))
+    if change is None or (change == "bandwidth" and not spec_bound):
+        selected = plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+        if change == "bandwidth" and memory_ready:
+            assert selected in (hardware.resolve(), root / "systems/b200_sxm.yaml")
+        else:
+            assert selected == hardware.resolve()
+        recovered = runner.resume_legacy_profile_plan(
+            current,
+            checkpoint,
+            root / "fpm-artifacts",
+            smoke=checkpoint_name == "fpm_forward_smoke.json",
+            generator_overrides=overrides,
+            publish_database=published,
+        )
+        assert recovered.sha256 == archived.sha256
+        assert recovered.system_spec == current.system_spec
+    elif change == "bandwidth" and memory_ready:
+        # Both candidates have identical capacity and layout. Only the entire
+        # retained specification distinguishes the unchanged campaign YAML.
+        assert (
+            plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+            == root / "systems/b200_sxm.yaml"
+        )
+    else:
+        with pytest.raises(ValueError, match="no hardware candidate matches"):
+            plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+    assert retained == {p: p.read_bytes() for p in retained}
+
+
+def test_legacy_hardware_selector_discards_an_infeasible_sdk_layout(tmp_path, monkeypatch, no_models_or_timing_data):
+    from aisim.support import plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = _profile()
+    deployment = profile["deployments"][-1]
+    deployment.update(tp=16, moe_ep=16)
+    profile["deployments"] = [deployment]
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 16,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 16,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    root = tmp_path / "campaign"
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    spec["node"]["num_gpus_per_node"] = 6  # ceil(16/6)=3 nodes cannot divide TP16.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    assert plan.check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"

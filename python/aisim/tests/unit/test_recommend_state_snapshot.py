@@ -28,6 +28,7 @@ from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -715,6 +716,21 @@ def test_a_planner_regression_snapshot_times_its_role_in_its_explicit_shape(plan
     assert candidate.metrics["power_w"] is None
 
 
+def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapshots, tmp_path, monkeypatch):
+    system_dir = tmp_path / "systems"
+    system_dir.mkdir()
+    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", system_dir)
+    raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(system_dir)]
+    raw["engine"]["backend_version"] = "0.19.0"
+    [candidate] = _planner_run(raw).selected_candidates
+    timing = candidate.prediction_config["engine"]["workers"]["aggregated"]["timing"]
+    assert timing["systems_paths"] == [str(system_dir)]
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 def test_an_aggregated_planner_regression_prices_prefill_decode_and_mixed_passes(planner_snapshots, tmp_path):
     raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
     result = _planner_run(raw)
@@ -958,6 +974,7 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
 
 @pytest.mark.parametrize("saved", [{"nextn": 1}, {"speculation": {"kind": "mtp", "params": {"depth": 1}}}])
 def test_a_learned_snapshot_trained_on_mtp_is_recommended_and_replayed_at_its_depth(tmp_path, saved):
+    require_model_config("Qwen/Qwen3-0.6B")  # a child process loads it
     # A constant 5 ms forest trained on depth-1 MTP rounds, saved with either spelling of that depth.
     stump = {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
     artifact = tmp_path / "forest.json"
@@ -1193,3 +1210,73 @@ def test_exported_fitted_predictions_leave_unknown_facts_to_the_snapshot(planner
     assert spec.backend_deployment.backend_version == known != "unknown"
     assert spec.backend_deployment.performance_model_metadata["prefill"]["config"]["backend_version"] == "unknown"
     assert _replay(aliased).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+def test_recommended_fitted_candidate_with_unknown_kv_dtype_generates_deployment(tmp_path):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import from_sweeper_candidate
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    paths = {}
+    for worker in ("prefill", "decode"):
+        dtype = {"kvcache_quant_mode": "unknown"} if worker == "prefill" else {}
+        model = RustForwardPassPerfModel.best_available(
+            ForwardPassPerfModelConfig(
+                model=_MODEL,
+                system="unknown",
+                backend="vllm",
+                backend_version="unknown",
+                worker_type=worker,
+                tp="unknown",
+                pp="unknown",
+                attention_dp="unknown",
+                kv_block_size=_BLOCK,
+                estimation_mode="fpm_regression",
+                deployment_limits=_LIMITS,
+                systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+                **dtype,
+            )
+        )
+        try:
+            # Synthetic timing observations exercise fitted identity persistence,
+            # recommendation and deployment lowering without operation tables.
+            iterations = []
+            for index in range(48):
+                rank = (
+                    _rank(128 * (1 + index % 8), 0, 0)
+                    if worker == "prefill"
+                    else _rank(0, 1 + index % 8, 256 * (1 + index % 11))
+                )
+                scheduled = rank["scheduled_requests"]
+                rank["wall_time"] = (
+                    0.001
+                    + 0.000002 * scheduled["sum_prefill_tokens"]
+                    + 0.0001 * scheduled["num_decode_requests"]
+                    + 0.0000001 * scheduled["sum_decode_kv_tokens"]
+                )
+                iterations.append([rank])
+            model.tune_with_fpms(iterations)
+            assert model.diagnostics()["readiness"] == "ready"
+            paths[worker] = tmp_path / worker
+            model.save_state_snapshot(paths[worker], include_perf_db=False)
+        finally:
+            model.close()
+
+    raw = _planner_request(paths["decode"])
+    raw["engine"].update(backend_version="0.32.0", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"estimator_config": {"state_snapshot": {"path": str(paths["prefill"])}}},
+    )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["kvcache_quant_mode"] is None
+    assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["kvcache_quant_mode"] == "unknown"
+    # Exercise both the returned Candidate and its saved JSON representation.
+    for payload in (candidate, json.loads(candidate.model_dump_json())):
+        request = from_sweeper_candidate(payload, workload={"isl": 128, "osl": 16}, deployment_target="llm-d-kustomize")
+        artifacts = generate_from_request(request)
+        for role in ("prefill", "decode"):
+            assert "kv_cache_dtype" not in request.topology.roles[role].extra
+            assert "--kv-cache-dtype" not in artifacts[f"patch-{role}.yaml"]

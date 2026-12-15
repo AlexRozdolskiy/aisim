@@ -54,8 +54,8 @@ UTIL_EMPIRICAL_PUBLIC_SURFACE = {
     "capture_provenance",
     "worst_provenance",
     "clear_grid_cache",
-    # (memory, compute) profile classification — the admission-table key the
-    # task_v2 validate gate consults; metadata, not estimation math.
+    # (memory, compute) profile classification — the key of the per-op
+    # admission tables; metadata, not estimation math.
     "quant_profile",
 }
 

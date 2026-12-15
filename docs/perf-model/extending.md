@@ -43,11 +43,8 @@ class. `models/blocks/` contains reusable composition helpers and must not
 register model classes.
 
 Edit implementations under `python/aisim/src/aisim_core/sdk/models/`
-and `sdk/operations/`. Their counterparts under
-`python/aisim/src/aisim/sdk/` are compatibility aliases to those
-canonical modules; adding a class only to an alias does not extend the canonical
-registry. Use the model and operation packages, rather than the retired
-`models.py` or `operations.py` layout.
+and `sdk/operations/`. Use the model and operation packages, rather than the
+retired `models.py` or `operations.py` layout.
 
 For an existing family, inspect
 [`common.py`](../../python/aisim/src/aisim_core/sdk/common.py) and the selected model

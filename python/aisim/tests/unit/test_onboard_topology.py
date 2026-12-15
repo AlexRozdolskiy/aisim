@@ -533,7 +533,7 @@ def test_cold_supervised_preview_does_not_import_execution_or_model_code(tmp_pat
     script = """
 import importlib.abc
 import sys
-blocked = ('aiconfigurator', 'aiconfigurator_core', 'aisim.sdk', 'aisim_core.sdk',
+blocked = ('aiconfigurator', 'aiconfigurator_core', 'aisim_core.sdk',
            'aisim_core._native', 'aisim._native', 'aisim._runtime',
            'collector', 'huggingface_hub', 'transformers', 'numpy', 'pandas', 'pyarrow', 'torch')
 class Guard(importlib.abc.MetaPathFinder):

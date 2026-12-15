@@ -9,7 +9,9 @@
 //! lifecycle, placement/scaling composition, and report collection.
 //! [`perfmodel`] is the imported AIConfigurator latency and memory model. It is
 //! deliberately namespaced so its `EngineConfig` and compiled engine do not
-//! collide with the replay engine's public API.
+//! collide with the replay engine's public API. [`colocation`] reads
+//! measured share curves for engines on fractional GPUs; it is independent
+//! of the other three.
 //!
 //! The crate root exposes the stable, commonly used configuration and replay
 //! surface. Advanced engine and adapter contracts remain available through
@@ -21,6 +23,7 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+pub mod colocation;
 pub mod engine;
 // The mirror contains compatibility and diagnostics helpers that are reached
 // only from the optional Python surface or parity harnesses.
@@ -37,6 +40,14 @@ pub use engine::{
     TimingModelConfig, TimingOperationEvidence, TimingPhaseEvidence,
 };
 pub use replay::{ReplayReport, ReplaySpec, Replayer};
+
+/// Draw the zero-based entry of a seeded SplitMix64 stream without storing RNG state.
+pub(crate) fn splitmix64_at(seed: u64, entry: u64) -> u64 {
+    let mut bits = seed.wrapping_add(entry.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    bits ^ (bits >> 31)
+}
 
 // Preserve the former published AIC crate-root surface. Replay's conflicting
 // engine configuration remains available as `engine::EngineConfig` and under

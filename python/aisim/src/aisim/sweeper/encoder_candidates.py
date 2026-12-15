@@ -3,10 +3,8 @@
 
 """Analytical encoder-pool (EPD) model: encode-worker candidates and the encode-stage overlay.
 
-One model prices an encoder pool for the Sweeper (:mod:`aisim.sweeper.epd`) and for
-the legacy AIC sweep (:mod:`aisim.sdk.sweep`, which imports these names back). It
-depends on the performance-model core only, so pricing an encoder pool loads
-neither the AIC sweep nor the legacy command.
+One model prices an encoder pool for the Sweeper (:mod:`aisim.sweeper.epd`). It
+depends on the performance-model core only.
 """
 
 from __future__ import annotations
@@ -220,7 +218,7 @@ def _overlay_encoder_stage(
                 + row["power_coverage"] * (prefill_ttft + decode_time)
             ) / total_time
         elif not lm_power_withheld and not encoder_worker.get("power_coverage", 0.0) >= 1.0:
-            # Sweep rows carry no coverage channel to express a partially
+            # A row without a coverage channel cannot express a partially
             # covered encoder, so anything short of full encoder energy data
             # withholds the blended power instead of understating it.
             row["power_w"] = None

@@ -249,6 +249,9 @@ W4A8_TRTLLM = common.MoEQuantMode.w4a8_mxfp4_mxfp8_trtllm
 GPT_OSS = "openai/gpt-oss-120b"
 DSV3 = "deepseek-ai/DeepSeek-V3"
 DSV32 = "deepseek-ai/DeepSeek-V3.2"
+DSV4_RED_HAT = str(
+    Path(__file__).resolve().parents[2] / "fixtures" / "support_matrix" / "RedHatAI--DeepSeek-V4-Flash-NVFP4-FP8"
+)
 DSR1 = "deepseek-ai/DeepSeek-R1"
 QWEN3_32B = "Qwen/Qwen3-32B"
 QWEN3_235B = "Qwen/Qwen3-235B-A22B"
@@ -393,9 +396,8 @@ def test_dsv4_nvfp4_exports_get_the_curated_hopper_rejection(model, replacement)
 
 def test_dsv4_third_party_fp4_sglang_moe_remap_on_hopper():
     """Third-party FP4-expert DSV4 checkpoints are remapped by their expert dtype, not by path."""
-    redhat = "RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8"
-    assert _moe(_task(redhat, "h200_sxm", "sglang")) == common.MoEQuantMode.w4a16_mxfp4_cutlass
-    assert _moe(_task(redhat, "b200_sxm", "sglang")) == W4A8_TRTLLM
+    assert _moe(_task(DSV4_RED_HAT, "h200_sxm", "sglang")) == common.MoEQuantMode.w4a16_mxfp4_cutlass
+    assert _moe(_task(DSV4_RED_HAT, "b200_sxm", "sglang")) == W4A8_TRTLLM
     # FP8-only requants (no FP4 expert dtype) are not remapped.
     fp8_requant = _moe(_task("sgl-project/DeepSeek-V4-Flash-FP8", "h200_sxm", "sglang"))
     assert fp8_requant not in (common.MoEQuantMode.w4a16_mxfp4_cutlass, W4A8_TRTLLM)
@@ -403,7 +405,11 @@ def test_dsv4_third_party_fp4_sglang_moe_remap_on_hopper():
 
 @pytest.mark.parametrize(
     "model",
-    ["RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8", "sgl-project/DeepSeek-V4-Flash-FP8", "deepseek-ai/DeepSeek-V4-Flash"],
+    [
+        pytest.param(DSV4_RED_HAT, id="RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8"),
+        "sgl-project/DeepSeek-V4-Flash-FP8",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ],
 )
 def test_dsv4_fp8_kvcache_enforced(model):
     task = _task(model, "b200_sxm", "trtllm")

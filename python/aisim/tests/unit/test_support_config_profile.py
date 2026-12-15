@@ -36,6 +36,7 @@ from aisim.support.config_profile import (
     validate_overrides,
 )
 from aisim.support.schema import SupportRequest
+from tests.private_configs import require_private_configs
 
 pytestmark = pytest.mark.unit
 
@@ -204,6 +205,7 @@ def test_packaged_nemotron_h_hybrids_are_runtime_resolved():
 
 
 def test_packaged_unrecognized_architectures_are_pending_and_mla_keeps_explicit_accounting():
+    require_private_configs()
     unrecognized, unloadable = {}, set()
     for path in sorted(GLM.parent.glob("*_config.json")):
         name = path.name.removesuffix("_config.json")

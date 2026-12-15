@@ -182,7 +182,7 @@ def test_factory_is_pickleable_and_advertises_engine_only_capabilities():
     assert capabilities.supports_backend_topology("sglang", "disagg")
     assert capabilities.supports_backend_topology("trtllm", "disagg")
     assert capabilities.supports_disaggregated_attention_dp
-    assert capabilities.supported_execution_modes == ("offline",)
+    assert capabilities.supported_execution_modes == ("offline", "online")
     assert capabilities.supported_hooks == ()
     assert capabilities.supports_trace_format("weka")
     assert capabilities.supports_trace_format("agentic_mooncake")
@@ -1192,8 +1192,7 @@ def test_prediction_compiler_carries_weka_agentic_lanes() -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
-def test_engine_capability_rejects_online_disaggregated_weka_before_runtime(backend: str) -> None:
-    runtime = RecordingRuntime()
+def test_engine_capability_accepts_online_disaggregated_weka(backend: str) -> None:
     spec = ReplaySpec(
         backend_deployment=BackendDeploymentSpec(
             deployment_mode="disagg",
@@ -1207,9 +1206,12 @@ def test_engine_capability_rejects_online_disaggregated_weka_before_runtime(back
         goal={},
     )
 
+    capabilities = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    # An online run is the offline replay paced by the wall clock, so the
+    # engine stack takes what it takes offline.
+    capabilities.require_compatible(spec)
     with pytest.raises(ValueError, match="does not support execution mode 'online'"):
-        EngineReplayRunnerFactory(runtime=runtime).create(0).run(spec)
-    assert runtime.execution_spec is None
+        replace(capabilities, supported_execution_modes=("offline",)).require_compatible(spec)
 
 
 @pytest.mark.parametrize("trace_format", ["weka", "agentic_mooncake", "dynamo"])
@@ -2168,6 +2170,16 @@ def test_engine_runner_requires_requested_telemetry_in_native_response():
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(
             _spec(), output_requirements=ReplayOutputRequirements(capture_telemetry=True)
         )
+
+
+def test_engine_runner_paces_an_online_run_by_the_wall_clock():
+    runtime = RecordingRuntime()
+    runner = EngineReplayRunnerFactory(runtime=runtime).create(0)
+
+    runner.run(_spec())
+    assert "wall_clock" not in runtime.execution_spec
+    runner.run(replace(_spec(), execution_mode="online"))
+    assert runtime.execution_spec["wall_clock"] is True
 
 
 @pytest.mark.parametrize("unsupported", ["trtllm", "afd", "online"])
@@ -3871,6 +3883,7 @@ def test_prediction_compiler_carries_tokenization(tokenization, expected) -> Non
         ({"base_ms": 0, "per_input_token_us": 0}, None),
         ({"base_ms": 30, "per_input_token_us": 0.25}, {"base_ms": 30.0, "per_input_token_ms": 0.00025}),
         ({"per_input_token_us": 2}, {"base_ms": 0.0, "per_input_token_ms": 0.002}),
+        ({"jitter_ms": 2.0}, {"base_ms": 0.0, "per_input_token_ms": 0.0, "jitter_ms": 2.0}),
     ],
 )
 def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None:
@@ -3884,6 +3897,9 @@ def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None
 
     assert deployment.extra_cpu_overhead == (pytest.approx(expected) if expected else None)
     assert deployment.tokenization is None
+    if extra is not None:
+        saved = prediction.model_dump(mode="json")["engine"]["extra_cpu_overhead"]
+        assert saved.get("jitter_ms") == extra.get("jitter_ms")
 
 
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
@@ -4023,12 +4039,9 @@ def test_kv_connector_reaches_the_rank_and_requires_an_online_capable_runner() -
         "endpoint": "/run/kv-{worker}-{dp_rank}.sock",
         "timeout_ms": 30_000,
     }
-    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
-    assert not engine.supports_kv_connector
-    online = replace(engine, supported_execution_modes=("offline", "online"))
+    online = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
     with pytest.raises(ValueError, match="does not support engine.kv_connector"):
-        online.require_compatible(spec)
-    online = replace(online, supports_kv_connector=True)
+        replace(online, supports_kv_connector=False).require_compatible(spec)
     online.require_compatible(spec)
     with pytest.raises(ValueError, match="engine.kv_connector requires online execution"):
         online.require_compatible(replace(spec, execution_mode="offline"))
@@ -4290,12 +4303,19 @@ def test_extra_cpu_overhead_requires_capability_and_offline_replay() -> None:
         )
 
 
-def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing() -> None:
+@pytest.mark.parametrize("jitter_ms", [0.0, 2.0])
+def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing(
+    jitter_ms,
+) -> None:
     report = (
         EngineReplayRunnerFactory()
         .create(0)
         .run(
-            _spec(deployment=_extra_overhead_deployment({"base_ms": 3.0, "per_input_token_ms": 0.5})),
+            _spec(
+                deployment=_extra_overhead_deployment(
+                    {"base_ms": 3.0, "per_input_token_ms": 0.5, "jitter_ms": jitter_ms}
+                )
+            ),
             output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True),
         )
     )
@@ -4303,9 +4323,12 @@ def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queuein
     (record,) = report.metadata["native_report"]["per_request"]
     # 3 ms + 0.5 ms x 8 input tokens, counted from arrival.
     assert record["arrival_time_ms"] == 0.0
-    assert record["tokenized_ms"] == 7.0
-    assert record["first_admit_ms"] == 7.0
-    assert record["ttft_ms"] > 7.0
+    if jitter_ms == 0.0:
+        assert record["tokenized_ms"] == 7.0
+    else:
+        assert 7.0 < record["tokenized_ms"] < 7.0 + jitter_ms
+    assert record["first_admit_ms"] == record["tokenized_ms"]
+    assert record["ttft_ms"] > record["tokenized_ms"]
 
 
 def _detokenization_prediction(detokenization: dict | None = None) -> CorePredictionConfig:

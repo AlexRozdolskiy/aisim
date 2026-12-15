@@ -11,6 +11,43 @@ added method, replacing ``PerfDatabase._get_p2p_bandwidth``.
 
 from __future__ import annotations
 
+import yaml
+
+
+class _HardwareLoader(yaml.SafeLoader):
+    """Reject repeated explicit keys before expanding YAML merge defaults."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._checked_mappings = set()
+
+    def flatten_mapping(self, node):
+        # Merge sources may be visited again after their defaults are flattened.
+        if id(node) in self._checked_mappings:
+            return
+        self._checked_mappings.add(id(node))
+        seen = set()
+        merge_key = object()
+        for key, _ in node.value:
+            if key.tag == "tag:yaml.org,2002:merge":
+                value = merge_key
+            elif key.tag == "tag:yaml.org,2002:value":
+                value = "="
+            else:
+                value = self.construct_object(key)
+            try:
+                if value in seen:
+                    raise ValueError(f"duplicate YAML key: {'<<' if value is merge_key else value!r}")
+                seen.add(value)
+            except TypeError as exc:
+                raise ValueError("hardware YAML mapping keys must be scalar") from exc
+        super().flatten_mapping(node)
+
+
+def parse_system_spec_yaml(content: str | bytes) -> dict:
+    """Read hardware YAML without silently discarding duplicate mapping keys."""
+    return yaml.load(content, Loader=_HardwareLoader) or {}
+
 
 class SystemSpec(dict):
     """Hardware system spec backed by the YAML dict.

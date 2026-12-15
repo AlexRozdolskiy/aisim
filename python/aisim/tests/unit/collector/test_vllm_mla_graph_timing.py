@@ -552,3 +552,53 @@ def test_modules_without_serving_autotuned_linears_are_not_tuned():
     execute("mla", "generation")
     assert not [event for event in events if isinstance(event, tuple) and event[0] == "tune"]
     assert [call["tuned"] for call in calls] == [False]
+
+
+@pytest.mark.parametrize("relative_cache", [False, True], ids=["absolute-cache", "relative-cache"])
+@pytest.mark.parametrize("auto_map", [False, True], ids=["symlink", "stripped-auto-map"])
+def test_a_downloaded_config_gives_vllm_a_local_model_path(monkeypatch, tmp_path, relative_cache, auto_map):
+    """A model AISim does not distribute resolves to its downloaded files, so vLLM never asks the Hub for it."""
+    import json
+    import tempfile
+
+    from collector import helper
+
+    from aisim_core.sdk import hf_model_files
+    from aisim_core.sdk.hf_model_files import ModelFileCache
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AISIM_DATA_CACHE", "./aisim-cache" if relative_cache else str(tmp_path / "aisim-cache"))
+    # The suite normally isolates this helper too; use the configured cache root for this regression.
+    monkeypatch.setattr(
+        hf_model_files, "default_cache_root", lambda: Path(os.environ["AISIM_DATA_CACHE"]) / "model-configs"
+    )
+    monkeypatch.setattr(helper, "_AIC_MODEL_CONFIG_DIR", str(tmp_path / "checkout"))  # holds no copy
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    namespace = {
+        "Path": Path,
+        "json": json,
+        "os": os,
+        "tempfile": tempfile,
+        "model_config_path": helper.model_config_path,
+        "_local_config_cache": {},
+    }
+    resolve = _load_function(COLLECTOR / "vllm" / "collect_mla_module.py", "_resolve_model_path", namespace)
+    assert resolve("org/model") == "org/model"  # neither copy: vLLM gets the ID, as before
+
+    cache, commit = ModelFileCache(), "0123456789abcdef0123456789abcdef01234567"
+    config_data = {"model_type": "fake"}
+    if auto_map:
+        config_data["auto_map"] = {"a": "b"}
+    cache.write("org/model", commit, "config.json", json.dumps(config_data).encode())
+    cache.write("org/model", commit, "hf_quant_config.json", b"{}")
+    cache.pin("org/model", "main", commit)
+    directory = Path(resolve("org/model"))
+    assert directory.parent == tmp_path
+    assert json.loads((directory / "config.json").read_text()) == {"model_type": "fake"}
+    downloaded = (cache.repo_dir("org/model") / commit).resolve()
+    if not auto_map:
+        assert (directory / "config.json").is_symlink()
+        assert (directory / "config.json").resolve() == downloaded / "config.json"
+    assert json.loads((directory / "hf_quant_config.json").read_text()) == {}
+    assert Path(os.readlink(directory / "hf_quant_config.json")).is_absolute()
+    assert (directory / "hf_quant_config.json").resolve() == downloaded / "hf_quant_config.json"

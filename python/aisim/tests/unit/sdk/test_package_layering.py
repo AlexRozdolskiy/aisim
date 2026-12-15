@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 SDK_ROOT = Path(__file__).parents[3] / "src" / "aisim_core" / "sdk"
-UPPER_ADAPTER_ROOT = Path(__file__).parents[3] / "src" / "aisim" / "sdk" / "config_adapter"
+UPPER_ADAPTER = Path(__file__).parents[3] / "src" / "aisim" / "config_adapter.py"
 UPPER_MODULES = {"aisim"}
 
 
@@ -67,8 +67,9 @@ def test_sdk_modules_do_not_import_upper_layer() -> None:
 
 
 def test_config_adapter_is_owned_only_by_the_upper_package() -> None:
-    assert (UPPER_ADAPTER_ROOT / "__init__.py").is_file()
+    assert UPPER_ADAPTER.is_file()
     assert not (SDK_ROOT / "config_adapter").exists()
+    assert not (SDK_ROOT / "config_adapter.py").exists()
 
 
 @pytest.mark.parametrize(

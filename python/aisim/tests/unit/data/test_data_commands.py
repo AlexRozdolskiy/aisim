@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import sys
 
 import pyarrow as pa
@@ -178,7 +179,7 @@ def env(monkeypatch, tmp_path):
 
 
 ALPHA, BETA, GATED, LIMITED = "acme/Alpha", "acme/Beta", "acme/Gated", "acme/Limited"
-BUNDLED = "meta-llama/Meta-Llama-3.1-8B"  # a model AISim bundles: nothing to fetch
+BUNDLED = "Qwen/Qwen3-8B"  # a model whose file the configuration directory holds: nothing to fetch
 MODEL_SHA = "d" * 40
 
 
@@ -229,6 +230,11 @@ def run(monkeypatch, tmp_path, capsys, env):
     manifest.write_text(json.dumps({"version": 1, "models": [ALPHA, BETA, GATED, LIMITED, BUNDLED]}))
     monkeypatch.setattr(hf_model_files, "make_transport", lambda: hub)
     monkeypatch.setattr(hf_model_files, "MANIFEST_PATH", manifest)
+    # AISim distributes no model configuration, so the directory is the test's own: it holds one file.
+    configs = tmp_path / "model_configs"
+    configs.mkdir()
+    (configs / f"{BUNDLED.replace('/', '--')}_config.json").write_bytes(MODEL_CONFIG)
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(configs))
 
     def _run(*argv):
         status = main(list(argv))
@@ -268,6 +274,45 @@ def test_aliases_share_the_fetch_parser(run):
         status, out, _ = run(*argv)
         payload = json.loads(out)
         assert status == 0 and payload["repo"] == "ai-dynamo/aisim-data" and payload["requested_revision"] == "main"
+
+
+def test_dataset_fetch_honors_offline_env_before_creating_a_transport(run, monkeypatch):
+    argv = ("fetch", "--revision", SHA)
+    flag_plan = run(*argv, "--offline", "--dry-run")
+    flag_fetch = run(*argv, "--offline")
+    assert run(*argv)[0] == 0
+    monkeypatch.setattr(data_cli, "make_transport", lambda: pytest.fail("constructed an offline transport"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    status, out, _ = run(*argv)
+    assert status == 0 and json.loads(out)["downloaded_bytes"] == 0
+    cold = ("--cache-dir", str(run.cache / "cold"))
+    assert run(*argv, *cold, "--dry-run") == flag_plan
+    assert run(*argv, *cold)[0] == flag_fetch[0] != 0
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_fetch_routes_native_diagnostics_to_stderr(monkeypatch, capfd, fails):
+    def download(*_args):
+        os.write(1, b"native diagnostic\n")
+        if fails:
+            raise ValueError("transfer failed")
+        return {"downloaded_bytes": 42}
+
+    monkeypatch.setattr(data_cli, "_download", download)
+    args = build_parser().parse_args(["data", "fetch", "--revision", SHA])
+    if fails:
+        with pytest.raises(ValueError, match="transfer failed"):
+            data_cli.run_fetch(args)
+    else:
+        assert data_cli.run_fetch(args) == 0
+    os.write(1, b"restored\n")
+    out, err = capfd.readouterr()
+    assert err == "native diagnostic\n"
+    assert out.endswith("restored\n")
+    if fails:
+        assert out == "restored\n"
+    else:
+        assert json.loads(out.removesuffix("restored\n")) == {"downloaded_bytes": 42}
 
 
 def test_no_arguments_downloads_whole_op_database(run):
@@ -936,7 +981,7 @@ def test_init_all_caches_the_manifest_models_and_warns_about_the_ones_it_cannot_
     assert _cached_models(run.cache) == ["Alpha", "Beta"]
     assert f"warning: model config {GATED} skipped" in err and f"warning: model config {LIMITED} failed" in err
     assert "1 model config(s) are not cached" in err and "aisim data fetch --category model-config" in err
-    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # AISim ships it: no request
+    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # the directory holds it: no request
 
 
 def test_init_hardware_also_caches_the_model_configs(run):

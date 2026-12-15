@@ -6,7 +6,7 @@ vLLM 0.29.0 / SM90 faults at the replay of the 512-batch decode CUDA graph
 for Kimi-K3 (64/256/384/448/480/496 pass, 512 fails, graphs off at 512
 passes); owner decision 2026-09-25: cap max_batch_size at 256 for models
 declaring linear_attn_config.kda_layers. The fact enters the rules as
-ModelConfig.has_kda from both render paths (module_bridge, naive).
+ModelConfig.has_kda from the naive render path.
 """
 
 import pytest

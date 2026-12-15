@@ -11,24 +11,49 @@ two canonical Python packages:
 
 | Upstream AIConfigurator path | Stable AISim mirror |
 | --- | --- |
-| `src/aiconfigurator/sdk/` | `python/aisim/src/aisim/sdk/` |
-| `src/aiconfigurator/generator/` | `python/aisim/src/aisim/generator/` |
+| `src/aiconfigurator/sdk/` | manual review only; the AIC SDK is retired |
+| `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
+| `src/aiconfigurator/generator/module_bridge.py` | manual review only; the Task bridge is retired |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
-| `tests/` | `python/aisim/tests/` |
-| `collector/`, `tools/` | matching folders under `python/aisim/` |
+| `tests/` (except retired tests listed in the ledger) | `python/aisim/tests/` |
+| `collector/`, `tools/` (except `tools/support_matrix/support_matrix.py`) | matching folders under `python/aisim/` |
+| `tools/support_matrix/support_matrix.py` | manual adaptation to the retained inventory and FPE task factory; the legacy runner is retired |
 | `docs/` | manually adapted into the component documentation under `docs/` |
 | `aic-core/rust/aiconfigurator-core/src/` | `crates/core/src/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/tests/` | `crates/core/tests/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/parity_tests/` | `crates/core/parity_tests/perfmodel/` |
 
-The patch renderer maps directory paths, not Python imports. Review application
-changes in the manual report. Upstream `src/aiconfigurator/cli/`, root `main.py`
+The patch renderer maps directory paths, not Python imports. Each mirror's
+optional `exclude` list contains literal upstream paths relative to that mirror;
+excluded paths must also have a `[[manual]]` entry so their changes remain visible.
+The retired SDK (including `config_adapter/`) and `generator/module_bridge.py`
+never enter generated patches, including upstream additions. Review their
+changes in the manual report against surviving APIs, such as
+`generator.request.from_sweeper_candidate` and `generator.api.generate_from_request`.
+The released-adapter test fixture is frozen to the old wheel it represents; do not
+apply upstream changes to it. AISim also removed its aliases of the
+core SDK: core SDK changes arrive through the `aiconfigurator_core` mirror, and
+a change to `sdk/moe_comm_resolver.py` is adapted by hand into
+`python/aisim/tools/support_matrix/moe_comm_resolver.py`. Upstream
+`src/aiconfigurator/cli/`, root `main.py`
 and `deprecation.py` have no AISim target because AISim removed the
 `aiconfigurator` command; their changes appear only in that report. Removed
-resource aliases must not be restored. Update imported code to use
+resource and module aliases must not be restored. Update imported code to use
 `aisim` and `aisim_core` while preserving immutable upstream citations.
 Rust composition, Replay, and PyO3 integration remain outside the estimator
 source mirror.
+
+Tests deleted or moved with the AIC SDK are also excluded from the test mirror.
+The ledger lists retired test directories and individual files explicitly;
+their edits and additions go to the manual report so they cannot block a
+maintained core or test update or recreate tests of removed APIs. Adapt useful
+coverage to the surviving tests named in that report: adapter coverage goes to
+`tests/test_e2e_accuracy_nightly.py` or the current AISim adapter tests, not to
+the frozen released-adapter fixture, and FPE coverage to the support-matrix tests.
+
+The partially retired `tools/support_matrix/support_matrix.py` also goes only to
+the manual report. Adapt upstream inventory and `MatrixTask` changes to the
+retained FPE support matrix without restoring the Task-based runner.
 
 ## Source provenance
 

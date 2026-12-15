@@ -99,7 +99,81 @@ requirement, pinned thread caps, byte-reproducible output, and
 all-payloads-before-any-write. `TestGoldenComparisonGuards` proves the
 comparison itself still bites.
 
-### GLM-5.3-Flash Ops data and the fleet `next` slot
+### Kimi-K3 duplicate all-reduce correction in PR #436
+
+Commit `4474707fd84e5ff09d7025c5e93bb6c564fb60a1` refreshes **24 numeric
+values in three cases**, across ten numeric records. The two B200
+aggregate/disaggregated error records remain errors. The fixture has 72
+cases. The decreases range from **2.343347% to 3.205228%**; the earlier PR
+summary's 22-value count and 1.3–3.7% range do not describe this commit.
+Both B300 aggregate records change, and all three mixed records are numeric.
+
+[The full-precision delta table](../../../../benchmarks/evidence/pr436-kimi-k3/golden-delta.json)
+contains every parent/head pair, signed delta and percentage, original pin
+revision, live result with the proxy restored, and causal decomposition.
+Its parent is `08f2e7372b8ef40e62259abdd102f87cc095260f`, so the B300
+static-context pair is **96.998 → 94.725 ms** for both cases. The
+87.881 → 88.761 ms pair in the historical section below belongs to an
+earlier data promotion, not this refresh.
+
+The causal experiment keeps Rust and the packaged systems tree fixed.
+Restoring only `attn_ar_modeled=False` on Kimi-K3 pre-dispatch operations
+matches the `_ffn_ops` builder extracted from main commit
+`93105851352b5801bc9b542b7c0592fd977fa62d` on all twelve surfaces.
+Restoring the candidate builder reproduces all refreshed values. Static
+context/generation reductions are 3.394/0.414 ms on B200 and
+2.273/0.412 ms on B300. Only the two B300 mixed records also include
+pre-existing frozen-reference drift: −1.020132420748 ms (DSPARK) and
+−1.028941501120 ms (nospec), separately from proxy removal of
+−2.287870177813 ms and −2.275042101690 ms. The residuals satisfy the
+unchanged 1% parity tolerance. No profile tables change between the parent
+and refreshed commit; this experiment does not assign those historical
+residuals to a particular earlier table import.
+
+The refresh used an optimized release wheel built from the clean input
+commit `08f2e7372b8ef40e62259abdd102f87cc095260f`, with `--release --locked
+--auditwheel skip` and the package's `extension-module,jemalloc` features
+(opt-level 3, thin LTO, one codegen unit). The wheel SHA-256 is
+`6cebbf7c6b0fe705c5b1285a0e0acddbc4354bc151fa59333bec83b848b67f0d`;
+the loaded `_runtime.abi3.so` SHA-256 is
+`3d541cb5c7aab8f1212232359cd49892c569aeb1ed5a4e0e0fc1fb12969fdc81`.
+Verification at `0033560960cbc75d4556a6a8784dc63eb13d7bec` reused that
+saved wheel: its source edits were confined to a `#[cfg(test)]` PyO3 API
+correction and evidence files. Later merges of main require a rebuilt wheel.
+These are predicted latencies from shipped tables, not measured serving
+accuracy or a verified torch-profiler trace.
+
+At the clean input commit, with that wheel installed, the recorded refresh
+command was the following (`python` was the scratch virtual environment's
+Python 3.12):
+
+```bash
+python crates/core/parity_tests/perfmodel/pin_goldens.py --refresh \
+  kimi-k3-b200-vllm-nospec::agg kimi-k3-b200-vllm-nospec::disagg \
+  kimi-k3-b200-vllm-nospec::mixed kimi-k3-b200-vllm-nospec::static \
+  kimi-k3-b300-sglang-next-dspark-nextn7::agg \
+  kimi-k3-b300-sglang-next-dspark-nextn7::disagg \
+  kimi-k3-b300-sglang-next-dspark-nextn7::mixed \
+  kimi-k3-b300-sglang-next-dspark-nextn7::static \
+  kimi-k3-b300-sglang-next-nospec::agg \
+  kimi-k3-b300-sglang-next-nospec::disagg \
+  kimi-k3-b300-sglang-next-nospec::mixed \
+  kimi-k3-b300-sglang-next-nospec::static
+```
+
+To verify these historical committed pairs and reproduce the causal experiment
+without rewriting fixtures, use the source at `0033560960` and the matching
+optimized wheel above, then run from that checkout's repository root:
+
+```bash
+python benchmarks/evidence/pr436-kimi-k3/verify_golden_delta.py
+```
+
+### Historical GLM-5.3-Flash Ops data and the fleet `next` slot
+
+This section records the earlier data promotion at `9a08d155`; its before/after
+values and statements about unchanged aggregate/error records are historical.
+PR #436's later refresh is accounted for separately above.
 
 Packaging the GLM-5.3-Flash Ops tables makes SGLang 0.5.20 and vLLM 0.31.0
 the derived fleet `next` versions. The two Kimi-K3 B300 cases follow `next`,

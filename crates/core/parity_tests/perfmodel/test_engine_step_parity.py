@@ -742,6 +742,12 @@ def _safe_value(thunk) -> float | _ErrorSentinel:
 # Disagg surface definition, frozen with the goldens: the per-phase latency
 # correction scales of a single-point disagg estimate, and the TTFT correction
 # its rate-matching row applies to the prefill phase.
+# Source: the defaults of the AIC SDK that AISim 0.15.0 last shipped and that
+# is now removed (`python/aisim/src/aisim/sdk/`):
+# `Task.prefill_latency_correction` and `Task.decode_latency_correction`
+# (`task_v2.py`), and `Task.autoscale_ttft_correction_factor` (`task_v2.py`,
+# also `picking.py` and `sweep.py`). They are pinned here because the goldens
+# were captured with them; do not change them.
 DISAGG_PREFILL_LATENCY_CORRECTION_SCALE = 1.1
 DISAGG_DECODE_LATENCY_CORRECTION_SCALE = 1.08
 DISAGG_TTFT_CORRECTION_FACTOR = 1.8
@@ -2606,9 +2612,11 @@ class TestRustEngineStepFpmHybridParity:
 
 class TestRustEngineStepFpmParity:
     @pytest.mark.parametrize("database_mode", ["SILICON", "HYBRID"])
-    def test_auto_skips_absent_op_tables(self, fpm_systems_root, database_mode):
+    def test_auto_skips_absent_op_tables(self, fpm_systems_root, database_mode, needs_model_config):
         from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
+        # Without the model's configuration the automatic mode moves on to the next estimator.
+        needs_model_config(_FPM_MODEL)
         cfg = ForwardPassPerfModelConfig(
             model=_FPM_MODEL,
             system="b200_sxm",

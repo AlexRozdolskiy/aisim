@@ -289,6 +289,19 @@ def test_supervisor_rejects_online_warmup_before_overwrite(tmp_path, monkeypatch
     assert prior.read_bytes() == b"previous valid results\n"
 
 
+@pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
+def test_prediction_api_rejects_online_warmup_as_the_cli_does(policy):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+
+    raw = {"engine": {"model": "example/model", "hardware": "h200_sxm", "workers": {"aggregated": {}}}}
+    raw["traffic"] = traffic()
+    raw["traffic"]["load"]["agentic_warmup_policy"] = policy
+    config = CorePredictionConfig.model_validate(raw)
+    with pytest.raises(ValueError, match=f"{policy} requires offline execution"):
+        prediction_to_replay_spec(config, execution_mode="online")
+
+
 @pytest.mark.parametrize(
     "probe,code,reason",
     [

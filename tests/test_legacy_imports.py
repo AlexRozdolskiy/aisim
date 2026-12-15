@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
         ("aisimulate.config", "aisim.config"),
         ("aisimulate.runner", "aisim.runner"),
         ("aisimulate._runtime", "aisim._runtime"),
-        ("aisimulate.sdk.memory", "aisim.sdk.memory"),
+        ("aisimulate.config.engine", "aisim.config.engine"),
         ("aisimulate_core", "aisim_core"),
         ("aisimulate_core.sdk.common", "aisim_core.sdk.common"),
         ("aisimulate_core._native", "aisim_core._native"),

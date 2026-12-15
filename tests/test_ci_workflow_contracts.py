@@ -32,7 +32,15 @@ from scripts.ci import check_python_licenses as python_licenses
 from scripts.ci import generate_license_evidence as license_evidence
 from scripts.ci import select_full_ci as full_ci_selector
 from scripts.ci.check_application_test_inventory import Inventory, assignment
-from scripts.ci.require_fast_ci import REQUIRED_JOBS, GateError, latest_run, require_fast_ci, verify_jobs
+from scripts.ci.require_fast_ci import (
+    REQUIRED_JOBS,
+    GateError,
+    TransientApiError,
+    github_api,
+    latest_run,
+    require_fast_ci,
+    verify_jobs,
+)
 from scripts.ci.select_full_ci import COMPONENTS, select_components
 from scripts.performance import select_forward_perf as forward_perf
 from scripts.release import build_manylinux_wheel as manylinux_builder
@@ -744,6 +752,129 @@ def test_fast_prerequisite_api_failure_never_becomes_success():
         _require_fast(api)
 
 
+@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["list-runs", "read-jobs", "recheck-run"])
+def test_fast_prerequisite_restarts_verification_after_a_transient_read(failed_read):
+    calls = []
+    sleeps = []
+
+    def api(endpoint):
+        kind = "jobs" if "/jobs?" in endpoint else "runs"
+        calls.append(kind)
+        if len(calls) == failed_read:
+            raise TransientApiError("HTTP 503")
+        return [{"jobs": _fast_jobs()}] if kind == "jobs" else [{"workflow_runs": [_fast_run()]}]
+
+    assert _require_fast(api, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append) == _fast_run()
+    probe = ["runs", "jobs", "runs"]
+    assert calls == probe[:failed_read] + probe
+    assert sleeps == [5]
+
+
+def test_fast_prerequisite_reports_the_last_transient_error_at_the_deadline():
+    sleeps = []
+
+    def api(_):
+        raise TransientApiError("HTTP 503")
+
+    with pytest.raises(GateError, match="HTTP 503") as error:
+        _require_fast(api, timeout=20, interval=15, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert "20s" in str(error.value)
+    assert sum(sleeps) == 20
+
+
+def test_fast_prerequisite_rejects_failed_rerun_after_transient_final_recheck():
+    responses = iter(
+        [
+            [{"workflow_runs": [_fast_run()]}],
+            [{"jobs": _fast_jobs()}],
+            TransientApiError("HTTP 503"),
+            [{"workflow_runs": [_fast_run(run_attempt=2, conclusion="failure")]}],
+        ]
+    )
+
+    def api(_):
+        response = next(responses)
+        if isinstance(response, TransientApiError):
+            raise response
+        return response
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    ("response", "transient"),
+    [
+        ("gh: Service Unavailable (HTTP 503)", True),
+        ("gh: Too Many Requests (HTTP 429)", True),
+        ("gh: API rate limit exceeded (HTTP 403)", True),
+        ("gh: unexpected EOF", True),
+        ("gh: read tcp: connection reset by peer", True),
+        (subprocess.TimeoutExpired("gh", 5), True),
+        ("gh: Resource not accessible by integration (HTTP 403)", False),
+        ("gh: Bad credentials (HTTP 401)", False),
+        ("gh: Not Found (HTTP 404)", False),
+        (
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout='HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"jobs":'
+            ),
+            False,
+        ),
+        (FileNotFoundError("gh"), False),
+    ],
+)
+def test_fast_prerequisite_classifies_github_api_errors(response, transient):
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        if isinstance(response, str):
+            raise subprocess.CalledProcessError(1, command, stderr=response)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with patch.object(subprocess, "run", run), pytest.raises(GateError) as error:
+        github_api("repos/ai-dynamo/aisim/actions/runs", timeout=5)
+    assert isinstance(error.value, TransientApiError) is transient
+
+
+def test_fast_prerequisite_reads_response_headers_and_json_for_each_page():
+    pages = [{"jobs": _fast_jobs()[:2]}, {"jobs": _fast_jobs()[2:]}]
+    output = "\n".join("HTTP/2.0 200 OK\nContent-Type: application/json\n\n" + json.dumps(page) for page in pages)
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, stdout=output)) as run:
+        endpoint = "repos/ai-dynamo/aisim/actions/runs/10/jobs"
+        assert github_api(endpoint) == pages
+    assert run.call_args.args[0] == ["gh", "api", "--paginate", "--include", endpoint]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "stderr"),
+    [
+        ("429 Too Many Requests", "Retry-After: 180", "gh: Too Many Requests (HTTP 429)"),
+        (
+            "403 Forbidden",
+            "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1180",
+            "gh: API rate limit exceeded (HTTP 403)",
+        ),
+    ],
+)
+def test_fast_prerequisite_observes_final_page_rate_limit_even_when_it_outlasts_the_gate(status, headers, stderr):
+    output = (
+        'HTTP/2.0 200 OK\nX-RateLimit-Remaining: 15\nX-RateLimit-Reset: 1050\n\n{"workflow_runs": []}\n'
+        f'HTTP/2.0 {status}\n{headers}\n\n{{"message": "rate limited"}}'
+    )
+    failed = subprocess.CalledProcessError(1, ["gh"], output=output, stderr=stderr)
+    sleeps = []
+    with patch("time.time", return_value=1000), patch.object(subprocess, "run", side_effect=failed) as run:
+        with pytest.raises(TransientApiError) as error:
+            github_api("repos/ai-dynamo/aisim/actions/workflows/fast-ci.yml/runs")
+        assert error.value.minimum_wait == 180
+        run.reset_mock()
+        with pytest.raises(GateError):
+            _require_fast(None, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append)
+        assert run.call_count == 1
+    assert sum(sleeps) <= 20
+
+
 def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     run = _fast_run(head_branch="codex/manual", event="workflow_dispatch")
     jobs = _fast_jobs()
@@ -755,12 +886,13 @@ def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     gh.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        "assert sys.argv[1:4] == ['api', '--paginate', '--slurp']\n"
+        "assert sys.argv[1:4] == ['api', '--paginate', '--include']\n"
         "if os.environ['TEST_API_FAILURE'] == 'true': sys.exit(1)\n"
         "data = json.loads(pathlib.Path(os.environ['TEST_API_FIXTURE']).read_text())\n"
         "with open(os.environ['TEST_API_CALLS'], 'a') as stream: stream.write(sys.argv[-1] + '\\n')\n"
-        "print(json.dumps([{'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
-        "else {'workflow_runs': [data['run']]}]))\n"
+        "print('HTTP/2.0 200 OK\\nContent-Type: application/json\\n')\n"
+        "print(json.dumps({'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
+        "else {'workflow_runs': [data['run']]}))\n"
     )
     gh.chmod(0o755)
     summary = tmp_path / "summary.md"
@@ -1176,6 +1308,24 @@ def test_public_network_jobs_run_on_github_hosted_runners(workflow_name: str, jo
         assert targets == {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 
 
+def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> None:
+    # AISim distributes no model configuration and a hosted job receives no secret. The KV-cache
+    # round trip opens no connection, so without this download it has no configuration to read.
+    steps = _workflow("ci.yml")["jobs"]["rust-feature-modes"]["steps"]
+    names = [step.get("name") for step in steps]
+    fetch = names.index("Download the public model configurations the embedded tests read")
+    assert fetch < names.index("Test with Python embedding enabled")
+    command = steps[fetch]["run"].split()
+    assert command[:5] == ["aisim", "data", "fetch", "--category", "model-config"]
+    assert set(command[command.index("--model") + 1].split(",")) == {
+        "MiniMaxAI/MiniMax-M2.5",  # the engine round trips in py.rs and embedded_round_trip.rs
+        "Qwen/Qwen3-0.6B",  # the replay and op-level iteration tests in python.rs
+        "Qwen/Qwen3-32B",  # the KV-cache round trip
+        "Qwen/Qwen3.8-2.4T-A95B-FP8",  # the phase-evidence bridge in python.rs
+        "openai/gpt-oss-20b",  # the decoder that the nested-wrapper KV-cache case wraps
+    }
+
+
 def test_full_ci_owns_migrated_expensive_suites() -> None:
     jobs = _workflow("ci.yml")["jobs"]
 
@@ -1441,9 +1591,9 @@ def test_full_ci_aggregate_checks_every_declared_dependency() -> None:
 def test_fast_ci_owns_static_and_workflow_contract_checks() -> None:
     jobs = _workflow("fast-ci.yml")["jobs"]
 
-    policy_commands = _run_commands(jobs["policy"])
+    contract_step = next(s for s in jobs["policy"]["steps"] if s.get("name") == "Check active workflow contracts")
     static_commands = _run_commands(jobs["python-static"])
-    assert "tests/test_ci_workflow_contracts.py" in policy_commands
+    assert "tests/test_ci_workflow_contracts.py" in contract_step["env"]["WORKFLOW_CONTRACT_TESTS"].split()
     assert "python/aisim/src" in static_commands
     assert "ruff format --check" in static_commands
     assert "python -m compileall" in static_commands
@@ -1568,7 +1718,9 @@ def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
 
     assert "COPY python/aisim/collector/ /workspace/python/aisim/collector/" in dockerfile
     assert "ln -s ../src" not in dockerfile
-    assert "test -d /workspace/python/aisim/src/aisim_core/model_configs" in dockerfile
+    assert "model_configs" not in dockerfile  # AISim distributes no model configuration
+    assert '"/model_configs/"' in installed_verifier
+    assert "model configuration files must not be packaged" in release_verifier
     assert "test -d /workspace/python/aisim/src/aisim_core/systems" in dockerfile
     assert '"cases/**/*.yaml"' in release_verifier
     assert '"fpm_forward/**/*.py"' in release_verifier
@@ -4423,11 +4575,8 @@ def test_nightly_license_baseline_accepts_identical_duplicates(tmp_path):
     assert _nightly_license_report(tmp_path, crates, prior * 2)[1] == []
 
 
-@pytest.mark.parametrize(
-    "bundled",
-    [[], [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]],
-)
-def test_nightly_license_inventory_rejects_empty_or_wrong_type_bundled_rows(tmp_path, bundled):
+def test_nightly_license_inventory_rejects_wrong_type_bundled_rows(tmp_path):
+    bundled = [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]
     with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
         _nightly_license_report(tmp_path, [], bundled=bundled)
     assert not (tmp_path / "deps-diff.csv").exists()
@@ -4672,9 +4821,10 @@ def test_nightly_osrb_reports_require_both_architecture_inventories(tmp_path, ar
         _nightly_license_report(tmp_path, [], bundled_arches=arches)
 
 
-def test_nightly_osrb_reports_reject_empty_bundled_inventory(tmp_path):
-    with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
-        _nightly_license_report(tmp_path, [], bundled=[])
+def test_nightly_osrb_reports_accept_a_wheel_without_bundled_configs(tmp_path):
+    # AISim distributes no model configuration: each architecture's report exists and has no row.
+    inventory, _ = _nightly_license_report(tmp_path, [], bundled=[])
+    assert not [row for row in inventory if row["dependency_type"] == "bundled_model_config"]
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])

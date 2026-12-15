@@ -207,6 +207,8 @@ exact PR head first, including rejection of shadow `.github/CODEOWNERS` and
 when that commit's tree differs from the head. Identical trees reuse the head
 result. Both checks use the same ownership-test, full-tree coverage, and
 generated-file validation commands. Other policy checks run once on the head.
+The contract test step reads the test paths from the workflow at the checked-out
+commit, so a newer proposed merge cannot require files that only exist on the base.
 Pushes and manual runs validate their exact target. The required `codeowners`
 status and its Infra/maintainer review routing remain in place.
 
@@ -256,7 +258,10 @@ for the latest Fast run on the exact branch and SHA. A push requires a Fast push
 run on that branch; manual Full CI accepts a same-branch Fast push or manual run.
 It verifies the current attempt and every job, rejects missing/failed/skipped or
 wrong-commit evidence, and rechecks for a newer run or attempt before succeeding.
-API errors fail closed. Draft PR aggregate success cannot satisfy this gate.
+Temporary connection errors, rate limits, and transient HTTP errors restart
+verification within the same ten-minute deadline. Permission errors, invalid
+responses, and missing evidence at the deadline fail the gate. Draft PR
+aggregate success cannot satisfy this gate.
 The summary links the standalone run used as evidence.
 
 Fast CI runs alongside Full CI on lifecycle and trusted-copy pushes. For a

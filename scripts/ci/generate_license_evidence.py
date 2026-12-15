@@ -60,7 +60,9 @@ def inventory(directory: Path, *, include_bundled: bool = False) -> list[dict[st
         for filename in bundled:
             with filename.open(newline="") as stream:
                 entries = list(csv.DictReader(stream))
-            if not entries or any(row["dependency_type"] != "bundled_model_config" for row in entries):
+            # AISim distributes no model configuration, so a report without rows is the expected one. The report
+            # itself must exist for each architecture: a wheel that packaged a configuration would list it here.
+            if any(row["dependency_type"] != "bundled_model_config" for row in entries):
                 raise SystemExit("invalid bundled configuration inventory")
             rows.extend(entries)
     with (directory / "cargo-metadata.json").open() as stream:

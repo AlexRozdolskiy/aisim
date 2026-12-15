@@ -1234,6 +1234,9 @@ pub struct Engine {
     /// `(nextn + 1)` exactly as Python `_run_generation_phase:200`
     /// (`batch_size = batch_size * (model._nextn + 1)`). 0 disables scaling.
     nextn: u32,
+    /// Captured CUDA-graph decode batch sizes (strictly ascending logical
+    /// request counts). Empty disables CUDA-graph batch padding.
+    cuda_graph_batch_sizes: Vec<u32>,
     pub(crate) profile_snapshot: Option<tempfile::TempDir>,
     profile_phase: Option<ForwardPassWorkerType>,
     legacy_profile: bool,
@@ -1367,6 +1370,15 @@ impl Engine {
             ));
         }
         crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
+        crate::perfmodel::config::validate_cuda_graph_batch_sizes(
+            &spec.engine.cuda_graph_batch_sizes,
+            &spec.engine.backend,
+            spec.engine
+                .speculative
+                .as_ref()
+                .and_then(|s| s.nextn)
+                .unwrap_or(0),
+        )?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {
@@ -1458,6 +1470,7 @@ impl Engine {
             generation_ops: spec.generation_ops,
             db,
             nextn,
+            cuda_graph_batch_sizes: spec.engine.cuda_graph_batch_sizes,
             profile_snapshot: None,
             profile_phase: match spec
                 .engine
@@ -2238,9 +2251,7 @@ impl Engine {
             ));
         }
         self.reject_full_round_surface("static generation trajectories")?;
-        let bs = runtime
-            .batch_size
-            .saturating_mul(self.nextn.saturating_add(1));
+        let bs = self.padded_decode_packed_batch(runtime.batch_size);
         let stride = stride.max(1);
         let mut total = 0.0_f64;
         if runtime.osl <= 1 {
@@ -3074,7 +3085,7 @@ impl Engine {
             };
             return self.run_generation_phase(&rt, DEFAULT_STATIC_STRIDE);
         }
-        let effective_batch = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
+        let effective_batch = self.padded_decode_packed_batch(gen_tokens);
         let s = isl.max(1).saturating_add(osl.max(1) / 2).saturating_add(1);
         run_generation_ops_step(
             &self.generation_ops,
@@ -3323,7 +3334,7 @@ impl Engine {
                         query_generation_op(
                             op,
                             &sol_db,
-                            batch_size.saturating_mul(self.nextn.saturating_add(1)),
+                            self.padded_decode_packed_batch(batch_size),
                             1,
                             context_length.saturating_add(1),
                             1.0,
@@ -3692,7 +3703,7 @@ impl Engine {
         if gen_tokens == 0 {
             return Ok(out.into_values());
         }
-        let effective_batch = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
+        let effective_batch = self.padded_decode_packed_batch(gen_tokens);
         let s = isl.max(1).saturating_add(osl.max(1) / 2).saturating_add(1);
         run_generation_ops_step_beamed_with(
             &self.generation_ops,
@@ -3990,6 +4001,102 @@ impl Engine {
             .map(|estimate| estimate.native_latency_ms.unwrap())
     }
 
+    fn resolve_cuda_graph_logical_batch(&self, logical_batch: u32) -> Option<u32> {
+        if logical_batch == 0
+            || self.cuda_graph_batch_sizes.is_empty()
+            || self.fpm_split().is_some()
+        {
+            return None;
+        }
+        self.cuda_graph_batch_sizes
+            .iter()
+            .copied()
+            .find(|&size| size >= logical_batch)
+    }
+
+    fn padded_decode_packed_batch(&self, logical_batch: u32) -> u32 {
+        let effective_logical = self
+            .resolve_cuda_graph_logical_batch(logical_batch)
+            .unwrap_or(logical_batch);
+        effective_logical.saturating_mul(self.nextn.saturating_add(1))
+    }
+
+    /// Pad decode-only iterations to the smallest captured CUDA-graph batch
+    /// size covering the group's max logical decode batch. Under attention DP,
+    /// all ranks pad in lockstep (idle ranks receive a dummy batch at the group
+    /// mean KV). Prefill/mixed iterations and batches above the largest
+    /// captured size stay unpadded (eager).
+    fn pad_cuda_graph_iteration<'a>(
+        &self,
+        metrics_by_rank: &'a [ForwardPassMetrics],
+    ) -> Result<Cow<'a, [ForwardPassMetrics]>, AicError> {
+        if self.cuda_graph_batch_sizes.is_empty() || self.fpm_split().is_some() {
+            return Ok(Cow::Borrowed(metrics_by_rank));
+        }
+        if metrics_by_rank
+            .iter()
+            .any(|m| m.scheduled_requests.sum_prefill_tokens > 0)
+        {
+            return Ok(Cow::Borrowed(metrics_by_rank));
+        }
+        let verify_width = self.nextn.saturating_add(1).max(1);
+        let max_logical = metrics_by_rank
+            .iter()
+            .map(|m| {
+                m.scheduled_requests
+                    .num_decode_requests
+                    .div_ceil(verify_width)
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(padded_logical) = self.resolve_cuda_graph_logical_batch(max_logical) else {
+            return Ok(Cow::Borrowed(metrics_by_rank));
+        };
+        let padded_packed = padded_logical.checked_mul(verify_width).ok_or_else(|| {
+            AicError::InvalidEngineConfig("CUDA-graph padded decode batch overflows u32".into())
+        })?;
+        let dp = metrics_by_rank.len() > 1;
+        if metrics_by_rank
+            .iter()
+            .all(|m| m.scheduled_requests.num_decode_requests == padded_packed)
+        {
+            return Ok(Cow::Borrowed(metrics_by_rank));
+        }
+        let (sum_kv, sum_req) = metrics_by_rank.iter().fold((0u64, 0u64), |(kv, req), m| {
+            (
+                kv + u64::from(m.scheduled_requests.sum_decode_kv_tokens),
+                req + u64::from(m.scheduled_requests.num_decode_requests),
+            )
+        });
+        let group_mean_kv = if sum_req > 0 { sum_kv / sum_req } else { 0 };
+        let mut padded = Vec::with_capacity(metrics_by_rank.len());
+        for m in metrics_by_rank {
+            let mut out = m.clone();
+            let reqs = out.scheduled_requests.num_decode_requests;
+            if (!dp && reqs == 0) || reqs == padded_packed {
+                padded.push(out);
+                continue;
+            }
+            let mean_kv = if reqs > 0 {
+                u64::from(out.scheduled_requests.sum_decode_kv_tokens) / u64::from(reqs)
+            } else {
+                group_mean_kv
+            };
+            let padded_kv = mean_kv
+                .checked_mul(u64::from(padded_packed))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    AicError::InvalidEngineConfig(
+                        "CUDA-graph padded KV token total exceeds u32::MAX".into(),
+                    )
+                })?;
+            out.scheduled_requests.num_decode_requests = padded_packed;
+            out.scheduled_requests.sum_decode_kv_tokens = padded_kv;
+            padded.push(out);
+        }
+        Ok(Cow::Owned(padded))
+    }
+
     pub(crate) fn forward_pass_estimate(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -3997,6 +4104,7 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<crate::ForwardPassEstimate, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let metrics_by_rank = self.pad_cuda_graph_iteration(metrics_by_rank)?;
         let mut max_latency = 0.0_f64;
         let mut max_rank = None;
         let mut ranks = Vec::new();
@@ -4063,10 +4171,11 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let metrics_by_rank = self.pad_cuda_graph_iteration(metrics_by_rank)?;
         let lone = metrics_by_rank.len() == 1;
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
-        for metrics in metrics_by_rank {
+        for metrics in metrics_by_rank.iter() {
             let rank = if lone {
                 Arc::new(self.price_rank(metrics, Some(detail), coverage.as_deref_mut())?)
             } else {
@@ -4847,7 +4956,228 @@ pub(crate) mod tests {
             tolerate_dirless_version: false,
             database_mode: Default::default(),
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
             extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn cuda_graph_padding_pads_decode_only_and_locksteps_dp_ranks() {
+        let mut cfg = fixture_engine_config(Some(3));
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.cuda_graph_batch_sizes = vec![1, 2, 4, 8, 16];
+        let op = Op::Elementwise(ElementwiseOp::new("ew", 4096.0));
+        let spec = EngineSpec::new(cfg, vec![op.clone()], vec![op]);
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        let decode = |logical_batch: u32, kv_per_req: u32| ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: logical_batch * 4,
+                sum_decode_kv_tokens: logical_batch * 4 * kv_per_req,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Logical batch 5 pads to captured size 8 (32 packed tokens).
+        let padded = engine.forward_pass_time_ms(&[decode(5, 1024)]).unwrap();
+        let exact_8 = engine.forward_pass_time_ms(&[decode(8, 1024)]).unwrap();
+        assert!((padded - exact_8).abs() < 1e-12);
+
+        // Attention DP: rank 0 at batch 5 + rank 1 idle both pad to 8.
+        let dp = engine
+            .forward_pass_ranks(
+                &[decode(5, 1024), ForwardPassMetrics::default()],
+                RankDetail::Values,
+                None,
+            )
+            .unwrap();
+        assert_eq!(dp.ranks.len(), 2);
+        assert!((dp.ranks[0].latency_ms - exact_8).abs() < 1e-12);
+        assert!((dp.ranks[1].latency_ms - exact_8).abs() < 1e-12);
+
+        // Above max captured size (20 > 16): stays eager/unpadded (80 vs 64 tokens).
+        let eager = engine.forward_pass_time_ms(&[decode(20, 1024)]).unwrap();
+        let exact_16 = engine.forward_pass_time_ms(&[decode(16, 1024)]).unwrap();
+        assert!(eager > exact_16);
+
+        // Mixed step (prefill + decode): never padded.
+        let mut mixed = decode(5, 1024);
+        mixed.scheduled_requests.num_prefill_requests = 1;
+        mixed.scheduled_requests.sum_prefill_tokens = 12;
+        let mixed_ms = engine.forward_pass_time_ms(&[mixed]).unwrap();
+        // Combined tokens = 12 + 20 = 32 == exact_8 tokens, whereas padding 5->8 would yield 12 + 32 = 44.
+        assert!((mixed_ms - exact_8).abs() < 1e-12);
+
+        // Static and per-op decode paths share the same capture-size resolution.
+        let static_5 = engine.predict_decode_latency(5, 1024, 2).unwrap();
+        let step_5 = engine.decode_step_latency(5, 1024, 1, 1.0).unwrap();
+        let per_op_5: f64 = engine
+            .decode_step_per_op_with_metadata(5, 1024, 1, 1.0)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.1)
+            .sum();
+        assert!((static_5 - exact_8).abs() < 1e-12);
+        assert!((step_5 - exact_8).abs() < 1e-12);
+        assert!((per_op_5 - exact_8).abs() < 1e-12);
+
+        // Static decode diagnostics must price both latency and SOL at the padded batch.
+        let diag_5 = engine.static_phase_diagnostics(5, 1024, 0, false).unwrap();
+        assert_eq!(diag_5.len(), 1);
+        assert!((diag_5[0].latency_ms - exact_8).abs() < 1e-12);
+        let sol_5 = diag_5[0].details.sol.as_ref().expect("SOL diagnostics");
+        assert!((sol_5.latency_ms - exact_8).abs() < 1e-12);
+        assert!((sol_5.memory_ms - exact_8).abs() < 1e-12);
+
+        // Above-max stays eager and empty batch stays zero on static paths.
+        assert!((engine.predict_decode_latency(20, 1024, 2).unwrap() - eager).abs() < 1e-12);
+        assert_eq!(engine.decode_step_latency(0, 1024, 1, 1.0).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn cuda_graph_padding_rejects_kv_total_u32_overflow() {
+        let mut cfg = fixture_engine_config(Some(3));
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.cuda_graph_batch_sizes = vec![8192];
+        let spec = EngineSpec::new(cfg, generation_ops(), generation_ops());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        // 4096 packed reqs -> logical 1024 -> padded logical 8192 -> 32768 packed.
+        // mean_kv = 2_147_483_648 / 4096 = 524_288; 524_288 * 32768 > u32::MAX.
+        let overflow = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: 4096,
+                sum_decode_kv_tokens: 2_147_483_648,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.forward_pass_time_ms(&[overflow]),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+
+        // Representable padded KV total still succeeds.
+        let ok = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: 4096,
+                sum_decode_kv_tokens: 4096 * 128,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(engine.forward_pass_time_ms(&[ok]).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn prefill_logits_all_gather_prices_per_request_not_per_token() {
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        let ops = vec![
+            Op::Nccl(crate::operators::NcclOp::new(
+                "context_logits_ag",
+                1.0,
+                151_936.0,
+                4,
+                "all_gather",
+            )),
+            Op::Nccl(crate::operators::NcclOp::new(
+                "draft_logits_ag",
+                1.0,
+                151_936.0,
+                4,
+                "all_gather",
+            )),
+        ];
+        let spec = EngineSpec::new(cfg, ops, Vec::new());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        let one_tok = engine.predict_prefill_latency(2, 1, 0).unwrap();
+        let multi_tok = engine.predict_prefill_latency(2, 128, 0).unwrap();
+        assert!(one_tok > 0.0);
+        assert!((multi_tok - one_tok).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cuda_graph_batch_sizes_rejects_zero_unsorted_and_non_trtllm() {
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let db = Arc::new(db);
+        for (backend, nextn, bad) in [
+            (BackendKind::Trtllm, None, vec![0, 4]),
+            (BackendKind::Trtllm, None, vec![4, 4]),
+            (BackendKind::Trtllm, None, vec![8, 4]),
+            (BackendKind::Trtllm, Some(3), vec![1_073_741_824]),
+            (BackendKind::Vllm, None, vec![1, 4]),
+            (BackendKind::Sglang, None, vec![1, 4]),
+        ] {
+            let mut cfg = fixture_engine_config(nextn);
+            cfg.backend = backend;
+            cfg.database_mode = DatabaseMode::Sol;
+            cfg.cuda_graph_batch_sizes = bad;
+            let spec = EngineSpec::new(cfg, Vec::new(), Vec::new());
+            assert!(matches!(
+                Engine::build(spec, Arc::clone(&db)),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
         }
     }
 

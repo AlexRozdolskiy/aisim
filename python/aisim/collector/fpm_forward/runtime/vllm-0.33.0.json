@@ -27,6 +27,7 @@
       "vllm/v1/attention/backends/gdn_attn.py": "90f67d9fa8b06fd531579ed1198678c3251baabb47a7b0c9dfdc828d4361ec5e",
       "vllm/v1/attention/backends/mamba2_attn.py": "796d2e0d74d668e756094e4b64dd1cd8c82b766740f7f71cf179fd2a47999350",
       "vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py": "8750f5fb8c64b92ed1f59c522b2cba6aa4cf255480cd70b49ca07152a15cc485",
+      "vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py": "480f2060f82313f32e149af00e8e988d01e37b95e96e45a696c07b25b7a32327",
       "vllm/v1/attention/backends/mla/indexer.py": "6457fb5a755ca53addce7731cb56770493371ad9f3728251e7ff33515b67965c",
       "vllm/model_executor/layers/mamba/abstract.py": "08506d9dc3e1a58d42a72cb80c81e32a51d4bda7f7be2551d355db19a0d02f9d",
       "vllm/model_executor/layers/mamba/kda_checkpoint.py": "a3aa0c7a9783d0ca760bbe281833525fe51b94a2c296a8c575a73ee0af3739bc",

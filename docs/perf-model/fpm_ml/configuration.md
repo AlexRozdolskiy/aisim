@@ -80,9 +80,9 @@ mark which requests decode (vLLM sorts them by KV length), so at least
 `sum_prefill_tokens` must fit that many decode requests at the allowed
 widths. The stock SGLang decode
 hook lists 1 for every request, so its MTP captures are rejected.
-Aggregate-only captures carry no widths. The trained depth must be 0 to 5, the
-range a configuration accepts; `metadata.nextn` itself must fit in the
-loader's `u32`.
+Aggregate-only captures carry no widths. Learned FPM training supports depths
+0 to 5. Use operation-level timing to replay registered MTP at depth 6 or 7.
+`metadata.nextn` itself must fit in the loader's `u32`.
 
 `nextn: N` and an MTP scheme of depth N are one deployment identity: an
 artifact's `metadata.identity` and a checkpoint's identity record the scheme as
