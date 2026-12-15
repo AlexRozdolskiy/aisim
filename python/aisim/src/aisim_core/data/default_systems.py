@@ -191,8 +191,17 @@ def default_backend_version(
     with _pin_download_budget(out, pin):
         index, default_policy = _version_policy(pin, transport, out, allow_legacy_local=True)
         document = default_policy if policy is None else policy
+        explicit_next = None
+        current = (document.get("defaults") or {}).get(backend, {}).get("current")
+        overrides = document.get("overrides") or {}
+        if requested == "next" and current and overrides.get(system, {}).get(backend) is None:
+            # Explicit measurements establish a lower bound. Older default
+            # releases and the same literal cannot change next, even when cold
+            # or unavailable offline. Frozen systems do not advertise next.
+            frozen = frozenset(hw for hw, settings in overrides.items() if settings.get(backend))
+            explicit_next = _derive_fleet_next(extra_roots, backend, current, frozen)
         next_versions = (
-            _measurement_versions(index, pin, transport, out, system, backend, document)
+            _measurement_versions(index, pin, transport, out, system, backend, document, lower_bound=explicit_next)
             if requested == "next"
             else None
         )
@@ -202,14 +211,8 @@ def default_backend_version(
     version = _slot_version(
         system, backend, requested, versions, document, snapshot_backed=True, next_versions=next_versions
     )
-    if requested == "next":
-        # Verified manifests supply default-fleet measurements; explicit roots add
-        # their actual measured versions. Reuse the SDK's override exclusion
-        # and next derivation, without materializing placeholder tables.
-        frozen = frozenset(hw for hw, settings in (document.get("overrides") or {}).items() if settings.get(backend))
-        newer = _derive_fleet_next(extra_roots, backend, version, frozen)
-        if newer is not None:
-            version = max(version, newer, key=_version_sort_tuple)
+    if explicit_next is not None:
+        version = max(version, explicit_next, key=_version_sort_tuple)
     return version
 
 

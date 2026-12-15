@@ -238,3 +238,19 @@ def test_snapshot_policy_rejects_duplicate_keys_without_operation_data(tmp_path,
         pdb.get_version_slots("h200_sxm", "vllm", [str(tmp_path)], snapshot_backed=True)
     (tmp_path / "query_versions.yaml").write_text("defaults: {vllm: {current: '1.0'}}\n")
     assert pdb.get_version_slots("h200_sxm", "vllm", [str(tmp_path)], snapshot_backed=True)["current"] == "1.0"
+
+
+def test_snapshot_hardware_does_not_supply_policy_or_fleet_measurements(tmp_path):
+    policy, hardware = tmp_path / "policy", tmp_path / "hardware"
+    policy.mkdir()
+    hardware.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '1.0'}}\n")
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: '9.0'}}\n")
+    (hardware / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    _touch_data(hardware, "h200_sxm", "gemm", "vllm", "10.0")
+    assert pdb.get_version_slots("h200_sxm", "vllm", [str(policy)], snapshot_backed=True) is None
+    assert pdb.get_version_slots(
+        "h200_sxm", "vllm", [str(policy)], snapshot_backed=True, hardware_paths=[str(hardware)]
+    ) == {"current": "1.0", "next": "1.0"}
+    # Ordinary operation timing still needs data in its actual systems roots.
+    assert pdb.get_version_slots("h200_sxm", "vllm", [str(policy)], hardware_paths=[str(hardware)]) is None

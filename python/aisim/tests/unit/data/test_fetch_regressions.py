@@ -5,7 +5,7 @@
 
 import json
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -453,6 +453,9 @@ def hub_http(monkeypatch):
         initial_connect_error=False,
         missing_metadata=None,
         failed_transfer=None,
+        xet_transfer=None,
+        failed_xet_token=False,
+        redirect_artifacts=False,
     ):
         received = []
         requests = []
@@ -479,12 +482,32 @@ def hub_http(monkeypatch):
                     raise http.ReadTimeout("discard seven buffered bytes, then resume")
 
         def respond(request):
+            if "/xet-read-token/" in request.url.path:
+                if failed_xet_token:
+                    return http.Response(403)
+                return http.Response(
+                    200,
+                    headers={
+                        "X-Xet-Cas-Url": "https://cas.test",
+                        "X-Xet-Access-Token": "test-token",
+                        "X-Xet-Token-Expiration": "9999999999",
+                    },
+                )
             path = request.url.path.split(f"/resolve/{SHA}/", 1)[1]
             if request.method == "HEAD" and path == missing_metadata:
                 return http.Response(404)
             content = files[path]
             headers = {"X-Repo-Commit": SHA, "ETag": _sha(content), "Content-Length": str(len(content))}
             if request.method == "HEAD":
+                if redirect_artifacts:
+                    headers["Location"] = f"https://cdn.test/resolve/{SHA}/{path}"
+                if path == xet_transfer:
+                    headers.update(
+                        {
+                            "X-Xet-Hash": _sha(content),
+                            "X-Xet-Refresh-Route": f"https://huggingface.co/api/datasets/{REPO}/xet-read-token/{SHA}",
+                        }
+                    )
                 return http.Response(200, headers=headers)
             if path == failed_transfer:
                 return http.Response(503, content=b"download failed")
@@ -520,6 +543,57 @@ def hub_http(monkeypatch):
     yield setup
     for client in clients:
         client.close()
+
+
+@pytest.mark.parametrize("failed_token", [False, True])
+def test_hub_xet_credential_get_preserves_measured_failure_allowance(tmp_path, monkeypatch, hub_http, failed_token):
+    from huggingface_hub import file_download
+    from huggingface_hub.utils import _xet
+
+    from aisim_core.data.ensure import (
+        DataPin,
+        EnsuredData,
+        _fetch_pinned,
+        _pin_download_budget,
+        data_download_budget,
+    )
+
+    @contextmanager
+    def download_group(*, progress_callback, **_):
+        def download(*_):
+            progress_callback(
+                SimpleNamespace(
+                    total_bytes_completed=100,
+                    total_transfer_bytes_completed=80,
+                    total_bytes_completion_rate=100,
+                    total_transfer_bytes_completion_rate=80,
+                    total_bytes=100,
+                )
+            )
+            raise OSError("interrupted measured Xet transfer")
+
+        yield SimpleNamespace(start_download_file=download)
+
+    monkeypatch.setattr(_xet, "get_xet_session", lambda: SimpleNamespace(new_file_download_group=download_group))
+    monkeypatch.setattr(_xet, "XET_CONNECTION_INFO_CACHE", {})
+    monkeypatch.setattr(file_download, "is_xet_available", lambda: True)
+    files = build_repo(tmp_path)
+    cache = Cache(tmp_path / "cache")
+    other = Selection(category="fpm", model="m2", hardware="h200")
+    for selection in (SEL, other):
+        plan(selection, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+    wire = hub_http(files, xet_transfer="fpm/m1/data.parquet", failed_xet_token=failed_token)
+    transport = HfTransport(token=False)
+    pin = DataPin(repo=REPO, revision=SHA, cache_dir=cache.root, max_bytes=4096)
+    first, second = EnsuredData(config={}), EnsuredData(config={})
+    with data_download_budget():
+        with _pin_download_budget(first, pin), pytest.raises(TransferError):
+            _fetch_pinned(SEL, pin, transport, first)
+        assert first.downloaded_bytes == transport.received_bytes == (0 if failed_token else 80)
+        with _pin_download_budget(second, pin):
+            result = _fetch_pinned(other, pin, transport, second)
+        assert second.downloaded_bytes == result.downloaded_bytes > 0
+    assert any(r.request.method == "GET" and "/xet-read-token/" in r.request.url.path for r in wire.responses)
 
 
 def test_hub_metadata_failure_preserves_shared_download_allowance(tmp_path, hub_http):
@@ -561,10 +635,11 @@ def test_hub_metadata_failure_preserves_shared_download_allowance(tmp_path, hub_
     assert cache.path_for(REPO, SHA, other_target).read_bytes() == files[other_target]
 
 
-def test_hub_http_status_failure_before_progress_is_charged(hub_http):
+@pytest.mark.parametrize("redirect", [False, True])
+def test_hub_http_status_failure_before_progress_is_charged(hub_http, redirect):
     from huggingface_hub.errors import HfHubHTTPError
 
-    hub_http({"file": b"data"}, failed_transfer="file")
+    hub_http({"file": b"data"}, failed_transfer="file", redirect_artifacts=redirect)
     transport = HfTransport(token=False)
     with pytest.raises(HfHubHTTPError, match="503"):
         list(transport.open_file(REPO, SHA, "file"))

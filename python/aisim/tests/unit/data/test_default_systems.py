@@ -925,6 +925,64 @@ def test_mixed_root_next_uses_cached_default_catalog_and_custom_fleet(tree, tmp_
     assert not list((tmp_path / "cache").rglob(ds.MARKER))
 
 
+@pytest.mark.parametrize("default_first", [False, True])
+@pytest.mark.parametrize("explicit_version", ["1.5", "2.0", "2.0.0", "9.0"])
+def test_mixed_root_next_skips_default_manifests_below_explicit_measurements(
+    tree, tmp_path, monkeypatch, default_first, explicit_version
+):
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+    from tests.unit.test_recommend_state_snapshot import _policy_root
+
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    # Cache the verified index and policy, leaving every default manifest cold.
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    before = list(transport.opened)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    custom = _policy_root(tmp_path / "custom", current="1.0")
+    measured = custom / "data/h200_sxm/gemm/vllm" / explicit_version
+    measured.mkdir(parents=True)
+    (measured / "gemm_perf.parquet").touch()  # SDK presence evidence; no timing query
+    roots = ["default", str(custom)] if default_first else [str(custom), "default"]
+    config = {"system": "h200_sxm", "backend": "vllm", "backend_version": "next", "systems_paths": roots}
+    if explicit_version in {"1.5", "2.0.0"}:
+        # A higher default release, or a different literal with an equal sort
+        # key, can still change the answer and needs its manifest.
+        with pytest.raises(MissingDataError, match="offline"):
+            resolve_estimator_policy_alias(config, "aggregated")
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "0")
+        resolve_estimator_policy_alias(config, "aggregated")
+        assert config["backend_version"] == "2.0"
+        return
+    resolve_estimator_policy_alias(config, "aggregated")
+    assert config["backend_version"] == explicit_version
+    assert transport.opened == before
+    from aisim.compiler import prediction_to_replay_spec
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _compile_alias_request,
+        _planner_request,
+        _replay,
+        _synthetic_alias_model,
+        _synthetic_alias_snapshot,
+    )
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", explicit_version, backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="next", systems_paths=roots)
+    for command in ("predict", "recommend"):
+        _compile_alias_request(raw, command)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == explicit_version
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+
+
 @pytest.mark.parametrize("source", ["local", "remote"])
 @pytest.mark.parametrize("damage", ["digest", "identity"])
 def test_next_requires_verified_measurement_manifests(tree, tmp_path, monkeypatch, source, damage):

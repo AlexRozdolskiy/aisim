@@ -9,6 +9,25 @@ import os
 from typing import Any
 
 
+def _alias_policy_roots(roots) -> tuple[str, ...]:
+    """Keep packed snapshot timing inputs out of independent fleet policy discovery."""
+    result = []
+    for root in roots:
+        if root.strip().lower() == "default":
+            result.append(root)
+            continue
+        path = os.path.realpath(os.path.expanduser(root))
+        parent = os.path.dirname(path)
+        if (
+            os.path.basename(path) == "systems"
+            and os.path.basename(parent) == "perf_db"
+            and os.path.isfile(os.path.join(os.path.dirname(parent), "manifest.json"))
+        ):
+            continue
+        result.append(root)
+    return tuple(result)
+
+
 def request_systems_paths(configured: list[str] | None, *, require_directories: bool = True) -> tuple[str, ...]:
     """Request roots, preserving unset roots and an explicit ``default`` until dataset selection.
 
@@ -58,7 +77,9 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         if ensured is not None and ensured.config.get("backend_version") not in {None, "current", "previous", "next"}:
             config["backend_version"] = ensured.config["backend_version"]
             return
-    if not config.get("systems_paths"):
+    requested_roots = tuple(config.get("systems_paths") or ())
+    configured_roots = _alias_policy_roots(requested_roots)
+    if not configured_roots:
         from aisim_core.data.ensure import pin_from_environment, pinned_backend_version
 
         pin = pin_from_environment()
@@ -76,7 +97,9 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
             return
     from aisim_core.data.default_systems import default_backend_version
 
-    roots = config.get("systems_paths") or request_systems_paths(None)
+    if not configured_roots:
+        requested_roots = (*requested_roots, *request_systems_paths(None))
+    roots = configured_roots or _alias_policy_roots(requested_roots)
     if (
         not roots
         and config.get("estimation_mode") == "fpm_learned"
@@ -138,7 +161,21 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
             return
         if os.path.isfile(os.path.join(os.path.expanduser(root), "query_versions.yaml")):
             break
-    slots = get_version_slots(system, backend, lookup_roots, snapshot_backed=True) or {}
+    # Packed roots still supply hardware for policy-only overrides. They must
+    # never contribute their copied policy or single-system measurements.
+    hardware_roots = list(
+        dict.fromkeys(
+            [
+                *lookup_roots,
+                *(
+                    os.path.abspath(os.path.expanduser(root))
+                    for root in requested_roots
+                    if root.strip().lower() != "default"
+                ),
+            ]
+        )
+    )
+    slots = get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
     config["backend_version"] = slots[alias]

@@ -370,7 +370,12 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
 
 
 def get_version_slots(
-    system: str, backend: str, systems_paths: str | list[str] | None = None, *, snapshot_backed: bool = False
+    system: str,
+    backend: str,
+    systems_paths: str | list[str] | None = None,
+    *,
+    snapshot_backed: bool = False,
+    hardware_paths: list[str] | None = None,
 ) -> dict[str, str] | None:
     """Resolved slots for (system, backend): {'current': v[, 'previous': v][, 'next': v]}.
 
@@ -381,6 +386,8 @@ def get_version_slots(
 
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
+    For snapshot-backed timing, ``hardware_paths`` can supply the hardware
+    definition independently of the policy and measurement roots.
     """
     if systems_paths is None:
         systems_paths = get_systems_paths()
@@ -397,7 +404,8 @@ def get_version_slots(
     # estimate-only spec yamls (no data tree) and synthetic test systems keep
     # the ungated behavior even though the framework defaults exist.
     has_any_version_dir = False
-    for systems_root in systems_paths:
+    presence_roots = hardware_paths if snapshot_backed and hardware_paths is not None else systems_paths
+    for systems_root in presence_roots:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
             continue

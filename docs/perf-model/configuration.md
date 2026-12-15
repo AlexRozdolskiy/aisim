@@ -1672,7 +1672,12 @@ Without a pin, an explicit default-dataset override, or explicit roots, it reuse
 an already composed default policy, or reads the packaged hardware/version
 policy on a cold cache.
 Packed snapshot data does not define this policy: it covers only the saved
-system and cannot establish the fleet-wide `next` slot. Ordinary roles must
+system and cannot establish the fleet-wide `next` slot. Snapshot-owned
+`perf_db/systems` roots are excluded from policy lookup even when explicitly
+named in `systems_paths`, including through symlinks. Other configured policy
+roots still apply; if none remain, the ambient dataset pin, SDK roots or default
+fleet supplies policy. Packed roots remain available for timing and hardware.
+Ordinary roles must
 resolve the original alias to the same version through their actual estimator
 and its selected inputs before a candidate is accepted. An incomplete earlier
 operation root cannot substitute its policy for a later root selected by the

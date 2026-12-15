@@ -788,7 +788,9 @@ def _resolve_backend_version(
     )
 
 
-def _measurement_versions(index, pin, transport, out, system, backend, document) -> set[tuple[str, str, str]]:
+def _measurement_versions(
+    index, pin, transport, out, system, backend, document, *, lower_bound: str | None = None
+) -> set[tuple[str, str, str]]:
     """The highest fleet version with declared measurements, excluding reuse-only releases."""
     from aisim_core.sdk.perf_database import _version_sort_tuple
 
@@ -798,15 +800,20 @@ def _measurement_versions(index, pin, transport, out, system, backend, document)
         return set()  # no fleet next slot is defined for this system
     frozen = {hw for hw, settings in overrides.items() if settings.get(backend)}
     current_key = _version_sort_tuple(current)
+    lower_key = _version_sort_tuple(lower_bound) if lower_bound is not None else None
     by_version: dict[str, list[Entry]] = {}
     for entry in index.entries:
         identity = entry.identity
-        if (
-            identity.framework == backend
-            and identity.hardware not in frozen
-            and _version_sort_tuple(identity.framework_version) > current_key
-        ):
-            by_version.setdefault(identity.framework_version, []).append(entry)
+        if identity.framework != backend or identity.hardware in frozen:
+            continue
+        version = identity.framework_version
+        version_key = _version_sort_tuple(version)
+        # Preserve default precedence for different literal identities with
+        # the same ordering key (for example 2.0 and 2.0.0).
+        if lower_key is not None and version_key <= lower_key and (version_key < lower_key or version == lower_bound):
+            continue
+        if version_key > current_key:
+            by_version.setdefault(version, []).append(entry)
     # Once a measured release is found, older manifests cannot affect next.
     # Avoid downloading them or requiring them in an offline policy cache.
     for version in sorted(by_version, key=_version_sort_tuple, reverse=True):

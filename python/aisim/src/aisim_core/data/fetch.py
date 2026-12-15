@@ -223,6 +223,20 @@ def _http_responses():
         _HTTP_RESPONSES.reset(token)
 
 
+def _has_artifact_get(responses, artifact_url: str) -> bool:
+    """Recognize file GETs, including redirects, without treating Hub API GETs as file transfers."""
+    locations = {artifact_url}
+    for response in responses:
+        url = response.request.url
+        if str(url) not in locations:
+            continue
+        if location := response.headers.get("location"):
+            locations.add(str(url.join(location)))
+        if response.request.method == "GET":
+            return True
+    return False
+
+
 class Transport(Protocol):
     """The only network surface. Both calls may be slow and may raise."""
 
@@ -390,7 +404,7 @@ class HfTransport:
         return stream
 
     def _open_file(self, repo: str, sha: str, path: str, measured: SimpleNamespace) -> Iterator[bytes]:
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import hf_hub_download, hf_hub_url
         from huggingface_hub.utils import tqdm
 
         transport = self
@@ -441,8 +455,9 @@ class HfTransport:
                 )
             except Exception:
                 # HTTP can fail on the GET status before creating its bar.
-                # A metadata HEAD alone cannot leave a discarded file tail.
-                http_transfer |= any(response.request.method == "GET" for response in responses)
+                # Metadata and Xet credential GETs cannot leave an unmeasured
+                # artifact tail. Match the file URL and its redirect chain.
+                http_transfer |= _has_artifact_get(responses, hf_hub_url(repo, path, repo_type="dataset", revision=sha))
                 if http_transfer or (transfer_started and not has_transfer_progress):
                     # Retain the conservative terminal-failure charge: HTTP
                     # progress cannot bound discarded tails if a custom client

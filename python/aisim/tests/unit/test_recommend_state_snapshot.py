@@ -4860,6 +4860,50 @@ def packed_capacity_request(tmp_path_factory):
     return raw, str(snapshot / "perf_db" / "systems")
 
 
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("roots", ["packed", "packed-first", "packed-last", "symlink", "policy-only"])
+@pytest.mark.parametrize("ambient", ["environment", "sdk"])
+def test_packed_timing_root_cannot_redefine_fleet_next(
+    packed_capacity_request, tmp_path, monkeypatch, command, roots, ambient
+):
+    from aisim_core.sdk import perf_database
+
+    raw, packed = packed_capacity_request
+    raw = deepcopy(raw)
+    fleet = _policy_root(tmp_path / "fleet", current="0.30.0")
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", fleet)
+    measured = fleet / "data/b200_sxm/gemm/vllm/0.33.0"
+    measured.mkdir(parents=True)
+    (measured / "gemm_perf.parquet").touch()  # fleet presence evidence, never priced
+    if ambient == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(fleet))
+    else:
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+        perf_database.set_systems_paths([str(fleet)])
+    if roots == "symlink":
+        link = tmp_path / "timing-link"
+        link.symlink_to(packed, target_is_directory=True)
+        configured = [str(link)]
+    elif roots == "packed-first":
+        configured = [packed, str(fleet)]
+    elif roots in {"packed-last", "policy-only"}:
+        configured = [str(fleet), packed]
+        if roots == "policy-only":
+            (fleet / f"{_SYSTEM}.yaml").unlink()
+    else:
+        configured = [packed]
+    raw["engine"]["systems_paths"] = configured
+    # The literal snapshot release remains valid. Its copied policy and
+    # H200-only measurements must not hide B200's newer fleet release.
+    _compile_alias_request(raw, command)
+    raw["engine"]["backend_version"] = "next"
+    with pytest.raises(ValueError, match="next.*0.33.0.*0.32.0"):
+        _compile_alias_request(raw, command)
+    raw["engine"]["backend_version"] = "current"
+    with pytest.raises(ValueError, match="current.*0.30.0.*0.32.0"):
+        _compile_alias_request(raw, command)
+
+
 @pytest.mark.parametrize("ambient", [None, "environment", "sdk"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 def test_packed_omitted_roots_use_saved_hardware(packed_capacity_request, tmp_path, monkeypatch, ambient, command):
