@@ -1,7 +1,8 @@
 # AGENTS: instructions for coding agents contributing to this dataset
 
-You are preparing a pull request that adds or changes data in `ai-dynamo/aisim-data` (op-latency, FPM, e2e or
-eval). Follow these steps in order. Read `CONTRIBUTING.md` for the reasons and the per-category checklists.
+Use this guide for changes to operator latency, FPM, end-to-end data, host costs and evaluation records.
+Read `CONTRIBUTING.md` and `COMPLIANCE.md` before you prepare a submission.
+Keep unreviewed material in private staging. A public pull request exposes its contents before merge.
 
 ## 1. Use canonical names only
 
@@ -26,7 +27,7 @@ aisim data validate <your-data-directory>
 Each finding gives the location, the stored value and the canonical name to use. For a known alias (a finding
 with a `"canonical"` name) fix the data, not the registry. A finding with `"canonical": null` is a name the
 registry does not know: if it is genuinely new (for example a new hardware name of a closed kind), register it
-first (`names_registry.json`: name, kind, unit for a metric, aliases) in the same pull request, then rerun the
+first (`names_registry.json`: name, kind, unit for a metric, aliases) in AISim, then rerun the
 checker until it prints `"ok": true`.
 
 ## 3. Keep unknown fields, do not rely on them
@@ -39,6 +40,9 @@ Never remove or rename an existing field, and never change a field's type or uni
 
 - State the category, the source of the data and the tool versions.
 - List every name you could not map, as a proposed registry addition (name, kind, unit if a metric, aliases).
-- Confirm that `aisim data validate` printed `"ok": true`.
+- Record the base and candidate revisions, the validator revision and results from both commands in `CONTRIBUTING.md`.
+- Report incomplete validation and unresolved findings. Never describe a partial run as a pass.
+- Require each author to sign off each commit. Never sign off for another person.
+- Request an independent review of the exact revision. Do not push directly to `main` or merge your own change.
 - Do not include secrets, prompts, tokens, internal URLs or run URLs; follow the redaction rules in
   `CONTRIBUTING.md`.

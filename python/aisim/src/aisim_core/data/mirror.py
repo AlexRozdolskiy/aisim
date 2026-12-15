@@ -18,8 +18,8 @@ forbids:
 
 Both profiles separate the installed ``.github/workflows/validate.yml`` from
 dataset payloads. This exact repository infrastructure path is reviewed as code,
-never loaded as data, and still must not be a symlink. Root ``README.md`` (the
-dataset card) and ``.gitattributes`` are also repository metadata, rather than
+never loaded as data, and still must not be a symlink. The dataset card, Git
+attributes and named governance files at the root are repository metadata, not
 manifest artifacts. They must be UTF-8 text of at most 4 MiB, pass content-signature
 checks and, in the public profile, pass disclosure scanning. Candidate hygiene
 does not permit contributors to change these repository files.
@@ -69,14 +69,26 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "10"
+VALIDATOR_VERSION = "11"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
 NEVER_PROMOTED = frozenset({INFX_CACHE_REPO})
 MIRROR_CONTROL_DIR = "mirror"  # private-only control files; absent from the public layout
 DATA_ROOTS = ("catalog/", "eval/", "data/", "systems/")
-ROOT_METADATA_FILES = frozenset({"README.md", ".gitattributes"})
+ROOT_METADATA_FILES = frozenset(
+    {
+        ".gitattributes",
+        "AGENTS.md",
+        "CODE_OF_CONDUCT.md",
+        "COMPLIANCE.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
+    }
+)
 REPOSITORY_FILES = ROOT_METADATA_FILES | {".github/workflows/validate.yml"}
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 OP_YAML_SIDECARS = {
@@ -142,6 +154,11 @@ def _tree_policy(extra_roots: tuple[str, ...]) -> CandidatePolicy:
 
 
 _CARD_OPENING = re.compile(r"\s*---[ \t]*(?:\r\n|\n|\r|\Z)")
+# Only these complete Markdown destinations are public reporting links. Keep
+# scanning the link label, the surrounding text and the original card YAML.
+_REPORTING_LINK = re.compile(
+    r"(?<=\]\()https://www\.nvidia\.com/en-us/(?:support/submit-security-vulnerability|security/pgp-key)/(?=\))"
+)
 # The Hub's closing delimiter: an unindented ``---`` alone on its line (an indented one is YAML block-scalar text).
 _CARD_CLOSING = re.compile(r"(?:^|(?<=[\r\n]))---(?=\r\n|\n|\Z)")
 
@@ -183,7 +200,8 @@ def _check_root_metadata(root: Path, tree: list[CandidateFile], profile: Profile
         if profile == "public":
             from aisim_core.data.redaction import DEFAULT_POLICY, scan_value, scan_yaml
 
-            report.findings.extend(scan_value(text, DEFAULT_POLICY, file.path, "repository metadata"))
+            prose = _REPORTING_LINK.sub("", text) if file.path in {"README.md", "SECURITY.md"} else text
+            report.findings.extend(scan_value(prose, DEFAULT_POLICY, file.path, "repository metadata"))
             try:
                 front_matter = _card_front_matter(text) if file.path == "README.md" else None
                 if front_matter is not None:

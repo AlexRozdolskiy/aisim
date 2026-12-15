@@ -319,7 +319,9 @@ upload step, and run it only with their go-ahead for that destination and those 
 1. List the changed files: each file of `<root>` that the base lacks or whose SHA-256 differs from
    the base's (the candidate's files and the regenerated `catalog/` files), and each base file that
    `<root>` no longer has.
-2. Upload them in one commit that names the base as its parent:
+2. For `ai-dynamo/aisim-data`, open a PR. Never push directly to public `main`.
+   Obtain the author's own sign-off under the [contribution rules](../../../python/aisim/src/aisim_core/data/dataset_files/CONTRIBUTING.md#developer-certificate-of-origin).
+   Never supply another person's sign-off. Upload in one commit with the reviewed base as its parent:
 
    ```python
    from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
@@ -329,12 +331,13 @@ upload step, and run it only with their go-ahead for that destination and those 
    info = HfApi().create_commit(  # reads the token from `hf auth login` or HF_TOKEN
        repo_id="<repo>", repo_type="dataset", operations=operations,
        commit_message="<what and why, scrubbed>", parent_commit="<base sha>", create_pr=True,
+       commit_description="Signed-off-by: <author's real name> <author@example.com>",
    )
    print(info.oid, info.pr_url)
    ```
 
-   `create_pr=True` opens a Hugging Face PR, the route for contributors. Commit to `main` only when
-   the destination's rules and the user allow it. Use one `create_commit` call: `hf upload` cannot
+   Replace the example trailer with the author's actual Git identity before upload.
+   Use one `create_commit` call: `hf upload` cannot
    name a parent and may split a folder into several commits.
 
 ## 5. Check what landed
@@ -354,7 +357,10 @@ upload step, and run it only with their go-ahead for that destination and those 
    (cd <check dir> && sha256sum -c "$sums")
    ```
 
-4. A Hugging Face PR is part of the dataset only after a maintainer merges it. After the merge,
+4. Before a public merge, fetch the [original PR commits](../../../python/aisim/src/aisim_core/data/README.md#reviewing-a-public-dataset-change).
+   Run the sign-off check and require passing validation and a non-author maintainer's approval on that revision.
+   Resolve all review threads. Repeat review if the base or candidate changes.
+   A Hugging Face PR is part of the dataset only after a maintainer merges it. After the merge,
    repeat item 3 at the `main` commit that holds the files: that is the SHA a pin may name.
 
 ## 6. Raise a pin

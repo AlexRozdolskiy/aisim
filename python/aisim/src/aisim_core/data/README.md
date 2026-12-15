@@ -43,9 +43,23 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 | Regenerate or check schema snapshots | `python -m aisim_core.data.schemas --write` / `--check` |
 | Build the op-latency publish tree | `python python/aisim/tools/perf_database/op_latency_publish.py --help` |
 | Validate a PR candidate (CI only) | `python -m aisim_core.data.validate --help` |
+| Inspect author sign-offs on a dataset PR | From the trusted AISim source tree, run `python scripts/ci/check_dataset_dco.py --repo <dataset-clone> --base <main-sha> --head <pr-sha>`. |
 | Pin a predictor to a dataset | `AISIM_DATASET=<repo>@<full SHA>`, or `AISIM_DATA_LOCAL=<dir>`; `AISIM_DATA_CATEGORIES` (default `fpm`) |
 
 Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
+
+## Reviewing a public dataset change
+
+Fetch the current dataset `main` and the original `refs/pr/<number>` into a complete Git clone.
+Use both full commit IDs for the sign-off command above.
+The command reads the original Git trailers, including those on merge commits.
+It rejects a stale base or a missing author sign-off.
+It does not authenticate the author or record a review.
+
+Run the [dataset validation steps](dataset_files/CONTRIBUTING.md#validate-your-change) against the same candidate.
+Review the file list, licenses, privacy and outputs before approving the exact commit.
+Require a new independent review if the candidate or base changes.
+These commands run outside the Hub. A publisher must enforce their results before updating the public repository.
 
 ## Integrity and observation versions
 

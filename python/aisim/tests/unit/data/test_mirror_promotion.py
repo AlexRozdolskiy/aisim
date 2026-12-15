@@ -525,13 +525,26 @@ def test_root_dataset_metadata_is_not_a_payload(tmp_path, profile):
     payload_files = validate_tree(root, repo=repo, profile=profile).files
     (root / "README.md").write_text("---\nlicense: apache-2.0\n---\n# Synthetic dataset\n")
     (root / ".gitattributes").write_text("*.parquet filter=lfs diff=lfs merge=lfs -text\n")
+    for name in (
+        "AGENTS.md",
+        "CODE_OF_CONDUCT.md",
+        "COMPLIANCE.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    ):
+        (root / name).write_text("Repository policy\n")
+    (root / "SECURITY.md").write_text(
+        "[Submit](https://www.nvidia.com/en-us/support/submit-security-vulnerability/)\n"
+        "[Key](https://www.nvidia.com/en-us/security/pgp-key/)\n"
+    )
     report = validate_tree(root, repo=repo, profile=profile)
     assert report.ok, report.errors
     assert report.files == payload_files and report.configurations == 1
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
-@pytest.mark.parametrize("name", ["README.md", ".gitattributes"])
+@pytest.mark.parametrize("name", ["README.md", ".gitattributes", "LICENSE", "SECURITY.md"])
 def test_root_dataset_metadata_symlinks_are_rejected(tmp_path, profile, name):
     root, _ = _mirror(tmp_path)
     (root / name).symlink_to(tmp_path / "missing")
@@ -539,7 +552,7 @@ def test_root_dataset_metadata_symlinks_are_rejected(tmp_path, profile, name):
     assert any(f.code == "symlink" and f.path == name for f in report.errors)
 
 
-@pytest.mark.parametrize("name", ["README.md", ".gitattributes"])
+@pytest.mark.parametrize("name", ["README.md", ".gitattributes", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md"])
 @pytest.mark.parametrize(
     "content,code",
     [
@@ -554,6 +567,23 @@ def test_public_root_metadata_receives_content_checks(tmp_path, name, content, c
     (root / name).write_bytes(content)
     report = validate_tree(root, repo=PUBLIC, profile="public")
     assert any(f.code == code and f.path == name for f in report.errors)
+
+
+@pytest.mark.parametrize(
+    "name,text",
+    [
+        ("README.md", "[Submit](https://www.nvidia.com/en-us/support/submit-security-vulnerability/?id=1)"),
+        ("SECURITY.md", "[Submit](https://private.nvidia.com/en-us/support/submit-security-vulnerability/)"),
+        ("SECURITY.md", "[internal.nvidia.com](https://www.nvidia.com/en-us/security/pgp-key/)"),
+        ("README.md", "[Key](https://www.nvidia.com/en-us/security/pgp-key/) internal.nvidia.com"),
+        ("README.md", '---\nsite: "[Key](https://www.nvidia.com/en-us/security/pgp-key/)"\n---\n'),
+        ("LICENSE", "[Key](https://www.nvidia.com/en-us/security/pgp-key/)"),
+    ],
+)
+def test_reporting_links_do_not_exempt_other_hosts_or_card_yaml(tmp_path, name, text):
+    (tmp_path / name).write_text(text)
+    report = validate_tree(tmp_path, profile="public", allow_empty=True)
+    assert any(f.code == "internal-host" and f.path == name for f in report.errors)
 
 
 def test_root_metadata_does_not_bypass_bootstrap_or_disclosure_rules(tmp_path):
@@ -598,6 +628,9 @@ def test_repository_workflow_symlinks_are_rejected(tmp_path, profile):
         ".github/raw.json",
         "data/validate.yml",
         "data/README.md",
+        "data/LICENSE",
+        "docs/SECURITY.md",
+        "NOTICE.md",
         "readme.md",
         ".gitmodules",
     ],

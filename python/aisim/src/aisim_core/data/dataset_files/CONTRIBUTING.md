@@ -1,61 +1,122 @@
-# Contributing to the AISim dataset
+# Contributing to AISim Data
 
-The dataset holds measured data in one layout for four categories: `op-latency`, `fpm`, `e2e` and `eval`.
-This guide applies to all of them. Coding agents: follow `AGENTS.md`.
+We welcome reproducible measurements, corrections and documentation through [dataset pull requests](https://huggingface.co/datasets/ai-dynamo/aisim-data/discussions).
+Follow the dataset's `CODE_OF_CONDUCT.md`.
+If you find sensitive data or a security issue, use the private channel in `SECURITY.md`.
+Coding agents must also follow [AGENTS.md](AGENTS.md).
 
-## The naming rule
+## Before you upload
 
-One canonical name per concept, everywhere in stored data. The names come from the registry
-(`names_registry.json`): `b300_sxm`, `sglang`, `ttft`, `median`, `profile`. The registry also lists the
-spellings sources use, so a converter (or an agent) can translate them. Readers never translate: a stored
-name that is not canonical is reported, and the dashboard and gym ignore it until the dataset is fixed.
+A pull request on a public repository can expose every commit before a maintainer reviews it.
+Prepare your change locally or in private staging.
+Review the complete history that you plan to submit.
 
-Why: a name is a join key. Two spellings of one GPU split a plot in two and silently drop data from a score.
+- Submit only material that you can distribute under the terms in the dataset's `LICENSE`.
+- For third-party material, record the source, exact revision, license, changes and permission to redistribute.
+- Preserve upstream licenses, copyright and attribution in the files and `THIRD_PARTY_NOTICES.md`.
+- Identify any input dataset by reference, revision and checksum. Do not include its contents without redistribution rights.
+- Keep secrets, personal data, prompts, token streams, private URLs, machine names, job identifiers, local paths and raw logs private.
+- Inspect file names, archive members, embedded metadata, examples and commit messages. A later deletion leaves earlier commits accessible.
 
-Before you open a pull request, convert your data to canonical names and run:
+## Prepare a measurement
+
+Start from the current `main` revision.
+Use the AISim writers to generate manifests, indexes and catalog entries.
+Document the workload, versions, effective settings, hardware, precision and parallelism.
+Describe warmup, cache state, measurement boundaries, rank aggregation and the timing method.
+Distinguish measured values from estimates.
+Keep raw evidence private and record its digest when a reviewer needs to trace the result.
+
+| Category | Contents |
+| --- | --- |
+| `op-latency` | Use the AISim system name and the framework or communication library. Mark operation tables with `aisim-op-latency/v1`. Document collection and reuse. |
+| `fpm` | Identify the model, hardware, framework, version and parallelism. Include the execution profile or native step capture, units and measurement policy. |
+| `e2e` | Include origin, model ID, hardware, framework, version, deployment, parallelism and precision. Provide observations and metrics with units, status and observer. Mark missing values as missing. |
+| `host-cost` | Identify the CPU, framework version, tokenizer or endpoint, and timing method. Exclude host and scheduler identities. |
+
+### Names and compatibility
+
+Use one canonical spelling for each concept from the AISim `names_registry.json` registry.
+Convert aliases before writing files with `aisim_core.data.names.normalize`.
+For a new name, propose its kind, aliases and metric unit in AISim first.
+For evaluation records, use `aisim-eval/v1` and normalize the names in `truth.identity` explicitly.
+The manifest name validator does not inspect those records.
+
+Within a schema major version, add only optional fields or registered names.
+Keep source-specific fields in `ext.<namespace>` on manifests or `attrs` on rows.
+Removing or renaming fields, changing types or units, and adding required fields require a new major version.
+
+## Validate your change
+
+Use a trusted [AISim installation](https://github.com/ai-dynamo/aisim/blob/main/DEVELOPMENT.md).
+Run both commands from the complete dataset checkout with large files downloaded.
+Write reports outside the checkout.
 
 ```bash
-aisim data validate <your-data-directory>
+aisim data validate .
+python -m aisim_core.data.mirror validate --root . --repo ai-dynamo/aisim-data --profile public --output ../aisim-data-validation.json
 ```
 
-An external contribution that still contains aliases will be sent back with the checker's output.
+Record the AISim commit, dataset base, candidate revision and validation results.
+If validation fails, report the errors and keep the change out of release pins.
+For FPM changes, also run `aisim_core.data.fpm_checks.check_fpm_dataset(".", include_measurements=True)` in Python.
+See the dataset's `COMPLIANCE.md` for merge requirements.
 
-The name check in `aisim data validate` reads configuration manifests. It does not read content-addressed
-`aisim-eval/v1` records, so an eval-only directory can pass it with a non-canonical hardware or framework in
-`truth.identity`. For eval records, convert the names by hand and confirm them with `aisim_core.data.names.normalize` before you commit.
+## Developer Certificate of Origin
 
-## Schemas and compatibility
+Each contributor must sign off every commit with their own name and email.
+The sign-off certifies the right to submit the contribution under the applicable license.
+A cryptographic signature serves a separate purpose.
 
-Every file declares a schema ID such as `aisim-e2e-metrics/v1`. Within a major version (`v1`):
+```bash
+git commit -s -m "docs: describe the measurement boundary"
+```
 
-| Change | Allowed |
-|---|---|
-| Add an optional field, column, or registered name | Yes (the schema minor increases) |
-| Add a must-have field | No (needs a new major) |
-| Remove or rename a field, or change its type or unit | No |
-| Add a field the schema does not know | Yes; it is kept and ignored by the dashboard and gym until promoted |
+The commit message ends with a line like this one.
 
-Unknown fields seen in real data are reviewed at each schema upgrade and promoted to known fields. Until
-then, keep them under `ext.<namespace>` (manifest) or `attrs` (rows).
+```text
+Signed-off-by: Jane Smith <jane.smith@example.com>
+```
 
-## Per-category checklist
+For an API upload, include the same trailer in the commit description.
+Use your own identity only.
+Maintainers reject commits without a matching author sign-off.
 
-**op-latency**: one Parquet table per version directory, stamped `aisim-op-latency/v1`. `hardware` is the AISim
-system name, `framework` an engine or a communication library (`sglang`, `vllm`, `trtllm`, `nccl`).
+[Developer Certificate of Origin 1.1](https://developercertificate.org/)
 
-**fpm**: execution profiles under `data/fpm/<org>--<model>/<hardware>/<parallelism>/`. Identity fields
-(`hardware`, `framework`, `precision`) use canonical names; precision values are the format names the
-registry lists (`bfloat16`, `fp8`, `fp8_block`, `nvfp4`, ...).
+```text
+Developer Certificate of Origin
+Version 1.1
 
-**e2e**: a manifest (`origin`, `model_id`, `hardware`, `framework`, `framework_version`, `deployment`,
-`parallelism`, `precision` are required), an observations table, a metrics table, and optionally requests
-and series tables. Metrics are rows (`metric`, `statistic`, `value`, `unit`, `status`); a missing value is a
-`missing` row, never zero. State who timed a metric (`observer`: `client` or `server`) when both exist.
+Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
 
-**eval**: evaluation records follow `aisim-eval/v1`; hardware, framework and model names are canonical.
+Everyone is permitted to copy and distribute verbatim copies of this
+license document, but changing it is not allowed.
 
-## Redaction and licensing
 
-Do not commit credentials, prompts, raw token streams, run URLs, container digests or internal host names
-to the public dataset. Data derived from a third party needs its source, revision and license recorded, and
-redistribution must be allowed by that license.
+Developer's Certificate of Origin 1.1
+
+By making a contribution to this project, I certify that:
+
+(a) The contribution was created in whole or in part by me and I
+    have the right to submit it under the open source license
+    indicated in the file; or
+
+(b) The contribution is based upon previous work that, to the best
+    of my knowledge, is covered under an appropriate open source
+    license and I have the right under that license to submit that
+    work with modifications, whether created in whole or in part
+    by me, under the same open source license (unless I am
+    permitted to submit under a different license), as indicated
+    in the file; or
+
+(c) The contribution was provided directly to me by some other
+    person who certified (a), (b) or (c) and I have not modified
+    it.
+
+(d) I understand and agree that this project and the contribution
+    are public and that a record of the contribution (including all
+    personal information I submit with it, including my sign-off) is
+    maintained indefinitely and may be redistributed consistent with
+    this project or the open source license(s) involved.
+```
