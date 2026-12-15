@@ -9,9 +9,9 @@ import logging
 import math
 from dataclasses import dataclass
 
-from aisim.sdk.memory import KVCacheEstimator, kv_cache_budget_bytes
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.fpm_profile import FpmModelProfile
+from aisim_core.sdk.memory import KVCacheEstimator, kv_cache_budget_bytes
 from aisim_core.sdk.perf_database import load_system_spec
 
 from .capabilities import ModelCapabilityProfile

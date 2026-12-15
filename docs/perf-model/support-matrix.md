@@ -109,7 +109,7 @@ defines coverage and the 0.9 publication gate.
 
 | Path | Power support |
 | --- | --- |
-| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay, unified prediction and recommendation, and the legacy CLI publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
+| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay and unified prediction and recommendation publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
 | `fpm_interpolation`, SOL or direct method, schema-8 vLLM self-benchmark table: AIC-compatible static, aggregated and disaggregated paths without EPD | Numeric watts at coverage of at least 0.9. Checked by synthetic contract tests only; not yet qualified against measured power. |
 | Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation`, `estimate_forward_pass_time_ms()` iteration queries | Latency only. |

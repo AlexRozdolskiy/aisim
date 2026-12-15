@@ -9,9 +9,8 @@ import pandas as pd
 import pytest
 
 import aisim_core
-from aisim.sdk import common, config, engine
-from aisim.sdk.models import get_model
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config, engine
+from aisim_core.sdk.models import get_model
 
 # Both public-model tests disable the shared layer, so every table they touch must exist
 # under the queried version itself. The 2026-10 and 2026-11 campaigns (vLLM 0.30.0 and

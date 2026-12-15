@@ -358,19 +358,17 @@ For serving prediction and configuration search, use `aisim predict` and
 [AIC migration guide](docs/aic-backward-compatibility/migration.md) maps supported
 workflows and inputs and identifies workflows without a unified replacement.
 
-These AIC workflows have no unified `aisim` command. They remain available
-through the legacy `aiconfigurator` command in the current AISim wheel:
+These AIC workflows have no `aisim` command:
 
 | AIC workflow | In AISim |
 |---|---|
 | Deployment files (`generate`, `--save-dir`) | Use `aisim.generator.api.generate_naive_config` for a starting deployment without a sweep, or follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md) for a selected recommendation. |
 | Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
 | Support queries (`support`) | No unified support-query command. |
-| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). The compatibility-only assumptions listed above have no unified equivalent. |
+| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). Static estimates, the fixed cached-token assumption, and support queries have no equivalent. |
 
-Static estimates, the fixed cached-token assumption, and support queries get
-no unified CLI replacement. These CLI workflows go away with the
-`aiconfigurator` command. The Python SDK still exposes fixed-batch prefill and
+Static estimates, the fixed cached-token assumption, and support queries have
+no CLI replacement. The Python SDK still exposes fixed-batch prefill and
 decode diagnostics through the
 [static phase diagnostics API](docs/perf-model/api/python.md#static-phase-diagnostics).
 Only prefill diagnostics accept a nonzero cached-prefix length; decode
@@ -384,13 +382,10 @@ artifacts and then be archived. AISim is the canonical home for ongoing
 development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
-The `aiconfigurator` compatibility command remains available from the
-current `aisim` wheel. It will be removed in a later AISim release, after the
-workflows retained in AISim have verified replacements in the unified `aisim`
-CLI or generator API. Unsupported workflows will be removed without replacements.
-The [migration guide](docs/aic-backward-compatibility/migration.md#command-mapping)
-names that release before it ships. Until then, the compatibility command remains
-available for the workflows identified in the migration guide.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the `aisim` wheel installs no `aiconfigurator` command; the
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
+AIC workflow to its replacement and lists the workflows that have none.
 
 ## Experimental status and validation boundary
 
@@ -490,7 +485,7 @@ This repository produces exactly two release artifacts:
 2. `aisim-core` Rust crate — the native estimator and simulation core for
    Rust consumers.
 
-It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The legacy `aiconfigurator` executable remains available; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
+It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The wheel installs no `aiconfigurator` executable; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
 
 `aisim` is the canonical command. The `aisimulate` executable and Python imports remain compatibility aliases for `aisim` and `aisim_core`; both names share the same entrypoint, module objects, classes, caches, and resources. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
 

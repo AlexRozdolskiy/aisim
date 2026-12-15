@@ -90,7 +90,7 @@ scheduler, including mid-flight admission and retraction. There is no separate
 AFD scheduler or compile-time measurement step. Each pool is built through
 `ForwardPassPerfModel::best_available`, preserving `estimator_config`, explicit
 `enable_shared_layer`/`strict_provenance` choices and its selected data roots.
-AFD source metadata and precision resolution leave ordinary model and legacy CLI
+AFD source metadata and precision resolution leave ordinary model
 policies unchanged. Gemma4 MoE shared-branch metadata is derived on a copy for AFD
 consumers.
 

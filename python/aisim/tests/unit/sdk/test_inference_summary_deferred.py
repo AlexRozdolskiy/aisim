@@ -12,9 +12,9 @@ assert on a DataFrame that was never built.
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.config import RuntimeConfig
-from aisim.sdk.inference_summary import InferenceSummary
+from aisim_core.sdk import common
+from aisim_core.sdk.config import RuntimeConfig
+from aisim_core.sdk.inference_summary import InferenceSummary
 
 pytestmark = pytest.mark.unit
 

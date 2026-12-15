@@ -195,7 +195,7 @@ def test_public_docs_keep_availability_separate_from_semantics() -> None:
     assert "non-speculative schema-v8 FPM component energy" in contract
     assert "A marginal with zero latency or missing target or floor power contributes zero energy." in contract
     assert "Mixed-step watts are **unqualified** until the measured mixed-step campaign passes." in contract
-    assert "SDK static, aggregate, and disaggregated results and legacy `cli_estimate()` use the same 90%" in contract
+    assert "SDK static, aggregate, and disaggregated results use the same 90% coverage threshold." in contract
     assert "Below the threshold, JSON output keeps numeric `power_coverage` and sets `power_w` to `null`" in contract
     assert "fixtures/power-contract-v1.json" in contract
     assert "[modeled-power contract](../perf-model/power.md)" in migration

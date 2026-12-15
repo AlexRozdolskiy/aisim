@@ -3,7 +3,7 @@
 
 //! SGLang WideEP MLA operators (context + generation).
 //!
-//! Apple-to-apple port of `aisim.sdk.operations.mla.{WideEPContextMLA,
+//! Apple-to-apple port of `aisim_core.sdk.operations.mla.{WideEPContextMLA,
 //! WideEPGenerationMLA}`. These are SGLang-only ops used by the WideEP
 //! DeepSeek variant — Python loads the tables lazily and errors at query
 //! time when the backend isn't `sglang`. The Rust perf-database layer

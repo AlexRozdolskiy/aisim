@@ -309,8 +309,8 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
         raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
     if not isinstance(architecture, str) or not architecture:
         raise ValueError("runtime probe model config requires an architecture")
-    from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
-    from aisim.sdk.utils import _attach_inferred_quant_fields
+    from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+    from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
     inferred = _infer_quant_modes_from_raw_config(_attach_inferred_quant_fields(config), architecture)
     # K3.1's MXFP4 checkpoint describes expert weights only. The audited
@@ -1246,7 +1246,12 @@ def probe_runtime(
             raise ValueError(
                 f"no bundled runtime observer for vLLM {version}; provide campaign-local --instrumentation"
             )
+    # Runtime probes launch vLLM workers; the loader rejects a manifest for any other framework.
     bundle = load_instrumentation(instrumentation) if isinstance(instrumentation, (str, Path)) else instrumentation
+    if bundle.manifest["runtime"]["framework"] != "vllm":
+        raise ValueError(
+            f"instrumentation manifest declares framework {bundle.manifest['runtime']['framework']!r}; expected 'vllm'"
+        )
     root = Path(output_dir).expanduser().resolve()
     if root.exists() and not (root / "probe-plan.json").exists():
         for path in root.iterdir():

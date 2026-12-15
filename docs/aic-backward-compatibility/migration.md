@@ -5,16 +5,18 @@ SPDX-License-Identifier: Apache-2.0
 
 # Migrate from AIC to AISim
 
-This guide maps existing AIConfigurator commands and Python/Rust APIs to implemented
-AISim interfaces. A mapping does not imply identical estimation or search
-semantics. Workflows without a unified replacement are listed under
-[Compatibility-only workflows](#compatibility-only-workflows). They remain available
-through the legacy `aiconfigurator` command in the current AISim wheel; some go
-away without a unified replacement when that command is removed.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, AISim has no `aiconfigurator` command and no `aisim.legacy_cli` Python
+package.
 
-The package and import migration began in AISim 0.13.0; the command mappings
-below describe the current source. Published AIC and AISim 0.12.0 artifacts
-retain their original behavior. For upstream source provenance and synchronization, see
+This guide maps each AIConfigurator (AIC) command, flag and Python/Rust API to
+`aisim predict`, `aisim recommend` or the generator API. A mapping does not
+imply identical estimation or search semantics. Workflows that have no
+replacement are listed under
+[Workflows without a replacement](#workflows-without-a-replacement).
+
+Published AIC and AISim artifacts retain their original behavior. For upstream
+source provenance and synchronization, see
 [AIC synchronization](../ci/aic-sync.md).
 
 > [!WARNING]
@@ -27,23 +29,23 @@ retain their original behavior. For upstream source provenance and synchronizati
 - [Command mapping](#command-mapping)
 - [Verified serving examples](#verified-serving-examples)
 - [Configuration and workflow mapping](#configuration-and-workflow-mapping)
-- [Compatibility-only workflows](#compatibility-only-workflows)
+- [Workflows without a replacement](#workflows-without-a-replacement)
 - [Python and Rust API migration](#python-and-rust-api-migration)
 
 ## Installation and package mapping
 
 Remove the standalone `aiconfigurator` and `aiconfigurator-core` distributions
-before installing the `aisim` wheel. Both console commands, `aisim` and
-`aiconfigurator`, come from that wheel. There is no separate core wheel.
-See the [installation guide](../getting-started/installation.md).
+before installing the `aisim` wheel. The wheel installs the `aisim` command and
+its `aisimulate` alias; it installs no `aiconfigurator` command. There is no
+separate core wheel. See the [installation guide](../getting-started/installation.md).
 
-| AIConfigurator 0.12.0 surface | Current AISim surface | Compatibility |
+| AIConfigurator 0.12.0 surface | AISim surface | Compatibility |
 | --- | --- | --- |
-| Python distribution `aiconfigurator` | `aisim` | The `aiconfigurator` command remains; the Python import namespace is removed in 0.13.0 |
-| CLI `aiconfigurator ...` | `aisim predict` / `aisim recommend`; the generator API for deployment files | See [command mapping](#command-mapping); this is not a flag-compatible rename, and some workflows have no unified replacement |
+| Python distribution `aiconfigurator` | `aisim` | The `aisim` wheel has no `aiconfigurator` command; the Python import namespace was removed in 0.13.0 |
+| CLI `aiconfigurator ...` | `aisim predict` / `aisim recommend`; the generator API for deployment files | See [command mapping](#command-mapping); this is not a flag-compatible rename, and some workflows have no replacement |
 | Python distribution `aiconfigurator-core` | included in `aisim` | No separate core distribution is installed |
-| `aiconfigurator_core` | `aisim_core` from the `aisim` wheel | Update Python imports for 0.13.0 |
-| `aiconfigurator_core.sdk` | `aisim_core.sdk` in the same wheel | The old import path is removed in 0.13.0 |
+| `aiconfigurator_core` | `aisim_core` from the `aisim` wheel | Update Python imports |
+| `aiconfigurator_core.sdk` | `aisim_core.sdk` in the same wheel | The old import path was removed in 0.13.0 |
 | Rust package/import `aiconfigurator-core` / `aiconfigurator_core` | `aisim-core` / `aisim_core` | Cargo consumers may temporarily alias the new package under the old dependency key |
 
 Rust consumers may alias the package `aisim-core` under the old dependency
@@ -56,26 +58,20 @@ Pure Rust performance-model types do not require Python.
 
 ## Command mapping
 
-All six `aiconfigurator cli` commands remain in the AISim wheel. Keep their
-original arguments when using compatibility workflows. There is no automatic
-converter for AIC experiment files or a flag-compatible CLI rename.
-
-The `aiconfigurator` command will be removed in a later AISim release, after
-the workflows retained in AISim have verified replacements in the unified
-`aisim` CLI or generator API. Unsupported workflows will be removed without
-replacements. No release is named yet. This section will name it before that
-release ships, and the command's own warning will repeat it.
+The `aiconfigurator cli` command had six modes. AISim has none of them under
+that name. There is no automatic converter for AIC experiment files and no
+flag-compatible CLI rename.
 
 | AIC command | Implemented destination | Difference / boundary |
 | --- | --- | --- |
-| `generate` | `aisim.generator.api.generate_naive_config` | Same starting aggregated deployment, without a recommendation sweep; pass `model_path`, `system`, `total_gpus`, and `output_dir` (plus `backend` when needed). No `aisim generate` command. See the example below. |
-| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) remain available through the legacy command until its removal, without a unified replacement. |
-| `support` | No unified replacement | Support queries remain available through the legacy `aiconfigurator cli support` command until its removal. |
+| `generate` | `aisim.generator.api.generate_naive_config` | Same starting aggregated deployment, without a recommendation sweep; pass `model_path`, `system`, `total_gpus`, and `output_dir` (plus `backend` when needed). No `aisim generate` command. See the example below and [deployment files](#deployment-files). |
+| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. The unified CLI has no static estimates (fixed batch, prefill-only, decode-only) or fixed cached-token assumption (`--prefix`). The SDK retains [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics), including `prefix`. |
+| `support` | None | Support queries have no replacement. |
 | `recommend` | `aisim recommend` with `optimization.target: min_gpus` | Smallest qualifying candidate evaluated; not AIC's analytical replica sizing or proof of a global minimum. |
 | `default` | `aisim recommend` | Choose workload, GPU ceiling, objective, and search budget explicitly. |
-| `exp` | One or more `aisim predict` or `aisim recommend` commands per serving experiment | No equivalent named-file orchestration. Expand search dimensions unsupported by `recommend` into separate pinned predictions; see [context parallelism](#context-parallelism). Compatibility-only workflows below still have no unified equivalent. |
+| `exp` | One or more `aisim predict` or `aisim recommend` commands per serving experiment | No equivalent named-file orchestration. Expand search dimensions unsupported by `recommend` into separate pinned predictions; see [context parallelism](#context-parallelism). The [workflows without a replacement](#workflows-without-a-replacement) still have no equivalent. |
 
-For the same starting deployment that `aiconfigurator cli generate` creates,
+For the same starting deployment that `aiconfigurator cli generate` created,
 call its underlying function directly:
 
 ```python
@@ -95,9 +91,9 @@ without running a recommendation sweep or validating deployment memory. To
 generate artifacts from a selected recommendation instead, follow the
 [deployment-generation recipe](../sweeper/deployment-generation.md).
 
-See the [legacy command reference](cli.md) for compatibility
-arguments. `aisim onboard` is an additional FPM onboarding workflow, not an
-AIC command replacement; see the [onboarding guide](../perf-model/fpm-self-service/implementation.md).
+`aiconfigurator version` maps to `aisim --version`. `aisim onboard` is an
+additional FPM onboarding workflow, not an AIC command replacement; see the
+[onboarding guide](../perf-model/fpm-self-service/implementation.md).
 
 ## Verified serving examples
 
@@ -112,7 +108,7 @@ execution evidence, not current qualification or silicon-accuracy results.
 
 ### Predict one deployment
 
-AIC's `estimate` fixes an estimator batch. The following input instead keeps up
+AIC's `estimate` fixed an estimator batch. The following input instead keeps up
 to 64 requests in flight and lets the scheduler form batches. Save as
 `prediction.yaml`:
 
@@ -141,7 +137,7 @@ inter-token latency, and output throughput. TP=2 and one replica use two GPUs.
 
 ### Search with a GPU ceiling
 
-AIC's `default` performs its own capacity sweep. This replacement samples eight
+AIC's `default` performed its own capacity sweep. This replacement samples eight
 candidates under fixed serving traffic and an eight-GPU ceiling. Save as
 `budget-search.yaml`:
 
@@ -208,6 +204,34 @@ See the [AISim input reference](../reference/configuration.md#configuration-mode
 [result reference](../reference/cli.md#outputs) for files and metric units. Analytical EPD uses
 aggregate-only SLA semantics, described in its feature guide.
 
+### Deployment files
+
+AIC's `generate` mode maps to `generate_naive_config` in `aisim.generator.api`.
+Like `generate`, it sizes one aggregated deployment from the model weights
+without a search. To render a candidate that `aisim recommend` selected, follow
+the [deployment-generation recipe](../sweeper/deployment-generation.md) instead.
+
+| AIC input | Generator API (`aisim.generator.api`) |
+| --- | --- |
+| `--model-path`, `--total-gpus`, `--system`, `--backend` | `generate_naive_config(model_path, total_gpus, system, backend, output_dir="./output")` |
+| `--save-dir` | `output_dir` |
+| `--deployment-target` | `deployment_target` |
+| `--generated-config-version`, `--generator-dynamo-version` | `generated_config_version`, `generator_dynamo_version` |
+| `--generator-config FILE`, `--generator-set KEY=VALUE` | `generator_overrides`; `load_generator_overrides(FILE, ["KEY=VALUE"])` builds the mapping |
+| `--generator-help`, `--generator-help-backend` | `print_generator_help(section, backend)` |
+| `--namespace` | `generator_overrides["K8sConfig"]["k8s_namespace"]` |
+| `--transport` | `generator_overrides["K8sConfig"]["transport"]` |
+| `--image-pull-secret` | `generator_overrides["K8sConfig"]["k8s_image_pull_secret"]` |
+| `--model-cache NAME[:MOUNT[:SUBPATH]]` | `generator_overrides["K8sConfig"]`: `k8s_pvc_name` = `NAME`, `k8s_pvc_mount_path` = `MOUNT`, `k8s_model_path_in_pvc` = `SUBPATH`; omitted components keep their configured values or defaults |
+
+Set `output_dir` to write deployment files, as the old command did by default.
+Omitting it returns the generated artifacts in memory only.
+
+For example, `--model-cache models:/workspace/models:checkpoints/model` becomes
+`{"K8sConfig": {"k8s_pvc_name": "models", "k8s_pvc_mount_path": "/workspace/models", "k8s_model_path_in_pvc": "checkpoints/model"}}`
+in `generator_overrides`. Merge these values after file/inline overrides to
+preserve the old deployment flags' precedence.
+
 ### Traffic, parallelism, and minimum GPUs
 
 | Workflow | Current mapping and limits |
@@ -248,8 +272,9 @@ For example, if `prefill_cp_candidates: [1, 2]` and
 run predictions with `(prefill_context, tensor)` set to `(1, 1)`, `(1, 2)`,
 `(2, 1)`, and `(2, 2)` under `engine.workers.prefill.parallelism`. Pinning tensor
 parallelism to one would omit two candidates. One named experiment can require
-several prediction commands. Keep the sweep on the legacy `aiconfigurator cli exp`
-command if you do not enumerate all applicable combinations.
+several prediction commands. A sweep whose applicable combinations you do not
+enumerate has no equivalent: AISim 0.15.0 is the last release that runs
+`aiconfigurator cli exp`.
 
 | AIC input | Prediction input | Meaning |
 | --- | --- | --- |
@@ -268,7 +293,7 @@ AIC's GPU-memory fraction maps to
 `engine.workers.<role>.kv_cache.capacity.memory_fraction`. Other capacity controls
 include block size, fixed GPU blocks, and `cuda_graph_reserved_bytes`.
 
-AIC's `--prefix N` assumes a fixed cached-token count for every request. There is
+AIC's `--prefix N` assumed a fixed cached-token count for every request. There is
 no equivalent serving-cache assumption. `traffic.source.cached_prefix_tokens`
 sets shared synthetic input, with a cold first request and later hits governed
 by worker placement, block size, eviction, and cache state. Trace/session shared
@@ -339,7 +364,7 @@ prefill load model. Heterogeneous deployment generation is unsupported.
 
 `aisim predict` supports `--detail summary,memory,time,energy,source`;
 `all` requests all five. Run prediction on saved recommendation YAML to inspect
-a selected candidate. AIC's `--detail` belongs to `estimate`, not `default`.
+a selected candidate. AIC's `--detail` belonged to `estimate`, not `default`.
 
 | Selector | Available evidence |
 | --- | --- |
@@ -461,8 +486,6 @@ engine cache block size can produce zero hits.
 ### AFD translation
 
 Use unified `aisim recommend` and `aisim predict` with SGLang.
-The legacy CLI rejects `--estimate-mode afd` and `--serving-mode afd`;
-`--serving-mode all` selects agg and disagg.
 
 | Previous input | Current input | Saved-artifact action |
 | --- | --- | --- |
@@ -560,28 +583,27 @@ analytical inputs and GPU accounting. AIC's capped/truncated topology search and
 this fixed attention-batch search do not enumerate identical operating points.
 See [AFD topology and limits](../sweeper/afd-topology.md).
 
-## Compatibility-only workflows
+## Workflows without a replacement
 
 Static estimates, the fixed cached-token assumption, and support queries have no
-`aisim predict` or `aisim recommend` equivalent. They remain available through
-the legacy command until its removal.
+`aisim predict` or `aisim recommend` equivalent. Retained SDK diagnostics and the
+generator API cover parts of these workflows as noted below.
 
 | Workflow | Current boundary |
 | --- | --- |
-| Static `static`, `static_ctx`, `static_gen` estimates | No unified CLI replacement; legacy static estimates remain available until the `aiconfigurator` command is removed. The Python SDK retains fixed-batch prefill and decode [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics) through `RustForwardPassPerfModel.static_phase_diagnostics(batch_size=..., context_length=..., prefill=...)`. `aisim predict` simulates serving traffic; its serving concurrency and scheduler admission limits do not fix every batch size. |
-| Fixed cached-token assumption | No unified CLI replacement for AIC `--prefix`, which goes away with the `aiconfigurator` command. The Python [static phase diagnostics API](../perf-model/api/python.md#static-phase-diagnostics) accepts an explicit cached-prefix length via `prefix` for prefill; decode diagnostics require `prefix=0`. Shared input in Replay preserves cold-cache behavior. |
-| Deployment artifacts | Use `aisim.generator.api.generate_naive_config` for a starting aggregated deployment without a sweep, or the [deployment-generation recipe](../sweeper/deployment-generation.md) for a selected recommendation. `recommendations/*.yaml` are simulation inputs, not launch scripts or Kubernetes manifests. Generating artifacts from selected EPD/AFD or heterogeneous recommendations is unsupported. |
-| Support queries | Legacy-only until AIC `support` goes away with the `aiconfigurator` command. Estimator coverage alone does not establish end-to-end topology support. |
-| Named experiments | No orchestration equivalent for AIC `exp` files. Serving experiments may require multiple `aisim predict` or `aisim recommend` commands; expand unsupported search dimensions into pinned predictions as in [context parallelism](#context-parallelism). Compatibility-only assumptions above have no unified equivalent. |
-| Pipeline parallelism | Keep PP-dependent workflows on AIC. Unified defaults use PP=1; explicit PP can affect timing, capacity, and GPU accounting but does not establish pipeline scheduling, overlap, or bubble fidelity. |
-| Context-parallel candidate sweeps | Unified `recommend` does not sweep context parallelism. Keep automatic CP sweeps on AIC, or run a pinned `aisim predict` for every valid combination of CP and all other applicable search dimensions, including tensor parallelism, using the [per-phase controls](#context-parallelism). |
+| Static `static`, `static_ctx`, `static_gen` estimates | No CLI replacement. The Python SDK retains fixed-batch prefill and decode [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics) through `RustForwardPassPerfModel.static_phase_diagnostics(batch_size=..., context_length=..., prefill=...)`. `aisim predict` simulates serving traffic; its serving concurrency and scheduler admission limits do not fix every batch size. |
+| Fixed cached-token assumption (`--prefix`) | No CLI replacement. The Python [static phase diagnostics API](../perf-model/api/python.md#static-phase-diagnostics) accepts an explicit cached-prefix length via `prefix` for prefill; decode diagnostics require `prefix=0`. Shared input in Replay preserves cold-cache behavior. |
+| Support queries (`support`) | No replacement. Estimator coverage alone does not establish end-to-end topology support. |
+| Named experiment files (`exp`) | No orchestration equivalent. Serving experiments may require multiple `aisim predict` or `aisim recommend` commands; expand unsupported search dimensions into pinned predictions as in [context parallelism](#context-parallelism). Static estimates, the fixed cached-token assumption, and support queries have no equivalent. |
+| Deployment artifacts | Use `aisim.generator.api.generate_naive_config` for a starting aggregated deployment without a sweep (see [deployment files](#deployment-files)), or the [deployment-generation recipe](../sweeper/deployment-generation.md) for a selected recommendation. `recommendations/*.yaml` are simulation inputs, not launch scripts or Kubernetes manifests. Generating artifacts from selected EPD/AFD or heterogeneous recommendations is unsupported. |
+| Pipeline parallelism | No replacement for PP-dependent workflows. Unified defaults use PP=1; explicit PP can affect timing, capacity, and GPU accounting but does not establish pipeline scheduling, overlap, or bubble fidelity. |
+| Context-parallel candidate sweeps | No replacement for automatic CP sweeps; unified `recommend` does not sweep context parallelism. Run a pinned `aisim predict` for every valid combination of CP and all other applicable search dimensions, including tensor parallelism, using the [per-phase controls](#context-parallelism). |
 | Exact legacy search domains | AIC `*_num_gpu_candidates` describes worker GPU counts. Unified default presets use 1/2/4/8/16 per worker; `max_candidate_gpus` limits the whole deployment. |
 | Context/request-length sweeps | Unified context length, synthetic input length, and output length stay fixed within a search. Use a separate config for each length. |
 | Exhaustive capacity sweeps and legacy ranking | Bayesian/random optimizers sample within `max_trials`; a larger budget does not guarantee exhaustive coverage or AIC ranking semantics. |
 | Other speculative schemes | Use `aisim predict --stack engine` with `engine.speculation` for [registered schemes](../replay/engine/speculation.md#registered-schemes), including linear EAGLE3, within the documented model/backend and replay limits. Registered-scheme blocks are prediction-only; `recommend` retains fixed legacy MTP and ngram inputs. Acceptance remains a user-supplied workload assumption. |
 
-See the [generator API](../sweeper/deployment-generation.md),
-[legacy tuning reference](cli.md#advanced-tuning), and
+See the [generator API](../sweeper/deployment-generation.md) and
 [speculation limits](../../python/aisim/src/aisim_core/sdk/speculation/README.md).
 
 Recommendation performs search and replay, whereas AIC sizing uses different
@@ -592,10 +614,11 @@ faster search can reduce recommendation quality. Search budgets should be chosen
 
 ### Python imports and resources
 
-The `aiconfigurator` and `aiconfigurator_core` import namespaces are removed in
-0.13.0. The `aiconfigurator` executable remains, implemented by
-`aisim.legacy_cli.entrypoint`. There is no legacy import hook. Convert old
-pickles that encode removed module paths in the old environment before upgrading.
+The `aiconfigurator` and `aiconfigurator_core` import namespaces were removed in
+0.13.0. The `aisim.legacy_cli` package, the former `aiconfigurator.cli`, is
+removed together with the `aiconfigurator` command. There is no legacy import
+hook. Convert old pickles that encode removed module paths in the old
+environment before upgrading.
 
 | Removed import | Replacement |
 |---|---|
@@ -605,7 +628,7 @@ pickles that encode removed module paths in the old environment before upgrading
 | `aiconfigurator.sdk.config_adapter` | `aisim.sdk.config_adapter` |
 | `aiconfigurator.sdk.<core module>` | `aisim_core.sdk.<core module>` |
 | `aiconfigurator.generator` | `aisim.generator` |
-| `aiconfigurator.cli` | `aisim.legacy_cli` (legacy workflow internals) |
+| `aiconfigurator.cli` | None; see the [command mapping](#command-mapping). `cli_generate` was `aisim.generator.api.generate_naive_config`. |
 
 For new estimator integrations, prefer the supported
 [core SDK facade](../perf-model/api/python.md):
@@ -617,10 +640,9 @@ from aisim.sdk.task_v2 import Task
 
 Resource lookup must use `importlib.resources.files("aisim_core")` for
 `model_configs/` and `systems/`. The old `aic-core/` source symlinks are removed.
-Do not infer resource locations from the legacy CLI package.
 
 The `aisim` package owns orchestration, configuration adapters, Replay,
-Sweeper, the generator, legacy CLI, and `_runtime`. `aisim_core` owns the
+Sweeper, the generator, and `_runtime`. `aisim_core` owns the
 estimator SDK, model/performance data, and `_native` facade. Application SDK
 aliases delegate to canonical core modules to preserve registry, exception, and
 cache identity. Core code does not import application orchestration.
@@ -628,6 +650,26 @@ cache identity. Core code does not import application orchestration.
 `aisim_core.fpm_profile` and `aisim_core.quantization` own lightweight
 metadata types; application exports refer to those same types. Importing
 metadata does not load the native extension.
+
+### Flat Task YAML
+
+The retained `aisim.sdk.task_v2.Task` accepts flat YAML whose keys match its
+dataclass fields. For example:
+
+```yaml
+serving_mode: agg
+model_path: Qwen/Qwen3-32B
+system_name: h200_sxm
+backend_name: trtllm
+total_gpus: 8
+isl: 4000
+osl: 1000
+```
+
+Load the mapping with `Task.from_yaml(yaml.safe_load(text))`. Legacy nested V1
+YAML is converted with a deprecation warning; save `task.to_yaml()` to migrate
+it to this flat format. Task YAML is an SDK input, separate from the unified
+`aisim predict` and `aisim recommend` configuration.
 
 ### SDK entry points
 

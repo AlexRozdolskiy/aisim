@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk import common, engine
+from aisim_core.sdk import common, engine
 
 pytestmark = pytest.mark.unit
 

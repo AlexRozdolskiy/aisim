@@ -15,10 +15,10 @@ from copy import deepcopy
 
 import pytest
 
-from aisim.sdk import common, config, engine
-from aisim.sdk.models import get_model
-from aisim.sdk.models.deepseek_v32 import DeepSeekV32Model
-from aisim.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk import common, config, engine
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.deepseek_v32 import DeepSeekV32Model
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 

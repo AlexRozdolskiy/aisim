@@ -6,7 +6,7 @@
 NVBug 6401867: the single-point ``cli estimate`` / AFD path resolved fp8 FMHA
 for DeepSeek-V3 context MLA (no perf data) and crashed with a
 PerfDataNotAvailableError traceback. ``resolve_context_fmha_by_data`` mirrors
-the resolve-time data fallback that ``task_v2`` (the sweep path) applies: the
+the resolve-time data fallback that the planner applies: the
 perf DB's fmha-keyed context table decides, not a hand-written model list.
 """
 
@@ -14,32 +14,22 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from tools.support_matrix.support_matrix import MatrixTask
 
-import aisim.sdk.models.helpers as helpers
-from aisim.sdk import common, config, inference_session, memory, models, pareto_analysis, sweep
-from aisim.sdk.models import resolve_context_fmha_by_data
-from aisim_core.sdk import models as canonical_models
+import aisim_core.sdk.models.helpers as helpers
+from aisim_core.sdk import common, config, memory, models, perf_database
+from aisim_core.sdk.models import resolve_context_fmha_by_data
+from aisim_core.sdk.perf_database import get_database, load_system_spec
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("explicit", [None, common.FMHAQuantMode.fp8])
-@pytest.mark.parametrize(
-    "entry",
-    [
-        "agg",
-        "agg_pareto",
-        "kv_memory",
-        "prefill",
-        "decode",
-        "static_ctx",
-        "static_gen",
-        "run_disagg",
-    ],
-)
-def test_direct_context_construction_uses_runtime_precision(monkeypatch, entry, explicit):
+def test_direct_context_construction_uses_runtime_precision(monkeypatch, explicit):
     # Stop after real model construction: this checks the final native op
     # identity without depending on performance tables or a mocked builder.
+    # The engine entry point is pinned by
+    # test_compile_sglang_mla_resolves_compute_before_building_ops.
     class ModelBuilt(BaseException):
         pass
 
@@ -48,85 +38,101 @@ def test_direct_context_construction_uses_runtime_precision(monkeypatch, entry, 
 
     def capture(model_path, model_config, backend_name, database=None):
         captured.append(real_get_model(model_path, model_config, backend_name, database=database))
-        if entry != "run_disagg" or len(captured) == 2:
-            raise ModelBuilt
-        return captured[-1]
+        raise ModelBuilt
 
-    monkeypatch.setattr(sweep, "get_model", capture)
-    monkeypatch.setattr(pareto_analysis, "get_model", capture)
     monkeypatch.setattr(memory, "get_model", capture)
     monkeypatch.setattr(models, "get_model", capture)
     db = SimpleNamespace(backend="sglang", version="0.5.14", system_spec={"gpu": {"sm_version": 90}})
     monkeypatch.setattr(memory.perf_database, "get_database", lambda *args, **kwargs: db)
-    backend = SimpleNamespace(name=SimpleNamespace(value="sglang"))
-    mc = config.ModelConfig(tp_size=8, moe_tp_size=8, fmha_quant_mode=explicit)
-    rt = config.RuntimeConfig(isl=1024, osl=1, ttft=1000, tpot=50)
-    path = "deepseek-ai/DeepSeek-V3"
-    parallel = [(8, 1, 1, 8, 1, 1)]
     with pytest.raises(ModelBuilt):
-        if entry == "kv_memory":
-            memory.KVCacheEstimator.from_request(
-                path,
-                "h200_sxm",
-                "sglang",
-                backend_version="0.5.14",
-                tp_size=8,
-                moe_tp_size=8,
-                max_num_tokens=8192,
-                max_batch_size=256,
-                fmha_quant_mode=explicit.name if explicit is not None else None,
-            )
-        elif entry == "agg_pareto":
-            pareto_analysis.agg_pareto(path, rt, db, "sglang", mc, parallel)
-        elif entry == "agg":
-            sweep.sweep_agg(
-                model_path=path,
-                model_config=mc,
-                runtime_config=rt,
-                database=db,
-                backend_name="sglang",
-                parallel_config_list=parallel,
-                max_batch_size=1,
-            )
-        elif entry in {"prefill", "decode"}:
-            sweep._get_disagg_worker_candidates(
-                model_path=path,
-                model_config=mc,
-                runtime_config=rt,
-                database=db,
-                backend_name="sglang",
-                parallel_config_list=parallel,
-                b_list=[1],
-                role=entry,
-                latency_correction=1.0,
-            )
-        else:
-            session = inference_session.DisaggInferenceSession(db, backend, db, backend)
-            if entry == "run_disagg":
-                # Shared input must not let prefill resolution alter decode.
-                session.run_disagg(path, rt, mc, 1, 1, mc, 1, 1)
-            else:
-                session.get_worker_candidates(path, mc, parallel, [1], rt, entry)
+        memory.KVCacheEstimator.from_request(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "sglang",
+            backend_version="0.5.14",
+            tp_size=8,
+            moe_tp_size=8,
+            max_num_tokens=8192,
+            max_batch_size=256,
+            fmha_quant_mode=explicit.name if explicit is not None else None,
+        )
 
-    expected = explicit or (
-        common.FMHAQuantMode.fp8 if entry in {"decode", "static_gen"} else common.FMHAQuantMode.bfloat16
-    )
+    expected = explicit or common.FMHAQuantMode.bfloat16
     block = next(op for op in captured[0].context_ops if op._name == "context_mla_block")
     specs = json.loads(block._spec_json())["Fallback"]
     assert specs["primary"]["MlaModuleContext"]["fmha_quant_mode"] == expected.name
     attention = next(spec["ContextMla"] for spec in specs["fallback"] if "ContextMla" in spec)
     assert attention["fmha_quant_mode"] == expected.name
-    if entry == "run_disagg":
-        assert captured[1].config.fmha_quant_mode == common.FMHAQuantMode.fp8
-        assert mc.fmha_quant_mode == common.FMHAQuantMode.fp8
+
+
+@pytest.mark.parametrize("explicit", [None, common.FMHAQuantMode.fp8])
+@pytest.mark.parametrize("wide_ep", [False, True])
+def test_hopper_mla_execution_is_resolved_before_model_construction(explicit, wide_ep):
+    # FP8 table availability must not change the audited FA3 execution dtype. The
+    # config carries the modes the planner resolves for this checkpoint on H200.
+    path = "deepseek-ai/DeepSeek-V3"
+    mc = config.ModelConfig(
+        moe_tp_size=1,
+        moe_ep_size=1,
+        gemm_quant_mode=common.GEMMQuantMode.fp8_block,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
+        fmha_quant_mode=common.FMHAQuantMode.fp8,
+        attention_backend="fa3",
+        system="h200_sxm",
+        num_gpus_per_node=8,
+        _gemm_quant_mode_is_explicit=False,
+    )
+    helpers.resolve_sglang_mla_compute(
+        mc,
+        path,
+        "sglang",
+        "0.5.14",
+        load_system_spec("h200_sxm"),
+        fmha_quant_mode_explicit=explicit is not None,
+    )
+    expected = explicit or common.FMHAQuantMode.bfloat16
+    assert mc.fmha_quant_mode == expected
+    if wide_ep:
+        mc.moe_comm_backend = {"context": "deepep_ht", "generation": "deepep_ll"}
+        mc.moe_tp_size = 1
+        mc.moe_ep_size = mc.attention_dp_size = 32
+    model = models.get_model(path, mc, "sglang")
+    specs = [json.loads(op._spec_json()) for op in model.context_ops]
+    if wide_ep:
+        attention = next(spec["WideEpContextMla"] for spec in specs if "WideEpContextMla" in spec)
     else:
-        assert mc.fmha_quant_mode == explicit
+        block = next(spec["Fallback"] for spec in specs if "Fallback" in spec)
+        attention = next(spec["ContextMla"] for spec in block["fallback"] if "ContextMla" in spec)
+    assert attention["fmha_quant_mode"] == expected.name
+
+
+def test_get_model_preserves_a_resolved_fp8_fmha():
+    """get_model()'s FMHA guards fire only when fmha arrives unset: an fp8 the
+    caller resolved must survive model build. The guards in
+    _apply_model_quant_defaults used to re-downgrade on the value, silently
+    undoing the resolution at every sweep point. The fp8 value is pinned
+    explicitly: no current-slot vllm data resolves fp8 fmha for DSA models, so
+    an inference-based vehicle would bind this test to a data coordinate."""
+    mc = config.ModelConfig(
+        tp_size=8,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        gemm_quant_mode=common.GEMMQuantMode.fp8_block,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
+        fmha_quant_mode=common.FMHAQuantMode.fp8,
+        system="b200_sxm",
+        num_gpus_per_node=8,
+        _gemm_quant_mode_is_explicit=False,
+    )
+    models.get_model("deepseek-ai/DeepSeek-V3.2", mc, "vllm")
+    assert mc.fmha_quant_mode == common.FMHAQuantMode.fp8
 
 
 def test_mla_precision_resolver_export_identity():
-    assert "resolve_sglang_mla_compute" in canonical_models.__all__
-    assert canonical_models.resolve_sglang_mla_compute is helpers.resolve_sglang_mla_compute
-    assert models.resolve_sglang_mla_compute is canonical_models.resolve_sglang_mla_compute
+    assert "resolve_sglang_mla_compute" in models.__all__
+    assert models.resolve_sglang_mla_compute is helpers.resolve_sglang_mla_compute
 
 
 # DeepSeek-V3 ships fp8_block weights → inference resolves FMHA to fp8.
@@ -300,49 +306,87 @@ def test_estimate_path_data_fallback_survives_the_disagg_resolver(fake_model_inf
     assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
 
 
-@pytest.mark.parametrize("entry", ["run_disagg", "static_ctx"])
-def test_estimate_path_data_fallback_reaches_the_built_context_ops(monkeypatch, entry):
-    """The disaggregated and static estimates build their context ops with the
-    bfloat16 the data fallback chose, after their own MLA resolution."""
-
-    class ModelBuilt(BaseException):
-        pass
-
-    captured = []
-    real_get_model = models.get_model
-
-    def capture(model_path, model_config, backend_name, database=None):
-        captured.append(real_get_model(model_path, model_config, backend_name, database=database))
-        raise ModelBuilt
-
-    monkeypatch.setattr(models, "get_model", capture)
+def test_estimate_path_data_fallback_reaches_the_built_context_ops():
+    """Context ops are built with the bfloat16 the data fallback chose, after the
+    MLA resolution a context worker runs before get_model."""
     db = SimpleNamespace(
         backend="trtllm",
         version="1.3.0rc29",
         system_spec={"gpu": {"sm_version": 100}},
         supported_quant_mode={"context_mla": ["bfloat16"]},
     )
-    backend = SimpleNamespace(name=SimpleNamespace(value="trtllm"))
     path = "deepseek-ai/DeepSeek-V3"
     mc = config.ModelConfig(tp_size=8, moe_tp_size=8)
-    rt = config.RuntimeConfig(isl=1024, osl=1, ttft=1000, tpot=50)
-    # The legacy estimate resolves against the data before the session runs.
     resolve_context_fmha_by_data(mc, path, db, "trtllm", is_context_role=True)
     assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
-    session = inference_session.DisaggInferenceSession(db, backend, db, backend)
-    with pytest.raises(ModelBuilt):
-        if entry == "run_disagg":
-            session.run_disagg(path, rt, mc, 1, 1, mc, 1, 1)
-        else:
-            session.get_worker_candidates(path, mc, [(8, 1, 1, 8, 1, 1)], [1], rt, entry)
+    helpers.resolve_sglang_mla_compute(mc, path, "trtllm", db.version, db.system_spec)
+    helpers.resolve_trtllm_mla_compute(mc, path, "trtllm", db.system_spec)
 
-    built = captured[0]
+    built = models.get_model(path, mc, "trtllm", database=db)
     assert built.config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
     block = next(op for op in built.context_ops if op._name == "context_mla_block")
     specs = json.loads(block._spec_json())["Fallback"]
     assert specs["primary"]["MlaModuleContext"]["fmha_quant_mode"] == "bfloat16"
     attention = next(spec["ContextMla"] for spec in specs["fallback"] if "ContextMla" in spec)
     assert attention["fmha_quant_mode"] == "bfloat16"
+
+
+def test_trtllm_large_ep_context_fmha_capability_is_judged_on_the_granular_table(monkeypatch):
+    """The granular context_mla table carries only a bfloat16 fmha slice under the fp8
+    KV cache while the module table keeps its fp8 slice: the granular key reports
+    bfloat16 only, because the merged list's module-only fp8 rows cannot serve the
+    large-EP path, and a bfloat16 the data fallback chose survives the TRT-LLM resolver."""
+
+    class GranularWithoutFp8:
+        """The real gb200 TRT-LLM database with its granular context_mla table cut down to bfloat16 fmha."""
+
+        def __init__(self, database):
+            self._database = database
+
+        def __getattr__(self, name):
+            return getattr(self._database, name)
+
+        @property
+        def _context_mla_data(self):
+            real = self._database._context_mla_data
+            bf16 = next(k for k in real if getattr(k, "name", str(k)) == "bfloat16")
+            kv_bf16 = next(k for k in real[bf16] if getattr(k, "name", str(k)) == "bfloat16")
+            return {bf16: {common.KVCacheQuantMode.fp8: real[bf16][kv_bf16]}}
+
+    database = GranularWithoutFp8(get_database("gb200", "trtllm", "1.3.0rc29"))
+
+    def supported(ctx_op):
+        return perf_database.context_fmha_supported_modes(
+            database,
+            ctx_op,
+            common.KVCacheQuantMode.fp8,
+            architecture="DeepseekV3ForCausalLM",
+            attention_backend=None,
+            gemm_quant_mode=common.GEMMQuantMode.nvfp4,
+        )
+
+    assert supported("context_mla_granular") == ["bfloat16"]
+    assert supported("context_mla") == ["bfloat16", "fp8"]
+    # A context worker re-runs the TRT-LLM resolver on the built ModelConfig: a
+    # bfloat16 the data fallback chose must survive it, or the fp8 lookup it
+    # would cause misses.
+    monkeypatch.setattr(MatrixTask, "_database", lambda self: database)
+    task = MatrixTask(
+        serving_mode="agg",
+        model_path="deepseek-ai/DeepSeek-V3",
+        system_name="gb200",
+        backend_name="trtllm",
+        backend_version=database.version,
+        total_gpus=8,
+        database_mode="SILICON",
+        transfer_policy=None,
+    )
+    mc = task.build_model_config(role="agg", parallel=(1, 1, 2, 1, 2, 1))
+    assert mc.moe_comm_backend is not None
+    assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
+    assert mc._fmha_quant_mode_from_data is True
+    helpers.resolve_trtllm_mla_compute(mc, "deepseek-ai/DeepSeek-V3", "trtllm", load_system_spec("gb200"))
+    assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
 
 
 def test_context_role_inferred_fp8_kept_when_data_exists(fake_model_info):
@@ -503,7 +547,7 @@ def test_k31_context_capability_resolves_default_gemm_before_selecting_slice(fak
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("attention_backend", ["flashmla", "trtllm_mla"])
-def test_k31_context_capability_requires_requested_backend(fake_model_info, explicit, attention_backend, monkeypatch):
+def test_k31_context_capability_requires_requested_backend(fake_model_info, explicit, attention_backend):
     architecture = "KimiK31ForConditionalGeneration"
     fake_model_info(architecture, _V3_FP8_RAW)
     mc = _mc(common.FMHAQuantMode.fp8 if explicit else None)
@@ -521,17 +565,20 @@ def test_k31_context_capability_requires_requested_backend(fake_model_info, expl
             common.KVCacheQuantMode.fp8: {common.GEMMQuantMode.bfloat16: {architecture: {requested: {1: object()}}}}
         },
     }
-    from aisim.sdk.task_v2 import Task
 
-    # Exercise Task's capability consumer with the same resolved identity as
-    # the estimate resolver. No model construction or prediction is mocked.
-    task = object.__new__(Task)
-    task._architecture = architecture
-    task.attention_backend = attention_backend
-    task.kvcache_quant_mode = common.KVCacheQuantMode.fp8
-    task.gemm_quant_mode = common.GEMMQuantMode.bfloat16
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    assert task._context_fmha_supported_modes("agg", "dsa_context_module") == ["bfloat16"]
+    # Exercise the capability query with the same resolved identity as the
+    # estimate resolver. No model construction or prediction is mocked.
+    def supported():
+        return perf_database.context_fmha_supported_modes(
+            db,
+            "dsa_context_module",
+            common.KVCacheQuantMode.fp8,
+            architecture=architecture,
+            attention_backend=attention_backend,
+            gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        )
+
+    assert supported() == ["bfloat16"]
     if explicit:
         with pytest.raises(ValueError, match="fmha_quant_mode=fp8 has no 'dsa_context_module' perf data"):
             resolve_context_fmha_by_data(mc, "local-k31", db, "sglang", is_context_role=True)
@@ -547,17 +594,13 @@ def test_k31_context_capability_requires_requested_backend(fake_model_info, expl
     mc.fmha_quant_mode = common.FMHAQuantMode.fp8 if explicit else None
     resolve_context_fmha_by_data(mc, "local-k31", db, "sglang", is_context_role=True)
     assert mc.fmha_quant_mode == (common.FMHAQuantMode.fp8 if explicit else None)
-    assert task._context_fmha_supported_modes("agg", "dsa_context_module") == ["bfloat16", "fp8"]
+    assert supported() == ["bfloat16", "fp8"]
 
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("matching_gemm", [False, True])
 @pytest.mark.parametrize("attention_backend", ["flashmla", "trtllm_mla"])
-def test_k31_context_capability_requires_matching_gemm(
-    fake_model_info, monkeypatch, explicit, matching_gemm, attention_backend
-):
-    from aisim.sdk.task_v2 import Task
-
+def test_k31_context_capability_requires_matching_gemm(fake_model_info, explicit, matching_gemm, attention_backend):
     architecture = "KimiK31ForConditionalGeneration"
     fake_model_info(architecture, _V3_FP8_RAW)
     mc = _mc(common.FMHAQuantMode.fp8 if explicit else None)
@@ -573,15 +616,14 @@ def test_k31_context_capability_requires_matching_gemm(
             common.KVCacheQuantMode.fp8: {common.GEMMQuantMode.fp8: {architecture: {bucket: {1: object()}}}}
         },
     }
-    task = object.__new__(Task)
-    task._architecture = architecture
-    task.attention_backend = attention_backend
-    task.kvcache_quant_mode = mc.kvcache_quant_mode
-    task.gemm_quant_mode = mc.gemm_quant_mode
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    assert task._context_fmha_supported_modes("agg", "dsa_context_module") == (
-        ["bfloat16", "fp8"] if matching_gemm else ["bfloat16"]
-    )
+    assert perf_database.context_fmha_supported_modes(
+        db,
+        "dsa_context_module",
+        mc.kvcache_quant_mode,
+        architecture=architecture,
+        attention_backend=attention_backend,
+        gemm_quant_mode=mc.gemm_quant_mode,
+    ) == (["bfloat16", "fp8"] if matching_gemm else ["bfloat16"])
     if explicit and not matching_gemm:
         with pytest.raises(ValueError, match="fmha_quant_mode=fp8 has no"):
             resolve_context_fmha_by_data(mc, "local-k31", db, "sglang", is_context_role=True)

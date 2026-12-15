@@ -32,12 +32,12 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.operations.base import resolve_op_data_path
-from aisim.sdk.perf_database import PerfDatabase, get_database
 from aisim_core import resolve_op_sources_report_json
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.sdk import common
 from aisim_core.sdk.engine_table_view import fetch_table_view
+from aisim_core.sdk.operations.base import resolve_op_data_path
+from aisim_core.sdk.perf_database import PerfDatabase, get_database
 
 pytestmark = pytest.mark.unit
 

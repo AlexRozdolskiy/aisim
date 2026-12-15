@@ -4,8 +4,8 @@
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.operations import EncoderAttention
+from aisim_core.sdk import common
+from aisim_core.sdk.operations import EncoderAttention
 
 pytestmark = pytest.mark.unit
 

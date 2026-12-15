@@ -9,14 +9,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from aisim.fpm_cache_layout import cache_layout_markers, check_marker_layout_declarations
-from aisim.sdk import common
-from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
-from aisim.sdk.perf_database import (
+from aisim_core.sdk import common
+from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+from aisim_core.sdk.perf_database import (
     context_fmha_supported_modes,
     get_database,
     get_latest_database_version,
 )
-from aisim.sdk.utils import _attach_inferred_quant_fields
+from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
 from .model_capability import ResolvedModelConfig, load_model_config, resolve_attention_source
 

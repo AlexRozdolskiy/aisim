@@ -604,6 +604,37 @@ def test_dense_tensor_parallel_probe_keeps_dense_moe_axes(tmp_path):
     assert result["configurations"]["dense"]["launch"]["topology"] == launch["topology"]
 
 
+def _trtllm_manifest(root):
+    names = ["sitecustomize.py", "observer.py", "runtime-source-sha256.json"]
+    root.mkdir()
+    for name in names:
+        (root / name).write_text(f"# {name}\n")
+    manifest = root / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "aisim-trtllm-fpm-observer/v1",
+                "runtime": {"framework": "trtllm", "version": "1.3.0rc29", "source_revision": "v1.3.0rc29"},
+                "files": names,
+            }
+        )
+    )
+    return manifest
+
+
+def test_vllm_probe_rejects_a_trtllm_observer_bundle_without_a_version(tmp_path):
+    # The TRT-LLM observer declares no vLLM worker or scheduler; staging it for a vLLM probe cannot work.
+    from collector.fpm_forward import runtime_probe
+
+    launch, _manifest, _marker = _inputs(tmp_path)
+    assert "runtime_framework_version" not in launch["identity"]
+    with pytest.raises(ValueError, match="framework 'trtllm'.*expected 'vllm'"):
+        runtime_probe.probe_runtime(
+            {"tp4": launch}, instrumentation=_trtllm_manifest(tmp_path / "trtllm"), output_dir=tmp_path / "probe"
+        )
+    assert not (tmp_path / "probe").exists()
+
+
 def test_probe_rejects_ignored_checkpoint_precision_and_resolves_explicit_graph_default(tmp_path):
     from collector.fpm_forward import runtime_probe
 
@@ -673,7 +704,7 @@ def test_probe_preview_infers_the_checkpoint_quantization_once(tmp_path, monkeyp
     from collector.fpm_forward import capabilities, runtime_probe
     from collector.fpm_forward.runtime_instrumentation import load_instrumentation
 
-    from aisim.sdk.models import helpers
+    from aisim_core.sdk.models import helpers
 
     launch, manifest, _marker = _inputs(tmp_path)
     # An fp8 KV cache takes the checkpoint-native FMHA label, which the preview reads from the inferred modes.

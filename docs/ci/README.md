@@ -501,14 +501,13 @@ round trips, with wheel hashes and request counts in `installed-cli-*` artifacts
 
 ## Application test inventory and exceptions
 
-Full CI uses **7 application jobs per architecture, 14 total**. Paths in this
+Full CI uses **6 application jobs per architecture, 12 total**. Paths in this
 table are relative to `python/aisim/` unless marked repository-root.
 
 | Shard | Test selection | Parallelism per architecture |
 | --- | --- | --- |
 | `contracts` | Repository-root `tests/`, `tests/cross_package/`, CLI compatibility, and collection inventory | One job; four workers for repository-root tests |
 | `unit` | Entire `tests/unit/` and `tests/golden/`, including unmarked tests | Four disjoint groups, four workers each |
-| `cli-build` | Build-marked `tests/e2e/cli/`; recommendation E2E runs first, separately | One job, four workers; recommendation runs serially |
 | `integration-build` | Entire `tests/integration/` against the installed native wheel and packaged data, then build-marked `tests/e2e/support_matrix/` and `tests/e2e/tools/`; installed FPM verification reuses the wheel | One job; two workers for integration, pytest automatic worker count for the build-marked suites |
 
 Each job pays for runner start-up, checkout and dependency installation, so
@@ -541,11 +540,10 @@ model/system/backend matrix remains in nightly. The tests resolve each selector
 through the installed wheel's current version policy using nightly's discovery
 helper, so version-policy changes are exercised before release.
 
-Unit groups use pytest-split's `least_duration` partitioning. The CLI job keeps
-the same options with a single group, so splitting it again only needs more
-matrix entries. Every group is scheduled when application tests are selected.
+Unit groups use pytest-split's `least_duration` partitioning. Every group is
+scheduled when application tests are selected.
 Integration coverage
-includes configuration-adapter estimates, memory estimation, configuration
+includes memory estimation, configuration
 picking, and TRT-LLM KV capacity; selecting the whole directory includes newly
 added modules without requiring a marker.
 
@@ -558,26 +556,15 @@ that a test executed or passed.
 
 [Explicit exceptions](../../.github/application-test-inventory.json) are:
 
-- **Manual extended CLI coverage:** API equivalence, broad model/system/backend
-  compatibility, static estimates, estimate-versus-default comparisons, and
-  non-build experiment cases. Their build-marked subsets still run in CI.
 - **Optional real-PyTorch collection:** DeepSeek V4 MegaMoE workload, helper MoE
   distribution, and SGLang MoE EP routing tensor suites. Run these in a Collector
   environment with real PyTorch; a collection skip is recorded, not a pass.
 - **Runtime fixture/dependency skips:** inspect the shard's reasons, including
   any integration fixture or optional downstream dependency that is absent.
 
-Nightly does not automatically execute the manual suites or fill optional
+Nightly does not automatically fill optional
 dependency gaps. Downstream Dynamo runtime qualification also needs separate
 evidence; the AISim wheel remains standalone.
-
-After installing and activating the [development environment](../../DEVELOPMENT.md),
-run this from the repository root for extended CLI coverage:
-
-```bash
-cd python/aisim
-python -m pytest tests/e2e/cli -m 'not build'
-```
 
 On macOS, add `-p no:timeout` for local runs to avoid the project's SIGALRM
 timeout behavior. Local editable installs do not replace installed-wheel CI.

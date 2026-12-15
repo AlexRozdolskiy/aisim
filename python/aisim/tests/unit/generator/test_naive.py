@@ -299,8 +299,8 @@ class TestEstimateModelWeightBytes:
         mock_load_config.assert_called_once_with("EleutherAI/pythia-70m")
 
     def test_remote_sidecar_and_root_are_reused_across_generations(self):
-        from aisim.sdk.memory import NaiveKVCacheEstimator
         from aisim_core.sdk import utils
+        from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
         root = {
             "architectures": ["LlavaForConditionalGeneration"],
@@ -579,7 +579,7 @@ def test_frozen_model_config_renders_without_model_resolution(monkeypatch):
     def _boom(*_a, **_k):
         raise AssertionError("model resolution must not run when model_config is provided")
 
-    monkeypatch.setattr("aisim.sdk.utils.get_model_config_from_model_path", _boom)
+    monkeypatch.setattr("aisim_core.sdk.utils.get_model_config_from_model_path", _boom)
     frozen = {
         "layers": 4,
         "hidden_size": 128,

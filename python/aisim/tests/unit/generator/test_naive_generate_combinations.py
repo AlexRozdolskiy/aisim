@@ -1,16 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-Integration tests for cli generate combinations.
-"""
+"""Naive deployment generation across model sizes, backends and systems."""
 
 import os
 
 import pytest
 import yaml
 
-from aisim.legacy_cli.main import main as cli_main
+from aisim.generator.api import generate_naive_config
 
 # Test cases: (model_path, expected_min_tp, description)
 # expected_min_tp: None means any valid TP, int means TP must be >= that value
@@ -32,8 +30,7 @@ MODEL_TEST_CASES = [
     MODEL_TEST_CASES,
     ids=[case[2] for case in MODEL_TEST_CASES],
 )
-def test_cli_generate_combinations(
-    cli_args_factory,
+def test_naive_generation_combinations(
     tmp_path,
     backend,
     system,
@@ -42,23 +39,20 @@ def test_cli_generate_combinations(
     description,
 ):
     """
-    Test that cli generate works for various model, backend, and system combinations.
+    Naive generation works for various model, backend, and system combinations.
 
-    Tests TP calculation based on model size:
-    - Small models: TP >= 1
-    - Large models (235B): TP > 1 (requires multiple GPUs)
-    - Huge models (671B): TP == max_tp (caps at gpus_per_node)
+    Tests the parallelism calculation based on model size:
+    - Small models: parallelism >= 1
+    - Large models (235B): parallelism > 1 (requires multiple GPUs)
+    - Huge models (671B): parallelism == gpus_per_node (caps at one node)
     """
-    args = cli_args_factory(
-        mode="generate",
+    generate_naive_config(
         model_path=model_path,
         total_gpus=32,
         system=system,
         backend=backend,
-        save_dir=str(tmp_path),
+        output_dir=str(tmp_path),
     )
-
-    cli_main(args)
 
     # Verify output directory was created
     output_dirs = [d for d in os.listdir(tmp_path) if os.path.isdir(tmp_path / d)]

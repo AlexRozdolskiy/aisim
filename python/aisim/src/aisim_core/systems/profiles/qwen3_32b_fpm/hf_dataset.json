@@ -1,11 +1,11 @@
 {
   "format_version": 1,
   "repo_id": "ai-dynamo/aisim-data",
-  "revision": "d52be03b2c3b986921674122d5402eed6a2b8af2",
+  "revision": "f3a67509673fafa379ccbda4192fc6085ea51d15",
   "profiles": {
     "h200_sxm-vllm-fp8-tp2": {
       "admission": "development",
-      "admission_reason": "Schema-v8 table with measured GPU power. No serving qualification: end-to-end Replay power has not been compared with measured power. No archived collection system YAML is published for this table; the bundled system configuration is a reference for reproduction.",
+      "admission_reason": "Schema-v8 table with measured GPU power. Matched-arrival aggregate active-forward power passed at captured concurrency 1, 4, and 8. Mixed-step power accuracy remains inconclusive. The bundled system configuration is a reference for reproduction.",
       "system_config_source": "packaged_reference_not_collection",
       "files": [
         {
@@ -20,6 +20,42 @@
         }
       ],
       "packaged_system": "h200_sxm"
+    },
+    "b200_sxm-vllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Matched-arrival aggregate active-forward power passed at captured concurrency 1, 4, and 8. Mixed-step power accuracy remains inconclusive. The bundled system configuration is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/b200_sxm/vllm/0.34.0/fpm_forward_perf.parquet",
+          "sha256": "f7af8ed2a7a75a60f3c3b8054d72b944728c2f4ca2959337424102fce4cefd0d"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/b200_sxm/vllm/0.34.0/fpm_forward_perf.metadata.json",
+          "sha256": "4fd78b9581215d3054c185091a16f83dbfebdb99f0fbefd020aea509910d743e"
+        }
+      ],
+      "packaged_system": "b200_sxm"
+    },
+    "gb200-vllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Matched-arrival aggregate active-forward power passed at captured concurrency 1, 4, and 8. Mixed-step power accuracy remains inconclusive. The bundled system configuration is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/gb200/vllm/0.34.0/fpm_forward_perf.parquet",
+          "sha256": "4c34c3eba3de9bc90c09c1be4d60f30abd87c325dc5b4c00a42b51f7f4efb15f"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/gb200/vllm/0.34.0/fpm_forward_perf.metadata.json",
+          "sha256": "ece3e8ad8475ab5d522546d1cc44da9bccf2ddb2bd3fc547daa78b083a26e411"
+        }
+      ],
+      "packaged_system": "gb200"
     }
   }
 }

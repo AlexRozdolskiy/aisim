@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Integration: ``aisim.sdk.memory`` capacity estimate over a REAL perf DB.
+"""Integration: ``aisim_core.sdk.memory`` capacity estimate over a REAL perf DB.
 
 Exercises the NATIVE path end-to-end (the full ``_get_memory_usage`` backend
 memory model + the OfFree/OfTotal budget math), which the unit tests in
@@ -35,7 +35,7 @@ pytestmark = pytest.mark.integration
 
 # `sdk.memory` (transitively) needs the compiled `aisim_core` extension,
 # so it must be importable; skip rather than error when it is not built.
-memory = pytest.importorskip("aisim.sdk.memory")
+memory = pytest.importorskip("aisim_core.sdk.memory")
 
 
 # (model, system, backend, backend_version, memory_fraction_kind) — the

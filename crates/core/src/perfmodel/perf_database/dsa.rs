@@ -2320,7 +2320,7 @@ mod tests {
     /// PYTHONPATH=src python3 -c "
     /// import tempfile, os, types
     /// import pandas as pd
-    /// from aisim.sdk.operations.dsa import ContextDSAModule
+    /// from aisim_core.sdk.operations.dsa import ContextDSAModule
     /// tmp = tempfile.mkdtemp()
     /// data_dir = os.path.join(tmp, 'data', 'vllm', '1.0'); os.makedirs(data_dir)
     /// pd.DataFrame([
@@ -2596,8 +2596,8 @@ mod tests {
     /// ```text
     /// PYTHONPATH=src python3 -c "
     /// import pandas as pd, tempfile, os
-    /// from aisim.sdk.operations.dsa import load_context_dsa_module_data, _select_dsa_backend
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.operations.dsa import load_context_dsa_module_data, _select_dsa_backend
+    /// from aisim_core.sdk import common
     /// tmp = tempfile.mkdtemp(); f = os.path.join(tmp, 'dsa_context_module_perf.parquet')
     /// base = dict(architecture='DeepseekV32ForCausalLM', mla_dtype='bfloat16',
     ///             kv_cache_dtype='bfloat16', gemm_type='bfloat16',
@@ -2973,8 +2973,8 @@ mod tests {
     /// ```text
     /// PYTHONPATH=src python3 -c "
     /// import pandas as pd, tempfile, os
-    /// from aisim.sdk.operations.dsa import load_generation_dsa_module_data
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.operations.dsa import load_generation_dsa_module_data
+    /// from aisim_core.sdk import common
     /// tmp = tempfile.mkdtemp(); f = os.path.join(tmp, 'dsa_generation_module_perf.parquet')
     /// base = dict(architecture='DeepseekV32ForCausalLM', mla_dtype='bfloat16',
     ///             kv_cache_dtype='bfloat16', gemm_type='bfloat16', num_heads=128,

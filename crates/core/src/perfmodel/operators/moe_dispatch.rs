@@ -3,7 +3,7 @@
 
 //! MoE dispatch / combine operator.
 //!
-//! Mirrors `aisim.sdk.operations.moe.MoEDispatch`. The dispatch
+//! Mirrors `aisim_core.sdk.operations.moe.MoEDispatch`. The dispatch
 //! operation moves tokens between attention ranks and expert ranks before and
 //! after the MoE GEMMs. It has backend-specific paths:
 //!

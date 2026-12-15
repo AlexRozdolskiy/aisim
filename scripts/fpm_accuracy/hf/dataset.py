@@ -74,7 +74,12 @@ _SNAPSHOT_STATUSES = frozenset({"current", "historical"})
 _FPM_SCHEMA_NAMES = frozenset({"aic_fpm_forward_perf", "fpm_forward_perf"})
 # Schema 8 adds per-row power_w and keeps the v7 execution identity.
 _FPM_SCHEMA_VERSIONS = frozenset({6, 7, 8})
-_FPM_POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
+# Schema-8 measurement policy of each backend that publishes power, as the collector writes it
+# (collector/fpm_forward/database.py _POWER_POLICIES).
+_FPM_POWER_MEASUREMENT_POLICIES = {
+    "vllm": "dynamo_native_single_sample_power_window_v1",
+    "trtllm": "trtllm_observer_single_sample_power_window_v1",
+}
 _FPM_V7_SELECTOR_FIELDS = frozenset(
     {
         "gemm_quant_mode",
@@ -856,14 +861,16 @@ class HfDataset:
         ):
             raise DataError(f"FPM sidecar {artifact.metadata_path} declares an unsupported schema")
         has_power = metadata["schema_version"] == 8
+        power_policy = _FPM_POWER_MEASUREMENT_POLICIES.get(configuration.framework)
         if has_power and (
-            configuration.framework != "vllm"
-            or metadata.get("backend") != "vllm"
-            or metadata.get("measurement_policy") != _FPM_POWER_MEASUREMENT_POLICY
+            power_policy is None
+            or metadata.get("backend") != configuration.framework
+            or metadata.get("measurement_policy") != power_policy
         ):
             raise DataError(
-                f"FPM sidecar {artifact.metadata_path} schema 8 requires vLLM "
-                f"measurement_policy={_FPM_POWER_MEASUREMENT_POLICY!r}"
+                f"FPM sidecar {artifact.metadata_path} schema 8 requires the power policy of the configuration's "
+                f"backend {configuration.framework!r} ({power_policy!r}); found backend={metadata.get('backend')!r}, "
+                f"measurement_policy={metadata.get('measurement_policy')!r}"
             )
         expected_identity = _configuration_identity(configuration)
         selector = metadata.get("configuration_selector")
@@ -897,7 +904,7 @@ class HfDataset:
                 if field in {"enable_wideep", "enable_eplb"}:
                     valid = type(value) is bool
                 elif has_power and field == "measurement_policy":
-                    valid = value == _FPM_POWER_MEASUREMENT_POLICY
+                    valid = value == power_policy
                 elif field in {"measurement_repeats", "warmup_repeats", "sglang_allocator_max_split_size_mb"}:
                     minimum = 0 if field == "warmup_repeats" else 1
                     valid = type(value) is int and value >= minimum
@@ -916,7 +923,7 @@ class HfDataset:
             parquet_identity.update({field: selector[field] for field in execution_fields})
         if has_power:
             # Bind every row even when the selector omits this optional field.
-            parquet_identity["measurement_policy"] = _FPM_POWER_MEASUREMENT_POLICY
+            parquet_identity["measurement_policy"] = power_policy
         try:
             parquet = pq.ParquetFile(artifact.local_path)
             physical_rows = parquet.metadata.num_rows

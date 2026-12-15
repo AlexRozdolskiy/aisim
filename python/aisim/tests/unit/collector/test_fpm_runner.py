@@ -3636,7 +3636,7 @@ def test_render_uses_frozen_model_config_without_resolving_model_path(tmp_path, 
 
     from collector.fpm_forward import planner as planner_module
 
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
     from aisim.generator import naive as generator_naive
 
     monkeypatch.setattr(planner_module, "_git_revision", lambda: "test-revision")

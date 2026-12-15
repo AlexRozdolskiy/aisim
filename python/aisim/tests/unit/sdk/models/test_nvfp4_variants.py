@@ -5,7 +5,6 @@
 
 import contextlib
 import copy
-import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -13,12 +12,10 @@ from pathlib import Path
 import pytest
 
 import aisim_core
-from aisim.sdk import common, config
-from aisim.sdk.models import get_model
-from aisim.sdk.operations import OverlapOp
-from aisim.sdk.task_v2 import Task
-from aisim.sdk.utils import get_model_config_from_model_path
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.operations import OverlapOp
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -57,7 +54,7 @@ def test_nvfp4_variant_is_registered_for_default_matrix(hf_id):
 
 @pytest.mark.parametrize("hf_id", NVFP4_VARIANTS)
 def test_nvfp4_variant_loads_offline_with_quant_metadata(hf_id, monkeypatch):
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
 
     def _no_network(*args, **kwargs):
         raise AssertionError("network path reached")
@@ -73,7 +70,7 @@ def test_nvfp4_variant_loads_offline_with_quant_metadata(hf_id, monkeypatch):
 
 
 def test_lightning_nvfp4_loads_bundled_quant_config_offline(monkeypatch):
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
     from aisim_core.sdk.models.helpers import _get_model_info
 
     hf_id = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
@@ -203,24 +200,6 @@ def test_qwen36_uses_fp8_projections_and_w4a16_nvfp4_ffn(hf_id, ffn_names):
         assert by_name["context_gdn_moe"]._quant_mode == common.MoEQuantMode.w4a16_nvfp4
 
 
-def test_qwen36_task_preserves_inferred_provenance_for_mixed_precision_split():
-    task = Task(
-        model_path="nvidia/Qwen3.6-27B-NVFP4",
-        system_name="gb300",
-        backend_name="sglang",
-        backend_version="next",
-        total_gpus=32,
-    )
-    model_config = task.build_model_config(role="agg")
-    model_config = dataclasses.replace(model_config, tp_size=1)
-    model = get_model(task.model_path, model_config, task.backend_name)
-    by_name = {op._name: op for op in model.context_ops + model.generation_ops}
-
-    assert model_config._gemm_quant_mode_is_explicit is False
-    assert by_name["context_gdn_in_proj_gemm"]._quant_mode == common.GEMMQuantMode.fp8_static
-    assert by_name["context_gdn_gate_ffn1_gemm"]._quant_mode == common.GEMMQuantMode.w4a16_nvfp4
-
-
 def test_model_config_provenance_does_not_shift_positional_quant_modes():
     model_config = config.ModelConfig(
         2,
@@ -238,21 +217,23 @@ def test_model_config_provenance_does_not_shift_positional_quant_modes():
     assert model_config._gemm_quant_mode_is_explicit is None
 
 
-def test_qwen36_task_preserves_explicit_gemm_override():
-    task = Task(
-        model_path="nvidia/Qwen3.6-27B-NVFP4",
-        system_name="gb300",
-        backend_name="sglang",
-        backend_version="next",
-        total_gpus=32,
+def test_qwen36_explicit_gemm_override_is_preserved():
+    # The checkpoint's other modes on GB300, with GEMM marked as the caller's own choice.
+    model_config = config.ModelConfig(
+        tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
         gemm_quant_mode=common.GEMMQuantMode.fp8_static,
+        moe_quant_mode=common.MoEQuantMode.bfloat16,
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
+        fmha_quant_mode=common.FMHAQuantMode.fp8,
+        system="gb300",
+        num_gpus_per_node=4,
+        _gemm_quant_mode_is_explicit=True,
     )
-    model_config = task.build_model_config(role="agg")
-    model_config = dataclasses.replace(model_config, tp_size=1)
-    model = get_model(task.model_path, model_config, task.backend_name)
+    model = get_model("nvidia/Qwen3.6-27B-NVFP4", model_config, "sglang")
     by_name = {op._name: op for op in model.context_ops + model.generation_ops}
 
-    assert model_config._gemm_quant_mode_is_explicit is True
     assert by_name["context_gdn_gate_ffn1_gemm"]._quant_mode == common.GEMMQuantMode.fp8_static
 
 
@@ -344,7 +325,7 @@ def test_qwen35_nvfp4_v2_bundle_is_the_pinned_upstream_bytes(suffix):
 @contextlib.contextmanager
 def _offline_bundle(monkeypatch):
     """Patch the hub download helpers out and clear the model-config caches around a bundled-config load."""
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
     from aisim_core.sdk.models.helpers import _get_model_info
 
     def _no_network(*args, **kwargs):
@@ -772,7 +753,7 @@ def test_minimax_m3_uses_mxfp8_lane_for_non_experts_and_nvfp4_for_experts():
     ("nvidia/DeepSeek-V4-Flash-NVFP4", "nvidia/DeepSeek-V4-Pro-NVFP4"),
 )
 def test_dsv4_nvfp4_experts_skip_native_mxfp4_backend_remap(hf_id):
-    from aisim.sdk.models.helpers import resolve_dsv4_moe_arch_mode
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch_mode
 
     assert resolve_dsv4_moe_arch_mode(hf_id, "b200_sxm", "sglang") is None
     assert resolve_dsv4_moe_arch_mode(hf_id, "h200_sxm", "sglang") is None

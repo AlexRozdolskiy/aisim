@@ -392,8 +392,8 @@ def test_fixed_hopper_runtimes_default_to_fp8_and_price_bf16_separately(system, 
     + [(backend, version, True) for backend, version in _HOPPER_FP8_RUNTIMES],
 )
 def test_hopper_kv_capability_is_versioned_in_compiled_engine_handles(backend, version, supports_fp8, monkeypatch):
-    # EngineHandle (and InferenceSession, which wraps it) build the engine
-    # without forward-pass readiness; the runtime-version rule holds there too.
+    # EngineHandle builds the engine without forward-pass readiness; the
+    # runtime-version rule holds there too.
     from aisim_core.sdk.engine import EngineHandle
 
     # vLLM 0.31.0, SGLang 0.5.20 and SGLang 0.5.22 are raw data coordinates
@@ -977,11 +977,10 @@ def _borrowed_mhc_root(tmp_path):
 
 
 @pytest.mark.parametrize("shared_layer", [True, False])
-def test_public_session_never_answers_glm_from_a_borrowed_runtime(tmp_path, shared_layer):
-    # InferenceSession (and the legacy CLI built on it) constructs its engine
-    # through the same Engine::build guard as RustForwardPassPerfModel: a
-    # SILICON GLM engine must not merge another runtime's rows.
-    from aisim.sdk.inference_session import InferenceSession
+def test_public_static_estimate_never_answers_glm_from_a_borrowed_runtime(tmp_path, shared_layer):
+    # The backend's static estimate constructs its engine through the same
+    # Engine::build guard as RustForwardPassPerfModel: a SILICON GLM engine
+    # must not merge another runtime's rows.
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.config import RuntimeConfig
     from aisim_core.sdk.perf_database import PerfDatabase
@@ -1004,12 +1003,12 @@ def test_public_session_never_answers_glm_from_a_borrowed_runtime(tmp_path, shar
     ][:1]
     model.generation_ops = []
     assert len(model.context_ops) == 1
-    session = InferenceSession(model, database, get_backend("vllm"))
+    backend = get_backend("vllm")
     _engine_handle_cache_clear()
     try:
         match = "enable_shared_layer=False" if shared_layer else None
         with pytest.raises(PerfDataNotAvailableError, match=match) as error:
-            session.run_static_latency_only(RuntimeConfig(batch_size=1, isl=128, osl=2), "static_ctx")
+            backend.run_static_latency_only(model, database, RuntimeConfig(batch_size=1, isl=128, osl=2), "static_ctx")
         assert ("0.30.0" in str(error.value)) is shared_layer
     finally:
         _engine_handle_cache_clear()

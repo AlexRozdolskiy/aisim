@@ -4,8 +4,10 @@ This package converts supported server configurations into validated,
 versioned AIC estimate requests. Adaptation is deterministic and does not run an
 estimate or execute commands from source recipes.
 
-For the full contract and mapping details, see the
-[config adapter guide](../../../../../../docs/aic-backward-compatibility/configuration-import.md).
+For the surviving adapter boundaries, see the
+[adapter contracts](../../../../../../docs/adapters/README.md). The estimate
+command was removed; see the
+[migration guide](../../../../../../docs/aic-backward-compatibility/migration.md).
 
 ## Public API
 
@@ -14,12 +16,10 @@ Import public types and functions from `aisim.sdk.config_adapter`:
 ```python
 from pathlib import Path
 
-from aisim.legacy_cli.api import cli_estimate
 from aisim.sdk.config_adapter import (
     AdapterOverrides,
     DynamoRecipeSource,
     adapt_config,
-    to_cli_estimate_kwargs,
 )
 
 report = adapt_config(
@@ -30,13 +30,14 @@ report = adapt_config(
     AdapterOverrides(backend_version="0.19.0"),
 )
 
-for outcome in report.outcomes:
-    if outcome.status == "adapted":
-        result = cli_estimate(**to_cli_estimate_kwargs(outcome.request))
+requests = report.requests  # Validated EstimateRequestV1 objects for adapted points.
+rejections = report.rejections  # Rejected points retain their diagnostics.
 ```
 
-Call `cli_estimate` only when estimation is explicitly requested. Adaptation
-itself never invokes it.
+Adaptation returns data only. The historical `to_cli_estimate_kwargs` helper
+remains importable, but AISim no longer provides `cli_estimate` or an automatic
+conversion from these requests to a serving simulation. Inspect rejected
+outcomes before using the adapted requests.
 
 ## Supported sources
 
@@ -147,7 +148,7 @@ for validation evidence and modeling limits.
 | Module | Responsibility |
 | --- | --- |
 | `schema.py` | Canonical request, override, report, and diagnostic models |
-| `api.py` | Public dispatch and lowering to `cli_estimate` keyword arguments |
+| `api.py` | Public adaptation dispatch and retained historical keyword lowering |
 | `inferencex.py` | InferenceX record adaptation |
 | `resolved.py` | Source-resolved InferenceX estimate adaptation |
 | `dynamo.py` | DynamoGraphDeployment and performance YAML adaptation |
@@ -163,7 +164,6 @@ repository-only.
 Run the focused suite from the repository root:
 
 ```bash
-uv run --extra dev pytest -q \
-  tests/unit/sdk/config_adapter \
-  tests/integration/test_config_adapter_estimate.py
+uv run --project python/aisim --extra dev pytest -q \
+  -c python/aisim/pytest.ini python/aisim/tests/unit/sdk/config_adapter
 ```

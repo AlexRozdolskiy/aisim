@@ -404,7 +404,7 @@ def resolve_query_version(
         f"Accepted versions for {system}/{backend}: {accepted}. "
         f"Fix: set the backend version to one of these or to an alias, "
         f"for example `backend_version: current` in an aisim config, or "
-        f"`--backend-version current` for aiconfigurator cli. "
+        f"`--backend-version current` for a tool that takes that flag. "
         f"Support-matrix rows at other versions record performance-data "
         f"coverage, not versions that predict or recommend accept. "
         f"To query {version!r} anyway (data outside these versions is not "

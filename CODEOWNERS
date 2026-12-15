@@ -320,10 +320,8 @@
 /.agents/skills/aisim-agentic-campaign-gaps/           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-dev-publish-aisim-data           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-dev-publish-aisim-data/          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
-/.claude/skills/aisim-dev-adapt-server-config          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-onboard-op-data-collect          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/resource_scheduler.py          @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
-/.agents/skills/aisim-dev-adapt-server-config/         @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-onboard-op-data-collect/         @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-agentic-campaign-onboard         @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/.github/workflows/codeowners.yml         @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain

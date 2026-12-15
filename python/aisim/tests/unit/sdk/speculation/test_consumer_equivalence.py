@@ -697,7 +697,6 @@ def _assert_public_mixed_rows(estimate, native):
 @pytest.mark.parametrize("database_mode", ["SILICON", "SOL"])
 @pytest.mark.parametrize("draft", ["eagle3", "Qwen/Qwen3-0.6B", "Qwen/Qwen3-30B-A3B", "Qwen/Qwen3.5-35B-A3B"])
 def test_public_mixed_draft_names_values_and_sources_match_native(draft, database_mode, gen_requests):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.perf_database import get_database_view
@@ -717,8 +716,8 @@ def test_public_mixed_draft_names_values_and_sources_match_native(draft, databas
     native, _ = _cached_engine_handle(model, database)._mixed_step_breakdown_per_op_with_metadata(
         128, gen_requests, 4000, 64, 64
     )
-    estimate = InferenceSession(model, database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64, prefix=64), MixedStepInput(128, gen_requests)
+    estimate = get_backend("vllm").run_mixed(
+        model, database, RuntimeConfig(isl=4000, osl=64, prefix=64), MixedStepInput(128, gen_requests)
     )
     assert any(row[0].startswith("draft_") for row in native[1])
     assert any(row[0].startswith("draft_") for row in native[2]) == bool(gen_requests)
@@ -734,7 +733,6 @@ def test_public_mixed_draft_names_values_and_sources_match_native(draft, databas
 @pytest.mark.parametrize("gen_requests", [0, 7])
 @pytest.mark.parametrize("depth", [0, 2])
 def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, gen_requests, depth):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.rust_engine_step import _cached_engine_handle
@@ -746,8 +744,8 @@ def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, g
     native, _ = _cached_engine_handle(model, real_database)._mixed_step_breakdown_per_op_with_metadata(
         128, gen_requests, 4000, 64, 0
     )
-    estimate = InferenceSession(model, real_database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, gen_requests)
+    estimate = get_backend("vllm").run_mixed(
+        model, real_database, RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, gen_requests)
     )
     _assert_public_mixed_rows(estimate, native)
     assert estimate.num_decode_query_tokens == gen_requests * (depth + 1)
@@ -759,7 +757,6 @@ def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, g
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_database, monkeypatch):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk import rust_engine_step
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
@@ -787,8 +784,8 @@ def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_data
     )
     monkeypatch.setattr(rust_engine_step, "_cached_engine_handle", lambda *args: handle)
     model = get_model("Qwen/Qwen3-8B", _model_config(), "vllm")
-    estimate = InferenceSession(model, real_database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, 7)
+    estimate = get_backend("vllm").run_mixed(
+        model, real_database, RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, 7)
     )
     _assert_public_mixed_rows(estimate, native)
     assert estimate.per_op_latency_ms["draft_eagle_fc"] == 27.0
@@ -802,7 +799,6 @@ def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_data
 def test_public_mixed_draft_reports_only_executed_native_fallbacks(gen_requests):
     import copy
 
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.operations import MoEAllToAll
@@ -840,8 +836,8 @@ def test_public_mixed_draft_reports_only_executed_native_fallbacks(gen_requests)
         native, _ = _cached_engine_handle(model, database)._mixed_step_breakdown_per_op_with_metadata(
             128, gen_requests, 1024, 32, 0
         )
-        estimate = InferenceSession(model, database, get_backend("sglang")).run_mixed(
-            RuntimeConfig(isl=1024, osl=32), MixedStepInput(128, gen_requests)
+        estimate = get_backend("sglang").run_mixed(
+            model, database, RuntimeConfig(isl=1024, osl=32), MixedStepInput(128, gen_requests)
         )
         _assert_public_mixed_rows(estimate, native)
         context_fallback = ("context", "deepep_ht", 32, 8, 8, 1)

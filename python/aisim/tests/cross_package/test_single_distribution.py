@@ -138,5 +138,4 @@ def test_resource_paths_belong_to_the_canonical_core() -> None:
     core = files("aisim_core")
     assert (core / "systems" / "h200_sxm.yaml").is_file()
     assert (core / "model_configs").is_dir()
-    assert (files("aisim") / "legacy_cli" / "example.yaml").is_file()
     assert (files("aisim") / "generator" / "config" / "deployment_config.yaml").is_file()

@@ -627,21 +627,27 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM self-benchmark tables. It is the only
-whole-forward table that supplies operation energy. Where V1 publishes that
-power, and where it does not, is described in
-[modeled power](../power.md#whole-forward-fpm-power).
+Schema 8 adds measured GPU power to vLLM self-benchmark tables and to the
+pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+that supplies operation energy. Where V1 publishes that power, and where it
+does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 
 ### Table contract
 
-- The sidecar declares `schema_version: 8` and `measurement_policy:
-  dynamo_native_single_sample_power_window_v1`; no other sidecar field is
-  added. Schema 8 pairs only with this policy and backend `vllm`. Every other
-  policy stays at schema 6 or 7 and is latency-only.
-- Every row must also declare
-  `measurement_policy: dynamo_native_single_sample_power_window_v1`; missing,
-  null, legacy or unknown row policies are rejected. One pair therefore cannot
-  hold power-window rows next to latency-only rows.
+- The sidecar declares `schema_version: 8` and the power-window policy of its
+  `backend`; no other sidecar field is added. Each backend has exactly one
+  schema-8 policy:
+
+  | `backend` | `measurement_policy` |
+  |---|---|
+  | `vllm` | `dynamo_native_single_sample_power_window_v1` |
+  | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
+
+  A schema-8 pair with any other backend, or with the other backend's policy,
+  is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
+- Every row must also declare the sidecar's `measurement_policy`; missing,
+  null, legacy, unknown or another backend's row policies are rejected. One
+  pair therefore cannot hold power-window rows next to latency-only rows.
 - The Parquet file must have a `power_w` column (float64, nullable), even when
   every value is null. It is the mean power of one GPU over the row's power
   window, averaged across `topology.total_gpus`, in watts. Every non-null value
@@ -662,8 +668,9 @@ rows into an existing schema-6 or 7 pair, or latency-only rows into a schema-8
 pair, before writing anything; publish to a clean destination or collect every
 cell with the same `--fpm-measure-power` setting.
 
-The accuracy dataset gate validates the schema-8 policy, row binding, DOUBLE
-column and power values before it admits a pair. Its Gym worker adapter still
+The accuracy dataset gate selects the expected schema-8 policy from the
+configuration's backend, then validates the sidecar policy, the selector and
+row bindings, the DOUBLE column and the power values before it admits a pair. Its Gym worker adapter still
 rejects schema 7 and 8 execution identities as unsupported, so passing artifact
 validation does not establish predictor support or measured serving accuracy.
 

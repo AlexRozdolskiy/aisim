@@ -54,8 +54,9 @@ an internal nightly automatically.
 
 When replacing standalone AIConfigurator, first follow the
 [package migration instructions](../../README.md#upgrade-from-standalone-aiconfigurator)
-in the environment you intend to use. The `aisim` wheel owns both console
-commands. Python imports use `aisim` and `aisim_core`; see
+in the environment you intend to use. The `aisim` wheel installs the `aisim`
+and `aisimulate` commands and no `aiconfigurator` command. Python imports use
+`aisim` and `aisim_core`; see
 [Python source migration](../aic-backward-compatibility/migration.md#python-imports-and-resources) for the breaking import change.
 
 ## Platform matrix

@@ -33,8 +33,8 @@ pytestmark = pytest.mark.unit
 # extension (e.g. the FPM pyclass).
 pytest.importorskip("aisim_core")
 
-from aisim.sdk import memory
-from aisim.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk import memory
+from aisim_core.sdk.memory import NaiveKVCacheEstimator
 from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
 
 _GIB = 1 << 30
@@ -2325,8 +2325,8 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
 )
 def test_linear_attention_hybrid_rate_matches_the_native_model_cache_accounting(name, tp_size):
     from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sdk import common
-    from aisim.sdk import config as sdk_config
+    from aisim_core.sdk import common
+    from aisim_core.sdk import config as sdk_config
     from aisim_core.sdk import models as core_models
 
     config = sdk_config.ModelConfig(

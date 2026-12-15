@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from aisim.sdk import common
-from aisim.sdk.utils import enumerate_parallel_config
+from aisim_core.sdk import common
+from aisim_core.sdk.utils import enumerate_parallel_config
 
 from .config import FPMCollectionOptions
 from .types import ParallelTopology

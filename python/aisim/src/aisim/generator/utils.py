@@ -154,8 +154,8 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     """
     if backend_name != "trtllm":
         return None
-    from aisim.sdk.perf_database import load_system_spec
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.perf_database import load_system_spec
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         parsed = get_model_config_from_model_path(model_path)
@@ -191,7 +191,7 @@ def msa_sparse_algorithm(backend_name: str, model_path: str) -> str | None:
     """
     if backend_name != "trtllm":
         return None
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         architecture = get_model_config_from_model_path(model_path).get("architecture")
@@ -208,7 +208,7 @@ def _model_architecture(model_path: str, model_config: dict | None = None) -> st
     Indirection so tests can stub the SDK lookup."""
     if isinstance(model_config, dict):
         return model_config.get("architecture")
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         return get_model_config_from_model_path(model_path).get("architecture")
@@ -306,7 +306,7 @@ def model_has_kda(model_path: str, model_config: dict | None = None) -> bool:
         raw = model_config.get("raw_config") or {}
     else:
         try:
-            from aisim.sdk.utils import get_model_config_from_model_path
+            from aisim_core.sdk.utils import get_model_config_from_model_path
 
             raw = get_model_config_from_model_path(model_path).get("raw_config") or {}
         except Exception:  # unresolvable checkpoint: no fact, no override

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The generator imports without the legacy task module or the legacy command."""
+"""The generator imports without the upper-layer modules of the legacy ``aisim.sdk`` package."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-# Runs in a fresh interpreter: this test session has already loaded the legacy
-# modules, because tests/conftest.py imports aisim.legacy_cli.main.
+# Runs in a fresh interpreter: another test of this session may already have
+# loaded a legacy module. A name under ``aisim.sdk`` that is only an alias of a
+# performance-model core module is that core module itself, so its ``__name__``
+# differs from the name it was imported by. What remains are the legacy modules (and the
+# packages that wrap core packages), none of which the generator may load.
 _PROBE = """
 import importlib
 import json
@@ -22,22 +25,19 @@ import sys
 
 for name in sys.argv[1:]:
     importlib.import_module(name)
-print(json.dumps(sorted(sys.modules)))
+legacy = [
+    name
+    for name, module in sys.modules.items()
+    if name.startswith("aisim.sdk.") and name != "aisim.sdk._compat" and getattr(module, "__name__", name) == name
+]
+print(json.dumps({"loaded": sorted(sys.modules), "legacy": sorted(legacy)}))
 """
 
 
-def _modules_loaded_by(*names: str) -> set[str]:
+def _modules_loaded_by(*names: str) -> dict[str, list[str]]:
     result = subprocess.run([sys.executable, "-c", _PROBE, *names], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    return set(json.loads(result.stdout.splitlines()[-1]))
-
-
-def _legacy_modules(loaded: set[str]) -> list[str]:
-    return sorted(
-        name
-        for name in loaded
-        if name == "aisim.sdk.task_v2" or name == "aisim.legacy_cli" or name.startswith("aisim.legacy_cli.")
-    )
+    return json.loads(result.stdout.splitlines()[-1])
 
 
 @pytest.mark.parametrize(
@@ -49,16 +49,8 @@ def _legacy_modules(loaded: set[str]) -> list[str]:
         "aisim.generator.naive",
     ],
 )
-def test_generator_module_imports_without_legacy_task_or_command(module: str) -> None:
-    loaded = _modules_loaded_by(module)
+def test_generator_module_imports_without_legacy_task(module: str) -> None:
+    probe = _modules_loaded_by(module)
 
-    assert module in loaded
-    assert _legacy_modules(loaded) == []
-
-
-def test_legacy_task_module_still_exports_the_parallel_list_builder() -> None:
-    """The old import path keeps working until the legacy SDK is removed."""
-    from aisim.sdk import task_v2
-    from aisim_core.sdk import parallel_lists
-
-    assert task_v2.build_disagg_parallel_lists is parallel_lists.build_disagg_parallel_lists
+    assert module in probe["loaded"]
+    assert probe["legacy"] == []

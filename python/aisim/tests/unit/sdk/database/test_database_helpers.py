@@ -11,7 +11,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(scope="module")
 def perf_database():
     """Use the test environment's package, including its native runtime."""
-    import aisim.sdk.perf_database as perf_database
+    import aisim_core.sdk.perf_database as perf_database
 
     return perf_database
 
@@ -205,7 +205,7 @@ def test_estimate_only_database_can_load_without_perf_files(perf_database):
     the estimate-only capability survives the query-stack retirement.
     """
 
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     db = perf_database.get_database("h100_pcie", "trtllm", "estimate", allow_missing_data=True)
 
@@ -411,7 +411,7 @@ def test_empirical_and_silicon_views_use_distinct_shared_layer_templates(perf_da
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_database_view_configuration_is_isolated_and_same_key_is_reused(perf_database):
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     template = perf_database.get_database("b200_sxm", "trtllm", "1.3.0rc20", database_mode="SILICON")
     template.set_default_database_mode(common.DatabaseMode.SILICON)
@@ -468,7 +468,7 @@ def test_database_view_configuration_is_isolated_and_same_key_is_reused(perf_dat
 def test_configured_view_cache_normalizes_keys_and_separates_roots(perf_database):
     import copy
 
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     template = perf_database.get_database("b200_sxm", "trtllm", "1.3.0rc20", database_mode="SILICON")
     template.clear_runtime_caches()
@@ -497,7 +497,7 @@ def test_configured_view_cache_normalizes_keys_and_separates_roots(perf_database
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_clearing_template_runtime_caches_refreshes_configured_copy(perf_database):
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     template = perf_database.get_database("b200_sxm", "trtllm", "1.3.0rc20", database_mode="SILICON")
     template.clear_runtime_caches()
@@ -525,7 +525,7 @@ def test_clearing_template_runtime_caches_refreshes_configured_copy(perf_databas
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_configured_view_rejects_incompatible_shared_layer_template(perf_database):
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     silicon_template = perf_database.get_database("b200_sxm", "trtllm", "1.3.0rc20", database_mode="SILICON")
 

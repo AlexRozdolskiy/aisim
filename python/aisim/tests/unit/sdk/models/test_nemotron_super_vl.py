@@ -49,7 +49,7 @@ def test_bundle_is_the_pinned_upstream_bytes(suffix):
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
 
     def _no_network(*args, **kwargs):
         raise AssertionError("network path reached")

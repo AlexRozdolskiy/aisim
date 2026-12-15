@@ -3,7 +3,7 @@
 
 //! MiniMax Sparse Attention (MSA) module ops for MiniMax-M3.
 //!
-//! Mirrors `aisim.sdk.operations.msa`. MSA is structurally a GQA
+//! Mirrors `aisim_core.sdk.operations.msa`. MSA is structurally a GQA
 //! version of DSA: an indexer scores KV *blocks* (block_size tokens each),
 //! the top-k blocks are selected, and full attention runs over only the
 //! selected tokens.

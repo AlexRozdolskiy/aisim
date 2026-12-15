@@ -521,6 +521,12 @@ class GlmProducerDigests(NamedTuple):
         )
 
 
+def pinned_container_sha256(image: str | None) -> str | None:
+    """The digest of an immutable ``<image>@sha256:<hex>`` reference, or None for a mutable or absent one."""
+    match = re.fullmatch(r"[^@\s]+@sha256:([0-9a-f]{64})", image or "")
+    return match[1] if match else None
+
+
 @dataclass(frozen=True, slots=True)
 class FPMCell:
     cell_id: str
@@ -572,13 +578,15 @@ class CollectionEvidence:
     def runtime_instrumentation(self):
         if self._runtime_observation_json is None:
             return None
-        from .runtime_instrumentation import load_instrumentation
+        from .runtime_instrumentation import load_planned_instrumentation
 
-        reference = json.loads(self._runtime_observation_json)
-        bundle = load_instrumentation(reference["manifest"], expected_version=self.runtime_backend_version)
-        if bundle.sha256 != reference["bundle_sha256"]:
-            raise ValueError("formal collection instrumentation changed after planning")
-        return bundle
+        return load_planned_instrumentation(
+            self._runtime_observation_json, self.runtime_backend_version, framework=self.backend
+        )
+
+    @property
+    def container_sha256(self) -> str | None:
+        return pinned_container_sha256(self.options.slurm_container_image)
 
     @property
     def runtime_launch(self) -> dict[str, Any] | None:
@@ -1685,10 +1693,13 @@ def build_collection_plan(
         if runtime_launch is None:
             raise ValueError("formal runtime instrumentation requires the accepted probe launch facts")
         bundle = (
-            load_instrumentation(runtime_instrumentation, expected_version=runtime_backend_version)
+            load_instrumentation(runtime_instrumentation, expected_version=runtime_backend_version, framework=backend)
             if isinstance(runtime_instrumentation, (str, Path))
             else runtime_instrumentation
         )
+        framework = bundle.manifest["runtime"]["framework"]
+        if framework != backend:
+            raise ValueError(f"instrumentation manifest declares framework {framework!r}; expected {backend!r}")
         if runtime_backend_version is not None and bundle.manifest["runtime"]["version"] != runtime_backend_version:
             raise ValueError("instrumentation runtime version differs from the observed backend version")
         launch = normalize_probe_launch(runtime_launch)

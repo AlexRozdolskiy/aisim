@@ -46,9 +46,7 @@ Seven rules:
 Reuses (imports, does not duplicate): `collector.op_catalog.load_family_map`,
 `collector.framework_manifest.validate_resolution`, and the loader's real
 parsers `aisim_core.sdk.perf_database._parse_reuse_yaml` /
-`_load_collection_meta_yaml` (via the `aisim.sdk` compatibility
-alias, which is the same module object — see
-`src/aisim/sdk/_compat.py`). The tree-walking shape mirrors
+`_load_collection_meta_yaml`. The tree-walking shape mirrors
 `perf_data_layout.py`'s `iter_data_files`, specialized to the
 post-migration family-first layout (`<system>/<family>/<backend>/<version>/`)
 that is now the only layout on disk.
@@ -83,11 +81,7 @@ for _path in (REPO_ROOT, Path(__file__).resolve().parent):  # the second serves 
         sys.path.insert(0, str(_path))
 
 # aisim_core is pip-installed editable (pyproject.toml
-# [tool.uv.sources]), so it needs no sys.path help. Imported via the
-# `aisim.sdk` compatibility alias, as the SDK-layer test suite does
-# (e.g. tests/unit/sdk/database/test_dual_layout_discovery.py) — it is the
-# same module object as aisim_core.sdk.perf_database
-# (src/aisim/sdk/_compat.py:alias_module).
+# [tool.uv.sources]), so it needs no sys.path help.
 from collector.framework_manifest import validate_resolution
 from collector.op_catalog import (
     CATALOG_PATH,
@@ -95,7 +89,7 @@ from collector.op_catalog import (
 )
 from op_data_root import op_data_root
 
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.perf_database import (
     _load_collection_meta_yaml,
     _parse_reuse_yaml,
 )

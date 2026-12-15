@@ -500,9 +500,9 @@ NOTICE exists.
 
 ## NVIDIA AIConfigurator speculative decoding
 
-The speculation SDK, compatibility exports, CLI/task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
+The speculation SDK, compatibility exports, task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
 
-Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim/sdk/speculation/`, `python/aisim/src/aisim_core/sdk/speculation/`, `python/aisim/src/aisim/legacy_cli/`, `python/aisim/src/aisim/sdk/{speculative,task_v2}.py`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
+Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim/sdk/speculation/`, `python/aisim/src/aisim_core/sdk/speculation/`, `python/aisim/src/aisim/sdk/{speculative,task_v2}.py`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
 
 Upstream source:
 https://github.com/ai-dynamo/aiconfigurator/tree/6290c161a354da5250c391bd43372b2e9c6f4a51
@@ -514,7 +514,7 @@ This records provenance for NVIDIA-authored predecessor code, without implying o
 
 ## NVIDIA AIConfigurator CI provenance
 
-Selected CI definitions and a recommendation test were adapted from NVIDIA's
+Selected CI definitions were adapted from NVIDIA's
 AIConfigurator repository at commit
 `77fd0773407b3683d8a671fe24a30a7110651b64` and modified for AISim's
 unified package layout and Fast CI / Full CI execution model:
@@ -525,7 +525,6 @@ unified package layout and Fast CI / Full CI execution model:
 - repository-root `.github/workflows/collector-check.yml`
 - repository-root `.github/workflows/prediction-regression-gate.yml`
 - repository-root `.github/workflows/validate-platform-wheels.yml`
-- `tests/e2e/cli/test_cli_recommend.py`
 
 Upstream source:
 https://github.com/ai-dynamo/AIConfigurator/tree/77fd0773407b3683d8a671fe24a30a7110651b64
@@ -3490,11 +3489,9 @@ preserved beside the adapted content.
 
 ## AIConfigurator PR #1612 migration
 
-The following repository-root paths contain modified adaptations of the
+The following repository-root path contains a modified adaptation of the
 AIConfigurator contribution at immutable commit `bff1492d4f668232b9dd411f9b28d849a2776000`:
 
-- `docs/aic-backward-compatibility/cli.md` from
-  https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d849a2776000/docs/cli_user_guide.md
 - `docs/sweeper/optimization-goals.md` from
   https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d849a2776000/docs/dynamo_deployment_guide.md
 

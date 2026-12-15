@@ -15,11 +15,11 @@ from importlib.resources import files
 
 import pytest
 
-from aisim.sdk.config_builders import build_model_config
-from aisim.sdk.models import get_model
-from aisim.sdk.models.blocks import MoEBlockShape
-from aisim.sdk.models.helpers import _derive_num_moe_layers, _get_model_info
-from aisim.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.config_builders import build_model_config
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.blocks import MoEBlockShape
+from aisim_core.sdk.models.helpers import _derive_num_moe_layers, _get_model_info
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 

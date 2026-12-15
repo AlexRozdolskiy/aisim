@@ -43,8 +43,8 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
 
@@ -637,8 +637,8 @@ def test_composite_weights_respect_child_weight_shields() -> None:
     query refuse it) nested inside Overlap/Fallback must not crash memory
     estimation: the Rust ``Op::weight_bytes`` dispatch arm is 0.0 for every
     flavor and the composite arms recurse natively."""
-    from aisim.sdk.operations.moe import MoEDispatch
-    from aisim.sdk.operations.overlap import FallbackOp, OverlapOp
+    from aisim_core.sdk.operations.moe import MoEDispatch
+    from aisim_core.sdk.operations.overlap import FallbackOp, OverlapOp
 
     dispatch = MoEDispatch(
         "d",

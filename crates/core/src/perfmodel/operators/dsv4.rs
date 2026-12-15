@@ -3,7 +3,7 @@
 
 //! DeepSeek-V4 attention module operator.
 //!
-//! Mirrors `aisim.sdk.operations.dsv4.DSV4Module`. Each layer of
+//! Mirrors `aisim_core.sdk.operations.dsv4.DSV4Module`. Each layer of
 //! DSv4 picks between CSA (compressed-sparse) and HCA (hybrid-causal)
 //! variants depending on the layer index — the model layer decides which
 //! `AttnKind` to use; the operator just routes to the right
@@ -1151,8 +1151,8 @@ mod tests {
     ///
     /// ```text
     /// uv run --no-sync python3 -c "
-    /// from aisim.sdk import perf_database, common
-    /// from aisim.sdk.operations.dsv4 import (
+    /// from aisim_core.sdk import perf_database, common
+    /// from aisim_core.sdk.operations.dsv4 import (
     ///     ContextDeepSeekV4AttentionModule as CTX,
     ///     GenerationDeepSeekV4AttentionModule as GEN)
     /// db = perf_database.get_database('b200_sxm', 'sglang', '0.5.10')
@@ -1350,10 +1350,10 @@ mod tests {
     ///
     /// ```text
     /// uv run --no-sync python -c "
-    /// from aisim.sdk import common
-    /// from aisim.sdk.perf_database import get_database
-    /// from aisim.sdk.operations.dsv4 import DeepSeekV4MegaMoEModule as M
-    /// from aisim.sdk.common import DatabaseMode
+    /// from aisim_core.sdk import common
+    /// from aisim_core.sdk.perf_database import get_database
+    /// from aisim_core.sdk.operations.dsv4 import DeepSeekV4MegaMoEModule as M
+    /// from aisim_core.sdk.common import DatabaseMode
     /// db = get_database('gb200', 'sglang', '0.5.10')
     /// base = dict(hidden_size=7168, inter_size=3072, topk=6, num_experts=384,
     ///             moe_tp_size=1, moe_ep_size=8,

@@ -25,7 +25,8 @@ Design:
   kwargs needed by :mod:`aisim.sdk.sweep` — no caller
   marshalling required.
 
-See ``src/aisim/legacy_cli/example.yaml`` for the canonical YAML format.
+See ``docs/aic-backward-compatibility/migration.md#flat-task-yaml`` for a flat
+YAML example.
 """
 
 from __future__ import annotations
@@ -514,7 +515,7 @@ class Task:
             warnings.warn(
                 "Legacy V1 task YAML detected; auto-converting to the flat V2 schema. "
                 "This compatibility path is deprecated -- migrate to the flat format "
-                "(see cli/example.yaml).",
+                "(see docs/aic-backward-compatibility/migration.md#flat-task-yaml).",
                 DeprecationWarning,
                 stacklevel=2,
             )

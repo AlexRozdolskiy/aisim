@@ -3,8 +3,8 @@
 
 """Coverage-driven large-EP candidate participation (spec sections 4.4.3 / 4.5 / 4.6).
 
-Large EP is no longer a flag: ``Task`` probes the perf database's coverage API
-for the model's MoE shape and lets every parallel tuple whose ``moe_ep`` is
+Large EP is no longer a flag: the planner (``MatrixTask``) probes the perf database's
+coverage API for the model's MoE shape and lets every parallel tuple whose ``moe_ep`` is
 covered (with ``moe_tp == 1``) participate, resolving the per-phase comm
 backend for it. These tests drive that resolution against a SYNTHETIC systems
 root (parquets written here, parsed by the real PR 1 loaders) so the covered /
@@ -15,7 +15,6 @@ shipped-data checks for SGLang DeepEP, trtllm nvlink, and the no-coverage contro
 from __future__ import annotations
 
 import json
-import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,19 +23,21 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from tools.support_matrix.support_matrix import MatrixTask
 
 import aisim_core
-from aisim.sdk import common
-from aisim.sdk.config import ModelConfig
-from aisim.sdk.models import get_model
 from aisim.sdk.moe_comm_resolver import a2a_covers_parallel, resolve_model_config_moe_comm
-from aisim.sdk.perf_database import (
+from aisim_core.sdk import common
+from aisim_core.sdk.config import ModelConfig
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.perf_database import (
     PerfDataNotAvailableError,
     databases_cache,
+    get_database_view,
+    get_latest_database_version,
     load_system_spec,
     set_systems_paths,
 )
-from aisim.sdk.task_v2 import Task
 
 pytestmark = pytest.mark.unit
 
@@ -129,26 +130,6 @@ def _write_version_dir(root: str, family: str, filename: str, rows: list[dict]) 
         yaml.safe_dump(meta, f)
 
 
-@pytest.fixture(autouse=True)
-def _one_shot_log_state():
-    """Snapshot/restore the module-level one-shot log dedupe sets.
-
-    They are process-global by design (one log per model/system, not per Task),
-    so a test that needs a fresh log must not leave the set emptied for the
-    tests that run after it."""
-    import aisim.sdk.task_v2 as task_v2
-
-    empty_before = set(task_v2._LARGE_EP_EMPTY_COVERAGE_LOGGED)
-    asym_before = set(task_v2._LARGE_EP_ASYMMETRIC_COVERAGE_WARNED)
-    try:
-        yield
-    finally:
-        task_v2._LARGE_EP_EMPTY_COVERAGE_LOGGED.clear()
-        task_v2._LARGE_EP_EMPTY_COVERAGE_LOGGED.update(empty_before)
-        task_v2._LARGE_EP_ASYMMETRIC_COVERAGE_WARNED.clear()
-        task_v2._LARGE_EP_ASYMMETRIC_COVERAGE_WARNED.update(asym_before)
-
-
 def _build_synth_root(tmp_path, a2a_rows, ep_rows) -> str:
     """A synthetic systems root (8 GPUs/node, SM 90) holding ONLY the two
     large-EP tables, mounted alongside the shipped default systems path."""
@@ -229,20 +210,34 @@ def synth_systems_node1_fallback(tmp_path):
         databases_cache.clear()
 
 
-def _synth_task(**overrides) -> Task:
-    kwargs = {
-        "serving_mode": "agg",
+# A GPU budget that clamps nothing.
+NO_GPU_BUDGET = 10**6
+
+
+def _synth_task(mode="agg", *, total_gpus=NO_GPU_BUDGET, **overrides) -> MatrixTask:
+    identity = {
         "model_path": SYNTH_MODEL,
         "system_name": SYNTH_SYSTEM,
         "backend_name": SYNTH_BACKEND,
         "backend_version": SYNTH_VERSION,
     }
-    kwargs.update(overrides)
-    return Task(**kwargs)
+    identity.update(overrides)
+    if mode == "disagg":
+        identity = {f"{role}_{name}": value for role in ("prefill", "decode") for name, value in identity.items()}
+    return MatrixTask(
+        serving_mode=mode, total_gpus=total_gpus, database_mode="SILICON", transfer_policy=None, **identity
+    )
 
 
 def _tuple(tp=1, pp=1, dp=8, moe_tp=1, moe_ep=8, cp=1):
     return (tp, pp, dp, moe_tp, moe_ep, cp)
+
+
+def _resolves(task, role, parallel):
+    """The per-phase comm backends of a topology the planner prices as large EP; None when it stays fused."""
+    if not task._is_large_ep(role, parallel):
+        return None
+    return task.build_model_config(role=role, parallel=parallel).moe_comm_backend
 
 
 # ---------------------------------------------------------------------------
@@ -254,22 +249,22 @@ def test_covered_model_gets_union_of_wideep_and_fused_ladders(synth_systems):
     """Coverage replaces the enable_wideep flag: the agg ladders become the
     union of today's wideep lists and today's fused defaults, so ONE task
     explores both regimes."""
-    t = _synth_task()
-    assert t.agg_num_gpu_candidates == [1, 2, 4, 8, 16, 32, 64]
-    assert t.agg_tp_candidates == [1, 2, 4, 8, 16]
-    assert t.agg_pp_candidates == [1]
-    assert t.agg_dp_candidates == [1, 2, 4, 8, 16, 32, 64]
-    assert t.agg_moe_tp_candidates == [1, 2, 4, 8, 16]
-    assert t.agg_moe_ep_candidates == [1, 2, 4, 8, 16, 32, 64]
+    lists = _synth_task()._lists["agg"]
+    assert lists["num_gpu_list"] == [1, 2, 4, 8, 16, 32, 64]
+    assert lists["tp_list"] == [1, 2, 4, 8, 16]
+    assert lists["pp_list"] == [1]
+    assert lists["dp_list"] == [1, 2, 4, 8, 16, 32, 64]
+    assert lists["moe_tp_list"] == [1, 2, 4, 8, 16]
+    assert lists["moe_ep_list"] == [1, 2, 4, 8, 16, 32, 64]
 
 
 def test_covered_tuple_resolves_per_phase_deepep_backends(synth_systems):
     t = _synth_task()
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=8, moe_ep=8)) == {
+    assert _resolves(t, "agg", _tuple(dp=8, moe_ep=8)) == {
         "context": "deepep_ht",
         "generation": "deepep_ll",
     }
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=16, moe_ep=16)) == {
+    assert _resolves(t, "agg", _tuple(dp=16, moe_ep=16)) == {
         "context": "deepep_ht",
         "generation": "deepep_ll",
     }
@@ -279,7 +274,7 @@ def test_sglang_node1_deepep_coverage_represents_multi_node_ep(synth_systems_nod
     t = _synth_task()
     point = _tuple(dp=32, moe_ep=32)
     both = {"context": "deepep_ht", "generation": "deepep_ll"}
-    assert t._resolve_moe_comm_backend("agg", point) == both
+    assert _resolves(t, "agg", point) == both
     assert t.build_model_config(role="agg", parallel=point).moe_comm_backend == both
 
 
@@ -350,7 +345,7 @@ def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_exact_resolver_uses_shipped_gb200_sglang_ep32_coverage():
     """Resolve the asymmetric HT/LL donors through the shipped database lookup."""
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.perf_database import get_database
 
     database = get_database("gb200", "sglang", "0.5.16")
     model_config = ModelConfig(
@@ -468,7 +463,7 @@ def test_agg_requires_both_phases_covered(synth_systems):
     model-config build then rejects the cross-node fused fallback."""
     t = _synth_task()
     point = _tuple(dp=32, moe_ep=32)
-    assert t._resolve_moe_comm_backend("agg", point) is None
+    assert _resolves(t, "agg", point) is None
     with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*DeepEP A2A.*moe_ep=32"):
         t.build_model_config(role="agg", parallel=point)
 
@@ -493,14 +488,14 @@ def test_exact_config_allows_intra_node_fused_but_requires_deepep_cross_node(
     synth_systems, monkeypatch, gpus_per_node, local_ep, cross_node_ep
 ):
     t = _synth_task()
-    monkeypatch.setattr(t, "_num_gpus_per_node", lambda _role: gpus_per_node)
-    monkeypatch.setattr(t, "_large_ep_coverage", lambda _role: {})
+    monkeypatch.setattr(t, "_gpus_per_node", lambda: gpus_per_node)
+    monkeypatch.setattr(t, "_coverage", {})
     database = SimpleNamespace(
         system=SYNTH_SYSTEM,
         version=SYNTH_VERSION,
         system_spec={"node": {"num_gpus_per_node": gpus_per_node}, "gpu": {"sm_version": 90}},
     )
-    monkeypatch.setattr(t, "_try_load_role_database", lambda _role: database)
+    monkeypatch.setattr(t, "_database", lambda: database)
 
     local = t.build_model_config(role="agg", parallel=_tuple(dp=local_ep, moe_ep=local_ep))
     assert local.moe_comm_backend is None
@@ -550,35 +545,51 @@ def test_trtllm_attention_dp_gate_keeps_intra_node_ep_fused():
 
 def test_uncovered_ep_and_moe_tp_gt_1_stay_fused(synth_systems):
     t = _synth_task()
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=4, moe_ep=4)) is None  # ep not collected
-    assert t._resolve_moe_comm_backend("agg", _tuple(tp=2, dp=8, moe_tp=2, moe_ep=8)) is None
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=1, moe_ep=1)) is None  # ep == 1 is fused
+    assert _resolves(t, "agg", _tuple(dp=4, moe_ep=4)) is None  # ep not collected
+    assert _resolves(t, "agg", _tuple(tp=2, dp=8, moe_tp=2, moe_ep=8)) is None
+    assert _resolves(t, "agg", _tuple(dp=1, moe_ep=1)) is None  # ep == 1 is fused
 
 
-def test_compute_coverage_is_quant_specific(synth_systems):
+def test_compute_coverage_is_quant_specific(synth_systems, monkeypatch):
     """Comm coverage alone is not enough: the EP expert-compute table is keyed
     by the run's MoE quant mode, so another quant gets no large-EP tuples."""
-    t = _synth_task(moe_quant_mode=common.MoEQuantMode.fp8_block)
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=8, moe_ep=8)) is None
-    assert t.agg_moe_ep_candidates == [1, 2, 4, 8, 16]  # fused defaults
+    checkpoint_modes = MatrixTask._checkpoint_quant_modes
+    monkeypatch.setattr(
+        MatrixTask,
+        "_checkpoint_quant_modes",
+        lambda self: {**checkpoint_modes(self), "moe_quant_mode": common.MoEQuantMode.fp8_block},
+    )
+    t = _synth_task()
+    assert _resolves(t, "agg", _tuple(dp=8, moe_ep=8)) is None
+    assert t._lists["agg"]["moe_ep_list"] == [1, 2, 4, 8, 16]  # fused defaults
 
 
 def test_eplb_prunes_deepep_ll_before_model_build(synth_systems):
     """Stage 1 must not generate a candidate that the LL op will reject."""
-    t = _synth_task(enable_eplb=True)
-    coverage = t._large_ep_coverage("agg")
+    database = get_database_view(SYNTH_SYSTEM, SYNTH_BACKEND, SYNTH_VERSION)
 
-    assert "deepep_ll" not in coverage.get("generation", {})
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=8, moe_ep=8)) is None
+    def resolve(enable_eplb):
+        return resolve_model_config_moe_comm(
+            ModelConfig(attention_dp_size=16, moe_tp_size=1, moe_ep_size=16, enable_eplb=enable_eplb),
+            model_path=SYNTH_MODEL,
+            backend_name=SYNTH_BACKEND,
+            database=database,
+            required_phases=("context", "generation"),
+        )
+
+    assert resolve(False) == {"context": "deepep_ht", "generation": "deepep_ll"}
+    # With EPLB the generation phase has no backend left, so the two-node EP cannot be priced.
+    with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*moe_ep=16.*phase\(s\)=generation"):
+        resolve(True)
 
 
 def test_unready_family_never_resolves_a_backend(synth_systems, monkeypatch):
     """Gate on the families whose model classes are wired for large-EP
     emission; an unlisted family keeps the fused path even with full data."""
     t = _synth_task()
-    monkeypatch.setattr(t, "_model_family", "HYBRIDMOE", raising=False)
-    t._large_ep_coverage_cache.clear()
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=8, moe_ep=8)) is None
+    monkeypatch.setattr(t, "_family", "HYBRIDMOE")
+    monkeypatch.setattr(t, "_coverage", t._large_ep_coverage(common.MoEQuantMode.bfloat16))
+    assert _resolves(t, "agg", _tuple(dp=8, moe_ep=8)) is None
 
 
 def test_build_model_config_sets_backend_and_node_width(synth_systems):
@@ -593,14 +604,15 @@ def test_build_model_config_sets_backend_and_node_width(synth_systems):
 
 def test_build_model_config_reuses_task_coverage_snapshot(synth_systems, monkeypatch):
     t = _synth_task()
-    expected = t._large_ep_coverage("agg")
-    database = t._try_load_role_database("agg")
+    expected = t._coverage
+    database = t._database()
 
     def unexpected_probe(*_args, **_kwargs):
-        raise AssertionError("build_model_config must reuse the Task coverage cache")
+        raise AssertionError("build_model_config must reuse the task coverage snapshot")
 
     monkeypatch.setattr(database, "moe_a2a_coverage", unexpected_probe)
     monkeypatch.setattr(database, "moe_expert_compute_coverage", unexpected_probe)
+    monkeypatch.setattr(t, "_database", lambda: database)
 
     point = _tuple(dp=16, moe_ep=16)
     model_config = t.build_model_config(role="agg", parallel=point)
@@ -609,43 +621,8 @@ def test_build_model_config_reuses_task_coverage_snapshot(synth_systems, monkeyp
 
 
 # ---------------------------------------------------------------------------
-# (d) user candidate lists restrict the tuples, never the modeling rule
+# (e) disagg: per-role phases, asymmetric coverage
 # ---------------------------------------------------------------------------
-
-
-def test_user_moe_ep_candidates_restrict_tuples_not_the_rule(synth_systems):
-    """The user list wins over the coverage-derived defaults (``_set``
-    semantics), and the per-tuple rule is unchanged: every surviving EP-only
-    tuple is still large-EP, MoE-TP ones are still fused."""
-    t = _synth_task(agg_moe_ep_candidates=[16])
-    assert t.agg_moe_ep_candidates == [16]
-    tuples = list(t.iter_parallel("agg"))
-    assert {tup[4] for tup in tuples} == {16}
-    ep_only = [tup for tup in tuples if tup[3] == 1]
-    assert ep_only
-    assert all(t._resolve_moe_comm_backend("agg", tup) for tup in ep_only)
-    assert all(t._resolve_moe_comm_backend("agg", tup) is None for tup in tuples if tup[3] > 1)
-
-
-# ---------------------------------------------------------------------------
-# (e) disagg: per-role phases, asymmetric coverage, require_same_tp exemption
-# ---------------------------------------------------------------------------
-
-
-def _disagg_task(**overrides) -> Task:
-    kwargs = {
-        "serving_mode": "disagg",
-        "prefill_model_path": SYNTH_MODEL,
-        "prefill_system_name": SYNTH_SYSTEM,
-        "prefill_backend_name": SYNTH_BACKEND,
-        "prefill_backend_version": SYNTH_VERSION,
-        "decode_model_path": SYNTH_MODEL,
-        "decode_system_name": SYNTH_SYSTEM,
-        "decode_backend_name": SYNTH_BACKEND,
-        "decode_backend_version": SYNTH_VERSION,
-    }
-    kwargs.update(overrides)
-    return Task(**kwargs)
 
 
 def test_disagg_roles_gate_on_their_own_phase(synth_systems):
@@ -653,81 +630,53 @@ def test_disagg_roles_gate_on_their_own_phase(synth_systems):
     decode->generation) and the context phase is required on top for every
     role, because the role's model object holds one whole graph and its
     context ops size the memory model even on a decode worker."""
-    t = _disagg_task()
-    # ep=32: context-only coverage -> prefill takes it, decode has no
-    # generation rows there and stays fused.
-    assert t._resolve_moe_comm_backend("prefill", _tuple(dp=32, moe_ep=32)) == {"context": "deepep_ht"}
-    assert t._resolve_moe_comm_backend("decode", _tuple(dp=32, moe_ep=32)) is None
+    t = _synth_task("disagg")
+    # ep=32: prefill has context coverage, but decode must reject the
+    # cross-node topology without generation data.
+    assert _resolves(t, "prefill", _tuple(dp=32, moe_ep=32)) == {"context": "deepep_ht"}
+    with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*moe_ep=32.*phase\(s\)=generation"):
+        t.build_model_config(role="decode", parallel=_tuple(dp=32, moe_ep=32))
     # ep=16: both phases covered -> both roles carry the full per-phase dict.
     both = {"context": "deepep_ht", "generation": "deepep_ll"}
-    assert t._resolve_moe_comm_backend("decode", _tuple(dp=16, moe_ep=16)) == both
-    assert t._resolve_moe_comm_backend("prefill", _tuple(dp=16, moe_ep=16)) == both
+    assert _resolves(t, "decode", _tuple(dp=16, moe_ep=16)) == both
+    assert _resolves(t, "prefill", _tuple(dp=16, moe_ep=16)) == both
 
 
-def test_generation_only_coverage_keeps_decode_fused_and_warns(synth_systems_generation_only, caplog):
+def test_generation_only_coverage_rejects_cross_node_decode(synth_systems_generation_only):
     """Generation collected ahead of context: a decode tuple must NOT resolve a
     generation-only comm backend. Its model would emit a FUSED context span
     whose (÷tp shared experts, router GEMM) weights are what
     base_backend._get_memory_usage sizes the worker from -- the same
     mis-pricing class the disagg-decode capture caught, in the other
-    direction. One warning names the asymmetry."""
-    with caplog.at_level(logging.WARNING, logger="aisim.sdk.task_v2"):
-        t = _disagg_task()
-        assert t._resolve_moe_comm_backend("decode", _tuple(dp=8, moe_ep=8)) is None
-        assert t._resolve_moe_comm_backend("decode", _tuple(dp=16, moe_ep=16)) is None
-        assert t._resolve_moe_comm_backend("prefill", _tuple(dp=8, moe_ep=8)) is None
-    warnings = [r.message for r in caplog.records if "asymmetric" in r.message]
-    assert len(warnings) == 1, warnings
-    assert "context phase is not" in warnings[0]
-    # ...and the whole task falls back to the fused ladders/tuples.
-    assert t.decode_moe_ep_candidates == [1, 2, 4, 8, 16]
-    assert all(t._resolve_moe_comm_backend("decode", tup) is None for tup in t.iter_parallel("decode"))
-
-
-def test_disagg_require_same_tp_is_exempt_per_pair(synth_systems):
-    """SGLang disagg requires matching prefill/decode TP (KV transfer layout);
-    a pair with a large-EP side is exempt, a fused pair is not."""
-    t = _disagg_task(prefill_moe_ep_candidates=[32], decode_moe_ep_candidates=[32])
-    gate = t.sweep_disagg_kwargs(prefill_database=None, decode_database=None)["require_same_tp"]
-    assert callable(gate)
-    large_ep_prefill = {"tp": 1, "pp": 1, "dp": 32, "moe_tp": 1, "moe_ep": 32, "cp": 1}
-    fused_decode = {"tp": 8, "pp": 1, "dp": 4, "moe_tp": 1, "moe_ep": 32, "cp": 1}
-    fused_prefill = {"tp": 8, "pp": 1, "dp": 4, "moe_tp": 4, "moe_ep": 8, "cp": 1}
-    assert gate(large_ep_prefill, fused_decode) is False  # prefill side is large EP -> exempt
-    assert gate(fused_prefill, fused_decode) is True  # both fused -> TP must match
-
-
-def test_disagg_replica_budget_follows_coverage(synth_systems):
-    t = _disagg_task()
-    assert t.max_gpu_per_replica == 512
-    assert t.num_gpu_per_replica is None
+    direction."""
+    t = _synth_task("disagg")
+    local = t.build_model_config(role="decode", parallel=_tuple(dp=8, moe_ep=8))
+    assert local.moe_comm_backend is None
+    with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*moe_ep=16.*phase\(s\)=context"):
+        t.build_model_config(role="decode", parallel=_tuple(dp=16, moe_ep=16))
+    assert _resolves(t, "prefill", _tuple(dp=8, moe_ep=8)) is None
+    # The search retains the default ladders, but the exact builder still
+    # rejects unsupported cross-node tuples in those ladders.
+    assert t._lists["decode"]["moe_ep_list"] == [1, 2, 4, 8, 16]
+    assert all(_resolves(t, "decode", tup) is None for tup in t.iter_parallel("decode"))
 
 
 # ---------------------------------------------------------------------------
-# (b) no coverage -> fused defaults everywhere, one INFO log
+# (b) no coverage -> fused defaults everywhere
 # ---------------------------------------------------------------------------
 
 
-def test_uncovered_model_keeps_fused_defaults_and_logs_once(caplog):
+def test_uncovered_model_keeps_fused_defaults():
     """Shipped h200_sxm/sglang carries no moe_a2a rows for the Qwen3 shape, so
-    the task keeps the fused ladders and states which collector to run."""
-    import aisim.sdk.task_v2 as task_v2
-
-    task_v2._LARGE_EP_EMPTY_COVERAGE_LOGGED.clear()  # restored by the autouse fixture
-    with caplog.at_level(logging.INFO, logger="aisim.sdk.task_v2"):
-        t = Task(
-            serving_mode="agg",
-            model_path=SYNTH_MODEL,
-            system_name="h200_sxm",
-            backend_name="sglang",
-            total_gpus=8,
-        )
-        t._large_ep_coverage("agg")  # a second probe must not re-log
-    assert t.agg_moe_ep_candidates == [1, 2, 4, 8, 16]
-    assert t.agg_num_gpu_candidates == [1, 2, 4, 8]  # capped to total_gpus=8
-    assert all(t._resolve_moe_comm_backend("agg", tup) is None for tup in t.iter_parallel("agg"))
-    hits = [r for r in caplog.records if "large-EP" in r.message and "collector" in r.message]
-    assert len(hits) == 1, [r.message for r in caplog.records]
+    the task keeps the fused ladders."""
+    t = _synth_task(
+        system_name="h200_sxm",
+        backend_version=get_latest_database_version(system="h200_sxm", backend="sglang"),
+        total_gpus=8,
+    )
+    assert t._lists["agg"]["moe_ep_list"] == [1, 2, 4, 8, 16]
+    assert t._lists["agg"]["num_gpu_list"] == [1, 2, 4, 8]  # capped to total_gpus=8
+    assert all(_resolves(t, "agg", tup) is None for tup in t.iter_parallel("agg"))
 
 
 # ---------------------------------------------------------------------------
@@ -738,174 +687,25 @@ def test_uncovered_model_keeps_fused_defaults_and_logs_once(caplog):
 def test_shipped_trtllm_nvfp4_resolves_nvlink_two_sided_both_phases():
     """gb200 ships both NVLink kernels; the two-sided spec wins by registry
     order where both cover an EP, and is the only one collected at ep=64."""
-    t = Task(
-        serving_mode="agg",
-        model_path="deepseek-ai/DeepSeek-R1",
-        system_name="gb200",
-        backend_name="trtllm",
-        backend_version="1.3.0rc10",
-        moe_quant_mode=common.MoEQuantMode.nvfp4,
-        gemm_quant_mode=common.GEMMQuantMode.nvfp4,
-        total_gpus=64,
-    )
+    database = get_database_view("gb200", "trtllm", "1.3.0rc10")
     both = {"context": "nvlink_two_sided", "generation": "nvlink_two_sided"}
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=8, moe_ep=8)) == both
-    assert t._resolve_moe_comm_backend("agg", _tuple(dp=64, moe_ep=64)) == both
-    mc = t.build_model_config(role="agg", parallel=_tuple(dp=8, moe_ep=8))
-    assert mc.num_gpus_per_node == 4  # GB200 NVL4 — not the 8-GPU HGX default
-
-
-# ---------------------------------------------------------------------------
-# Attention-table capability: which regime's table decides validate()
-# ---------------------------------------------------------------------------
-
-
-class _SupportedOverride:
-    """Real database with an overridden ``supported_quant_mode`` map."""
-
-    def __init__(self, database, supported):
-        self._database = database
-        self.supported_quant_mode = supported
-
-    def __getattr__(self, name):
-        return getattr(self._database, name)
-
-
-def _override_supported(monkeypatch, drop=()):
-    """Patch every Task DB load to hide ``drop`` from supported_quant_mode."""
-    from aisim.sdk.perf_database import get_database
-
-    database = get_database("h200_sxm", "sglang", "0.5.14")
-    supported = {k: v for k, v in (database.supported_quant_mode or {}).items() if k not in drop}
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: _SupportedOverride(database, supported))
-
-
-def _mixed_regime_task(**overrides) -> Task:
-    """DeepSeek-R1 on h200/sglang: covered, default ladders -> fused AND
-    large-EP tuples, i.e. two reachable attention tables
-    (context_mla=[bfloat16], wideep_context_mla=[fp8_block])."""
-    kwargs = {
-        "serving_mode": "agg",
-        "model_path": "deepseek-ai/DeepSeek-R1",
-        "system_name": "h200_sxm",
-        "backend_name": "sglang",
-        "backend_version": "0.5.14",
-    }
-    kwargs.update(overrides)
-    return Task(**kwargs)
-
-
-def test_mixed_regime_validate_keys_on_the_fused_table():
-    """Regression: an explicit fmha the FUSED table cannot serve must still
-    fail fast, exactly as before large EP became per-tuple -- the large-EP
-    table supporting it does not rescue the (majority) fused tuples, which
-    would otherwise die one by one inside the sweep."""
-    t = _mixed_regime_task(fmha_quant_mode=common.FMHAQuantMode.fp8_block)
-    assert len(t._reachable_attention_op_keys("agg")) == 2  # both regimes reachable
-    with pytest.raises(ValueError, match="Unsupported context_mla quant mode 'fp8_block'"):
-        t.validate()
-
-
-def test_uninformative_table_abstains_instead_of_green_lighting(monkeypatch):
-    """An op the DB records no supported_quant_mode for carries no capability
-    information: it must not green-light the check. With the fused entry gone,
-    the large-EP table becomes the deciding one."""
-    from aisim.sdk.errors import UnsupportedWideepConfigError
-
-    _override_supported(monkeypatch, drop=("context_mla", "context_mla_granular"))
-    t = _mixed_regime_task(fmha_quant_mode=common.FMHAQuantMode.bfloat16)
-    with pytest.raises(UnsupportedWideepConfigError, match="wideep_context_mla"):
-        t.validate()
-
-
-def test_all_tables_uninformative_abstains(monkeypatch):
-    """No information anywhere -> benefit of the doubt (legacy behavior)."""
-    _override_supported(monkeypatch, drop=("context_mla", "context_mla_granular", "wideep_context_mla"))
-    t = _mixed_regime_task(fmha_quant_mode=common.FMHAQuantMode.fp8_block)
-    t.validate()  # must not raise
-
-
-@pytest.mark.parametrize(
-    "kwargs, expect_large_ep, expect_raises",
-    [
-        # No coverage for the Qwen3 shape -> fused regime only.
-        (dict(model_path=SYNTH_MODEL, system_name="h200_sxm", backend_name="sglang", total_gpus=8), False, False),
-        # Dense model -> never large EP.
-        (
-            dict(model_path="meta-llama/Meta-Llama-3.1-70B", system_name="h100_sxm", backend_name="sglang"),
-            False,
-            False,
-        ),
-        # Covered model pinned to EP-only tuples -> large-EP regime only, and
-        # the inferred fp8 fmha has no wideep_context_mla slice (fp8_block).
-        (
-            dict(
-                model_path="deepseek-ai/DeepSeek-R1",
-                system_name="h200_sxm",
-                backend_name="sglang",
-                backend_version="0.5.14",
-                total_gpus=32,
-                agg_num_gpu_candidates=[8, 16, 32],
-                agg_tp_candidates=[1],
-                agg_pp_candidates=[1],
-                agg_dp_candidates=[8, 16, 32],
-                agg_moe_tp_candidates=[1],
-                agg_moe_ep_candidates=[8, 16, 32],
-            ),
-            True,
-            True,
-        ),
-    ],
-)
-def test_single_regime_tasks_match_the_pre_change_key_logic(kwargs, expect_large_ep, expect_raises):
-    """A task whose tuples all sit in ONE regime must resolve exactly the keys
-    the old three-branch ``attention_op_keys(family, backend, flag)`` call
-    produced, and validate to the same outcome -- the per-regime machinery is
-    only allowed to change MIXED tasks."""
-    from aisim.sdk.models import attention_op_keys
-
-    t = Task(serving_mode="agg", **kwargs)
-    pairs = t._reachable_attention_op_keys("agg")
-    assert len(pairs) == 1, pairs
-    assert pairs[0] == attention_op_keys(t.model_family, t.backend_name, expect_large_ep)
-    assert t._attention_op_keys("agg") == pairs[0]
-    if expect_raises:
-        from aisim.sdk.errors import UnsupportedWideepConfigError
-
-        with pytest.raises(UnsupportedWideepConfigError):
-            t.validate()
-    else:
-        t.validate()
-
-
-# ---------------------------------------------------------------------------
-# D1: the deprecated moe_backend selector is inert for fused tuples
-# ---------------------------------------------------------------------------
-
-
-def test_deepep_moe_selector_is_neutralized_on_the_model_config(synth_systems):
-    """``moe_backend="deepep_moe"`` used to select the wideep compute tables
-    for the FUSED MoE op; large EP is coverage-driven now, so the per-tuple
-    ModelConfig must not carry it."""
-    t = _synth_task(moe_backend="deepep_moe")
-    fused = t.build_model_config(role="agg", parallel=_tuple(dp=4, moe_ep=4))
-    assert fused.moe_backend is None
-    large_ep = t.build_model_config(role="agg", parallel=_tuple(dp=8, moe_ep=8))
-    assert large_ep.moe_backend is None
-
-
-def test_megamoe_selector_passes_through(synth_systems):
-    """MegaMoE (DeepSeek-V4) is a real kernel selection, not a wideep flag."""
-    t = Task(
-        serving_mode="agg",
-        model_path="deepseek-ai/DeepSeek-V4-Pro",
-        system_name="b200_sxm",
-        backend_name="sglang",
-        moe_backend="megamoe",
-    )
-    mc = t.build_model_config(role="agg", parallel=_tuple(dp=8, moe_ep=8))
-    assert mc.moe_backend == "megamoe"
-    assert mc.moe_comm_backend is None  # DEEPSEEKV4 is not large-EP-wired
+    for moe_ep in (8, 64):
+        mc = ModelConfig(
+            attention_dp_size=moe_ep,
+            moe_tp_size=1,
+            moe_ep_size=moe_ep,
+            moe_quant_mode=common.MoEQuantMode.nvfp4,
+            gemm_quant_mode=common.GEMMQuantMode.nvfp4,
+        )
+        resolved = resolve_model_config_moe_comm(
+            mc,
+            model_path="deepseek-ai/DeepSeek-R1",
+            backend_name="trtllm",
+            database=database,
+            required_phases=("context", "generation"),
+        )
+        assert resolved == both
+        assert mc.num_gpus_per_node == 4  # GB200 NVL4 — not the 8-GPU HGX default
 
 
 if __name__ == "__main__":

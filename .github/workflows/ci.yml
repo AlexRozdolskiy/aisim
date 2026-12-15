@@ -769,7 +769,6 @@ jobs:
           - {suite: unit, group: 3, groups: 4}
           - {suite: unit, group: 4, groups: 4}
           - {suite: integration-build, group: 1, groups: 1}
-          - {suite: cli-build, group: 1, groups: 1}
     runs-on: prod-aisim-default-${{ matrix.arch }}-v1
     timeout-minutes: 15
     container:
@@ -831,7 +830,6 @@ jobs:
           python -m pytest -q \
             python/aisim/tests/unit/cli/test_aisim_compatibility.py \
             python/aisim/tests/cross_package
-          aiconfigurator version
           python -m pytest -q -c pytest.ini tests -n 4 \
             --ignore=tests/test_ci_workflow_contracts.py
       - name: Run unit tests
@@ -851,24 +849,8 @@ jobs:
           name: application-test-inventory-${{ matrix.arch }}
           path: application-test-inventory.json
           if-no-files-found: error
-      - name: Run recommendation E2E without parallel resource contention
-        if: matrix.shard.suite == 'cli-build' && matrix.shard.group == 1
-        run: python -m pytest -q tests/e2e/cli/test_cli_recommend.py --timeout=180
-        working-directory: python/aisim
       # A leg's later suites still run and report after an earlier one fails;
       # they skip when the installation failed or the job was cancelled.
-      - name: Run remaining CLI build tests
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard.suite == 'cli-build' }}
-        run: >-
-          python -m pytest -q
-          tests/e2e/cli
-          -m build
-          --ignore=tests/e2e/cli/test_cli_recommend.py
-          --splits ${{ matrix.shard.groups }} --group ${{ matrix.shard.group }}
-          --splitting-algorithm least_duration
-          -n 4
-          --timeout=180
-        working-directory: python/aisim
       - name: Run migrated integration tests against the installed wheel
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard.suite == 'integration-build' }}
         run: >-
@@ -1157,7 +1139,6 @@ jobs:
           forbidden = {'aisim-core', 'aisimulate-core', 'aiconfigurator', 'aiconfigurator-core'};
           assert installed.isdisjoint(forbidden), installed & forbidden"
       - run: release-smoke/bin/aisim --help
-      - run: release-smoke/bin/aiconfigurator version
 
   readme-commands:
     needs: [verify-target, select-full-ci, fast-ci, op-latency-data]

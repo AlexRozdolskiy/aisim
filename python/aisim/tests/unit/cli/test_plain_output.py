@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for plain (non-TTY) CLI summary output without ANSI escapes."""
+"""Regression tests for plain (non-TTY) output without ANSI escapes."""
 
 from __future__ import annotations
 
@@ -12,11 +12,6 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from aisim.legacy_cli.report_and_save import (
-    _check_power_data_available,
-    _plot_worker_setup_table,
-    log_final_summary,
-)
 from aisim.logging_utils import setup_logging, use_plain_cli_output
 from aisim.sdk.pareto_analysis import draw_pareto_to_string
 
@@ -39,19 +34,6 @@ def _reset_logging_after_test(monkeypatch):
     yield
     monkeypatch.delenv("NO_COLOR", raising=False)
     setup_logging(no_color=False)
-
-
-def test_cli_parser_accepts_no_color(cli_parser):
-    base = [
-        "default",
-        "--model-path",
-        "Qwen/Qwen3-32B",
-        "--total-gpus",
-        "8",
-        "--system",
-        "h200_sxm",
-    ]
-    assert cli_parser.parse_args([*base, "--no-color"]).no_color is True
 
 
 @pytest.mark.parametrize("isatty", [True, False])
@@ -85,186 +67,6 @@ def test_draw_pareto_to_string(use_ansi):
         highlight={"df": df.head(1), "label": "best"},
     )
     assert (_ESC in out) == use_ansi
-
-
-def test_power_availability_ignores_rows_without_power():
-    best_configs = {
-        "agg": pd.DataFrame({"power_w": [400.0]}),
-        "disagg": pd.DataFrame({"power_w": [float("nan")]}),
-    }
-
-    assert _check_power_data_available(best_configs) is True
-    assert _check_power_data_available({"disagg": best_configs["disagg"]}) is False
-
-
-@pytest.mark.parametrize("use_ansi", [True, False])
-def test_log_final_summary(caplog, use_ansi):
-    caplog.set_level("INFO")
-    setup_logging(no_color=not use_ansi)
-    # setup_logging clears root handlers; reattach pytest's capture handler.
-    logging.getLogger().addHandler(caplog.handler)
-
-    model_path = "unit-test-model"
-    tc = MagicMock()
-    tc.primary_model_path = model_path
-    tc.is_moe = False
-    tc.tpot = 50.0
-    tc.request_latency = None
-    tc.backend_name = "trtllm"
-    tc.total_gpus = 8
-
-    best_row = {
-        "backend": "trtllm",
-        "tokens/s/gpu": 100.0,
-        "tokens/s/user": 50.0,
-        "tokens/s/gpu_cluster": 100.0,
-        "request_rate": 2.0,
-        "ttft": 100.0,
-        "request_latency": 200.0,
-        "tpot": 10.0,
-        "concurrency": 4.0,
-        "num_total_gpus": 8,
-        "tp": 4,
-        "pp": 2,
-        "dp": 1,
-        "moe_tp": 1,
-        "moe_ep": 1,
-        "bs": 64,
-        "power_w": 400.0,
-    }
-    best_configs = {"agg": pd.DataFrame([best_row])}
-    pareto_df = pd.DataFrame(
-        {
-            "tokens/s/user": [1.0, 2.0],
-            "tokens/s/gpu_cluster": [10.0, 15.0],
-        }
-    )
-    pareto_fronts = {"agg": pareto_df}
-
-    log_final_summary(
-        chosen_exp="agg",
-        best_throughputs={"agg": 100.0, "disagg": 0.0},
-        best_configs=best_configs,
-        pareto_fronts=pareto_fronts,
-        tasks={"agg": tc},
-        mode="default",
-        pareto_x_axis={"agg": "tokens/s/user"},
-        top_n=1,
-    )
-
-    logged = "\n".join(r.message for r in caplog.records)
-    assert (_ESC in logged) == use_ansi
-
-    text = _plot_worker_setup_table(
-        "agg",
-        best_configs["agg"],
-        total_gpus=8,
-        tpot_target=50.0,
-        top=3,
-        is_moe=False,
-        request_latency_target=None,
-        show_power=True,
-    )
-    assert (_ESC in text) == use_ansi
-    assert "tokens/s/gpu" in text
-
-
-def test_log_final_summary_no_disagg_results():
-    """log_final_summary must not crash when all disagg experiments return no results.
-
-    Regression test for the KeyError: 'disagg' crash that occurs when backend='auto'
-    and all disagg experiments yield nothing. merge_experiment_results_by_mode always
-    inserts a 'disagg' key into best_configs (possibly empty), but tasks only
-    has per-backend keys like 'agg_trtllm'. The guard in the deployment table loop
-    must skip 'disagg' rather than crashing.
-    """
-    tc = MagicMock()
-    tc.primary_model_path = "unit-test-model"
-    tc.is_moe = False
-    tc.tpot = 50.0
-    tc.request_latency = None
-    tc.backend_name = "trtllm"
-    tc.total_gpus = 8
-
-    best_row = {
-        "backend": "trtllm",
-        "tokens/s/gpu": 100.0,
-        "tokens/s/user": 50.0,
-        "tokens/s/gpu_cluster": 100.0,
-        "request_rate": 2.0,
-        "ttft": 100.0,
-        "request_latency": 200.0,
-        "tpot": 10.0,
-        "concurrency": 4.0,
-        "num_total_gpus": 8,
-        "tp": 4,
-        "pp": 2,
-        "dp": 1,
-        "moe_tp": 1,
-        "moe_ep": 1,
-        "bs": 64,
-        "power_w": 400.0,
-    }
-    # best_configs has 'agg' (non-empty) and 'disagg' (empty) — as produced by
-    # merge_experiment_results_by_mode when all disagg experiments yield nothing.
-    best_configs = {
-        "agg": pd.DataFrame([best_row]),
-        "disagg": pd.DataFrame(),
-    }
-    # tasks only has per-backend keys; 'disagg' is intentionally absent.
-    tasks = {"agg_trtllm": tc, "disagg_trtllm": tc}
-
-    log_final_summary(
-        chosen_exp="agg",
-        best_throughputs={"agg": 100.0, "disagg": 0.0},
-        best_configs=best_configs,
-        pareto_fronts={
-            "agg": pd.DataFrame({"tokens/s/user": [1.0], "tokens/s/gpu_cluster": [10.0]}),
-            "disagg": pd.DataFrame(),
-        },
-        tasks=tasks,
-        mode="default",
-        pareto_x_axis={"agg": "tokens/s/user", "disagg": "tokens/s/user"},
-        top_n=1,
-    )
-
-
-def test_worker_setup_table_keeps_rows_when_sla_disabled():
-    config_df = pd.DataFrame(
-        [
-            {
-                "backend": "trtllm",
-                "tokens/s/gpu": 500.0,
-                "tokens/s/user": 100.0,
-                "request_rate": 3.0,
-                "ttft": 100.0,
-                "tpot": 10.0,
-                "request_latency": 250.0,
-                "concurrency": 2.0,
-                "num_total_gpus": 2,
-                "tp": 2,
-                "pp": 1,
-                "dp": 1,
-                "moe_tp": 1,
-                "moe_ep": 1,
-                "bs": 64,
-            }
-        ]
-    )
-
-    table = _plot_worker_setup_table(
-        "agg",
-        config_df,
-        total_gpus=2,
-        tpot_target=0.0,
-        top=1,
-        is_moe=False,
-        request_latency_target=None,
-        show_power=False,
-    )
-
-    assert "agg Top Configurations: (Ranked by tokens/s/gpu)" in table
-    assert "No configurations for agg met the TPOT constraint" not in table
 
 
 def test_draw_pareto_plain_output_is_pure_ascii():

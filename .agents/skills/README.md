@@ -166,5 +166,4 @@ hardware for the best fidelity, and says what AISim uses if you skip it.
 | --- | --- |
 | [`aisim-dev-host-performance`](aisim-dev-host-performance/SKILL.md) | Keep the simulator itself fast (FPE prediction and replay execution); not the serving host's CPU overhead |
 | [`aisim-dev-replay-parity`](aisim-dev-replay-parity/SKILL.md) | Check engine-only replay changes for byte parity and golden points against a pinned baseline |
-| [`aisim-dev-adapt-server-config`](aisim-dev-adapt-server-config/SKILL.md) | Legacy: turn serving configs into requests for the analytical `cli_estimate` path, which is not an AISim prediction |
 | [`aisim-dev-publish-aisim-data`](aisim-dev-publish-aisim-data/SKILL.md) | Validate and stage already-collected data (op-latency tables, FPM profiles, E2E truth, host-cost coefficients) and eval records as an aisim-data candidate. Never collects; never uploads without authorization |

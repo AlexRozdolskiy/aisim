@@ -197,7 +197,6 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     required = {
         "aisim/__init__.py",
         "aisim_core/__init__.py",
-        "aisim/legacy_cli/main.py",
         "aisim/generator/api.py",
         "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
         "aisim_core/_native.py",

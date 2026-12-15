@@ -4,7 +4,7 @@
 //! MLA operators: op-level context/generation, module-level
 //! context/generation, and MLA BMM (pre/post).
 //!
-//! Mirrors `aisim.sdk.operations.mla.{ContextMLA, GenerationMLA,
+//! Mirrors `aisim_core.sdk.operations.mla.{ContextMLA, GenerationMLA,
 //! MLAModule, MLABmm}`. Op-level paths apply Python's prefix-correction
 //! multiplier inside the mode dispatch (silicon branch only — the empirical
 //! branch's SOL carries prefix natively, exactly like Python's

@@ -3,6 +3,7 @@
 
 """Exact MoE source survives current CLI, Sweeper and Replay boundaries."""
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -284,14 +285,98 @@ def test_canonical_source_validation_cannot_fall_back(estimation_mode, model_pat
         )
 
 
-def test_task_cannot_rewrite_an_explicit_moe_source_into_whole_forward_fpm():
-    from aisim.sdk.task_v2 import Task
+def test_an_explicit_moe_source_is_not_rewritten_into_whole_forward_fpm():
+    from aisim_core.sdk import common
+    from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.models import get_model
 
-    task = Task(model_path="Qwen/Qwen3-30B-A3B", forward_model="fpm", moe_kernel_source=SOURCE)
-    model_config = task.build_model_config(role="agg")
+    model_config = ModelConfig(
+        moe_tp_size=1,
+        moe_ep_size=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        moe_quant_mode=common.MoEQuantMode.bfloat16,
+        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+        fmha_quant_mode=common.FMHAQuantMode.bfloat16,
+        forward_model="fpm",
+        moe_kernel_source=SOURCE,
+        _gemm_quant_mode_is_explicit=False,
+    )
     with pytest.raises(InvalidEngineConfigurationError, match="moe_kernel_source.*forward_model='fpm'"):
-        get_model(task.model_path, model_config, "sglang")
+        get_model("Qwen/Qwen3-30B-A3B", model_config, "sglang")
+
+
+def test_moe_kernel_source_reaches_qwen38_compute_ops_and_compiled_spec(monkeypatch):
+    """An explicit source pins only Qwen3.8's compute MoE lane, including the native spec."""
+    # The lane's rows live in the retired 0.5.17 slot, which only a raw query may read.
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    from aisim_core.sdk import common, models
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.engine import build_engine_spec_json
+    from aisim_core.sdk.operations.moe import MoE, MoEDispatch
+    from aisim_core.sdk.perf_database import get_database
+
+    model_path = "Qwen/Qwen3.8-2.4T-A95B-FP8"
+    model_config = ModelConfig(
+        tp_size=8,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        gemm_quant_mode=common.GEMMQuantMode.fp8_block,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
+        fmha_quant_mode=common.FMHAQuantMode.fp8,
+        system="b200_sxm",
+        num_gpus_per_node=8,
+        moe_kernel_source=SOURCE,
+        # The quant modes are the checkpoint's own, not a user override.
+        _gemm_quant_mode_is_explicit=False,
+    )
+
+    model = models.get_model(model_path, model_config, "sglang")
+
+    def all_ops(ops):
+        pending = list(ops)
+        while pending:
+            op = pending.pop()
+            yield op
+            for group in ("_group_a", "_group_b", "_fallback"):
+                pending.extend(getattr(op, group, ()) or ())
+
+    ops = list(all_ops([*model.context_ops, *model.generation_ops]))
+    compute_ops = [op for op in ops if isinstance(op, MoE)]
+    dispatch_ops = [op for op in ops if isinstance(op, MoEDispatch)]
+    assert compute_ops
+    assert all(op._moe_kernel_source == SOURCE for op in compute_ops)
+    assert all(not hasattr(op, "_moe_kernel_source") for op in dispatch_ops)
+
+    database = get_database("b200_sxm", "sglang", "0.5.17")
+    spec = json.loads(
+        build_engine_spec_json(
+            model,
+            model_path=model_path,
+            system="b200_sxm",
+            backend="sglang",
+            backend_version="0.5.17",
+            kv_block_size=None,
+            systems_path=None,
+            nextn=0,
+            database=database,
+        )
+    )
+
+    def all_moe_specs(value):
+        if isinstance(value, list):
+            for item in value:
+                yield from all_moe_specs(item)
+        elif isinstance(value, dict):
+            if "Moe" in value:
+                yield value["Moe"]
+            for item in value.values():
+                yield from all_moe_specs(item)
+
+    moe_specs = list(all_moe_specs([spec["context_ops"], spec["generation_ops"]]))
+    assert spec["engine"]["moe_kernel_source"] == SOURCE
+    assert moe_specs
+    assert all(moe["moe_kernel_source"] == SOURCE for moe in moe_specs)
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,7 @@
 
 //! DSA (Dynamic Sparse Attention) module operator.
 //!
-//! Mirrors `aisim.sdk.operations.dsa.ContextDSAModule` /
+//! Mirrors `aisim_core.sdk.operations.dsa.ContextDSAModule` /
 //! `GenerationDSAModule`. The context lookup evaluates at `isl` (the
 //! new-token count) on the raw 4-axis `[heads][prefix][seq][batch]` grid via
 //! the perf_interp v2 engine (see `perf_database::dsa::query_context`).
@@ -1645,7 +1645,7 @@ mod tests {
     //
     // ```text
     // uv run --no-sync python - <<'PY'
-    // from aisim.sdk import perf_database, common
+    // from aisim_core.sdk import perf_database, common
     // db = perf_database.get_database("b200_sxm", <backend>, <version>,
     //                                 shared_layer=False)
     // r = db.query_context_dsa_module(  # or query_generation_dsa_module

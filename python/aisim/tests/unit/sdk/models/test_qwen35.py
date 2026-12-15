@@ -9,10 +9,10 @@ from importlib.resources import files
 
 import pytest
 
-from aisim.sdk import common, models
-from aisim.sdk import config as sdk_config
-from aisim.sdk.operations import CustomAllReduce, OverlapOp
+from aisim_core.sdk import common, models
+from aisim_core.sdk import config as sdk_config
 from aisim_core.sdk import models as core_models
+from aisim_core.sdk.operations import CustomAllReduce, OverlapOp
 
 pytestmark = pytest.mark.unit
 

@@ -50,8 +50,8 @@ def _operation_classes() -> dict[str, type]:
     shells; ``PythonOperation`` covers the Python-side orchestration ops.
     """
     # Importing the package registers every op subclass.
-    import aisim.sdk.operations  # noqa: F401
-    from aisim.sdk.operations.base import Operation, PythonOperation
+    import aisim_core.sdk.operations  # noqa: F401
+    from aisim_core.sdk.operations.base import Operation, PythonOperation
 
     seen: set[type] = set()
     stack: list[type] = [Operation, PythonOperation]
@@ -71,8 +71,8 @@ def _operation_classes() -> dict[str, type]:
 
 
 def test_every_operation_reaches_the_engine_or_is_exempt():
-    from aisim.sdk import engine
-    from aisim.sdk.operations.base import Operation
+    from aisim_core.sdk import engine
+    from aisim_core.sdk.operations.base import Operation
 
     classes = _operation_classes()
     engine_backed = {name for name, cls in classes.items() if issubclass(cls, Operation)}

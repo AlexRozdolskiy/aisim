@@ -25,13 +25,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from tools.support_matrix.support_matrix import MatrixTask
 
 import aisim_core
-from aisim.sdk.task_v2 import Task
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine, perf_database
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.errors import PerfDataNotAvailableError
@@ -522,16 +521,35 @@ class TestDeepSeekFamily:
         explicit = _build(path, "sglang", tp_size=8, moe_ep_size=8, gemm_quant_mode=NVFP4)
         assert explicit._shared_expert_quant_mode is NVFP4
 
-    def test_task_attention_identity_follows_the_listing(self, tmp_path):
-        mixed = get_model_config_from_model_path(self._export(tmp_path / "mixed"))["raw_config"]
-        unlisted = get_model_config_from_model_path(self._export(tmp_path / "unlisted", attention=()))["raw_config"]
+    def test_planner_attention_identity_follows_the_listing(self, tmp_path, monkeypatch):
+        """Mixed attention projections bypass the profiled MLA module row, so the planner judges
+        FMHA capability on the granular table; a uniform listing keeps the module table."""
+        tables = []
+        real = perf_database.context_fmha_supported_modes
 
-        def identity_mixed(raw):
-            task = SimpleNamespace(_raw_config=raw, _role_attr=lambda role, name: NVFP4)
-            return Task._attention_quant_identity_mixed(task, "agg")
+        def capture(database, table, *args, **kwargs):
+            tables.append(table)
+            return real(database, table, *args, **kwargs)
 
-        assert identity_mixed(mixed) is True
-        assert identity_mixed(unlisted) is False
+        monkeypatch.setattr(perf_database, "context_fmha_supported_modes", capture)
+
+        def capability_tables(path):
+            tables.clear()
+            MatrixTask(
+                serving_mode="agg",
+                model_path=path,
+                system_name="gb200",
+                backend_name="sglang",
+                backend_version=perf_database.get_latest_database_version(system="gb200", backend="sglang"),
+                total_gpus=8,
+                database_mode="SILICON",
+                transfer_policy=None,
+            )
+            return set(tables)
+
+        mixed = capability_tables(self._export(tmp_path / "mixed"))
+        assert "context_mla_granular" in mixed and "context_mla" not in mixed
+        assert "context_mla" in capability_tables(self._export(tmp_path / "unlisted", attention=()))
 
     def test_guard_applies_to_the_family(self, tmp_path):
         path = self._export(tmp_path, dense_algo="FP8")

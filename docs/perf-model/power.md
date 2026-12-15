@@ -10,8 +10,8 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 `power_w` and `power_coverage`. Use `predict --detail energy` for the
 breakdown. Combined EPD power remains unavailable.
 
-SDK static, aggregate, and disaggregated results and legacy `cli_estimate()`
-use the same 90% coverage threshold. For mixed FPM, measured prefill energy
+SDK static, aggregate, and disaggregated results use the same 90% coverage
+threshold. For mixed FPM, measured prefill energy
 is retained and decode marginal energy subtracts the measured KV-floor
 baseline. A marginal with zero latency or missing target or floor power
 contributes zero energy. A positive-latency marginal with zero energy is
@@ -259,10 +259,8 @@ or direct method over a schema-8 vLLM self-benchmark table, on these paths:
 - the SDK `InferenceSession.run_static` (`static`, `static_ctx`,
   `static_gen`), `InferenceSession.run_agg` and
   `DisaggInferenceSession.run_disagg`;
-- `aiconfigurator cli estimate` with `--estimate-mode static`, `static_ctx`,
-  `static_gen`, `agg` or `disagg`, and the aggregated and disaggregated rows
-  of the `default` and `exp` sweeps, all without `--enable-epd` (EPD rows are
-  [withheld](#withheld-or-unsupported)).
+- the aggregated and disaggregated rows of SDK `Task` sweeps, all without
+  `enable_epd` (EPD rows are [withheld](#withheld-or-unsupported)).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
 mixed steps retain measured prefill energy and subtract measured KV-floor
@@ -281,7 +279,7 @@ unchanged. A disaggregated row weights each worker's watts by its time:
 with `decode_ms = tpot * (osl - 1)`.
 
 The SDK applies the 0.9 [publication gate](#publication-gate) to FPM models
-itself, so direct SDK callers and the legacy CLI see the same result: below
+itself, so every direct SDK caller sees the same result: below
 the gate, `power_w` and the context, generation and end-to-end power getters
 return `None`, while latency, energy and the true coverage stay available.
 A disaggregated row has no watts when either worker withheld its own.
@@ -297,8 +295,9 @@ A static or disaggregated FPM run over a schema-6 or 7 table now reports
 
 ### Try the published H200 profile
 
-One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
-H200 SXM, TP2, vLLM 0.34.0. The pin is marked as development, so
+Schema-8 tables with measured power are published for Qwen/Qwen3-32B-FP8,
+TP2, vLLM 0.34.0 on H200 SXM, B200 SXM and GB200. The pins are marked as
+development, so
 `fetch` requires `--allow-unqualified`. To collect a measured-power profile, follow
 [Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
 
@@ -357,8 +356,8 @@ for concurrency in 1 4 8; do
 done
 ```
 
-The preparation script checks the Parquet and metadata hashes against the
-[dataset revision](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/d52be03b2c3b986921674122d5402eed6a2b8af2).
+The preparation script checks the Parquet and metadata hashes in the
+[packaged pin manifest](../../python/aisim/src/aisim_core/systems/profiles/qwen3_32b_fpm/hf_dataset.json).
 It turns the captured submit offsets into three timestamped Mooncake traces.
 Each trace has 64 requests with 2,048 input and 256 output tokens and no
 shared prefixes. Replay uses the same offered arrivals and request lengths.
@@ -383,6 +382,31 @@ prefill/decode steps at concurrency 4 and 16 at concurrency 8. NVML sampling
 could not isolate their energy tightly enough to evaluate the separate
 10% mixed-step power criterion.
 
+### Compare against captured B200 SXM and GB200 arrivals
+
+Use the environment above, then prepare and run each hardware case. The
+[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f3a67509673fafa379ccbda4192fc6085ea51d15)
+covers both sets of profile files. The preparation script checks their hashes
+and reconstructs the three original request traces from relative submit times.
+
+```bash
+for hardware in b200_sxm gb200; do
+  gpu=${hardware%_sxm}
+  output_dir="./fpm-${gpu}"
+  .venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py \
+    "$output_dir" --hardware "$hardware"
+  for concurrency in 1 4 8; do
+    case_name="${gpu}-c${concurrency}"
+    AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+      --stack engine -c "$output_dir/$case_name.yaml" \
+      --detail energy --capture-per-request --output-dir "$output_dir/$case_name"
+  done
+done
+```
+
+See the [B200 SXM and GB200 benchmark evidence](../../benchmarks/evidence/fpm-power-b200-gb200.md)
+for measured and Replay power, latency, and the mixed-step qualification limits.
+
 ### Withheld or unsupported
 
 These report no numeric FPM watts in V1. Latency is unaffected.
@@ -394,7 +418,7 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
-| EPD (`--enable-epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
+| EPD (`enable_epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |

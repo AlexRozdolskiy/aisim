@@ -4,7 +4,7 @@
 //! Attention family perf tables: context, generation, encoder.
 //!
 //! Mirrors the raw table layout used by Python's
-//! `aisim.sdk.operations.attention.{ContextAttention,
+//! `aisim_core.sdk.operations.attention.{ContextAttention,
 //! GenerationAttention, EncoderAttention}._query_*_table` SILICON paths.
 //!
 //! Each variant nests its data as `(discrete keys) -> 3-D grid` where the

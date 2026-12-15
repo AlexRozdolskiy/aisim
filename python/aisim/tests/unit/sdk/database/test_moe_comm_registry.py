@@ -5,7 +5,7 @@
 
 import pytest
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 from aisim_core.sdk.operations.moe_comm import MOE_A2A_BACKENDS, nodes_for
 
 pytestmark = pytest.mark.unit

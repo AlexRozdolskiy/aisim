@@ -3,7 +3,7 @@
 
 //! MoE operator.
 //!
-//! Mirrors `aisim.sdk.operations.moe.MoE._query_moe_table`. The
+//! Mirrors `aisim_core.sdk.operations.moe.MoE._query_moe_table`. The
 //! perf-DB layer handles workload-distribution fallback to `"uniform"` and
 //! resolves the token curve on the perf_interp v2 engine; this operator
 //! supplies the MoE roofline SOL closure the engine's beyond-range util-hold

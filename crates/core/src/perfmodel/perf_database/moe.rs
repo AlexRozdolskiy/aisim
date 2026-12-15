@@ -4,7 +4,7 @@
 //! Basic MoE perf table.
 //!
 //! Mirrors the raw SILICON-path layout of
-//! `aisim.sdk.operations.moe.MoE._query_moe_table`:
+//! `aisim_core.sdk.operations.moe.MoE._query_moe_table`:
 //!
 //! `moe_data[quant][distribution][topk][num_experts][hidden][inter][moe_tp][moe_expert_compute]`
 //! returns a `{num_tokens -> latency_ms}` dict.

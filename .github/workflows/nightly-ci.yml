@@ -787,6 +787,9 @@ jobs:
           cat > "${TOOLS_DIR}/smoke_asserts.py" <<'EOF'
           import importlib.metadata as metadata
           import os
+          import subprocess
+          import sys
+          from pathlib import Path
 
           import aisim
           import aisim_core
@@ -801,6 +804,13 @@ jobs:
           installed = {dist.metadata["Name"].lower() for dist in metadata.distributions()}
           forbidden = {"aisim-core", "aisimulate-core", "aiconfigurator", "aiconfigurator-core"}
           assert installed.isdisjoint(forbidden), installed & forbidden
+          # Historical wheels declare this command. Missing or broken wrappers
+          # must fail, while current wheels do not require a legacy command.
+          if any(
+              entry.group == "console_scripts" and entry.name == "aiconfigurator"
+              for entry in metadata.distribution(os.environ["WHEEL_PACKAGE"]).entry_points
+          ):
+              subprocess.run([str(Path(sys.executable).with_name("aiconfigurator")), "version"], check=True)
           EOF
           for series in ${PYTHON_SERIES_LIST}; do
             venv="${TOOLS_DIR}/venv-smoke-${series}"
@@ -809,7 +819,6 @@ jobs:
             uv pip check --python "${venv}/bin/python"
             "${venv}/bin/python" "${TOOLS_DIR}/smoke_asserts.py"
             "${venv}/bin/aisim" --help
-            "${venv}/bin/aiconfigurator" version
             echo "smoke OK on Python ${series}"
           done
 

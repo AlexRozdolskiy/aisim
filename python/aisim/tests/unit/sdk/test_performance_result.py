@@ -11,7 +11,7 @@ propagation through ``+``, ``*``, ``/``, ``abs()``.
 
 import pytest
 
-from aisim.sdk.performance_result import PerformanceResult
+from aisim_core.sdk.performance_result import PerformanceResult
 
 
 def pr(latency, energy=0.0, source="silicon"):

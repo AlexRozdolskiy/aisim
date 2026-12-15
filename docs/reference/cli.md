@@ -10,10 +10,10 @@ for a bounded search. Start with the [quickstart](../getting-started/quickstart.
 for a complete input, or consult [configuration](configuration.md) for the YAML
 shape. `aisim onboard` has its own [FPM self-service guide](../perf-model/fpm-self-service/implementation.md).
 `aisim perf-model` checks and converts perf-model inputs; see [perf-model tools](#perf-model).
-The legacy `aiconfigurator` command is going away. The
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. The
 [AIC migration guide](../aic-backward-compatibility/migration.md#command-mapping)
-maps its commands to `predict` and `recommend` and lists the workflows that have
-no unified replacement.
+maps its commands to `predict` and `recommend` and lists the workflows that
+have no replacement.
 
 <a id="commands"></a>
 
@@ -477,9 +477,8 @@ state that reason. Native AFD exports operation-energy evidence; numeric power
 depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 `power_coverage` in native Replay and unified prediction and publish `power_w`
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
-numeric. The SDK and legacy `aiconfigurator cli estimate` (`cli_estimate()`)
-apply the same coverage gate to supported static, aggregate, and disaggregated
-schema-8 FPM results. That command is going away, and `aisim predict` does not
+numeric. The SDK applies the same coverage gate to supported static, aggregate,
+and disaggregated schema-8 FPM results. `aisim predict` does not
 support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 

@@ -26,13 +26,13 @@ from aisim.generator.naive import (
     _get_system_config,
 )
 from aisim.generator.rendering.engine import render_backend_templates
-from aisim.sdk import common
-from aisim.sdk.models import check_is_moe
-from aisim.sdk.utils import (
+from aisim_core.sdk import common
+from aisim_core.sdk.models import check_is_moe
+from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
+from aisim_core.sdk.utils import (
     enumerate_parallel_config,
     get_model_config_from_model_path,
 )
-from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
 
 logger = logging.getLogger(__name__)
 

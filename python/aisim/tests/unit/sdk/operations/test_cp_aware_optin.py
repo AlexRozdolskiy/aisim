@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import pytest
 
-import aisim.sdk.common as common
-import aisim.sdk.operations as ops
-from aisim.sdk.operations.base import PythonOperation
+import aisim_core.sdk.common as common
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk.operations.base import PythonOperation
 
 pytestmark = pytest.mark.unit
 

@@ -712,11 +712,6 @@ def test_benchmark_finds_client_on_configured_path(monkeypatch, tmp_path):
     assert supervisor.result["status"] == "passed"
 
 
-def test_cli_accepts_slurm_target(cli_args_factory):
-    args = cli_args_factory(mode="generate", extra_args=["--deployment-target", "slurm"])
-    assert args.deployment_target == "slurm"
-
-
 @pytest.mark.usefixtures("local_http_without_proxy")
 def test_health_accepts_plain_http_response(tmp_path):
     class Handler(BaseHTTPRequestHandler):

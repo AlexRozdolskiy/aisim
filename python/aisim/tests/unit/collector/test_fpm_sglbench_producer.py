@@ -40,11 +40,11 @@ from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime import sglbench_grid as grid
 
 import aisim_core
-from aisim.sdk import common, models
-from aisim.sdk import config as sdk_config
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common, models
+from aisim_core.sdk import config as sdk_config
 from aisim_core.sdk.engine import EngineHandle, _fpm_spec_dict
 from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
+from aisim_core.sdk.perf_database import PerfDatabase
 
 from .test_fpm_sglbench_artifact import POD_KV_CACHE, POD_SGLANG_VERSION, _pod
 from .test_fpm_sglbench_grid import H200_DECODE_GRAPH_ROWS, H200_PAGE_1, H200_PAGE_64, H200_PREFILL_GRAPH_ROWS, _ladder

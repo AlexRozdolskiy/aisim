@@ -14,11 +14,11 @@ goldens.
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk import operations as ops
-from aisim.sdk.backends.sglang_backend import SGLANGBackend
-from aisim.sdk.models import get_model
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common, config
+from aisim_core.sdk import operations as ops
+from aisim_core.sdk.backends.sglang_backend import SGLANGBackend
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
 
@@ -130,7 +130,7 @@ def test_deepseek_v4_per_op_sol_queries_run_end_to_end():
     shim). The probe engine loads perf tables from disk,
     so this runs on a real shipped database rather than the synthetic-stuffed
     fixture (whose in-memory tables the engine cannot see)."""
-    from aisim.sdk.perf_database import get_database_view
+    from aisim_core.sdk.perf_database import get_database_view
 
     # b200_sxm/sglang/0.5.14 ships the full DSV4 table set (csa modules, mhc),
     # which the probe engine loads eagerly per op family even under SOL.

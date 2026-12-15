@@ -127,7 +127,6 @@ build-backend = "maturin"
 [project.scripts]
 aisim = "aisim.supervision:main"
 aisimulate = "aisim.supervision:main"
-aiconfigurator = "aisim.legacy_cli.entrypoint:main"
 
 [tool.maturin]
 manifest-path = "../../crates/core/Cargo.toml"
@@ -147,8 +146,6 @@ include = [
     "src/aisim/replay/dashboard.css",
     "src/aisim/replay/dashboard.js",
     "src/aisim/replay/plotly-js-LICENSE.txt",
-    "src/aisim/legacy_cli/*.yaml",
-    "src/aisim/legacy_cli/exps/*.yaml",
     "src/aisim/generator/config/**/*.yaml",
     "src/aisim/generator/config/backend_templates/**/*.j2",
     "src/aisim/generator/rule_plugin/**/*.rule",
@@ -171,6 +168,7 @@ include = [
     { path = "collector/fpm_forward/runtime/dsv41/LICENSE", format = "wheel" },
     { path = "collector/fpm_forward/runtime/glm53flash/*.json", format = "wheel" },
     { path = "collector/fpm_forward/runtime/glm53flash/LICENSE", format = "wheel" },
+    { path = "collector/fpm_forward/runtime/trtllm/*.json", format = "wheel" },
     # Ship estimator models and profiles with their canonical implementation.
     "src/aisim_core/sdk/**/*.md",
     "src/aisim_core/sdk/memory/vllm_text_architectures.txt",

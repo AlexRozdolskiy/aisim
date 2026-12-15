@@ -19,7 +19,13 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from .model_capability import ResolvedModelConfig, kimi_k31_native_attention_backend
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
-from .planner import BackendPolicy, CollectionEvidence, FPMCell, GlmProducerDigests, _canonical_hash
+from .planner import (
+    BackendPolicy,
+    CollectionEvidence,
+    FPMCell,
+    GlmProducerDigests,
+    _canonical_hash,
+)
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
     _MAMBA_SPEC,
@@ -147,6 +153,12 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
 
 def validate_saved_plan(payload: dict[str, Any]) -> None:
     """Verify current and historical producer hashes without rewriting identity."""
+    if saved_plan_sha256(payload) != payload.get("sha256"):
+        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+
+
+def saved_plan_sha256(payload: dict[str, Any]) -> str:
+    """Recompute the identity hash of a saved plan from its immutable inputs."""
     if (
         not isinstance(payload, dict)
         or payload.get("schema_name") != "aic_fpm_collection_plan"
@@ -200,8 +212,7 @@ def validate_saved_plan(payload: dict[str, Any]) -> None:
             raise ValueError("saved collection plan requires unique cells")
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid saved collection plan: {error}") from error
-    if _canonical_hash(canonical) != payload.get("sha256"):
-        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+    return _canonical_hash(canonical)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +222,8 @@ class _SavedOptions:
     # Saved (and hashed) only when enabled, so plans without the key read False.
     measure_power: bool = False
     worker_type: str | None = None
+    benchmark_points_sha256: str | None = None
+    slurm_container_image: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +282,8 @@ def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
             warmup_iterations=payload["options"]["global_warmup_iterations"],
             benchmark_points_json=json.dumps(points["payload"]) if points is not None else None,
             measure_power=payload["options"].get("measure_power") is True,
+            benchmark_points_sha256=points["sha256"] if points is not None else None,
+            slurm_container_image=payload["options"].get("slurm_container_image") or "",
         ),
         cells=tuple(cell_from_dict(item) for item in payload["cells"]),
         capability=_SavedCapability(

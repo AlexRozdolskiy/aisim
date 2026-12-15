@@ -14,9 +14,9 @@ parity goldens. What stays Python-owned is the util-LEVEL admission table
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.operations import util_empirical
-from aisim.sdk.operations.gemm import _GEMM_QUANT_UTIL_LEVEL
+from aisim_core.sdk import common
+from aisim_core.sdk.operations import util_empirical
+from aisim_core.sdk.operations.gemm import _GEMM_QUANT_UTIL_LEVEL
 
 pytestmark = pytest.mark.unit
 

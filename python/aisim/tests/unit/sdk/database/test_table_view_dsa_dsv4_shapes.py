@@ -30,8 +30,8 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
 

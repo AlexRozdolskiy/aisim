@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 

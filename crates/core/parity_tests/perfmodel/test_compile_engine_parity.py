@@ -54,9 +54,9 @@ from test_engine_step_parity import (
     load_parity_golden,
 )
 
-from aisim.sdk import config, engine, perf_database
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.models import get_model
+from aisim_core.sdk import config, engine, perf_database
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.models import get_model
 
 pytestmark = pytest.mark.integration
 
@@ -643,7 +643,7 @@ def _build_wideep_sglang():
     ``wideep_sglang`` goldens exercise measured DeepEP expert compute alongside
     the new LL communication model.
     """
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     database = _quiet(
         perf_database.get_database,
@@ -695,7 +695,7 @@ def _build_wideep_sglang():
 
 def _build_gb200_wideep_sglang():
     """Runnable GB200 Stage-1 DeepEP config for parity and golden capture."""
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     database = _quiet(
         perf_database.get_database,
@@ -878,7 +878,7 @@ class TestGb200WideEpDeepEpParity:
 def _build_wideep_trtllm():
     """(model, backend, database, spec_json) for the TRT-LLM WideEP config;
     shared by the parity test (handle side) and the golden capture."""
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     # A frozen data coordinate outside the queryable slots.
     database = _quiet(perf_database.get_database, "gb200", "trtllm", "1.3.0rc20", allow_unlisted_version=True)

@@ -6,7 +6,7 @@
 
 //! Communication operators: custom allreduce, NCCL collectives, P2P.
 //!
-//! Mirrors `aisim.sdk.operations.communication.{CustomAllReduce,
+//! Mirrors `aisim_core.sdk.operations.communication.{CustomAllReduce,
 //! NCCL, P2P}`, including the database-mode dispatch of
 //! `_query_custom_allreduce_table` / `_query_nccl_table`. This is where the
 //! topology-aware scaling lives:

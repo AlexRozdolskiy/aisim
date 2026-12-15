@@ -15,11 +15,10 @@ import json
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.models import get_model
-from aisim_core.sdk import perf_database
+from aisim_core.sdk import common, perf_database
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.engine import build_engine_spec_json
+from aisim_core.sdk.models import get_model
 
 pytestmark = pytest.mark.unit
 

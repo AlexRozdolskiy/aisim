@@ -37,6 +37,19 @@ constructors or preconstructed values are accepted where the resolver permits.
 Provider objects stay in the coordinator process; replay workers receive a
 serializable factory and data-only `ReplaySpec`, not a pickled provider.
 
-The legacy [recipe configuration importer](../aic-backward-compatibility/configuration-import.md)
-converts external recipes to AIC requests. It is neither `SimulationConfigAdapter`
-nor `SweepConfigProvider` and does not add a replay framework.
+The legacy recipe configuration importer, the `aisim.sdk.config_adapter`
+package, converts external recipes to AIC requests. It is neither
+`SimulationConfigAdapter` nor `SweepConfigProvider` and does not add a replay
+framework.
+
+## Dashboard server-knob taxonomy
+
+`aisim/config_adapter/config/server_knob_groups.yaml` is the presentation
+source of truth for normalized dashboard knobs across vLLM, SGLang, and
+TRT-LLM. The three backends share one group taxonomy. Backend flag support
+remains separate in
+`aisim/generator/config/backend_config_mapping.yaml`.
+
+The YAML also lists knobs that the current AISim replay API cannot carry.
+Dashboard consumers must show those knobs as unavailable instead of inventing
+an `auto` default.

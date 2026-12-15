@@ -35,13 +35,13 @@ import dataclasses
 import functools
 import logging
 import math
+import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 import numpy as np
 import pandas as pd
 
-from aisim.legacy_cli.deprecation import deprecated_sweeper_entry_point
 from aisim.sdk import common, config
 from aisim.sdk.backends.base_backend import BaseBackend
 from aisim.sdk.backends.factory import get_backend
@@ -75,6 +75,36 @@ from aisim.sweeper.encoder_candidates import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MIGRATION_GUIDE = "https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md"
+_warned_entry_points: set[str] = set()
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def deprecated_sweeper_entry_point(
+    function: Callable[_P, _R],
+) -> Callable[_P, _R]:
+    """Mark one legacy sweep function with a warn-once migration message."""
+
+    entry_point = f"{function.__module__}.{function.__name__}"
+
+    @functools.wraps(function)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if entry_point not in _warned_entry_points:
+            _warned_entry_points.add(entry_point)
+            warnings.warn(
+                f"`{entry_point}()` is a deprecated sweep API. Migrate to "
+                "`aisim.sweeper.Sweeper(...).run(config)` in the same package. "
+                f"Migration guide: {_MIGRATION_GUIDE}",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return function(*args, **kwargs)
+
+    return wrapper
+
 
 # Empirical degradation factors used in disagg rate matching.  Sourced from
 # the same values as :data:`aisim.sdk.picking._RATE_MATCHING_*`

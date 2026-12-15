@@ -3,8 +3,8 @@
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import LoadedOpData, PerfDataNotAvailableError
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import LoadedOpData, PerfDataNotAvailableError
 
 pytestmark = pytest.mark.unit
 

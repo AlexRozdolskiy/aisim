@@ -3,7 +3,7 @@
 
 //! GEMM operator.
 //!
-//! Mirrors `aisim.sdk.operations.gemm.GEMM`. Config-time fields
+//! Mirrors `aisim_core.sdk.operations.gemm.GEMM`. Config-time fields
 //! (`n`, `k`, quant mode, scale_factor, scale_num_tokens) are set once when
 //! the model graph is built; the query takes only `x` (the M dimension /
 //! number of tokens) and routes through the GEMM perf table.

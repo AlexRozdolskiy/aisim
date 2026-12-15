@@ -23,11 +23,11 @@ import re
 
 import pytest
 
-import aisim.sdk.operations as ops
-from aisim.sdk import common, config, models
-from aisim.sdk.models.blocks import MoEBlockShape, build_moe_block_ops, register_moe_block
-from aisim.sdk.models.blocks import moe as moe_blocks
-from aisim.sdk.models.helpers import _get_model_info
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk import common, config, models
+from aisim_core.sdk.models.blocks import MoEBlockShape, build_moe_block_ops, register_moe_block
+from aisim_core.sdk.models.blocks import moe as moe_blocks
+from aisim_core.sdk.models.helpers import _get_model_info
 
 pytestmark = pytest.mark.unit
 

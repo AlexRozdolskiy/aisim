@@ -336,8 +336,8 @@ mod tests {
     ///
     /// ```text
     /// PYTHONPATH=src python3 -c "
-    /// from aisim.sdk.perf_database import PerfDatabase
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.perf_database import PerfDatabase
+    /// from aisim_core.sdk import common
     /// db = PerfDatabase('b200_sxm','sglang','0.5.10',
     ///                   systems_root='python/aisim/src/aisim_core/systems', database_mode='SOL')
     /// for nt, op in [(3,'pre'), (3,'post'), (3,'both'), (8,'pre')]:

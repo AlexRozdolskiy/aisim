@@ -695,8 +695,8 @@ def generate_naive_config(
         >>> print(result['parallelism'])
         {'tp': 1, 'pp': 1, 'replicas': 8, 'gpus_used': 8}
     """
-    from aisim.sdk.perf_database import get_latest_database_version
-    from aisim.sdk.utils import safe_mkdir
+    from aisim_core.sdk.perf_database import get_latest_database_version
+    from aisim_core.sdk.utils import safe_mkdir
 
     logger = logging.getLogger(__name__)
     generator_overrides = generator_overrides or {}

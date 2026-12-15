@@ -26,7 +26,6 @@ def assignment(path: str, markers: set[str], manual_suites: dict[str, str]) -> t
         if path.startswith(prefix):
             return shard, "entire directory"
     for prefix, shard in (
-        ("tests/e2e/cli/", "cli-build"),
         ("tests/e2e/support_matrix/", "integration-build"),
         ("tests/e2e/tools/", "integration-build"),
     ):

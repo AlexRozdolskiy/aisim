@@ -19,9 +19,9 @@ import json
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk import config as sdk_config
-from aisim.sdk.models.qwen35 import Qwen35Model
+from aisim_core.sdk import common
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.models.qwen35 import Qwen35Model
 
 pytestmark = pytest.mark.unit
 
@@ -67,7 +67,7 @@ def _build_model(attention_backend):
 
 
 def _attention_ops(model):
-    from aisim.sdk.operations.attention import ContextAttention, GenerationAttention
+    from aisim_core.sdk.operations.attention import ContextAttention, GenerationAttention
 
     ctx = [op for op in model.context_ops if isinstance(op, ContextAttention)]
     gen = [op for op in model.generation_ops if isinstance(op, GenerationAttention)]
@@ -83,8 +83,8 @@ def test_attention_backend_reaches_both_attention_ops():
     retired per-op ``_attention_backend`` attribute check. A database is
     required: resolution reads backend/version/sm_version/systems_root off it;
     without one, a named override is rejected rather than silently discarded."""
-    from aisim.sdk.perf_database import get_database
     from aisim_core.sdk.engine import _resolve_attention_lane_orders
+    from aisim_core.sdk.perf_database import get_database
 
     model = _build_model("trtllm_mha")
     assert model.config.attention_backend == "trtllm_mha"
@@ -141,9 +141,9 @@ def _allow_unlisted_sglang_0517(monkeypatch):
 
 @pytest.mark.usefixtures("_allow_unlisted_sglang_0517")
 def test_architecture_default_reaches_both_attention_ops_without_override():
-    from aisim.sdk import models
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk import models
     from aisim_core.sdk.engine import _resolve_attention_lane_orders
+    from aisim_core.sdk.perf_database import get_database
 
     def _real_model_config():
         return sdk_config.ModelConfig(
@@ -184,9 +184,9 @@ def test_architecture_default_reaches_both_attention_ops_without_override():
 )
 def test_architecture_default_is_serialized_by_build_engine_spec_json(attention_backend, expected_lane):
     """Exercise architecture and override propagation through the public spec builder."""
-    from aisim.sdk import models
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk import models
     from aisim_core.sdk.engine import build_engine_spec_json
+    from aisim_core.sdk.perf_database import get_database
 
     model_config = sdk_config.ModelConfig(
         tp_size=16,
@@ -231,9 +231,9 @@ def test_architecture_default_yields_to_an_explicit_override():
     """Explicit override still wins outright, even for Max's own architecture
     default -- explicit intent stays first-class (owner design, same
     precedence rule ``resolve_attention_lane_tiers`` documents)."""
-    from aisim.sdk import models
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk import models
     from aisim_core.sdk.engine import _resolve_attention_lane_orders
+    from aisim_core.sdk.perf_database import get_database
 
     model_config = sdk_config.ModelConfig(
         tp_size=8,

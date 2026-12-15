@@ -267,8 +267,8 @@ def _map_adapters(config: Mapping[str, Any], raw: dict[str, Any]) -> None:
 
 def _resolve_model_facts(model_path: str, config: Mapping[str, Any]) -> ModelFacts:
     try:
-        from aisim.sdk.models import check_is_moe
-        from aisim.sdk.utils import get_model_config_from_model_path
+        from aisim_core.sdk.models import check_is_moe
+        from aisim_core.sdk.utils import get_model_config_from_model_path
 
         model_info = get_model_config_from_model_path(model_path)
         is_moe = check_is_moe(model_path, model_info=model_info)

@@ -23,8 +23,8 @@ from typing import Any
 
 import yaml
 
-from aisim.sdk import perf_database
-from aisim.sdk.utils import (
+from aisim_core.sdk import perf_database
+from aisim_core.sdk.utils import (
     _load_model_config_documents,
     _load_model_config_from_model_path,
     _parse_hf_config_json,
@@ -246,7 +246,7 @@ def _estimate_model_weight_bytes(
         # and those models use naive config generation. The raw-config estimator
         # serves them. For an architecture that AIC models it raises with the
         # parser's message, so an invalid config of a known model gets no size.
-        from aisim.sdk.memory import NaiveKVCacheEstimator
+        from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
         logger.info(
             "Normalized model parsing failed for %s; trying the raw-config estimator.",

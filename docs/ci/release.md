@@ -15,7 +15,7 @@ AISim 0.16.0 has one product version and exactly two release artifacts:
 The external public-API test fixture is `publish = false` and excluded from the
 product workspace. Imported AIConfigurator source does not retain another buildable `aiconfigurator`,
 `aiconfigurator-core`, or Python `aisim-core` manifest. The canonical `aisim` and `aisim_core` namespaces and their `aisimulate` / `aisimulate_core` compatibility aliases live inside the `aisim` wheel.
-The legacy `aiconfigurator` executable uses `aisim.legacy_cli`; the old
+The wheel installs no `aiconfigurator` executable, and the old
 Python import namespaces are removed. See the [migration guide](../aic-backward-compatibility/migration.md#python-imports-and-resources).
 
 `scripts/release/build_release_artifacts.py` validates the manifest set before it

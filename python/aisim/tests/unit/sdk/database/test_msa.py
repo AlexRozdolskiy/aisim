@@ -11,13 +11,13 @@ the frozen parity goldens."""
 
 import pytest
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
 
 def _ctx_msa():
-    from aisim.sdk.operations.msa import ContextMSAModule
+    from aisim_core.sdk.operations.msa import ContextMSAModule
 
     # M3-like per-GPU shape: 8 q / 1 kv heads, head_dim 128, v 128, top-16 blocks * 128.
     return ContextMSAModule(
@@ -46,7 +46,7 @@ def test_msa_sol_scales_with_workload():
     shipped database: ``op._engine_query`` is the permanent internal single-op plumbing routed
     through the compiled engine's probe, which loads its tables from disk (the synthetic
     fixture is invisible to it)."""
-    from aisim.sdk.perf_database import get_database_view
+    from aisim_core.sdk.perf_database import get_database_view
 
     db = get_database_view("b200_sxm", "sglang", "0.5.14", database_mode="SOL")
     assert db is not None, "b200_sxm/sglang/0.5.14 data missing"
@@ -66,8 +66,8 @@ def test_rtx_trtllm_next_loads_and_m3_is_explicitly_rejected():
     alias: Dynamo and the SDK address versions as current/previous/next, and
     the raw version behind `next` moves with every fleet upgrade (rc23 -> rc29
     in 2026-10)."""
-    from aisim.sdk.perf_database import get_database_view
     from aisim_core.sdk.errors import EmpiricalNotImplementedError
+    from aisim_core.sdk.perf_database import get_database_view
 
     db = get_database_view("rtx_pro_6000_server", "trtllm", "next", database_mode="HYBRID")
     assert db is not None, "the derived next slot must make the version root loadable"
@@ -95,12 +95,12 @@ def test_rejected_msa_cells_raise_typed_errors(system, backend, version):
     table and no DSA donor must fail TYPED in both modes — SILICON with
     PerfDataNotAvailableError, HYBRID with EmpiricalNotImplementedError —
     for context and generation alike; never a silent fallback or a value."""
-    from aisim.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
-    from aisim.sdk.perf_database import get_database_view
     from aisim_core.sdk.errors import (
         EmpiricalNotImplementedError,
         PerfDataNotAvailableError,
     )
+    from aisim_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
+    from aisim_core.sdk.perf_database import get_database_view
 
     def op(cls):
         return cls(
@@ -152,8 +152,8 @@ def test_nvfp4_checkpoint_lane_resolution_per_backend():
     must resolve; the sglang tables are bf16-gemm-only by declaration (the
     checkpoint's quantized flow is unsupported in SGLang serving), so
     SILICON must miss and HYBRID takes the documented empirical transfer."""
-    from aisim.sdk.operations.msa import ContextMSAModule
-    from aisim.sdk.perf_database import get_database_view
+    from aisim_core.sdk.operations.msa import ContextMSAModule
+    from aisim_core.sdk.perf_database import get_database_view
 
     def op():
         return ContextMSAModule(

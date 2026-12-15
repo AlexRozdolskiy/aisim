@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk.backends.sglang_backend import SGLANGBackend
-from aisim.sdk.backends.trtllm_backend import TRTLLMBackend
-from aisim.sdk.backends.vllm_backend import VLLMBackend
+from aisim_core.sdk.backends.sglang_backend import SGLANGBackend
+from aisim_core.sdk.backends.trtllm_backend import TRTLLMBackend
+from aisim_core.sdk.backends.vllm_backend import VLLMBackend
 
 pytestmark = pytest.mark.unit
 

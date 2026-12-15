@@ -16,10 +16,6 @@ source = "src/aiconfigurator/generator"
 target = "python/aisim/src/aisim/generator"
 
 [[mirror]]
-source = "src/aiconfigurator/cli"
-target = "python/aisim/src/aisim/legacy_cli"
-
-[[mirror]]
 source = "aic-core/src/aiconfigurator_core"
 target = "python/aisim/src/aisim_core"
 
@@ -88,4 +84,4 @@ reason = "AISim generates CODEOWNERS from .github/codeowners/areas.yaml."
 # Package consolidation moves entrypoints and removes redundant resource aliases.
 [[manual]]
 source = "src/aiconfigurator"
-reason = "Review application imports and root entrypoints against the two canonical packages; SDK, generator, and CLI directory patches are mapped above, but main.py/deprecation.py move into legacy_cli and redundant resource aliases are removed."
+reason = "Review application imports against the two canonical packages; SDK and generator directory patches are mapped above. The cli package, main.py and deprecation.py have no AISim target because AISim removed the aiconfigurator command, and redundant resource aliases are removed."
