@@ -16,6 +16,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from aisim.compiler import prediction_to_replay_spec
@@ -391,7 +392,7 @@ def test_disaggregated_presets_keep_the_saved_shape_and_sdk_modes_may_be_tuples(
     assert (sdk.agg_block_size, sdk.parallel_independent_by_mode["agg"]["tp"]) == (_BLOCK, [1])
 
 
-def _replay(prediction_config: dict):
+def _replay(prediction_config: dict | CorePredictionConfig):
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
     runner = EngineReplayRunnerFactory().create(0)
     try:
@@ -970,6 +971,101 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
         "expected_accepted_tokens": engine.pop("nextn_accepted"),
     }
     assert _replay(prediction).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize(
+    ("depth", "mode", "tensor", "attention_dp"),
+    [
+        (0, "aggregated", 1, 1),
+        (1, "aggregated", 1, 1),
+        (3, "aggregated", 1, 1),
+        (7, "aggregated", 4, 1),
+        (7, "aggregated", 1, 2),
+        (7, "disaggregated", 1, 1),
+    ],
+)
+def test_fitted_depth_with_explicit_state_cache_round_trips_through_predict(
+    tmp_path, depth, mode, tensor, attention_dp
+):
+    num_gpus = tensor * attention_dp
+    model_name = "Qwen/Qwen3-30B-A3B" if num_gpus > 1 else _MODEL
+    require_model_config(model_name)
+    shape = {**_DECODE_SHAPE, "tensor": tensor, "attention_data": attention_dp}
+    if num_gpus > 1:
+        shape.update(moe_tensor=tensor, moe_expert=attention_dp)
+    raw = _planner_request(None, decode_parallelism=shape, mode=mode)
+    raw["engine"]["model"] = model_name
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = max(2, num_gpus)
+    rates = [0.9, 0.5, 0.7, 0.6, 0.5, 0.4, 0.3][:depth]
+    raw["engine"]["speculation"] = {"kind": "mtp", "depth": {"choices": [depth]}, "acceptance_rates": rates, "seed": 11}
+    for role, worker in raw["engine"]["workers"].items():
+        kinds = {"prefill": ("prefill",), "decode": ("decode",)}.get(role, ("prefill", "decode", "mixed"))
+        fields = {"speculation": {"kind": "mtp", "params": {"depth": depth}}} if depth else {}
+        model = _planner(
+            role,
+            kinds=kinds,
+            cross_rank=attention_dp > 1,
+            model=model_name,
+            tp=tensor,
+            attention_dp=attention_dp,
+            moe_tp_size=tensor if num_gpus > 1 else None,
+            moe_ep_size=attention_dp if num_gpus > 1 else None,
+            deployment_limits={**_LIMITS, "num_gpus": num_gpus},
+            **fields,
+        )
+        snapshot = _moved(model, tmp_path, role, include_perf_db=False)
+        worker["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        worker["parallelism"] = deepcopy(shape)
+        worker["kv_cache"].update(
+            capacity={"type": "fixed", "blocks": _LIMITS["max_kv_tokens"] // _BLOCK},
+            bytes_per_token=1024,
+            state_cache={"bytes_per_request": 1024},
+        )
+
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    path = tmp_path / "prediction.yaml"
+    path.write_text(yaml.safe_dump(candidate.prediction_config))
+    config = CorePredictionConfig.from_yaml(path)
+    if depth:
+        assert config.engine.speculation.num_speculative_tokens == depth
+        assert config.engine.speculation.acceptance_rates == rates
+        assert config.engine.speculation.seed == 11
+    else:
+        assert config.engine.speculation is None
+    for role in raw["engine"]["workers"]:
+        assert getattr(config.engine.workers, role).kv_cache.state_cache.num_speculative_states == (depth or None)
+    replay = _replay(config)
+    assert replay.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+    assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize(("saved_depth", "depths"), [(0, [1]), (1, [0]), (1, [3]), (1, [0, 1])])
+def test_fitted_snapshot_rejects_a_different_or_mixed_depth_domain(tmp_path, saved_depth, depths):
+    model = _planner("aggregated", nextn=saved_depth)
+    snapshot = _moved(model, tmp_path, "aggregate", include_perf_db=False)
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {
+        "type": "fixed",
+        "blocks": _LIMITS["max_kv_tokens"] // _BLOCK,
+    }
+    raw["engine"]["speculation"] = {
+        "kind": "mtp",
+        "depth": {"choices": depths},
+        "acceptance_rates": [0.5] * max(depths),
+    }
+    with pytest.raises(
+        (ValidationError, ValueError), match=rf"pins draft depth {saved_depth}; set choices to \[{saved_depth}\]"
+    ):
+        _space(raw)
+
+
+def test_fitted_mtp_snapshot_rejects_ngram_at_the_same_depth(planner_snapshots):
+    raw = _planner_request(planner_snapshots["mtp-agg"], mode="aggregated")
+    raw["engine"]["speculation"] = {"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.5]}
+    with pytest.raises((ValidationError, ValueError), match=r"requires an MTP depth choice of \[1\]"):
+        _space(raw)
 
 
 @pytest.mark.parametrize("saved", [{"nextn": 1}, {"speculation": {"kind": "mtp", "params": {"depth": 1}}}])
