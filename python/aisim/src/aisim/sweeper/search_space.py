@@ -541,10 +541,11 @@ def _heterogeneous_disagg_configs(
     # A catalog at the first root need not describe a constructible estimator.
     # Ordinary multi-root aliases must select through Core at each topology,
     # before using the selected release and root for inferred capacity.
+    # A known snapshot can pin backend_version while retaining the authored alias.
     canonical_roles = {
         role
         for role in role_hardware
-        if backend_version in {"current", "previous", "next"}
+        if (search_space.snapshot_version_alias or backend_version) in {"current", "previous", "next"}
         and getattr(search_space, f"{role}_timing_model") is None
         and search_space.fpm_profile is None
         and len(preflight[role]["systems_paths"]) > 1

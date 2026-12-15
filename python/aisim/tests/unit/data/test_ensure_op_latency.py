@@ -2015,9 +2015,9 @@ def test_literal_packed_snapshots_with_hardware_roots_ignore_uncached_remote_pin
         monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(systems)])
     elif root_source == "environment":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
-    # An authored root must supply the hardware itself. An ambient SDK or
-    # environment root is discovery only: packed hardware sizes the role.
-    if not has_hardware and root_source not in {"sdk", "environment"}:
+    # Packed hardware remains a fallback when explicit or ambient roots lack
+    # the system YAML. An unpacked snapshot still needs external hardware.
+    if root_source == "unpacked":
         with pytest.raises(MissingDataError, match="offline"):
             prediction_to_replay_spec(_alias_prediction(raw))
         return
@@ -2215,10 +2215,70 @@ def test_learned_pin_preflight_retains_release_for_agreement_and_inferred_capaci
         runner.close()
 
 
+def test_known_snapshot_companion_capacity_uses_aliased_canonical_root(native_dataset, tmp_path, monkeypatch):
+    import yaml
+
+    from aisim.config import CoreRecommendationConfig
+    from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper import kv_estimate
+    from aisim.sweeper.search import Sweeper
+    from tests.unit.test_recommend_state_snapshot import (
+        _planner_request,
+        _synthetic_alias_snapshot,
+    )
+
+    _, complete, config = native_dataset
+    snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "decode", "1.0", backend="vllm")
+    first = tmp_path / "first"
+    shutil.copytree(complete, first)
+    (first / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.9', previous: '1.0'}}\n")
+    hardware_path = first / "h200_sxm.yaml"
+    hardware = yaml.safe_load(hardware_path.read_text())
+    # This root can price literal 1.0, but cannot serve current=0.9 using
+    # newer measurements. Choosing it would halve the available GPU memory.
+    hardware["gpu"]["mem_capacity"] //= 2
+    hardware_path.write_text(yaml.safe_dump(hardware))
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=config.model, backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            timing={"systems_paths": [str(first), str(complete)] if role == "prefill" else [str(complete)]},
+            kv_cache={"block_size": 16},
+        )
+    raw["engine"]["workers"]["decode"]["timing"]["estimator_config"] = {"state_snapshot": {"path": str(snapshot)}}
+    capacity_roots = []
+    estimate = kv_estimate.estimate_kv_tokens
+
+    def record(*args, **kwargs):
+        capacity_roots.append(kwargs["systems_paths"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_tokens", record)
+    # Run in process so the observer covers topology pruning as well as replay.
+    request = CoreRecommendationConfig.model_validate(raw)
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(),
+        show_progress=False,
+        prediction_config_factory=lambda sample, spec: _candidate_prediction(
+            request, sample, spec, adapter_sections={}
+        ),
+    ).run(recommendation_to_sweeper(request))
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    ordinary = candidate.config["forward_pass_estimators"]["prefill"]["config"]
+    assert ordinary["backend_version"] == "1.0"
+    assert ordinary["systems_paths"] == [str(complete)]
+    assert capacity_roots and all(roots == [str(complete)] for roots in capacity_roots)
+
+
 @pytest.mark.parametrize("saved_source", [False, True])
 @pytest.mark.parametrize("identity_bound", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
 def test_rootless_learned_inferred_capacity_uses_default_policy_offline(
-    native_dataset, tmp_path, monkeypatch, saved_source, identity_bound
+    native_dataset, tmp_path, monkeypatch, saved_source, identity_bound, nested
 ):
     from copy import deepcopy
     from dataclasses import replace
@@ -2280,12 +2340,21 @@ def test_rootless_learned_inferred_capacity_uses_default_policy_offline(
         lambda: pytest.fail("learned capacity must not compose operation tables"),
     )
     wire = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=True)
+    if nested:
+        rank = deepcopy(wire["spec"]["engine"]["rank"])
+        rank.pop("num_gpu_blocks", None)
+        timing = rank["timing_model"]["config"]
+        timing.pop("capacity_backend_version", None)
+        timing["systems_paths"] = []
+        spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args={"rank": rank}))
+        wire = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=True)
     rank = wire["spec"]["engine"]["rank"]
     timing = rank["timing_model"]["config"]
     assert timing["backend_version"] == "current"
     assert timing["capacity_backend_version"] == "1.0"
-    assert timing["systems_paths"] == [str(PACKAGED_SYSTEMS_DIR)]
-    assert rank["num_gpu_blocks"] > 0
+    assert timing["systems_paths"] == ([] if nested else [str(PACKAGED_SYSTEMS_DIR)])
+    if not nested:
+        assert rank["num_gpu_blocks"] > 0
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8

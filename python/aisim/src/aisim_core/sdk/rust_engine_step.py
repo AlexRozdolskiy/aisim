@@ -1133,13 +1133,14 @@ def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
     return _resolve_forward_pass_systems_paths(roots)
 
 
-def _first_snapshot_hardware_root(roots: list[str], system: str) -> list[str]:
+def _first_snapshot_hardware_root(roots: list[str], system: str, *, fallback_root: str | None = None) -> list[str]:
     from aisim_core.data.systems import is_system_spec
     from aisim_core.sdk.perf_database import _read_system_spec_from_paths
 
     # Memory's database discovery can prefer a later root with timing tables.
     # Capacity instead belongs to the first applicable hardware definition.
-    for root in roots:
+    # Policy-only roots can leave hardware to the snapshot's bundled fallback.
+    for root in dict.fromkeys([*roots, *([fallback_root] if fallback_root is not None else [])]):
         path = Path(root) / f"{system}.yaml"
         if not path.exists():
             continue
@@ -1156,10 +1157,15 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
     """Resolve snapshot capacity hardware without initializing operation data.
 
     An explicit default uses packed hardware when present, otherwise packaged
-    definitions. Other explicit roots keep their order and precedence.
+    definitions. Other explicit roots keep their order and precedence, with
+    packed hardware as a fallback when none defines the requested system.
     Callers retain policy roots for unpacked saved aliases during sizing.
     """
-    return _first_snapshot_hardware_root(_snapshot_systems_paths(config), config.get("system"))
+    return _first_snapshot_hardware_root(
+        _snapshot_systems_paths(config),
+        config.get("system"),
+        fallback_root=_packed_snapshot_systems_root(config.get("estimator_config")),
+    )
 
 
 def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -1173,7 +1179,14 @@ def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
         if slots is None or version not in slots:
             raise ValueError(f"cannot resolve snapshot capacity version {version!r} on {config['system']}")
         version = slots[version]
-    return {"systems_path": _first_snapshot_hardware_root(roots, config["system"]), "backend_version": version}
+    return {
+        "systems_path": _first_snapshot_hardware_root(
+            roots,
+            config["system"],
+            fallback_root=_packed_snapshot_systems_root(config.get("estimator_config")),
+        ),
+        "backend_version": version,
+    }
 
 
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
@@ -1368,13 +1381,18 @@ def _resolve_forward_pass_systems_paths(
         else:
             if not resolve_default and active is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
-            entries = tuple(perf_database.get_systems_paths())
+            # Policy-only callers must see SDK default tokens before expansion,
+            # just as they do when the same roots are written in the request.
+            entries = tuple(active if not resolve_default else perf_database.get_systems_paths())
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")
-        path = _default_systems_root() if entry.lower() == "default" else os.path.abspath(os.path.expanduser(entry))
-        if require_directories and not os.path.isdir(path):
+        if entry.strip().lower() == "default":
+            path = _default_systems_root() if resolve_default else "default"
+        else:
+            path = os.path.abspath(os.path.expanduser(entry))
+        if require_directories and path != "default" and not os.path.isdir(path):
             raise ValueError(f"forward-pass systems path is not a directory: {path}")
         if path not in resolved:
             resolved.append(path)

@@ -4415,6 +4415,10 @@ def _with_snapshot_hardware(estimate, model_path: str, system: str, backend: str
     release before entering here; sizing must not reinterpret its hardware's
     operation catalog as that release's policy.
     """
+    if kwargs["systems_path"] is None:
+        # Nested learned ranks can leave hardware discovery to this callback.
+        # Their agreed release needs only local hardware, not operation tables.
+        kwargs["systems_path"] = perf_database.hardware_systems_paths()
     with perf_database._fresh_system_spec(system, kwargs["systems_path"]):
         return estimate(model_path, system, backend, **kwargs)
 

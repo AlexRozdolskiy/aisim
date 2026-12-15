@@ -2254,10 +2254,12 @@ def _materialize_engine_role(
             # Native construction restores the saved alias again. Keep the
             # agreed memory release on the execution wire, outside its identity.
             capacity_version = capacity_inputs.get("backend_version") or deployment_backend_version
-            if not capacity_version:
+            if not capacity_version or capacity_version in {"current", "previous", "next"}:
                 from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
 
                 policy = dict(timing_config)
+                if capacity_version:
+                    policy["backend_version"] = capacity_version
                 resolve_estimator_policy_alias(policy, role)
                 capacity_version = policy.get("backend_version")
             rank["timing_model"] = {

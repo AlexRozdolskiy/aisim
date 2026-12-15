@@ -4981,6 +4981,78 @@ def test_packed_capacity_keeps_policy_separate_from_hardware(
     assert blocks and set(blocks) == {expected}
 
 
+def test_packed_capacity_falls_back_to_saved_hardware_for_policy_only_roots(packed_capacity_request, tmp_path):
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware = packed_capacity_request
+    policy = tmp_path / "policy-only"
+    policy.mkdir()
+    shutil.copy(Path(hardware) / "query_versions.yaml", policy)
+    capacities, reports = [], []
+    for roots in ([hardware], [str(policy)]):
+        request = deepcopy(raw)
+        request["engine"]["systems_paths"] = roots
+        spec = prediction_to_replay_spec(_alias_prediction(request))
+        wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+        rank = wire["spec"]["engine"]["rank"]
+        capacities.append(rank["num_gpu_blocks"])
+        assert rank["timing_model"]["config"]["systems_paths"] == [hardware]
+        # Serialized native callers can still carry the policy-only roots;
+        # exercise their capacity callback independently of Python lowering.
+        rank.pop("num_gpu_blocks", None)
+        rank["timing_model"]["config"]["systems_paths"] = roots
+        assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            reports.append(runner.run(spec).metrics)
+        finally:
+            runner.close()
+    assert capacities[0] == capacities[1] > 0
+    assert [report["completed_requests"] for report in reports] == [8, 8]
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert reports[0][metric] == reports[1][metric]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_snapshot_policy_keeps_sdk_default_symbolic(packed_capacity_request, tmp_path, monkeypatch, command):
+    from aisim.recommend import _candidate_prediction
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import perf_database
+
+    raw, _ = packed_capacity_request
+    raw = deepcopy(raw)
+    policy = _policy_root(tmp_path / "custom", current="0.32.0")
+    raw["engine"]["backend_version"] = "current"
+    # SDK registration validates the default directory once. Subsequent policy
+    # lookup must retain the token and stop at the complete first root.
+    with monkeypatch.context() as setup:
+        setup.setattr(perf_database, "_default_systems_path", lambda: str(PACKAGED_SYSTEMS_DIR))
+        perf_database.set_systems_paths([str(policy), "default"])
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path", lambda: pytest.fail("composed default operation fleet")
+    )
+    if command == "recommend":
+        config = CoreRecommendationConfig.model_validate(raw)
+        result = Sweeper(
+            runner_factory=EngineReplayRunnerFactory(),
+            show_progress=False,
+            prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                config, sample, spec, adapter_sections={}
+            ),
+        ).run(recommendation_to_sweeper(config))
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        raw = candidate.prediction_config
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("override", [False, True])
 def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path, monkeypatch, fixed, override):
