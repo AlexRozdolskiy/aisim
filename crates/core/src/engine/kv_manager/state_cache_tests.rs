@@ -801,6 +801,7 @@ fn waiting_speculative_drop_lookup_never_memoizes_a_state_miss() {
     manager.configure_state_cache(
         Some(crate::engine::StateCacheConfig {
             bytes_per_request: 4,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: Some(2),
             prefill_checkpoint: false,
@@ -1721,6 +1722,7 @@ fn whole_prompt_state_admission_and_chunk_allocation_charge_physical_width() {
         manager.configure_state_cache(
             Some(crate::engine::StateCacheConfig {
                 bytes_per_request: 8,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: Some(1),
                 prefill_checkpoint: true,
@@ -1770,6 +1772,7 @@ fn speculative_state_capacity_is_atomic_and_survives_slot_turnover() {
     manager.configure_state_cache(
         Some(crate::engine::StateCacheConfig {
             bytes_per_request: 8,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: Some(2),
             prefill_checkpoint: false,
@@ -1820,6 +1823,7 @@ fn mtp_fine_prefix_uses_earlier_state_and_later_attention_tail() {
     manager.configure_state_cache(
         Some(crate::engine::StateCacheConfig {
             bytes_per_request: 6,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: Some(3),
             prefill_checkpoint: false,

@@ -93,9 +93,6 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
-    warmup_policy = config.traffic.load.agentic_warmup_policy
-    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
-        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):

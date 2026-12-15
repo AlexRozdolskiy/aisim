@@ -10,6 +10,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
+
 from collector.case_generator import (
     get_attention_head_configs,
     get_gemm_case_specs,
@@ -770,13 +771,14 @@ def test_gemm_common_cases_expand_from_base_op_yaml_shape_specs():
     # per-TP LM-head widths, in_proj_ba / shared-expert / hyper-connection /
     # scalar-gate widths, and the seven vision+projector shapes) across the
     # same token grids: +1924 standard (26 x 74) and +546 XPU (26 x 21).
-    assert len(cases) == 40182
+    # Nemotron Shortcut adds 31 shapes: +2294 standard and +651 XPU.
+    assert len(cases) == 42476
     assert cases[0] == GemmCommonTestCase(x=32768, n=65536, k=51200)
     # Last model row is the projector fc1 (n=2560, k=4608) at one token.
     assert cases[-1] == GemmCommonTestCase(x=1, n=2560, k=4608)
     assert not any(case.n == 65536 and case.k == 65536 for case in cases)
 
-    assert len(xpu_cases) == 11403
+    assert len(xpu_cases) == 12054
     assert xpu_cases[0] == GemmCommonTestCase(x=8192, n=65536, k=32768)
     assert xpu_cases[-1] == GemmCommonTestCase(x=1, n=2560, k=4608)
     assert get_gemm_type_specs("vllm_xpu") == ["bfloat16", "fp8"]

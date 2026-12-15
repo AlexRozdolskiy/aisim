@@ -28,6 +28,22 @@ notice does not mean that a configuration is still packaged: the repository-root
 `scripts/ci/bundled_configs.json` inventory, which CI checks the source tree and the
 wheel against, lists none.
 
+## TensorRT-LLM Nemotron Shortcut collector boundaries
+
+`collector/trtllm/collect_gdp.py`, `collect_nvsa_module.py`, and
+`collect_nemotron_shortcut_moe.py` adapt invocation and synthetic cache setup
+from NVIDIA TensorRT-LLM at commit
+`4b604a2ad76358492413c6e04c6cb436a5d03d79`, including
+`tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/{gdp,indexer,moe}.py`,
+`nvfp4__sm_10x__default/ops.py`, and
+`tests/unittest/_torch/modeling_v2/attention/test_modeling_v2_thop_attention.py`:
+https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2ad76358492413c6e04c6cb436a5d03d79
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is included here as `LICENSE`.
+Modified for AISim's standalone per-operator timing and parquet rows. Serving
+implementations are imported from the pinned runtime, not vendored.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
@@ -317,6 +333,39 @@ batch sizes, turn prefix reuse on, set serial scheduling and per-iteration
 statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
 settings. The two evidence files are kept byte for byte as the workers loaded
 them, so their source is recorded here and in the adjacent `README.md`.
+
+## TensorRT-LLM Nemotron Shortcut model
+
+The KVCM V2 bookkeeping in
+`crates/core/src/engine/kv_manager/trtllm_kvcm_v2.rs` adapts the state-slot,
+snapshot and sparse-history rules from NVIDIA TensorRT-LLM at commit
+`4b604a2ad76358492413c6e04c6cb436a5d03d79`, specifically
+`tensorrt_llm/_torch/pyexecutor/kv_cache/{kv_cache_manager_v2.py,sparse_offload_memory.py,mamba_cache_manager/mamba_cache_manager_v2.py}`:
+https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/pyexecutor/kv_cache
+
+Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+
+The Nemotron Shortcut projector geometry in
+`python/aisim/src/aisim_core/sdk/utils.py` is a modified adaptation of
+`tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/vision.py` from
+NVIDIA TensorRT-LLM at commit `4b604a2ad76358492413c6e04c6cb436a5d03d79`:
+https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/vision.py
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+The decode buffer sizing in
+`python/aisim/src/aisim_core/sdk/memory/nemotron_shortcut.py` is a modified
+adaptation of `tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/indexer.py`
+at the same revision:
+https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/indexer.py
+
+The model graph and weight geometry in
+`python/aisim/src/aisim_core/sdk/models/nemotron_shortcut.py` are modified
+adaptations of `decoder.py`, `manifest.py`, and `mtp.py` at the same revision:
+https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut
+
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/LICENSE
 
 ## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget, forced acceptance and attention-DP routing
 

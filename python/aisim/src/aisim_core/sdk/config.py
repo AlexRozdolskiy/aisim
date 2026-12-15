@@ -155,6 +155,8 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    sparse_kv_offload: dict[str, float] | None = field(default=None, kw_only=True)
+    spec_state_mode: str | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks

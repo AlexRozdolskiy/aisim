@@ -6165,6 +6165,150 @@ mod tests {
         }
     }
 
+    /// A live-warmup payload over three independent one-block requests, and
+    /// the engine's rank configuration for the caller to extend.
+    fn online_warmup_payload(path: &std::path::Path, policy: &str) -> serde_json::Value {
+        let rows = (0..3)
+            .map(|index| {
+                serde_json::json!({
+                    "t": index as f64 * 0.1, "type": "s", "model": "model",
+                    "in": 4, "out": 3, "hash_ids": [index + 1], "api_time": 0.001
+                })
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(
+            path,
+            serde_json::json!({
+                "id": "play", "models": ["model"], "block_size": 4,
+                "hash_id_scope": "local", "requests": rows
+            })
+            .to_string(),
+        )
+        .unwrap();
+        serde_json::json!({
+            "spec": {
+                "version": 1, "topology": {"kind": "aggregated", "workers": {"initial_workers": 1}},
+                "engine": {"rank": {"backend": "vllm", "block_size": 4, "num_gpu_blocks": 64,
+                    "enable_prefix_caching": true,
+                    "timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}}},
+                "requests": []
+            },
+            "traffic": {"source_type": "trace", "load_type": "trace_timestamps", "trace_format": "weka",
+                "trace_path": path, "trace_block_size": 4, "execution_model": "model",
+                "agentic_lanes": 1, "agentic_snapshot": {"seed": 42}, "agentic_warmup": true,
+                "agentic_warmup_policy": policy, "agentic_profile": {"duration_seconds": 0.05}}
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::live("live_trajectory_v1", 10)]
+    #[case::primers_only("primers_only", 0)]
+    fn a_wall_clock_run_reports_the_offline_warmup_ledger_and_profile_times(
+        #[case] policy: &str,
+        #[case] warmups: u64,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut payload = online_warmup_payload(&directory.path().join("weka.jsonl"), policy);
+        let mut run = |wall_clock: bool| -> serde_json::Value {
+            payload["wall_clock"] = wall_clock.into();
+            serde_json::from_str(&execute_json(&payload.to_string(), false).unwrap()).unwrap()
+        };
+        let offline = run(false);
+        let online = run(true);
+
+        // Without real I/O the clock only paces the run.
+        let phases = &online["agentic_phases"];
+        assert_eq!(phases["phase"], "profile", "{online}");
+        assert_eq!(phases["warmup_policy"], policy);
+        assert_eq!(phases["lanes"][0]["warmup_completed"], warmups);
+        assert_eq!(phases, &offline["agentic_phases"]);
+        assert!(!online["per_request"].as_array().unwrap().is_empty());
+        assert_eq!(online["per_request"], offline["per_request"]);
+    }
+
+    #[rstest::rstest]
+    #[case::in_the_engine_process(true)]
+    #[case::in_a_worker_process(false)]
+    fn an_online_warmup_barrier_waits_for_connector_saves_and_held_outputs(
+        #[case] async_scheduling: bool,
+    ) {
+        const LOAD_MS: u64 = 10;
+        const SAVE_MS: u64 = 20;
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // A connector worker that holds nothing and takes real time for
+        // every load and save.
+        let worker = std::thread::spawn(move || {
+            crate::engine::kv_connector_tests::serve(listener.accept().unwrap().0, |message| {
+                Some(match message["op"].as_str().unwrap() {
+                    "lookup" => serde_json::json!({"external": 0}),
+                    "start_load" => {
+                        std::thread::sleep(std::time::Duration::from_millis(LOAD_MS));
+                        crate::engine::kv_connector_tests::ok()
+                    }
+                    "wait_for_save" => {
+                        std::thread::sleep(std::time::Duration::from_millis(SAVE_MS));
+                        crate::engine::kv_connector_tests::ok()
+                    }
+                    _ => crate::engine::kv_connector_tests::ok(),
+                })
+            })
+        });
+        let mut payload =
+            online_warmup_payload(&directory.path().join("weka.jsonl"), "live_trajectory_v1");
+        payload["wall_clock"] = true.into();
+        payload["traffic"]["agentic_profile"]["duration_seconds"] = 0.2.into();
+        let rank = &mut payload["spec"]["engine"]["rank"];
+        rank["async_scheduling"] = async_scheduling.into();
+        rank["kv_connector"] =
+            serde_json::json!({"endpoint": socket.to_str().unwrap(), "timeout_ms": 30_000});
+
+        let report: serde_json::Value =
+            serde_json::from_str(&execute_json(&payload.to_string(), false).unwrap()).unwrap();
+        let messages = worker.join().unwrap();
+
+        let phases = &report["agentic_phases"];
+        assert_eq!(phases["phase"], "profile", "{report}");
+        assert_eq!(phases["lanes"][0]["warmup_completed"], 10);
+        let preparation = phases["requests"].as_array().unwrap();
+        assert_eq!(preparation.len(), 11);
+        let preparation_ids = preparation
+            .iter()
+            .map(|request| request["uuid"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        // The worker hears of the first profile request only after every
+        // preparation request and with no connector step in flight: each
+        // load before it has had its save.
+        let op = |message: &serde_json::Value| message["op"].as_str().unwrap().to_owned();
+        let first_profile = messages
+            .iter()
+            .position(|message| {
+                op(message) == "request"
+                    && !preparation_ids.contains(message["id"].as_str().unwrap())
+            })
+            .expect("the profile sends a request");
+        let before = &messages[..first_profile];
+        let count = |name: &str| before.iter().filter(|message| op(message) == name).count();
+        assert_eq!(count("request"), preparation_ids.len());
+        assert_eq!(count("start_load"), count("wait_for_save"));
+
+        // The profile starts after every preparation request's outputs have
+        // left, which follows the real time of those steps.
+        let profile_start_ms = phases["profile_start_ms"].as_f64().unwrap();
+        let steps_ms = (count("start_load") as u64 * (LOAD_MS + SAVE_MS)) as f64;
+        assert!(count("start_load") > 0);
+        assert!(
+            profile_start_ms >= steps_ms,
+            "{profile_start_ms} < {steps_ms}"
+        );
+        for request in preparation {
+            let quiescent_at_ms = request["quiescent_at_ms"].as_f64().unwrap();
+            assert!(quiescent_at_ms <= profile_start_ms, "{request}");
+        }
+    }
+
     #[test]
     fn public_primers_only_warmup_sends_only_primers() {
         let directory = tempfile::tempdir().unwrap();

@@ -89,6 +89,38 @@ a vLLM regression was fitted at; see
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
 These roles are latency-only, so their replay reports no power.
 
+The lower-level Rust `EngineConfig` also accepts
+`trtllm.hybrid_snapshots.prefill_eager_sync_overhead_ms` (default `0.0`).
+For TRT-LLM, this adds that many milliseconds once per step containing an
+individual prefill chunk larger than 128 tokens. It is not a replay YAML
+field. The other lower-level `trtllm.hybrid_snapshots` fields are:
+
+| Field | Default | Rules |
+|---|---|---|
+| `periodic_snapshot_interval` | Unset | Positive multiple of `block_size`. |
+| `enable_branch_snapshot` | `true` | Retain a state at shared-prefix junctions when a state slot is available. |
+| `force_chunk_at_snapshots` | `true` | End prefill chunks at configured snapshot boundaries. |
+| `spec_state_mode` | `intermediate_promotion` | `intermediate_promotion` reserves a state slot for each speculative intermediate; `state_replay` does not. |
+
+TRT-LLM recurrent `state_cache` requires a positive `max_state_slots` for its
+independent state pool. Snapshot slots share that pool and old unpinned
+snapshots are evicted when needed. Disaggregated workers with a state cache
+must disable prefix caching. With native host offload, use the
+`trtllm_kvcm_v2` connector and `prefix_match_unit` equal to `block_size`.
+
+The lower-level Rust `EngineConfig` also accepts `trtllm.sparse_kv_offload`;
+these are not replay YAML fields:
+
+| Field | Default | Rules |
+|---|---|---|
+| `host_history_blocks` | Required | Positive host-history capacity across active and destination-reserved requests. |
+| `arena_blocks_per_request` | Required | Positive GPU working-set blocks per request, at most `num_gpu_blocks`. |
+
+History admission reserves each request through completion and waits FIFO for
+capacity. Sparse offload requires TRT-LLM and cannot be combined with
+speculative decoding. Configure the matching op-level timing settings separately
+when pricing sparse host fetches.
+
 Field tables on these pages use the following columns:
 
 - **Default** is the value used when the field is omitted in `predict`.

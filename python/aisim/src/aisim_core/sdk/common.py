@@ -1005,6 +1005,7 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     "DeciLMForCausalLM": "NEMOTRONNAS",
     "NemotronHForCausalLM": "NEMOTRONH",
     "NemotronH_Omni_Reasoning_V3": "NEMOTRONH",
+    "NemotronShortcutForCausalLM": "NEMOTRONSHORTCUT",
     "MixtralForCausalLM": "MOE",
     "GptOssForCausalLM": "MOE",
     "Qwen2MoeForCausalLM": "MOE",
@@ -1386,6 +1387,9 @@ class PerfDataFilename(Enum):
     mamba2 = "mamba2_perf.parquet"
     gdn = "gdn_perf.parquet"
     kda = "kda_perf.parquet"
+    gdp = "gdp_perf.parquet"
+    nvsa_context_module = "nvsa_context_module_perf.parquet"
+    nvsa_generation_module = "nvsa_generation_module_perf.parquet"
     # Module-level attention profiling (complete self_attn forward)
     mla_context_module = "mla_context_module_perf.parquet"
     mla_generation_module = "mla_generation_module_perf.parquet"

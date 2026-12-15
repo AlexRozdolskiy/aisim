@@ -903,6 +903,17 @@ impl ForwardPassPerfModel {
                 last_error = Some(error);
                 continue;
             }
+            if mode != EstimationMode::OpLevel
+                && (config.estimator_config.op_level.sparse_kv_offload.is_some()
+                    || config.estimator_config.op_level.spec_state_mode.is_some())
+            {
+                let error = AicError::UnsupportedModel(
+                    "sparse_kv_offload and spec_state_mode require op_level timing".into(),
+                );
+                failures.push(format!("{mode:?}: {error}"));
+                last_error = Some(error);
+                continue;
+            }
             // Op-level DCP is priced by the sharded attention ops and their
             // collectives; the whole-forward paths need a measured vLLM cell
             // (the regression tables carry no DCP column).

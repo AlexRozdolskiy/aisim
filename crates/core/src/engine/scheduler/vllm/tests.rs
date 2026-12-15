@@ -55,6 +55,562 @@ fn prefix_cache_args() -> MockEngineArgs {
         .unwrap()
 }
 
+fn sparse_core(gpu: usize, history: usize, arena: usize) -> VllmCore {
+    VllmCore::new(
+        MockEngineArgs::builder()
+            .engine_type(EngineType::Trtllm)
+            .block_size(4)
+            .num_gpu_blocks(gpu)
+            .max_num_batched_tokens(Some(64))
+            .max_num_seqs(Some(8))
+            .enable_prefix_caching(false)
+            .speedup_ratio(0.0)
+            .trtllm_sparse_kv_offload(Some(crate::engine::SparseKvOffloadConfig {
+                host_history_blocks: history,
+                arena_blocks_per_request: arena,
+            }))
+            .build()
+            .unwrap(),
+    )
+}
+
+fn sparse_request(id: u128, output: usize) -> DirectRequest {
+    DirectRequest {
+        uuid: Some(Uuid::from_u128(id)),
+        tokens: vec![id as u32; 4],
+        max_output_tokens: output,
+        ..Default::default()
+    }
+}
+
+fn trtllm_hybrid_args(gpu: usize, slots: usize) -> MockEngineArgs {
+    MockEngineArgs::builder()
+        .engine_type(EngineType::Trtllm)
+        .block_size(4)
+        .num_gpu_blocks(gpu)
+        .max_num_batched_tokens(Some(64))
+        .max_num_seqs(Some(8))
+        .max_concurrent_batches(1)
+        .enable_chunked_prefill(true)
+        .enable_prefix_caching(true)
+        .speedup_ratio(0.0)
+        .kv_cache_bytes_per_token(Some(16))
+        .prefix_match_unit(Some(4))
+        .state_cache(Some(crate::engine::StateCacheConfig {
+            bytes_per_request: 64,
+            max_state_slots: Some(slots),
+            sliding_window: None,
+            num_speculative_states: None,
+            prefill_checkpoint: false,
+            junction_checkpoints: false,
+        }))
+        .trtllm_hybrid_snapshots(Some(crate::engine::TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        }))
+        .build()
+        .unwrap()
+}
+
+fn hybrid_submit(core: &mut VllmCore, id: u128, tokens: Vec<u32>, output: usize) -> Uuid {
+    core.receive(DirectRequest {
+        uuid: Some(Uuid::from_u128(id)),
+        tokens,
+        max_output_tokens: output,
+        ..Default::default()
+    })
+}
+
+fn hybrid_step(core: &mut VllmCore) -> crate::engine::scheduler::EnginePassResult {
+    let result = core.try_execute_hidden_pass(0.0).unwrap();
+    core.complete_engine_boundary(result.end_ms);
+    result
+}
+
+#[test]
+fn trtllm_hybrid_fixed_pool_waits_independently_of_token_pool() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(20, 1));
+    let first = hybrid_submit(&mut core, 820_001, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_002, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.mocker_metrics().active_decode_blocks, 1);
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+    core.apply_command(SchedulerCommand::CancelRequest { request_id: first })
+        .unwrap();
+    assert_eq!(hybrid_step(&mut core).admissions[0].uuid, second);
+
+    let mut core = VllmCore::new(trtllm_hybrid_args(3, 8));
+    let first = hybrid_submit(&mut core, 820_003, vec![3; 4], 8);
+    let second = hybrid_submit(&mut core, 820_004, vec![4; 4], 4);
+    assert_eq!(hybrid_step(&mut core).admissions[0].uuid, first);
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+}
+
+#[test]
+fn trtllm_hybrid_intermediate_promotion_reserves_verification_width_slots() {
+    let mut args = trtllm_hybrid_args(32, 6);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_041, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_042, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+
+    let mut args = trtllm_hybrid_args(32, 8);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_043, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_044, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+
+    let mut args = trtllm_hybrid_args(32, 2);
+    args.aic_nextn = Some(2);
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .spec_state_mode = crate::engine::SpecStateMode::StateReplay;
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_045, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_046, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+}
+
+#[test]
+fn trtllm_hybrid_periodic_snapshots_bound_chunks_and_prune_evictions() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(32, 3));
+    let first = hybrid_submit(&mut core, 820_011, (0..20).collect(), 0);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&first].num_computed_tokens, 8);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&first].num_computed_tokens, 16);
+    hybrid_step(&mut core);
+    assert!(!core.state.requests.contains_key(&first));
+
+    let long = hybrid_submit(&mut core, 820_012, (0..20).chain(100..104).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == long)
+            .unwrap()
+            .reused_input_tokens,
+        20
+    );
+    let short = hybrid_submit(&mut core, 820_013, (0..8).chain(200..216).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == short)
+            .unwrap()
+            .reused_input_tokens,
+        0
+    );
+}
+
+#[test]
+fn trtllm_hybrid_branch_snapshot_stops_at_attention_junction() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(32, 5));
+    hybrid_submit(&mut core, 820_021, (0..20).collect(), 0);
+    for _ in 0..3 {
+        hybrid_step(&mut core);
+    }
+    let branch = hybrid_submit(&mut core, 820_022, (0..12).chain(100..108).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == branch)
+            .unwrap()
+            .reused_input_tokens,
+        8
+    );
+    assert_eq!(core.state.requests[&branch].num_computed_tokens, 12);
+    let sibling = hybrid_submit(&mut core, 820_023, (0..12).chain(200..208).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == sibling)
+            .unwrap()
+            .reused_input_tokens,
+        12
+    );
+}
+
+#[test]
+fn trtllm_hybrid_default_snapshots_chunk_at_junction_and_ignore_when_prefix_cache_off() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.trtllm_hybrid_snapshots = None;
+    let mut core = VllmCore::new(args);
+    hybrid_submit(&mut core, 820_031, (0..20).collect(), 0);
+    for _ in 0..3 {
+        hybrid_step(&mut core);
+    }
+    let branch = hybrid_submit(&mut core, 820_032, (0..12).chain(100..108).collect(), 1);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&branch].num_computed_tokens, 12);
+    let sibling = hybrid_submit(&mut core, 820_033, (0..12).chain(200..208).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == sibling)
+            .unwrap()
+            .reused_input_tokens,
+        12
+    );
+
+    let mut nocache = trtllm_hybrid_args(32, 5);
+    nocache.enable_prefix_caching = false;
+    let mut core = VllmCore::new(nocache);
+    let req = hybrid_submit(&mut core, 820_034, (0..20).collect(), 2);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&req].num_computed_tokens, 20);
+}
+
+#[test]
+fn trtllm_hybrid_rejects_empty_prompt_and_duplicate_deferred_free_uuid() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(16, 4));
+    let empty = hybrid_submit(&mut core, 820_090, Vec::new(), 1);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.is_empty());
+    assert!(!core.state.requests.contains_key(&empty));
+
+    // Async scheduling (`max_concurrent_batches = 2`) defers freeing a finished
+    // request until the next pass. Reusing its UUID while still in
+    // `finished_in_flight` must be rejected by `SubmitRequest`.
+    let mut async_args = trtllm_hybrid_args(16, 4);
+    async_args.max_concurrent_batches = 2;
+    let mut core = VllmCore::new(async_args);
+    let id = hybrid_submit(&mut core, 820_091, (0..8).collect(), 1);
+    let _ = core.try_execute_hidden_pass(0.0).unwrap();
+    let reused = core.apply_command(SchedulerCommand::Submit(DirectRequest {
+        uuid: Some(id),
+        tokens: (0..8).collect(),
+        max_output_tokens: 1,
+        ..Default::default()
+    }));
+    assert!(reused.is_err());
+}
+
+#[test]
+fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
+    // Tight G1 pool (5 blocks): 1 block stays in G1 prefix, 2 blocks are
+    // restored from G2, the boundary's last block recomputes, and 1 block is
+    // reserved for the sparse KV arena.
+    // Reserving the arena before `start_load` would evict the 1-block G1 prefix
+    // and panic `reserve_exact_prefix`.
+    let mut args = trtllm_hybrid_args(5, 8);
+    // Snapshot every block so the three-block lookup boundary has its state;
+    // the default eight-token interval would stop the restore at block 1.
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .periodic_snapshot_interval = Some(4);
+    args.native_host_offload = Some(
+        crate::engine::NativeHostOffloadConfig::new(32)
+            .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+            .with_bandwidths(0.0, 0.0),
+    );
+    args.trtllm_sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+        host_history_blocks: 16,
+        arena_blocks_per_request: 1,
+    });
+    let mut core = VllmCore::new(args);
+
+    #[derive(Default)]
+    struct LoadCapture(std::sync::Mutex<Vec<(Uuid, Vec<crate::engine::HostBlockKey>)>>);
+    impl crate::engine::HostOffloadObserver for LoadCapture {
+        fn record(&self, observation: crate::engine::HostOffloadObservation<'_>) {
+            if let crate::engine::HostOffloadObservationData::LoadQueued { blocks, .. } =
+                observation.event
+            {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((observation.request_id, blocks.to_vec()));
+            }
+        }
+    }
+    let loads = std::sync::Arc::new(LoadCapture::default());
+    core.set_host_offload_observer(loads.clone());
+
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let result = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = result.end_ms;
+        core.complete_engine_boundary(now_ms);
+        result
+    };
+    let seed_tokens = (0..16).collect::<Vec<_>>();
+    let seed = hybrid_submit(&mut core, 820_092, seed_tokens.clone(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&seed) {
+            break;
+        }
+        step(&mut core);
+    }
+    // Evict blocks 1..3 of seed from G1 while keeping block 0 in G1.
+    let filler_tokens = (0..4).chain(100..112).collect::<Vec<_>>();
+    let filler = hybrid_submit(&mut core, 820_093, filler_tokens, 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&filler) {
+            break;
+        }
+        step(&mut core);
+    }
+    // A 16-token follow-up has a `(16 - 1) / 4 == 3`-block lookup boundary:
+    // block 0 comes from G1 and exactly blocks 1..2 are restored from G2.
+    let follow = hybrid_submit(&mut core, 820_094, seed_tokens.clone(), 0);
+    let mut admission = None;
+    for _ in 0..12 {
+        let pass = step(&mut core);
+        if let Some(found) = pass.admissions.into_iter().find(|a| a.uuid == follow) {
+            admission = Some(found);
+        }
+        if !core.state.requests.contains_key(&follow) {
+            break;
+        }
+    }
+    let admission = admission.expect("follow-up admitted with host reuse");
+    assert_eq!(admission.reused_input_tokens, 12);
+    let attribution = admission.cache_tier_attribution.unwrap();
+    assert_eq!(attribution.g1_reused_input_tokens, 4);
+    assert_eq!(attribution.host_reused_input_tokens, 8);
+
+    let sequence_hashes = compute_seq_hash_for_block(&compute_block_hash_for_seq(&seed_tokens, 4));
+    let loaded = &loads.0.lock().unwrap();
+    let load = loaded
+        .iter()
+        .find(|(uuid, _)| *uuid == follow)
+        .expect("follow-up queued a host load");
+    let restored = sequence_hashes[1..3]
+        .iter()
+        .filter(|hash| load.1.iter().any(|key| key.sequence_hash() == **hash))
+        .count();
+    assert_eq!(restored, 2);
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[0])
+    );
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[3])
+    );
+    assert!(!core.state.requests.contains_key(&follow));
+}
+
+#[test]
+fn trtllm_hybrid_host_restores_attention_and_snapshot_together() {
+    let mut args = trtllm_hybrid_args(4, 4);
+    args.native_host_offload = Some(
+        crate::engine::NativeHostOffloadConfig::new(32)
+            .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+            .with_bandwidths(0.0, 0.0),
+    );
+    let mut core = VllmCore::new(args);
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let result = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = result.end_ms;
+        core.complete_engine_boundary(now_ms);
+        result
+    };
+    let seed = hybrid_submit(&mut core, 820_031, (0..12).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&seed) {
+            break;
+        }
+        step(&mut core);
+    }
+    assert!(!core.state.requests.contains_key(&seed));
+    let pressure = hybrid_submit(&mut core, 820_032, (100..112).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&pressure) {
+            break;
+        }
+        step(&mut core);
+    }
+    assert!(!core.state.requests.contains_key(&pressure));
+    let restored = hybrid_submit(&mut core, 820_033, (0..12).collect(), 1);
+    let mut admission = None;
+    for _ in 0..8 {
+        let pass = step(&mut core);
+        if let Some(found) = pass.admissions.into_iter().find(|a| a.uuid == restored) {
+            admission = Some(found);
+            break;
+        }
+    }
+    let admission = admission.expect("request restored from G2");
+    assert_eq!(admission.reused_input_tokens, 8);
+    assert!(
+        admission
+            .cache_tier_attribution
+            .is_some_and(|tier| tier.host_reused_input_tokens == 8)
+    );
+}
+
+#[rstest]
+#[case::host_history(20, 3, 1)]
+#[case::gpu_arena(5, 20, 1)]
+fn trtllm_sparse_admission_waits_fifo_and_cancel_releases(
+    #[case] gpu: usize,
+    #[case] history: usize,
+    #[case] arena: usize,
+) {
+    let mut core = sparse_core(gpu, history, arena);
+    let first = Uuid::from_u128(810_001);
+    let second = Uuid::from_u128(810_002);
+    core.receive(sparse_request(first.as_u128(), 4));
+    core.receive(sparse_request(second.as_u128(), 4));
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        step.admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+    assert_eq!(core.mocker_metrics().active_decode_blocks, 2);
+    core.apply_command(SchedulerCommand::CancelRequest { request_id: first })
+        .unwrap();
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        step.admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+}
+
+#[test]
+fn trtllm_sparse_completion_releases_history_and_rejects_oversize() {
+    let mut core = sparse_core(20, 2, 1);
+    let first = Uuid::from_u128(810_011);
+    let second = Uuid::from_u128(810_012);
+    core.receive(sparse_request(first.as_u128(), 1));
+    core.receive(sparse_request(second.as_u128(), 1));
+    let first_step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        first_step
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert!(
+        first_step
+            .output_signals
+            .iter()
+            .any(|signal| signal.uuid == first && signal.completed)
+    );
+    let second_step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        second_step
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+
+    let oversized = Uuid::from_u128(810_013);
+    core.receive(sparse_request(oversized.as_u128(), 9));
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(
+        step.output_signals
+            .iter()
+            .any(|signal| signal.uuid == oversized && signal.rejected)
+    );
+}
+
+#[test]
+fn trtllm_sparse_destination_reservations_release_on_cancel() {
+    let mut args = make_args_for_engine(EngineType::Trtllm);
+    args.worker_type = crate::engine::common::protocols::WorkerType::Decode;
+    args.num_gpu_blocks = 20;
+    args.trtllm_sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+        host_history_blocks: 3,
+        arena_blocks_per_request: 1,
+    });
+    let mut core = VllmCore::new(args);
+    let reserve = |id| SchedulerCommand::ReserveDestination {
+        handoff_id: HandoffId::from(Uuid::from_u128(id + 100)),
+        request: sparse_request(id, 4),
+    };
+    let first = core.apply_command_effects(reserve(810_021), true).unwrap();
+    assert!(
+        first
+            .lifecycle_events
+            .iter()
+            .any(|event| matches!(event, SchedulerLifecycleEvent::DestinationReserved { .. }))
+    );
+    let second = core.apply_command_effects(reserve(810_022), true).unwrap();
+    assert!(second.lifecycle_events.is_empty());
+    let cancelled = core
+        .apply_command_effects(
+            SchedulerCommand::CancelDestination {
+                handoff_id: HandoffId::from(Uuid::from_u128(810_121)),
+            },
+            true,
+        )
+        .unwrap();
+    assert!(cancelled.lifecycle_events.iter().any(|event| matches!(event, SchedulerLifecycleEvent::DestinationReserved { request_id, .. } if *request_id == Uuid::from_u128(810_022))));
+}
+
+#[test]
+fn trtllm_sparse_held_source_releases_history_after_handoff() {
+    let mut core = sparse_core(20, 2, 1);
+    core.args.worker_type = crate::engine::common::protocols::WorkerType::Prefill;
+    let handoff_id = HandoffId::from(Uuid::from_u128(810_131));
+    core.apply_command(SchedulerCommand::SubmitHandoffPrefill {
+        handoff_id,
+        request: sparse_request(810_031, 1),
+    })
+    .unwrap();
+    let first = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(first.lifecycle_events.iter().any(|event| matches!(event, SchedulerLifecycleEvent::SourceHeld { handoff_id: id, .. } if *id == handoff_id)));
+    let second = Uuid::from_u128(810_032);
+    core.receive(sparse_request(second.as_u128(), 1));
+    let waiting = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(waiting.admissions.is_empty());
+    core.apply_command(SchedulerCommand::ReleaseSource { handoff_id })
+        .unwrap();
+    let resumed = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        resumed
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+}
+
 #[test]
 fn g1_prefix_lookup_counts_raw_hits_before_recomputation_clipping() {
     let mut core = VllmCore::new(prefix_cache_args());
@@ -469,6 +1025,45 @@ fn zero_output_request_completes_after_prefill(#[case] engine_type: EngineType) 
             ..
         }] if *signal_uuid == uuid
     ));
+}
+
+#[test]
+fn trtllm_eager_prefill_sync_is_charged_once_only_for_large_chunks() {
+    for (prompts, expected) in [(vec![129], 2.5), (vec![128], 0.0), (vec![80, 80], 0.0)] {
+        let mut durations = Vec::new();
+        for overhead in [0.0, 2.5] {
+            let mut core = VllmCore::new(
+                MockEngineArgs::builder()
+                    .engine_type(EngineType::Trtllm)
+                    .block_size(4)
+                    .num_gpu_blocks(128)
+                    .max_num_batched_tokens(Some(256))
+                    .max_num_seqs(Some(2))
+                    .enable_prefix_caching(false)
+                    .trtllm_hybrid_snapshots(Some(crate::engine::TrtllmHybridSnapshotConfig {
+                        prefill_eager_sync_overhead_ms: overhead,
+                        ..Default::default()
+                    }))
+                    .speedup_ratio(0.0)
+                    .build()
+                    .unwrap(),
+            );
+            for (id, &prompt) in prompts.iter().enumerate() {
+                core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(id as u128 + 1)),
+                    tokens: vec![1; prompt],
+                    max_output_tokens: 2,
+                    ..Default::default()
+                });
+            }
+            let mut collector = crate::engine::trace::TraceCollector::default();
+            let prefill = core.execute_pass(&mut collector, 0.0);
+            let decode = core.execute_pass(&mut collector, prefill.end_ms);
+            durations.push((prefill.end_ms, decode.end_ms - prefill.end_ms));
+        }
+        assert!((durations[1].0 - durations[0].0 - expected).abs() < 1e-9);
+        assert!((durations[1].1 - durations[0].1).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -1033,6 +1628,7 @@ mod speculative_scheduling {
                 .kv_cache_bytes_per_token(Some(16))
                 .state_cache(Some(crate::engine::StateCacheConfig {
                     bytes_per_request: 16,
+                    max_state_slots: None,
                     sliding_window: None,
                     num_speculative_states: None,
                     prefill_checkpoint: false,
@@ -3071,6 +3667,61 @@ mod core_behavior {
 
         assert!(signal.completed);
         assert_eq!(signal.handoff_delay_ms, Some(8.0));
+    }
+
+    #[test]
+    fn trtllm_prefill_handoff_includes_recurrent_state_bytes() {
+        let args = MockEngineArgs::builder()
+            .engine_type(EngineType::Trtllm)
+            .block_size(4)
+            .num_gpu_blocks(8)
+            .max_num_batched_tokens(Some(8))
+            .max_num_seqs(Some(1))
+            .enable_chunked_prefill(true)
+            .enable_prefix_caching(false)
+            .worker_type(crate::engine::common::protocols::WorkerType::Prefill)
+            .kv_transfer_bandwidth(Some(1.0))
+            .kv_transfer_bytes_per_token(Some(1_000_000))
+            .kv_cache_bytes_per_token(Some(1_000_000))
+            .state_cache(Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 2_000_000,
+                max_state_slots: None,
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }))
+            .speedup_ratio(0.0)
+            .build()
+            .unwrap();
+        let mut core = VllmCore::new(args);
+        core.apply_command(SchedulerCommand::SubmitHandoffPrefill {
+            handoff_id: HandoffId::from(Uuid::from_u128(84)),
+            request: DirectRequest {
+                tokens: vec![1; 8],
+                max_output_tokens: 1,
+                uuid: Some(Uuid::from_u128(83)),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        let timing = pass
+            .lifecycle_events
+            .iter()
+            .find_map(|event| match event {
+                SchedulerLifecycleEvent::SourceHeld {
+                    transfer_timing, ..
+                } => Some(transfer_timing),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(timing.full_prompt_tokens, 8);
+        assert_eq!(timing.kv_bytes_per_token, Some(1_000_000));
+        assert_eq!(timing.state_bytes, 2_000_000);
+        assert_eq!(timing.full_prompt_delay_ms(), Some(10.0));
     }
 
     /// A prefill worker's first token comes from its prefill forward, so its
