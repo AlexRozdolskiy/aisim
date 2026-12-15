@@ -390,7 +390,7 @@ impl GroupedKvPool {
             "block mode needs one page size"
         );
         let pool = VllmBlockPool::new((capacity_bytes / page_size_bytes) as usize);
-        let mut grouped = Self {
+        Self {
             mode: GroupedMode::Blocks(GroupedBlockPool {
                 pool,
                 page_size_bytes,
@@ -402,10 +402,7 @@ impl GroupedKvPool {
                 key_probes: std::sync::atomic::AtomicUsize::new(0),
             }),
             ..Self::new(groups, capacity_bytes)
-        };
-        // Block mode compares blocks with the block pool's capacity.
-        grouped.fits_through = grouped.largest_fitting_target();
-        grouped
+        }
     }
 
     fn debug_assert_byte_mode(&self) {
@@ -444,39 +441,27 @@ impl GroupedKvPool {
         held.charge(&self.groups, computed_before as u64, computed_after as u64)
     }
 
-    /// Whether a forward over `computed_before..computed_after` is known to
-    /// fit the whole pool without projecting it: its blocks in block mode,
-    /// its bytes in byte mode. A group's blocks do not grow when
-    /// `computed_before` grows and do not fall when `computed_after` grows,
-    /// so the forward from an empty request to `fits_through` bounds it.
-    /// `false` leaves the answer to [`Self::projected_blocks`] or
-    /// [`Self::required_bytes`]: a window can fit a pool that the same
-    /// target from an empty request exceeds.
+    /// For a given target, starting at zero needs the most blocks.
+    /// On `false`, project the actual range because a sliding window can still fit.
     pub(crate) fn forward_fits(&self, computed_before: usize, computed_after: usize) -> bool {
         computed_before <= computed_after && computed_after <= self.fits_through
     }
 
-    /// Whether the forward from an empty request to `target` fits the whole
-    /// pool, as the scheduler compares it in each mode.
-    fn fits_from_empty(&self, target: usize) -> bool {
-        self.project(0, target)
-            .is_some_and(|lease| match &self.mode {
-                GroupedMode::Bytes => lease.bytes <= self.capacity_bytes,
-                GroupedMode::Blocks(blocks) => lease.blocks() <= blocks.capacity_blocks(),
-            })
-    }
-
-    /// The largest target that [`Self::fits_from_empty`] accepts. The
-    /// targets that fit are a prefix: a larger target never holds less, and
-    /// an empty forward holds nothing.
+    /// From an empty request, the required bytes never decrease as the target grows.
+    /// In block mode all pages have the same size, so the byte limit admits
+    /// exactly `capacity_bytes / page_size_bytes` whole blocks.
     fn largest_fitting_target(&self) -> usize {
+        let fits_from_empty = |target| {
+            self.project(0, target)
+                .is_some_and(|lease| lease.bytes <= self.capacity_bytes)
+        };
         let (mut fits, mut exceeds) = (0, usize::MAX);
-        if self.fits_from_empty(exceeds) {
+        if fits_from_empty(exceeds) {
             return exceeds;
         }
         while exceeds - fits > 1 {
             let target = fits + (exceeds - fits) / 2;
-            if self.fits_from_empty(target) {
+            if fits_from_empty(target) {
                 fits = target;
             } else {
                 exceeds = target;
@@ -711,6 +696,19 @@ mod tests {
         assert!(pool.block_pool().is_none());
         assert_eq!(pool.capacity_bytes(), 42);
         assert_eq!(pool.fixed_request_bytes(), 0);
+        // 0..8 needs 40 bytes, 0..9 needs 54, and 8..9 needs only 36.
+        assert!(pool.forward_fits(0, 8) && pool.forward_fits(8, 8));
+        assert!(!pool.forward_fits(0, 9) && !projection_fits(&pool, 0, 9));
+        assert!(!pool.forward_fits(8, 9) && projection_fits(&pool, 8, 9));
+        for before in 0..16 {
+            for after in 0..16 {
+                assert!(
+                    !pool.forward_fits(before, after) || projection_fits(&pool, before, after),
+                    "{before}..{after}"
+                );
+            }
+        }
+
         let mut first = None;
         let mut second = None;
         assert!(pool.allocate(&mut first, 0, 4)); // 8 + 2 * 6 = 20
@@ -1098,7 +1096,11 @@ mod tests {
             prefill_checkpoint_blocks: None,
             prefill_checkpoint_alignment: None,
         };
-        let mut pool = GroupedKvPool::new(vec![state("kda", 10, 2), state("tail", 6, 1)], 100);
+        let groups = vec![state("kda", 10, 2), state("tail", 6, 1)];
+        let small = GroupedKvPool::new(groups.clone(), 25);
+        assert!(small.forward_fits(0, 0) && !small.forward_fits(0, 1));
+        let mut pool = GroupedKvPool::new(groups, 26);
+        assert!(pool.forward_fits(0, usize::MAX));
         assert_eq!(pool.required_bytes(0, 0), Some(0));
         assert_eq!(pool.required_bytes(0, 1), Some(26)); // 2 * 10 + 6
         assert_eq!(pool.required_bytes(7, 9), Some(26));
@@ -1117,6 +1119,7 @@ mod tests {
             let mut pool = GroupedKvPool::new(groups, 100);
             assert_eq!(pool.required_bytes(0, 0), Some(0));
             assert_eq!(pool.required_bytes(0, 1), None);
+            assert!(!pool.forward_fits(0, 1));
             assert!(!pool.allocate(&mut None, 0, 1));
         }
     }
@@ -1172,37 +1175,5 @@ mod tests {
                 }
             }
         }
-
-        // With a sliding window a late forward holds less than the same
-        // target from an empty request: 0..9 takes 24 + 30 bytes of the 42,
-        // 8..9 takes 24 + 12. The bound stops at 8 tokens (16 + 24 bytes) and
-        // leaves 8..9 to the projection.
-        let mut groups = three_groups();
-        groups.truncate(1);
-        groups.push(FpmCacheGroup {
-            name: "window".into(),
-            block_size_tokens: 2,
-            page_size_bytes: 6,
-            sliding_window: Some(3),
-            ..groups[0].clone()
-        });
-        let pool = GroupedKvPool::new(groups, 42);
-        assert!(pool.forward_fits(0, 8) && pool.forward_fits(8, 8));
-        assert!(!pool.forward_fits(0, 9) && !projection_fits(&pool, 0, 9));
-        assert!(!pool.forward_fits(8, 9) && projection_fits(&pool, 8, 9));
-        for before in 0..16 {
-            for after in 0..16 {
-                assert!(
-                    !pool.forward_fits(before, after) || projection_fits(&pool, before, after),
-                    "{before}..{after}"
-                );
-            }
-        }
-
-        // State groups alone hold the same blocks for every target.
-        let pool = GroupedKvPool::new(three_groups().split_off(1), 2 * 8);
-        assert!(pool.forward_fits(0, usize::MAX));
-        let pool = GroupedKvPool::new(three_groups().split_off(1), 2 * 8 - 1);
-        assert!(pool.forward_fits(0, 0) && !pool.forward_fits(0, 1));
     }
 }

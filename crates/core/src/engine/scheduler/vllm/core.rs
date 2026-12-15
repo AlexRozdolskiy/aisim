@@ -5129,8 +5129,6 @@ impl VllmCore {
                     .kv_manager
                     .processed_tokens(&request.sequence.lease, effective_computed_before),
             };
-            // The pool knows the largest target that fits it from an empty
-            // request. Only a forward outside that bound needs projecting.
             if !pool.forward_fits(window_start, desired_computed_after) {
                 if let Some(blocks) = pool.block_pool() {
                     let required = pool
