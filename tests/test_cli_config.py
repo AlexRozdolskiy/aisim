@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -20,10 +21,12 @@ from aisim.config.engine import (
     WorkerPredictionConfig,
     WorkersPredictionConfig,
 )
+from aisim.predict import compile_prediction_adapters
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.deploy import build_backend_deployment
 from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+from aisim.sweeper.provider import AdapterReplaySpec
 from aisim.sweeper.replay import ReplaySpec
 from aisim.sweeper.sample import unroll_sample
 from aisim_core.data.default_systems import default_systems_path
@@ -35,6 +38,32 @@ def _engine() -> dict:
         "hardware": "h200_sxm",
         "workers": {"aggregated": {}},
     }
+
+
+@pytest.mark.parametrize("mode,roles", [("aggregated", ("aggregated",)), ("disaggregated", ("prefill", "decode"))])
+@pytest.mark.parametrize("window", [None, "max", 4096])
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_regular_prediction_adapters_receive_context_length(mode, roles, window, serialization):
+    engine = {**_engine(), "mode": mode, "workers": {role: {} for role in roles}}
+    if window is not None:
+        engine["context_length"] = window
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+
+    def compile_adapter(raw, context):
+        # Adapters consume a concrete engine mapping, including default values.
+        return AdapterReplaySpec(config={**raw, "context_length": context.engine["context_length"]})
+
+    compiled = compile_prediction_adapters(
+        config,
+        {"probe": {}},
+        {"test.probe": SimpleNamespace(compile_prediction=compile_adapter)},
+        stack="test",
+    )
+    assert compiled["test.probe"].config["context_length"] == ("max" if window is None else window)
 
 
 @pytest.mark.parametrize(

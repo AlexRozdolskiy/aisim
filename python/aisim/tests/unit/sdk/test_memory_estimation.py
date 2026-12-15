@@ -1008,7 +1008,7 @@ def test_capacity_resolves_context_length_from_config(cached_config_only_wrapper
 @pytest.mark.parametrize(
     ("document", "message"),
     [
-        ({"max_position_embeddings": True}, "does not declare a maximum context length"),
+        ({"max_position_embeddings": True}, "max_position_embeddings must be a positive integer"),
         ({"max_position_embeddings": 8192, "text_config": None}, "text_config must be a nonempty object"),
         ({"text_config": {"text_config": {"max_position_embeddings": 4096}}}, "ambiguous nested text_config"),
     ],

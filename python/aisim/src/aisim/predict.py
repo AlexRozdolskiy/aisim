@@ -67,7 +67,11 @@ def compile_prediction_adapters(
     stack: str,
 ) -> dict[str, AdapterReplaySpec]:
     context = PredictionAdapterContext(
-        engine=config.engine.model_dump(mode="json", exclude_none=True),
+        engine={
+            **config.engine.model_dump(mode="json", exclude_none=True),
+            # Saved AFD configs preserve omission; adapters consume effective defaults.
+            "context_length": config.engine.context_length,
+        },
         traffic=config.traffic.model_dump(mode="json", exclude_none=True),
         evaluation=config.evaluation.model_dump(mode="json", exclude_none=True),
     )

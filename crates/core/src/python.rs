@@ -3479,6 +3479,9 @@ fn resolve_role_timing(
                 kv_bytes_per_token,
             )?;
         }
+        // Retain the sizing provenance so the factory can distinguish an
+        // automatically pooled budget from explicit native small-pool controls.
+        role.num_gpu_blocks_is_explicit = Some(capacity_is_explicit);
         let provenance = perf.prediction_provenance();
         return Ok((
             Some(Arc::new(AfdTimingModel::new(perf, isl, osl))),

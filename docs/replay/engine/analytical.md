@@ -140,8 +140,17 @@ Both preserve `engine.database_mode`: `SOL` can load hardware specifications
 without measured performance tables, while measured modes retain their data
 availability checks. The same pool memory limits apply in every mode.
 
-For synthetic traffic without an explicit context window, preflight reserves
-`isl + osl` for both prefill and decode. An explicit `context_length`, or the model window resolved for
+For fixed synthetic prediction traffic without an explicit context window, preflight reserves
+`isl + osl` for both prefill and decode. Saved prediction configurations preserve
+this omission across Python and JSON round trips. The model maximum still bounds
+the fixed workload, including SGLang's reserved positions, and supplies the
+default prefill token budget so multiple cold prompts can batch together.
+When resolving the model window, a non-null `max_position_embeddings` must be a
+positive integer; only an absent or null value permits a context-length alias.
+Explicit `afd.chunked_prefill_size` (or `max_num_batched_tokens` in a native
+spec) overrides that prefill budget. An explicit `context_length: max`
+reserves the model window, including after compact serialization with
+`exclude_defaults=True`; an explicit numeric `context_length`, or the model window resolved for
 trace/agentic traffic, remains a full KV reservation. Aggregated AFD checks both
 phases. See [worker context limits](workers.md#context-limits) for inheritance.
 For fixed-length synthetic traffic, an explicit AFD window must include
@@ -149,7 +158,39 @@ SGLang's reserved positions: at least `isl + 7` for prefill, `isl + osl + 2`
 for decode, and `max(isl + 7, isl + osl + 2)` for aggregated workers.
 Prefill hands off after its first output token and need not reserve the full
 decode output. Smaller windows are rejected before replay instead of allowing
-the scheduler to truncate the requested output.
+the scheduler to truncate the requested output. An omitted window derives these
+role-specific scheduler limits without adding headroom to the KV reservation.
+With automatic KV sizing, each A replica must cover those required positions
+for an individual request; adding replicas cannot make an oversized request fit.
+The scheduler retains the summed pool capacity for concurrent requests. An
+explicit native `num_gpu_blocks` instead declares the logical scheduler's pool
+capacity and is checked against that supplied bound. An omitted-window deployment
+whose pool fits the reservation but lacks scheduler headroom rejects the request
+before submission rather than reporting completion with fewer output tokens. Native traffic may differ from the timing
+provider's reference lengths; those references alone do not require a larger pool.
+
+Native Rust callers must construct AFD ranks through `EngineFactory::build_rank`,
+which resolves the scheduler window and installs the per-request capacity policy.
+Direct `SchedulerRank::new` and `SchedulerRank::new_with_timing_model` construction
+is unsupported for AFD because it bypasses that factory policy.
+
+Aggregated replay fails the run with an error naming the available KV capacity
+and required scheduler positions. Disaggregated replay marks the affected request
+as `terminal_status: failed` in the per-request report (when per-request capture is
+enabled); that report does not retain the capacity details. Other requests can
+still complete.
+A fresh prompt at or above the scheduler's context limit is not subject to this
+check: SGLang rejects that request alone, with `terminal_status: rejected`, as
+it does with an explicit window. Only a destination reservation, which holds
+transferred KV, is always checked.
+
+`ReserveDestination` starts from transferred KV and uses the decode capacity rule,
+including on an aggregated rank, because it skips prefill.
+Decode requests with zero effective output tokens need no generation headroom;
+SGLang still checks that the prompt and configured decode reserve fit the pool.
+Native prefill specs also retain `isl + osl` as a scheduler-limit floor, so
+traffic whose lengths differ from the provider's reference workload keeps its
+existing admission range.
 
 Transient prefill activations and staging buffers share one pool-wide new-token
 budget per scheduler pass. Known input lengths times the admitted sequence cap

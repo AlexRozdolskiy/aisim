@@ -28,7 +28,7 @@ from urllib.parse import quote
 import yaml
 from packaging.version import Version
 
-from aisim_core.decoder_config import layout_integer
+from aisim_core.decoder_config import layout_integer, resolve_model_context_length_from_config
 from aisim_core.sdk import common
 from aisim_core.sdk.common import (
     ARCHITECTURE_TO_MODEL_FAMILY,
@@ -1416,6 +1416,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     Raises:
         ValueError: If a required field is missing from the config or the architecture is not supported
     """
+    source_config = config
     architecture = config["architectures"][0]
     vision_cfg = config.get("vision_config")
     vision_feature_layer = config.get("vision_feature_layer", -1)
@@ -1469,7 +1470,11 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     hidden_size = config["hidden_size"]
     n = config["num_attention_heads"]
     vocab = config["vocab_size"]
-    context = config["max_position_embeddings"]
+    context = config.get("max_position_embeddings")
+    if context is None:
+        # Reuse replay's aliases on the original document, before unwrapping
+        # drops any parent fallback. Saturated KV caches need this bound too.
+        context = resolve_model_context_length_from_config(source_config, architecture, required=False)
 
     # Handle nullable fields (e.g., Nemotron has null for these)
     n_kv = config.get("num_key_value_heads") or 0

@@ -149,6 +149,82 @@ def test_unregistered_local_model_replays_with_fixed_timing_and_capacity(tmp_pat
     EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
 
 
+@pytest.mark.parametrize("alias", ["model_max_length", "max_sequence_length", "seq_length", "n_positions"])
+@pytest.mark.parametrize("null_primary", [False, True])
+@pytest.mark.parametrize("context_length", ["max", 131072])
+def test_automatic_kv_sizing_replays_equivalent_context_aliases(
+    tmp_path, monkeypatch, alias, null_primary, context_length
+):
+    from aisim import _runtime, compiler
+    from aisim.capacity import resolve_model_context_length
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # Authored tiny all-windowed decoder: its KV bytes stop growing at 2048,
+    # while its supported sequence length is 131072. No weights or Hub access.
+    text = {
+        "num_hidden_layers": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "intermediate_size": 128,
+        "vocab_size": 128,
+        "layer_types": ["sliding_attention"] * 2,
+        "sliding_window": 2048,
+    }
+    capacities = []
+    byte_budgets = []
+    materialize_capacity = compiler.materialize_aic_num_gpu_blocks
+
+    def record_capacity(raw):
+        memory = {}
+        result = materialize_capacity(raw, memory_diagnostics=memory)
+        assert memory["source"] == "native"
+        byte_budgets.append(memory["total_kv_size_bytes"])
+        return result
+
+    monkeypatch.setattr(compiler, "materialize_aic_num_gpu_blocks", record_capacity)
+    for field in ("max_position_embeddings", alias):
+        checkpoint = tmp_path / field
+        checkpoint.mkdir()
+        decoder = {**text, field: 131072}
+        if null_primary and field != "max_position_embeddings":
+            decoder["max_position_embeddings"] = None
+        (checkpoint / "config.json").write_text(
+            json.dumps({"architectures": ["MuseGlimmerForConditionalGeneration"], "text_config": decoder})
+        )
+        assert resolve_model_context_length(str(checkpoint)) == 131072
+        public = _public()
+        worker = _worker(max_sequences=1)
+        worker["kv_cache"] = {"block_size": 64}
+        public["engine"].update(
+            mode="aggregated",
+            model=str(checkpoint),
+            backend_version="0.5.23",
+            context_length=context_length,
+            systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+            workers={"aggregated": worker},
+        )
+        public["traffic"]["source"].update(input_tokens=8192, output_tokens=4)
+        wire = _materialize_engine_execution_spec(
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(public)),
+            trace_block_size=64,
+            record_per_request=True,
+        )
+        rank = wire["spec"]["engine"]["rank"]
+        assert rank.get("max_model_len") == (None if context_length == "max" else 131072)
+        capacities.append(rank["num_gpu_blocks"] * rank["block_size"])
+        report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+        assert report["completed_requests"] == 1
+        assert report["total_output_tokens"] == 4
+        assert report["per_request"][0]["terminal_status"] == "completed"
+        assert report["per_request"][0]["output_length"] == 4
+    # Same saturated cache and byte budget: context is the limiting bound.
+    assert capacities == [131072, 131072]
+    assert byte_budgets[0] == byte_budgets[1]
+
+
 def _native(public, requests):
     from aisim import _runtime
 

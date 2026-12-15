@@ -20,6 +20,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     PrivateAttr,
+    SerializationInfo,
     StrictBool,
     field_validator,
     model_serializer,
@@ -1276,6 +1277,32 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any, info: SerializationInfo):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers):
+            if "context_length" not in self.model_fields_set:
+                payload.pop("context_length", None)
+            elif (
+                info.exclude_defaults
+                and self.context_length == "max"
+                and (info.include is None or "context_length" in info.include or "__all__" in info.include)
+                and (
+                    info.exclude is None
+                    or (
+                        info.exclude.get("context_length", info.exclude.get("__all__")) not in (True, ...)
+                        if isinstance(info.exclude, Mapping)
+                        else "context_length" not in info.exclude and "__all__" not in info.exclude
+                    )
+                )
+            ):
+                # Here the schema default is an authored reservation policy.
+                # Compact dumps must not turn explicit "max" into omission.
+                payload["context_length"] = self.context_length
+        return payload
 
     @field_validator("model", "hardware")
     @classmethod

@@ -1331,7 +1331,7 @@ pub struct EngineConfig {
     /// Optional prompt-plus-output token limit for every backend.
     /// Prompts at or above the limit are rejected; generation stops at the limit.
     /// For afd, None preserves the undeclared memory window; EngineFactory
-    /// derives the runtime scheduler limit from the provider's isl + osl.
+    /// derives the runtime scheduler limit with role-specific SGLang headroom.
     pub max_model_len: Option<usize>,
     /// Maximum concurrently runnable sequences. JSON null removes the explicit
     /// limit; SGLang then derives its request capacity from KV and context size.
@@ -1697,15 +1697,54 @@ impl EngineConfig {
             && let TimingModelConfig::External { provider, config } = &self.timing_model
             && matches!(provider.as_str(), "afd" | "aic-afd")
         {
-            self.max_model_len = Some(Self::afd_workload_window(config)?);
+            let (isl, osl) = Self::afd_workload_lengths(config)?;
+            // SGLang reserves positions for admission and generation. Keep
+            // these runtime limits separate from workload-sized KV memory.
+            let required_window = match self.worker_type {
+                WorkerType::Prefill => isl + 7,
+                WorkerType::Decode => isl + osl + 2,
+                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+            };
+            let window = match self.worker_type {
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => required_window.max(isl + osl),
+                _ => required_window,
+            };
+            self.max_model_len =
+                Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
     }
 
-    /// Read only the AFD workload needed to resolve an undeclared scheduler
-    /// window. Borrowing the descriptor avoids cloning the model/estimator data.
+    /// Capture the omitted-window policy before resolving the runtime window.
+    /// Timing reference lengths need not describe the requests being replayed.
+    pub(crate) fn afd_request_kv_capacity(&self) -> Result<Option<usize>> {
+        if self.max_model_len.is_none()
+            && self.afd.is_some()
+            && matches!(&self.timing_model, TimingModelConfig::External { provider, .. }
+                if matches!(provider.as_str(), "afd" | "aic-afd"))
+        {
+            Ok(Some(
+                self.num_gpu_blocks
+                    .checked_mul(self.block_size)
+                    .context("AFD KV capacity exceeds usize range")?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Recognize legacy scheduler declarations, which omitted headroom.
+    #[cfg(any(feature = "python", test))]
     pub(crate) fn afd_workload_window(timing: &serde_json::Value) -> Result<usize> {
+        let (isl, osl) = Self::afd_workload_lengths(timing)?;
+        usize::try_from(isl + osl).context("AFD workload window exceeds usize range")
+    }
+
+    /// Borrow the workload without cloning the model/estimator descriptor.
+    fn afd_workload_lengths(timing: &serde_json::Value) -> Result<(u64, u64)> {
         #[derive(Deserialize)]
         struct Workload {
             isl: u32,
@@ -1716,8 +1755,7 @@ impl EngineConfig {
             workload.isl > 0 && workload.osl > 0,
             "AFD isl/osl must be positive"
         );
-        usize::try_from(u64::from(workload.isl) + u64::from(workload.osl))
-            .context("AFD scheduler window exceeds usize range")
+        Ok((u64::from(workload.isl), u64::from(workload.osl)))
     }
 
     /// The public G2 exception requires the complete canonical cost identity;
