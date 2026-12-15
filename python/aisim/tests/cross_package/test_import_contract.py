@@ -153,6 +153,7 @@ CORE_SDK_LEAF_MODULES = [
     "step_estimate",
     "system_spec",
     "utils",
+    "version_policy",
     "work_delta.field",
     "work_delta.planner",
     "work_delta.solver",
