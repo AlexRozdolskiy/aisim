@@ -92,6 +92,7 @@ from aisim_core.sdk.common import (
 )
 from aisim_core.sdk.config import validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
@@ -4194,7 +4195,11 @@ def estimate_kv_cache(
             or reserved_bytes
             or encoder_parallel is not None
         ):
-            raise ValueError(
+            # Builders use plain ValueError for validation and NotImplementedError
+            # for capability refusals. Do not give unexpected faults or specialized
+            # errors (such as invalid caller controls) the skippable refusal type.
+            error_type = ModelBuildRefusal if type(exc) in (ValueError, NotImplementedError) else ValueError
+            raise error_type(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc

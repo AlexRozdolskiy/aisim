@@ -24,7 +24,7 @@ import pandas as pd
 
 from aisim_core.sdk import common
 from aisim_core.sdk.config import RuntimeConfig, has_video_input
-from aisim_core.sdk.errors import UnsupportedVisionFamilyError
+from aisim_core.sdk.errors import UnsupportedTensorParallelMemoryError, UnsupportedVisionFamilyError
 from aisim_core.sdk.inference_summary import InferenceSummary
 from aisim_core.sdk.models import BaseModel
 from aisim_core.sdk.perf_database import PerfDatabase
@@ -2583,6 +2583,11 @@ class BaseBackend:
         family = model.model_family
         coeffs_table = self.ACTIVATION_COEFFICIENTS
         coeffs = coeffs_table.get(family, coeffs_table.get("default", {1: 10, 2: 6, 4: 5, 8: 5}))
+        if tp_clamped not in coeffs:
+            raise UnsupportedTensorParallelMemoryError(
+                f"activation-memory estimate does not support tp_size={model.config.tp_size} "
+                f"for model_family={family!r}; coefficient widths={sorted(coeffs)} (TP clamped at 8)"
+            )
         activations = 2 * num_tokens * h * coeffs[tp_clamped]
 
         # MoE block-scale dispatch workspace (only for families that pay this cost).
