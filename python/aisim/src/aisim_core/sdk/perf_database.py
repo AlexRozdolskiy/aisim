@@ -235,7 +235,7 @@ def hardware_systems_paths() -> list[str]:
         # The environment names a directory, even when its literal name is
         # "default". Only SDK entries interpret that spelling as a token.
         env_root = os.path.abspath(os.path.expanduser(env_root))
-    if active is None:
+    if active is None or isinstance(active, _DefaultSystemsPaths):
         active = [] if env_root is None else [env_root]
     elif env_root is not None and not isinstance(active, _ExplicitSystemsPaths) and _is_default_systems_roots(active):
         active = [env_root]

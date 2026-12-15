@@ -24,7 +24,6 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
-from functools import lru_cache
 from importlib import resources as pkg_resources
 from pathlib import Path
 from typing import Any
@@ -1130,7 +1129,11 @@ def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
         roots = tuple(
             hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
         )
-    return _resolve_forward_pass_systems_paths(roots)
+    resolved = _resolve_forward_pass_systems_paths(roots, require_directories=packed is None)
+    for root in resolved:
+        if os.path.exists(root) and not os.path.isdir(root):
+            raise ValueError(f"forward-pass systems path is not a directory: {root}")
+    return resolved
 
 
 def _first_snapshot_hardware_root(roots: list[str], system: str, *, fallback_root: str | None = None) -> list[str]:
@@ -1170,15 +1173,23 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
 
 def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
     """Native capacity's release and hardware, separate from restored timings."""
-    from aisim_core.sdk.perf_database import get_version_slots
+    from aisim.sweeper.forward_pass_estimator import resolve_estimator_policy_alias
 
+    # Resolve against the authored policy before default tokens or relocated
+    # paths become hardware roots. Packed tables are not fleet policy.
+    policy = dict(config)
+    resolve_estimator_policy_alias(policy, "snapshot capacity")
+    version = policy.get("backend_version")
+    timing_version = config.get("timing_backend_version")
+    if timing_version not in (None, UNKNOWN_IDENTITY):
+        timing_policy = {**config, "backend_version": timing_version}
+        resolve_estimator_policy_alias(timing_policy, "snapshot timing")
+        if timing_policy["backend_version"] != version:
+            raise ValueError(
+                f"capacity_backend_version ({version!r}) conflicts with the snapshot "
+                f"backend_version ({timing_version!r}, resolved to {timing_policy['backend_version']!r})"
+            )
     roots = _snapshot_systems_paths(config)
-    version = config.get("backend_version")
-    if version in {"current", "previous", "next"}:
-        slots = get_version_slots(config["system"], config["backend"], systems_paths=roots, snapshot_backed=True)
-        if slots is None or version not in slots:
-            raise ValueError(f"cannot resolve snapshot capacity version {version!r} on {config['system']}")
-        version = slots[version]
     return {
         "systems_path": _first_snapshot_hardware_root(
             roots,
@@ -1192,10 +1203,7 @@ def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
-@lru_cache(maxsize=128)
-def _learned_binding_version(path: str, source_digest: str | None, modified_ns: int, size: int, checkpoint: bool):
-    # Retain only one scalar per source revision, not a forest per candidate.
-    # Core independently checks the complete identity and source digest.
+def _learned_binding_version(path: str, checkpoint: bool):
     document = json.loads(Path(path).read_text())
     metadata = document if checkpoint else document.get("metadata")
     identity = metadata.get("identity") if isinstance(metadata, dict) else None
@@ -1217,10 +1225,17 @@ def _learned_bound_backend_version(config: ForwardPassPerfModelConfig | Mapping[
     if source is None:
         return None
     path = Path(source) / "manifest.json" if checkpoint else Path(source)
-    stat = path.stat()
-    return _learned_binding_version(
-        str(path.absolute()), settings.get("source_sha256"), stat.st_mtime_ns, stat.st_size, checkpoint
-    )
+    from aisim_core.data.ensure import _download_budgets
+
+    # Candidates within one immutable request share the scalar binding. A new
+    # request must reopen local sources, even when size and mtime are unchanged.
+    request = _download_budgets.get()
+    key = (str(path.absolute()), settings.get("source_sha256"), checkpoint)
+    if request is None:
+        return _learned_binding_version(key[0], checkpoint)
+    if key not in request.learned_bindings:
+        request.learned_bindings[key] = _learned_binding_version(key[0], checkpoint)
+    return request.learned_bindings[key]
 
 
 def _ensure_dataset(

@@ -652,7 +652,11 @@ def _materialize_one(
             )
             snapshot_constrained = config.search_space.snapshot_version_alias is not None or any(
                 spec.config.get("estimator_config", {}).get("state_snapshot")
-                and spec.backend_version not in (None, UNKNOWN_IDENTITY)
+                and (
+                    spec.backend_version not in (None, UNKNOWN_IDENTITY)
+                    or config.search_space.requested_backend_version(selection["backend"])
+                    not in (None, "current", "previous", "next")
+                )
                 for spec in forward_pass_estimators.values()
             )
             backend_version = (

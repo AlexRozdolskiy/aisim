@@ -8914,3 +8914,47 @@ def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
         assert suggestion.selection["decode_max_num_batched_tokens"] == 64
         deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
         assert deployment.prefill_engine_args["max_num_batched_tokens"] == 64
+
+
+def test_relocated_grouped_snapshot_falls_back_to_bundled_hardware(grouped_case, tmp_path):
+    from aisim import _runtime
+    from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_execution_spec
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    profile, root = grouped_case
+    raw = _prediction(profile, root)
+    raw["engine"]["transfer_policy"] = []
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    config = {
+        key: value
+        for key, value in spec.backend_deployment.agg_engine_args["timing_model"]["config"].items()
+        if key not in {"gpu_memory_utilization", "cuda_graph_reserved_bytes"}
+    }
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        saved = perf.save_state_snapshot(tmp_path / "packed", include_perf_db=True)
+    finally:
+        perf.close()
+    root.rename(tmp_path / "old-host-files")
+    assert not root.exists()
+    raw["engine"]["systems_paths"] = [str(root)]
+    raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"] = saved["estimator_config"]
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=64, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    # Bundled hardware: floor(4096 * .9) - the fixture's 200 reserved bytes.
+    assert rank["kv_cache_capacity_bytes"] == 3486
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 2
+    finally:
+        runner.close()
+    rank.pop("kv_cache_capacity_bytes")
+    rank.pop("kv_cache_groups", None)
+    rank["timing_model"]["config"]["systems_paths"] = [str(root)]
+    assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 2
+    invalid_root = tmp_path / "file-instead-of-directory"
+    invalid_root.write_text("not a systems directory")
+    rank["timing_model"]["config"]["systems_paths"] = [str(invalid_root)]
+    with pytest.raises(RuntimeError, match="not a directory"):
+        _runtime.run_replay_json(json.dumps(wire))

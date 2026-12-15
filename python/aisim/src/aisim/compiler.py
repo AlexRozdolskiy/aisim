@@ -261,7 +261,10 @@ def _pin_estimator_version_aliases(
                 other.timing.estimator_config if other.timing.estimator_config is not None else engine.estimator_config
             )
         )
-        and saved.get("backend_version") not in {None, UNKNOWN_IDENTITY}
+        and (
+            saved.get("backend_version") not in {None, UNKNOWN_IDENTITY}
+            or deployment.backend_version not in {None, UNKNOWN_IDENTITY, "current", "previous", "next"}
+        )
         for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
     )
     resolving_alias = deployment.backend_version in {"current", "previous", "next"}
@@ -1551,7 +1554,35 @@ def _worker_engine_args(
             # Custom timing has no release policy of its own. Capacity uses
             # the same agreed snapshot identity as automatic KV transfers.
             payload["aic_backend_version"] = _kv_sizing_backend_version(engine, worker, role)
-            payload = materialize_aic_num_gpu_blocks(payload)
+            from aisim_core.sdk.perf_database import _fresh_system_spec, hardware_systems_paths
+
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            snapshot_constrained = any(
+                saved_snapshot_config(
+                    other.timing.estimator_config
+                    if other.timing.estimator_config is not None
+                    else engine.estimator_config
+                )
+                for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
+                if other is not None and not is_afd_worker(other) and other.timing.type == "default"
+            )
+            if snapshot_constrained:
+                from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+                roots = _snapshot_hardware_systems_paths(
+                    {
+                        "system": worker.hardware or engine.hardware,
+                        "systems_paths": worker.timing.systems_paths
+                        or engine.systems_paths
+                        or hardware_systems_paths(),
+                    }
+                )
+                payload["systems_path"] = roots
+                with _fresh_system_spec(worker.hardware or engine.hardware, roots):
+                    payload = materialize_aic_num_gpu_blocks(payload)
+            else:
+                payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
             "aic_backend_version",
@@ -1592,7 +1623,9 @@ def _worker_engine_args(
         # the capacity default, and an expanded ambient root would override it.
         dataset_pinned = pin_from_environment() is not None
         preserve_snapshot_roots = bool(saved) and (
-            dataset_pinned or _packed_snapshot_systems_root(estimator_config) is not None
+            dataset_pinned
+            or saved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+            or _packed_snapshot_systems_root(estimator_config) is not None
         )
         # Keep an explicit default through construction: expanding it twice
         # lets the SDK mistake the composed root for an unset-root expansion.

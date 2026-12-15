@@ -3474,9 +3474,12 @@ def test_snapshot_explicit_default_policy_survives_compilation_and_capacity(
 
 
 @pytest.mark.parametrize("command,inferred", [("predict", False), ("predict", True), ("recommend", False)])
-@pytest.mark.parametrize("requested", [None, "current", "0.5.23"])
 @pytest.mark.parametrize("alias_binding", [False, True])
-@pytest.mark.parametrize("snapshot_binding", ["current", "0.5.23"])
+@pytest.mark.parametrize(
+    "requested,snapshot_binding",
+    [(requested, saved) for requested in (None, "current", "0.5.23") for saved in ("current", "0.5.23")]
+    + [("0.5.23", "unknown")],
+)
 def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(
     tmp_path, command, requested, alias_binding, snapshot_binding, inferred
 ):
@@ -3529,6 +3532,12 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(
         assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == binding
         assert candidate.config["backend_version"] == "0.5.23"
         assert candidate.prediction_config["engine"]["backend_version"] == "0.5.23"
+        deployment = prediction_to_replay_spec(
+            CorePredictionConfig.model_validate(candidate.prediction_config)
+        ).backend_deployment
+        assert deployment.backend_version == "0.5.23"
+        assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == binding
+        assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == snapshot_binding
         saved = json.loads(json.dumps(candidate.prediction_config))
         replayed = _replay(saved)
         assert replayed.metrics["completed_requests"] == 8
@@ -5483,3 +5492,281 @@ def test_mixed_mode_search_keeps_snapshot_release_for_aggregate_learned_branch(t
         assert runner.run(prepared.replay_spec).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("requested", ["current", "0.32.0"])
+def test_recommend_snapshot_topology_keeps_policy_separate_from_hardware(tmp_path, requested):
+    model = _synthetic_alias_model(tmp_path)
+    snapshots = {
+        role: _synthetic_alias_snapshot(tmp_path, model, role, "0.32.0", backend="vllm")
+        for role in ("prefill", "decode")
+    }
+    policy = tmp_path / "policy-only"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    hardware = _policy_root(tmp_path / "hardware", current="0.35.0")
+    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw = _planner_request(snapshots["decode"])
+    raw["engine"].update(model=model, backend_version=requested, systems_paths=[str(policy), str(hardware)])
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshots[role])}}},
+        )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+def test_rootless_fitted_snapshot_compiles_on_cold_offline_cache(tmp_path, monkeypatch):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AISIM_OP_LATENCY_LOCAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold"))
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("fitted snapshot composed default operation data"),
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert not spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"]
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("capacity_version", ["0.30.0", "previous", "0.32.0"])
+def test_native_snapshot_checks_capacity_release(tmp_path, capacity_version):
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm", deployment_limits={})
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0", previous="0.30.0")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0", systems_paths=[str(hardware)])
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE))
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.pop("num_gpu_blocks", None)
+    rank["timing_model"]["config"]["capacity_backend_version"] = capacity_version
+    if capacity_version == "0.32.0":
+        assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+    else:
+        with pytest.raises(RuntimeError, match="capacity_backend_version.*conflicts"):
+            _runtime.run_replay_json(json.dumps(wire))
+
+
+def test_native_snapshot_next_uses_default_policy_before_hardware(tmp_path, monkeypatch):
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "next", backend="vllm", deployment_limits={})
+    policy = _policy_root(tmp_path / "default-policy", current="0.30.0")
+    for release in ("0.32.0", "0.35.0"):
+        path = policy / "data" / _SYSTEM / "gemm" / "vllm" / release
+        path.mkdir(parents=True)
+        (path / "gemm_perf.parquet").touch()
+    # Make symbolic default point at this local systems policy without
+    # claiming the systems directory is a published dataset layout.
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_backend_version",
+        lambda system, backend, requested, **kwargs: get_version_slots(
+            system, backend, systems_paths=[str(policy)], snapshot_backed=True
+        )[requested],
+    )
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="next", systems_paths=["default"])
+    raw["engine"]["workers"]["aggregated"].update(parallelism=deepcopy(_DECODE_SHAPE))
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.pop("num_gpu_blocks", None)
+    config = rank["timing_model"]["config"]
+    config.pop("capacity_backend_version", None)
+    config["systems_paths"] = ["default"]
+    releases = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        releases.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+    # The authored policy's greatest measured release is 0.35.0; packaged
+    # hardware policy must not replace it with its own current release.
+    assert releases and set(releases) == {"0.35.0"}
+
+
+def test_unknown_snapshots_with_fixed_capacity_need_no_previous_slot(tmp_path):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshots = {
+        role: _synthetic_alias_snapshot(tmp_path, model, role, "unknown", backend="vllm")
+        for role in ("prefill", "decode")
+    }
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    raw = _planner_request(snapshots["decode"])
+    raw["engine"].update(model=model, systems_paths=[str(hardware)])
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshots[role])}}},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="previous"))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    for role in ("prefill", "decode"):
+        assert wire["spec"]["engine"][role]["rank"]["timing_model"]["config"]["backend_version"] == "unknown"
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_path, monkeypatch):
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "snapshot-policy", current="0.32.0")
+    hardware = _policy_root(tmp_path / "prefill-hardware", current="0.35.0")
+    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=model, backend_version="current", systems_paths=[str(hardware)])
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(policy)]
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    )
+    releases = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        releases.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.prefill_engine_args["num_gpu_blocks"] > 0
+    assert releases and set(releases) == {"0.32.0"}
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+
+
+def test_standalone_fitted_capacity_preserves_flat_hardware_root(tmp_path, monkeypatch):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    config = {
+        "model": model,
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "backend_version": "0.32.0",
+        "worker_type": "aggregated",
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    raw = {
+        "timing_model": {"type": "external", "provider": "aic", "config": config},
+        "systems_path": str(hardware),
+        "block_size": _BLOCK,
+        "max_model_len": 256,
+    }
+    roots = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        roots.append(kwargs["systems_path"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    monkeypatch.setattr(
+        "aisim.sweeper.forward_pass_estimator.resolve_estimator_preflight",
+        lambda *a, **k: pytest.fail("explicit flat hardware triggered ambient preflight"),
+    )
+    assert materialize_aic_num_gpu_blocks(raw)["num_gpu_blocks"] > 0
+    assert roots == [[str(hardware)]]
+
+
+def test_nested_learned_capacity_resolves_singular_timing_policy(tmp_path):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0")
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+        },
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.pop("num_gpu_blocks")
+    timing = rank["timing_model"]["config"]
+    timing.update(backend_version="current", systems_path=str(hardware))
+    timing.pop("systems_paths", None)
+    timing.pop("capacity_backend_version", None)
+    spec = replace(
+        spec, backend_deployment=replace(spec.backend_deployment, backend_version=None, agg_engine_args={"rank": rank})
+    )
+    actual = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    config = actual["spec"]["engine"]["rank"]["timing_model"]["config"]
+    assert config["backend_version"] == "current"
+    assert config["capacity_backend_version"] == "0.32.0"
+
+
+@pytest.mark.parametrize("disagree", [False, True])
+def test_unknown_snapshot_inherits_previous_from_afd_pools(tmp_path, disagree):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, version = _snapshot_with_afd_companion(tmp_path, known_version=False)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    pool = Path(raw["engine"]["systems_paths"][0])
+    # Prefill's policy deliberately has no previous slot. Both AFD pools
+    # advertise a distinct current and agree on their measured previous.
+    doc = {"defaults": {"sglang": {"current": "unused-current", "previous": version}}}
+    if disagree:
+        doc["overrides"] = {_SYSTEM: {"sglang": {"current": "unused-current", "previous": "0.5.21"}}}
+        decode = deepcopy(spec.backend_deployment.decode_engine_args)
+        decode["afd"]["f_system"] = "b200_sxm"
+        shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", pool)
+    else:
+        decode = spec.backend_deployment.decode_engine_args
+    (pool / "query_versions.yaml").write_text(yaml.safe_dump(doc))
+    spec = replace(
+        spec, backend_deployment=replace(spec.backend_deployment, backend_version="previous", decode_engine_args=decode)
+    )
+    if disagree:
+        with pytest.raises(ValueError, match="backend versions resolve differently across AFD pools"):
+            _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    else:
+        actual = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+        assert actual["spec"]["engine"]["prefill"]["rank"]["timing_model"]["config"]["backend_version"] == "unknown"
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            assert runner.run(spec).metrics["completed_requests"] == 8
+        finally:
+            runner.close()

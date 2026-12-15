@@ -58,6 +58,7 @@ from aisim_core.data.fetch import (
     Selection,
     SelectionError,
     Transport,
+    _open_accounted_stream,
     _received_bytes,
     _ReceivedStream,
     _resolve_source,
@@ -356,7 +357,6 @@ class _FleetCountingTransport:
     def __init__(self, transport: Transport, reserve=None):
         self.transport = transport
         self._downloaded = 0
-        self._legacy_transfer_lock = threading.Lock()
         self._lock = threading.Lock()
         self._reserve = reserve
         self._max_bytes = None
@@ -400,17 +400,12 @@ class _FleetCountingTransport:
                 self._reserve()
                 self._reserve = None
             self._reserved += reservation
-        # Cover eager legacy openers too: their network I/O may happen before
-        # they return an iterator. Local stream counters permit parallel reads.
-        self._legacy_transfer_lock.acquire()
-        locked = True
-        before = getattr(self.transport, "received_bytes", None)
         stream = None
         yielded = charged = 0
 
         def charge():
             nonlocal charged, reservation
-            received = _received_bytes(self.transport, stream, before, yielded)
+            received = _received_bytes(self.transport, stream, None, yielded)
             progress.received_bytes = received
             with self._lock:
                 delta = received - charged
@@ -420,7 +415,7 @@ class _FleetCountingTransport:
                 self._reserved -= released
             charged = received
 
-        try:
+        def check_budget():
             # Legacy transfers waiting on the serialization lock may have
             # been admitted before a preceding retry exhausted the allowance.
             with self._lock:
@@ -432,10 +427,9 @@ class _FleetCountingTransport:
                         f"aisim data fetch --category op-latency --repo {repo}",
                         already_downloaded=self._downloaded,
                     )
-            stream = self.transport.open_file(repo, sha, path)
-            if hasattr(stream, "received_bytes") or before is None:
-                self._legacy_transfer_lock.release()
-                locked = False
+
+        try:
+            stream = _open_accounted_stream(self.transport, repo, sha, path, before_open=check_budget)
             for chunk in stream:
                 yielded += len(chunk)
                 charge()
@@ -450,8 +444,6 @@ class _FleetCountingTransport:
                 finally:
                     with self._lock:
                         self._reserved -= reservation
-                    if locked:
-                        self._legacy_transfer_lock.release()
 
 
 def _fetch_all(
@@ -499,7 +491,27 @@ def _fetch_all(
             continue
         if offline or transport is None:
             raise OfflineMissingError([path])
-        cache.store(
-            repo, sha, path, transport.open_file(repo, sha, path), PlannedFile(path, None, None, "catalog", False)
-        )
+        probe = getattr(transport, "file_size", None)
+        size = probe(repo, sha, path) if probe is not None else None
+        observed = transport.downloaded_bytes
+        if size is not None and observed + size > max_bytes:
+            raise DataTooLargeError(
+                observed + size,
+                max_bytes,
+                f"aisim data fetch --category op-latency --repo {repo}",
+                already_downloaded=observed,
+            )
+        # A probe reserves budget; it is not an integrity declaration. Legacy
+        # lookup contents still authenticate themselves via embedded checksums.
+        transport.limit(max_bytes, [PlannedFile(path, size, None, "catalog", False)])
+        lookup = PlannedFile(path, None, None, "catalog", False)
+        cache.store(repo, sha, path, transport.open_file(repo, sha, path), lookup)
+        observed = transport.downloaded_bytes
+        if observed > max_bytes:
+            raise DataTooLargeError(
+                observed,
+                max_bytes,
+                f"aisim data fetch --category op-latency --repo {repo}",
+                already_downloaded=observed,
+            )
     return cache.commit_root(repo, sha), sha

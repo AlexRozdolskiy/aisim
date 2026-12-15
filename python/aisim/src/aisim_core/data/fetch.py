@@ -274,6 +274,89 @@ def _received_bytes(transport, stream, before, yielded):
     return max(yielded, received)
 
 
+_TRANSFER_LOCKS = {}
+_TRANSFER_LOCKS_GUARD = threading.Lock()
+
+
+def _acquire_transfer_lock(source):
+    # Keep one lock per live underlying transport, including slotted and
+    # unhashable transports. Callers hold the source alive until release, so
+    # its identity cannot be reused while a holder or waiter owns this entry.
+    key = id(source)
+    with _TRANSFER_LOCKS_GUARD:
+        entry = _TRANSFER_LOCKS.get(key)
+        if entry is None:
+            entry = _TRANSFER_LOCKS[key] = [threading.RLock(), 0]
+        entry[1] += 1
+
+    def forget():
+        with _TRANSFER_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _TRANSFER_LOCKS[key]
+
+    try:
+        entry[0].acquire()
+    except BaseException:
+        forget()
+        raise
+
+    def release():
+        entry[0].release()
+        forget()
+
+    return release
+
+
+def _open_accounted_stream(transport, repo, sha, path, *, before_open=None):
+    """Make legacy aggregate counters transfer-local, including eager failures.
+
+    Coordinate on the underlying transport across wrappers and independent
+    callers. Stream-local transports hold the lock only while opening, so
+    their downloads remain concurrent. Idle transports retain no lock state.
+    """
+    counted = _ReceivedStream()
+
+    def transfer():
+        source = transport
+        while getattr(source, "transport", None) is not None:
+            source = source.transport
+        release = _acquire_transfer_lock(source) if getattr(transport, "received_bytes", None) is not None else None
+        before = getattr(transport, "received_bytes", None)
+        stream = None
+        yielded = 0
+        opened = False
+
+        def charge():
+            counted.progress.received_bytes = _received_bytes(transport, stream, before, yielded) if opened else 0
+
+        try:
+            if before_open is not None:
+                before_open()
+            opened = True
+            stream = transport.open_file(repo, sha, path)
+            if release is not None and getattr(stream, "received_bytes", None) is not None:
+                release()
+                release = None
+            for chunk in stream:
+                yielded += len(chunk)
+                charge()
+                yield chunk
+        finally:
+            try:
+                if close := getattr(stream, "close", None):
+                    close()
+            finally:
+                try:
+                    charge()
+                finally:
+                    if release is not None:
+                        release()
+
+    counted.iterator = transfer()
+    return counted
+
+
 class HfTransport:
     """Hugging Face dataset transport (``huggingface_hub`` is imported lazily).
 
@@ -761,7 +844,7 @@ class _Planner:
             charged = received
 
         try:
-            stream = self.transport.open_file(plan.repo, plan.revision, ref.path)
+            stream = _open_accounted_stream(self.transport, plan.repo, plan.revision, ref.path)
             for chunk in stream:
                 yielded += len(chunk)
                 charge()
@@ -929,7 +1012,7 @@ def fetch(
         ):
             raise BudgetExceededError(result_plan, max_bytes, downloaded_bytes=downloaded)
         before = getattr(transport, "received_bytes", None)
-        stream = transport.open_file(repo, sha, f.path)
+        stream = _open_accounted_stream(transport, repo, sha, f.path)
         _, size = cache.store(repo, sha, f.path, stream, f)
         downloaded += _received_bytes(transport, stream, before, size)
         f.cached = True

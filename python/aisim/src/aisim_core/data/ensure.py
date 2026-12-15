@@ -80,6 +80,7 @@ from aisim_core.data.fetch import (
     SelectionError,
     Transport,
     _load_entry_manifests,
+    _open_accounted_stream,
     _received_bytes,
     _ReceivedStream,
     _resolve_source,
@@ -112,6 +113,7 @@ class _RequestData:
     downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
     revisions: dict[tuple[str, str], str] = field(default_factory=dict)
     preflight_cache: dict[tuple, Any] = field(default_factory=dict)
+    learned_bindings: dict[tuple, str | None] = field(default_factory=dict)
     shared_path: str | None = None
     directory: tempfile.TemporaryDirectory | None = None
 
@@ -872,7 +874,7 @@ class _CountingTransport:
             charged = received
 
         try:
-            stream = self.transport.open_file(repo, sha, path)
+            stream = _open_accounted_stream(self.transport, repo, sha, path)
             for chunk in stream:
                 yielded += len(chunk)
                 charge()

@@ -573,6 +573,17 @@ impl AicTimingConfig {
     }
 
     fn validate_capacity_backend_version(&self) -> Result<()> {
+        if self.estimator_config.contains_key("state_snapshot")
+            && let (Some(timing), Some(capacity)) =
+                (&self.backend_version, &self.capacity_backend_version)
+            && !["unknown", "current", "previous", "next"].contains(&timing.as_str())
+            && !["current", "previous", "next"].contains(&capacity.as_str())
+        {
+            ensure!(
+                timing == capacity,
+                "capacity_backend_version ({capacity}) conflicts with the snapshot backend_version ({timing})"
+            );
+        }
         // Saved and learned identities may retain an alias or an unknown
         // release. Ordinary timing and capacity must use the same selection.
         if self
@@ -2786,6 +2797,8 @@ fn aic_capacity_kwargs<'py>(
             "backend": config.backend,
             "backend_version": config.capacity_backend_version.as_deref()
                 .unwrap_or_else(|| config.resolved_backend_version()),
+            "timing_backend_version": config.backend_version,
+            "estimation_mode": config.estimation_mode,
             "systems_paths": roots,
             "estimator_config": config.estimator_config,
         });
@@ -8572,6 +8585,31 @@ mod tests {
             assert!(aic_capacity_kwargs(py, &config, &role).is_ok());
             assert_eq!(config.backend_version.as_deref(), Some("current"));
         });
+    }
+
+    #[test]
+    fn snapshot_capacity_rejects_conflicting_literal_release() {
+        for mode in [EstimationMode::OpLevel, EstimationMode::FpmLearned] {
+            let mut config = aic_config();
+            config.estimation_mode = Some(mode);
+            config.estimator_config.insert(
+                "state_snapshot".into(),
+                serde_json::json!({"path": "saved-state"}),
+            );
+            config.backend_version = Some("0.32.0".into());
+            config.capacity_backend_version = Some("0.30.0".into());
+            assert!(
+                config
+                    .validate_capacity_backend_version()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicts with the snapshot")
+            );
+            config.capacity_backend_version = Some("0.32.0".into());
+            config.validate_capacity_backend_version().unwrap();
+            config.backend_version = Some("unknown".into());
+            config.validate_capacity_backend_version().unwrap();
+        }
     }
 
     #[test]

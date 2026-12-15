@@ -317,7 +317,7 @@ def materialize_aic_num_gpu_blocks(
 
     if not snapshot_hardware and (
         (timing_system_roots and canonical_result is None)
-        or (canonical_result is not None and not resolved["systems_paths"])
+        or (canonical_result is not None and not resolved["systems_paths"] and not raw.get("systems_path"))
     ):
         from .sweeper.forward_pass_estimator import resolve_estimator_preflight
 

@@ -463,6 +463,30 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": _estimator_preflight_kwargs(search_space, role, backend)["systems_paths"]}
 
 
+def _snapshot_parallel_configs_for(search_space, role, *args, **kwargs):
+    """Topology sizing uses the snapshot's agreed release and selected hardware."""
+    snapshot = search_space.state_snapshot_role(role)
+    if snapshot is None:
+        return parallel_configs_for(*args, **kwargs)
+    from aisim_core.sdk.perf_database import _fresh_system_spec
+
+    from .forward_pass_estimator import resolve_estimator_policy_alias
+
+    policy = {
+        "system": search_space.hardware_sku_for(role),
+        "backend": kwargs["backend"],
+        "backend_version": kwargs.get("backend_version"),
+        "systems_paths": search_space.systems_paths_for(role),
+    }
+    # Unversioned fitted timing leaves release agreement to known companions;
+    # fixed capacity must not require a slot from its own hardware policy.
+    if snapshot.identity["backend_version"] != "unknown":
+        resolve_estimator_policy_alias(policy, role)
+    kwargs["backend_version"] = policy["backend_version"]
+    with _fresh_system_spec(policy["system"], kwargs["systems_paths"]):
+        return parallel_configs_for(*args, **kwargs)
+
+
 def _estimator_preflight_kwargs(search_space, role, backend):
     paths = search_space.systems_paths_for(role)
     from .forward_pass_estimator import resolve_estimator_preflight
@@ -659,10 +683,11 @@ def _heterogeneous_disagg_configs(
                     return fixed
             tokens, sequences, fraction, _ = _role_runtime(search_space, backend, role)
             blocks = getattr(search_space, f"{role}_block_size")
+            capacities = []
             for block_size in sorted(set(blocks)) if isinstance(blocks, list) else [blocks]:
                 try:
                     selected = estimator.resolve_shape(backend, role, shape, block_size)
-                    return (
+                    capacities.append(
                         estimate_kv_tokens(
                             shape,
                             model_name=search_space.model_name,
@@ -687,13 +712,15 @@ def _heterogeneous_disagg_configs(
                     if _TP_DIVISIBILITY.search(message) or "Invalid quantized MoE configuration" in message:
                         return 0
                     raise NoPerfDatabase(str(exc)) from exc
-            return 0
+            return max(capacities, default=0)
 
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():
         try:
             capacity_resolver = canonical_capacity if role in canonical_roles else fixed_capacity_resolver
-            configs = parallel_configs_for(
+            configs = _snapshot_parallel_configs_for(
+                search_space,
+                role,
                 search_space.model_name,
                 hardware,
                 gpu_budget=search_space.gpu_budget,
@@ -952,7 +979,9 @@ def _legal_parallel_configs(
             fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
-    return parallel_configs_for(
+    return _snapshot_parallel_configs_for(
+        search_space,
+        role,
         search_space.model_name,
         search_space.hardware_sku_for(role),
         gpu_budget=search_space.gpu_budget,
@@ -1102,7 +1131,9 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
         else:
             entries = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
             pinned = [_replica_from_dict(entry) for entry in entries] if entries else None
-            domain = parallel_configs_for(
+            domain = _snapshot_parallel_configs_for(
+                ss,
+                legacy_role,
                 ss.model_name,
                 ss.hardware_sku_for(legacy_role),
                 backend=backend,

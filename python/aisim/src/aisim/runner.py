@@ -919,7 +919,9 @@ def _materialize_deployment_role(
                 }
                 hardware[other_role] = (args or {}).get("aic_system")
                 policy_roots[other_role] = _timing_policy_systems_paths(identity, rank.get("systems_path"))
-        elif isinstance(rank, Mapping) and timing is None and other_role not in deployment.afd_roles:
+        elif other_role in deployment.afd_roles:
+            identities[other_role] = {"backend_version": deployment.backend_version}
+        elif isinstance(rank, Mapping) and timing is None:
             # The materializer defaults an omitted timing model to ordinary AIC.
             # Include that companion under the same ordinary data policy.
             identities[other_role] = {
@@ -948,6 +950,19 @@ def _materialize_deployment_role(
         for other_role, identity in identities.items():
             if identity.get("backend_version") in {None, UNKNOWN_IDENTITY}:
                 continue
+            if other_role in deployment.afd_roles:
+                from .sweeper.forward_pass_estimator import resolve_afd_pool_version
+
+                metadata = deployment.performance_model_metadata[other_role]
+                versions[other_role] = resolve_afd_pool_version(
+                    metadata["model"],
+                    deployment.backend,
+                    backend_version,
+                    metadata["hardware"],
+                    dict(active_roles)[other_role]["afd"],
+                    metadata,
+                )
+                continue
             policy = {**identity, "backend_version": backend_version, "systems_paths": policy_roots[other_role]}
             if policy.get("system") == UNKNOWN_IDENTITY:
                 policy["system"] = hardware[other_role]
@@ -972,7 +987,7 @@ def _materialize_deployment_role(
                 policy["backend_version"] = resolved_backend_versions[other_role]
             versions[other_role] = policy["backend_version"]
         require_agreed_backend_versions(versions)
-        backend_version = next(iter(versions.values()), backend_version)
+        backend_version = next(iter(versions.values()), None)
     authored_version = (
         bool(identities)
         and len(identities) == len(active_roles)
@@ -2217,64 +2232,60 @@ def _materialize_engine_role(
         prefill_context_parallel_size,
         f"engine provider {role} prefill context parallel size",
     )
-    if timing_config:
-        from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root, _snapshot_restore_config
+    # Native restoration owns packed timing rebasing. Retain authored policy
+    # roots until its capacity callback selects hardware and a concrete release.
+    if (
+        timing_config
+        and not num_gpu_blocks_is_explicit
+        and (
+            timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+            or (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+        )
+        and _recorded_kv_blocks(timing_config, rank) is None
+    ):
+        # Native construction restores the saved alias again. Keep the
+        # agreed memory release on the execution wire, outside its identity.
+        capacity_version = capacity_inputs.get("backend_version") or deployment_backend_version
+        if not capacity_version or capacity_version in {"current", "previous", "next"}:
+            from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
 
-        # Alias agreement above uses the request policy. Native restoration
-        # reads only the snapshot's timing inputs, without composing a fleet.
-        restored = _snapshot_restore_config(timing_config)
-        if (
-            not num_gpu_blocks_is_explicit
-            and (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
-            # Recorded fitted capacity needs no hardware lookup, including
-            # when authored roots refer to another machine.
-            and _recorded_kv_blocks(timing_config, rank) is None
-            and (
-                timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
-                or _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
+            policy = {
+                **timing_config,
+                "systems_paths": _timing_policy_systems_paths(timing_config, rank.get("systems_path")),
+            }
+            if capacity_version:
+                policy["backend_version"] = capacity_version
+            resolve_estimator_policy_alias(policy, role)
+            capacity_version = policy.get("backend_version")
+        rank["timing_model"] = {
+            **rank["timing_model"],
+            "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
+        }
+        if capacity_inputs and (timing_config.get("estimator_config") or {}).get("state_snapshot") is None:
+            # Standalone fitted timings own no operation root. The native
+            # capacity callback must use the same hardware Python sized,
+            # while backend_version retains the artifact's authored alias.
+            rank["timing_model"]["config"]["systems_paths"] = capacity_inputs["systems_paths"]
+        elif (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None and timing_config.get(
+            "backend_version"
+        ) not in {"current", "previous", "next"}:
+            from aisim_core.sdk.rust_engine_step import (
+                _packed_snapshot_systems_root,
+                _snapshot_hardware_systems_paths,
             )
-        ):
-            from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
-            restored = {
-                **restored,
-                "systems_paths": _snapshot_hardware_systems_paths(
+            if timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"} or (
+                _packed_snapshot_systems_root(timing_config.get("estimator_config")) is not None
+            ):
+                # Literal timing needs no remaining alias policy. Preserve the
+                # execution wire's selected hardware root, including flat roots
+                # on nested ranks, for native capacity reconstruction.
+                rank["timing_model"]["config"]["systems_paths"] = _snapshot_hardware_systems_paths(
                     {
                         **timing_config,
-                        "systems_paths": _timing_policy_systems_paths(timing_config, timing_config.get("systems_path")),
+                        "systems_paths": _timing_policy_systems_paths(timing_config, rank.get("systems_path")),
                     }
-                ),
-            }
-        if restored is not timing_config:
-            rank["timing_model"] = {**timing, "config": restored}
-        if (
-            not num_gpu_blocks_is_explicit
-            and (
-                timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
-                or (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
-            )
-            and _recorded_kv_blocks(timing_config, rank) is None
-        ):
-            # Native construction restores the saved alias again. Keep the
-            # agreed memory release on the execution wire, outside its identity.
-            capacity_version = capacity_inputs.get("backend_version") or deployment_backend_version
-            if not capacity_version or capacity_version in {"current", "previous", "next"}:
-                from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
-
-                policy = dict(timing_config)
-                if capacity_version:
-                    policy["backend_version"] = capacity_version
-                resolve_estimator_policy_alias(policy, role)
-                capacity_version = policy.get("backend_version")
-            rank["timing_model"] = {
-                **rank["timing_model"],
-                "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
-            }
-            if capacity_inputs and (timing_config.get("estimator_config") or {}).get("state_snapshot") is None:
-                # Standalone fitted timings own no operation root. The native
-                # capacity callback must use the same hardware Python sized,
-                # while backend_version retains the artifact's authored alias.
-                rank["timing_model"]["config"]["systems_paths"] = capacity_inputs["systems_paths"]
+                )
     return {
         "dp_size": dp_size,
         "tensor_parallel_size": tensor_parallel_size,

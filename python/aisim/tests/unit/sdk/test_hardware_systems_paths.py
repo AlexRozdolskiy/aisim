@@ -78,11 +78,14 @@ def test_sdk_reset_restores_environment_without_resolving_default(tmp_path, monk
     assert perf_database.explicit_systems_paths() is None
     assert perf_database.hardware_systems_paths() == [str(tmp_path / "environment"), os.fspath(PACKAGED_SYSTEMS_DIR)]
 
-    # A literal default remains an explicit choice and takes priority over the environment.
+    # The SDK default marker follows the current environment even when its
+    # earlier expansion came from another cache. A concrete path stays pinned.
     with monkeypatch.context() as patch:
         patch.setattr(perf_database, "_default_systems_path", lambda: str(tmp_path))
         perf_database.set_systems_paths("default")
     assert perf_database.explicit_systems_paths() == [str(tmp_path)]
+    assert perf_database.hardware_systems_paths() == [str(tmp_path / "environment"), os.fspath(PACKAGED_SYSTEMS_DIR)]
+    perf_database.set_systems_paths([str(tmp_path)])
     assert perf_database.hardware_systems_paths() == [str(tmp_path), os.fspath(PACKAGED_SYSTEMS_DIR)]
 
 

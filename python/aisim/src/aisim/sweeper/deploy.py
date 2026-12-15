@@ -406,10 +406,28 @@ def build_backend_deployment(
         sample.get("kv_transfer_bytes_per_token") == "auto"
         or any(sample.get(f"{role}_kv_bytes_per_token") == "auto" for role in ("agg", "prefill", "decode"))
     ):
-        from .forward_pass_estimator import require_agreed_estimator_versions
+        from .forward_pass_estimator import require_agreed_estimator_versions, resolve_estimator_policy_alias
 
+        configs = {}
+        for role, spec in forward_pass_estimators.items():
+            policy = dict(spec.config)
+            if policy.get("system") == "unknown":
+                policy["system"] = _role_hardware_sku(sample, role)
+            authored = policy["backend_version"]
+            resolve_estimator_policy_alias(policy, role)
+            if authored != "unknown":
+                expected = policy
+                if backend_version != authored:
+                    expected = {**policy, "backend_version": backend_version}
+                    resolve_estimator_policy_alias(expected, role)
+                if policy["backend_version"] != expected["backend_version"]:
+                    raise ValueError(
+                        f"estimator backend_version {policy['backend_version']!r} "
+                        f"conflicts with deployment {backend_version!r}"
+                    )
+            configs[role] = policy
         release = require_agreed_estimator_versions(
-            {role: spec.config for role, spec in forward_pass_estimators.items()},
+            configs,
             hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
         )
         sample = {**sample, "_kv_geometry_backend_version": release or backend_version}

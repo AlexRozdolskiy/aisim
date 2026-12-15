@@ -1326,3 +1326,67 @@ def test_snapshot_policy_preserves_integrity_guards(published, tmp_path, monkeyp
         monkeypatch.setenv(ds.LOCAL_ENV, str(published))
     with pytest.raises(MissingDataError):
         ds.default_backend_version("h200_sxm", "vllm", "current")
+
+
+@pytest.mark.parametrize("probe", [False, True, "understated"])
+def test_legacy_lookup_files_obey_fleet_cap(published, tmp_path, probe):
+    from aisim_core.data.fetch import Cache, Selection, plan
+
+    # Legacy catalogs omit support; the complete lookup tables are downloaded
+    # separately after the operation fleet. Warm metadata to isolate their cost.
+    catalog_path = published / "catalog/dataset.json"
+    catalog = json.loads(catalog_path.read_bytes())
+    index_ref = catalog["categories"]["op-latency"]["index"]
+    index_path = published / index_ref["path"]
+    index = json.loads(index_path.read_bytes())
+    index.pop("support", None)
+    index_path.write_text(json.dumps(index))
+    import hashlib
+
+    index_ref.update(bytes=index_path.stat().st_size, sha256=hashlib.sha256(index_path.read_bytes()).hexdigest())
+    catalog_path.write_text(json.dumps(catalog))
+    cache = Cache(tmp_path / "legacy-cache")
+    fleet = plan(
+        Selection(category="op-latency", select_all=True),
+        repo="o/n",
+        revision=SHA,
+        cache=cache,
+        transport=DirTransport(published),
+    )
+    for path in ds._LOOKUP_FILES:
+        cached = cache.path_for("o/n", SHA, path)
+        cached.unlink(missing_ok=True)
+    cap = fleet.uncached_bytes
+
+    class Legacy(DirTransport):
+        def file_size(self, repo, sha, path):
+            if probe == "understated":
+                return 0
+            return (self.root / path).stat().st_size if probe else None
+
+    source = Legacy(published)
+    counted = ds._FleetCountingTransport(source)
+    with pytest.raises(DataTooLargeError):
+        ds._fetch_all("o/n", SHA, cache, offline=False, max_bytes=cap, transport=counted)
+    lookups_opened = [path for path in source.opened if path in ds._LOOKUP_FILES]
+    reject_before_open = probe is True
+    assert lookups_opened == ([] if reject_before_open else [ds._LOOKUP_FILES[0]])
+    assert counted.downloaded_bytes == cap + (
+        0 if reject_before_open else (published / ds._LOOKUP_FILES[0]).stat().st_size
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_hardware_marker_follows_environment_after_cache_change(tmp_path, monkeypatch, explicit):
+    from aisim_core.sdk import perf_database as db
+
+    old, current = tmp_path / "old", tmp_path / "current"
+    old.mkdir()
+    current.mkdir()
+    monkeypatch.setattr(db, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr(db, "_default_systems_path", lambda: str(old))
+    db.set_systems_paths([str(old)] if explicit else "default")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "new-cache"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(current))
+    ds.clear_default_systems_cache()
+    assert db.hardware_systems_paths()[0] == str(old if explicit else current)

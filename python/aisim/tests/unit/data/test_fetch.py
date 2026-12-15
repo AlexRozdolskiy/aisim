@@ -850,3 +850,63 @@ def test_support_discovery_checks_declared_cost_before_transferring(files, tmp_p
             max_bytes=len(files["support.parquet"]) - 1,
         )
     assert transport.opened == []
+
+
+@pytest.mark.parametrize("phase", ["artifact", "metadata", "ensure"])
+@pytest.mark.parametrize("eager", [False, True])
+def test_legacy_counter_is_shared_safely_across_requests(tmp_path, phase, eager):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from aisim_core.data.ensure import _CountingTransport
+
+    files = build_repo(tmp_path, models=("m1",))
+    selection = Selection(category="fpm", select_all=True)
+    caches = [Cache(tmp_path / f"cache-{i}") for i in range(2)]
+    if phase == "artifact":
+        for cache in caches:
+            plan(selection, repo=REPO, revision=SHA, transport=FakeTransport(files), cache=cache)
+        expected = len(files["fpm/m1/data.parquet"])
+    else:
+        expected = sum(map(len, files.values()))
+    opened, competing = Event(), Event()
+
+    class Legacy:
+        __slots__ = ("received_bytes",)
+        __hash__ = None
+
+        def __init__(self):
+            self.received_bytes = 0
+
+        def open_file(self, repo, sha, path):
+            def receive():
+                self.received_bytes += len(files[path])
+                if not opened.is_set():
+                    opened.set()
+                    assert competing.wait(timeout=10)
+                return iter([files[path]])
+
+            if eager:
+                return receive()
+
+            def chunks():
+                yield from receive()
+
+            return chunks()
+
+    shared = Legacy()
+
+    def download(index):
+        if index:
+            assert opened.wait(timeout=10)
+            competing.set()
+        transport = _CountingTransport(shared) if phase == "ensure" else shared
+        result = fetch(selection, repo=REPO, revision=SHA, transport=transport, cache=caches[index], max_bytes=expected)
+        charge = result.plan.metadata_bytes + result.downloaded_bytes
+        if phase == "ensure":
+            assert transport.downloaded_bytes == expected
+        return charge
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(download, range(2))) == [expected, expected]
+    assert shared.received_bytes == 2 * expected

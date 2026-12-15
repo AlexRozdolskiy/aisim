@@ -1316,3 +1316,41 @@ def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch,
             _DISAGG_DP1_CFG
         ]
     assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]
+
+
+def test_canonical_capacity_keeps_shape_that_fits_a_later_block_size(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    space = _config(
+        deployment_mode=["disagg"],
+        backend_version="current",
+        systems_paths=roots,
+        prefill_block_size=[32, 64],
+        decode_block_size=[32, 64],
+    ).search_space
+    active_block = {}
+    visited = []
+
+    def resolve(self, backend, role, shape, block_size):
+        active_block[shape] = block_size
+        visited.append((role, block_size))
+        return SimpleNamespace(backend_version="1.0", systems_paths=roots[:1])
+
+    def estimate(shape, **kwargs):
+        return {32: 128, 64: 2048}[active_block[shape]]
+
+    def enumerate_role(*args, worker_type, fixed_capacity_resolver, **kwargs):
+        return [_AGG_CFG] if fixed_capacity_resolver("trtllm", worker_type, _AGG_CFG.shape) > 1024 else []
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_tokens", estimate)
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", enumerate_role)
+    assert search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=1024) == [
+        _DISAGG_DP1_CFG
+    ]
+    assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]

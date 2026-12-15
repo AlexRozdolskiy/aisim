@@ -1005,3 +1005,52 @@ def test_ambient_sdk_default_still_uses_saved_source(native_dataset, monkeypatch
     assert res._ensure_dataset(replace(request, systems_paths=("default",)), None) is None
     perf_database.set_systems_paths([default_root])
     assert res._ensure_dataset(request, None) is None
+
+
+def test_replaced_learned_artifact_reopens_binding_in_new_request(tmp_path, monkeypatch):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.sdk import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import _ensure_dataset
+    from tests.unit.test_recommend_state_snapshot import _frozen_forest, _rank, _synthetic_alias_model
+
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    config = {
+        "model": _synthetic_alias_model(tmp_path),
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "worker_type": "aggregated",
+        "estimation_mode": "fpm_learned",
+        "backend_version": "current",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    document = json.loads(artifact.read_text())
+    document["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    artifact.write_text(json.dumps(document))
+    original = artifact.stat()
+    monkeypatch.setattr(
+        "aisim_core.data.ensure.ensure_data",
+        lambda *a, **k: SimpleNamespace(config={**config, "backend_version": "0.32.10"}),
+    )
+    pin = SimpleNamespace(saved_source=False)
+
+    def construct(expected):
+        with data_download_budget():
+            ensured = _ensure_dataset(config, pin)
+            assert ensured.config["backend_version"] == expected
+            model = RustForwardPassPerfModel.best_available(ensured.config)
+            try:
+                # Independent oracle: each frozen forest has one 5 ms leaf.
+                assert model.estimate_forward_pass_time_ms([_rank(4, 0, 0)]) == pytest.approx(5.0)
+            finally:
+                model.close()
+
+    construct("current")
+    document["metadata"]["identity"]["backend_version"] = "0.32.10"
+    artifact.write_text(json.dumps(document))
+    os.utime(artifact, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert artifact.stat().st_size == original.st_size
+    construct("0.32.10")

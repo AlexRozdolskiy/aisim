@@ -472,7 +472,7 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch, unkno
     monkeypatch.setattr(deploy_module, "estimate_kv_bytes_per_token", estimate)
     deployment = build_backend_deployment(
         sample,
-        backend_version=BACKEND_VERSION,
+        backend_version="0.5.14",
         forward_pass_estimators={role: ForwardPassEstimatorSpec(config=config) for role, config in configs.items()},
     )
 
@@ -855,3 +855,53 @@ def test_auto_dcp_cannot_shard_distinct_kv_heads(tmp_path):
     )
     with pytest.raises(ValueError, match="not exceed KV-head replication=1"):
         estimate_kv_bytes_per_token(str(tmp_path), tp_size=8, pp_size=1, dcp_size=2)
+
+
+@pytest.mark.parametrize("mapped", ["0.32.0", "0.30.0"])
+def test_standalone_learned_geometry_validates_alias_against_deployment(tmp_path, monkeypatch, mapped):
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    (tmp_path / "h200_sxm.yaml").write_text((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
+    (tmp_path / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: '{mapped}'}}}}\n")
+    sample = unroll_sample(
+        search_space=_space(
+            hardware_sku="h200_sxm", agg_native_host_offload={"num_host_blocks": 10}, agg_kv_bytes_per_token="auto"
+        ),
+        selection=_agg_selection(backend="vllm"),
+        parallel_config=AGG_MOE,
+    )
+    identity = {
+        "model": "example/model",
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "current",
+        "worker_type": "aggregated",
+        "estimation_mode": "fpm_learned",
+        "systems_paths": [str(tmp_path)],
+        "tp": 4,
+        "pp": 1,
+        "attention_dp": 1,
+        "moe_tp_size": 1,
+        "moe_ep_size": 4,
+    }
+    versions = []
+
+    def estimate(*args, **kwargs):
+        versions.append(kwargs["backend_version"])
+        return 100
+
+    monkeypatch.setattr(deploy_module, "estimate_kv_bytes_per_token", estimate)
+    kwargs = {
+        "backend_version": "0.32.0",
+        "forward_pass_estimators": {"agg": ForwardPassEstimatorSpec(config=identity)},
+    }
+    if mapped != "0.32.0":
+        with pytest.raises(ValueError, match="conflicts with deployment"):
+            build_backend_deployment(sample, **kwargs)
+        assert not versions
+    else:
+        deployment = build_backend_deployment(sample, **kwargs)
+        assert versions == ["0.32.0"]
+        assert deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "current"
+        assert deployment.backend_version == "0.32.0"
