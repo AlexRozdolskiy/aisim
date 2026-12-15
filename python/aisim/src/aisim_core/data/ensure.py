@@ -76,7 +76,14 @@ from aisim_core.data.fetch import (
     fetch_support,
     resolve_revision,
 )
-from aisim_core.data.fpm_library import PREDICTION_ROLES, STAGED_MARKER, _stageable_roots, staged_inputs_digest
+from aisim_core.data.fpm_library import (
+    PREDICTION_ROLES,
+    STAGED_MARKER,
+    FpmContractError,
+    _stageable_roots,
+    _system_definition,
+    staged_inputs_digest,
+)
 from aisim_core.data.loaders import LOADERS, FpmData, LoaderError
 from aisim_core.data.op_schema import DATA_PREFIX, QUERY_VERSIONS_NAME
 from aisim_core.data.op_tree import (
@@ -925,6 +932,31 @@ def _drop_generated_roots(config: Mapping[str, Any]) -> Mapping[str, Any]:
     return config if len(kept) == len(paths) else {**config, "systems_paths": kept}
 
 
+def _operation_inputs_required(config: Mapping[str, Any]) -> bool:
+    """Whether staging must resolve operation data; Rust owns estimator validation and selection."""
+    mode = config.get("estimation_mode", config.get("forward_model", "auto"))
+    speculation = config.get("speculation")
+    can_use_operations = mode == "auto" or config.get("fallback_policy") == "allow"
+    # Online auto and explicit modes allowing fallback must expose operation candidates regardless of cache
+    # warmth. Offline FPM staging can still use hardware alone when no feature requires operation timing.
+    if can_use_operations and os.environ.get("AISIM_DATA_OFFLINE", "").lower() not in {"1", "true", "yes"}:
+        return True
+    return mode == "op_level" or (
+        can_use_operations
+        and (
+            (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
+            or config.get("nextn", 0) != 0
+            or config.get("encoder_parallel") is not None
+            or config.get("afd_pool_role") is not None
+            or (config.get("backend") == "sglang" and config.get("dcp") not in (None, 1))
+            or config.get("moe_kernel_source") is not None
+            or config.get("enable_eplb", False)
+            or config.get("wideep_num_slots") is not None
+            or config.get("moe_backend") not in (None, "default")
+        )
+    )
+
+
 def _load(
     loader,
     category: str,
@@ -949,11 +981,39 @@ def _load(
             # the same inputs, not a different user root, so it must not key this materialization or shadow it.
             # With an op-latency pin the pinned root is the only source: no active root may fill a missing family.
             config = _drop_generated_roots(_drop_generated_library_path(config))
+            sources = list(config.get("systems_paths") or ())
+            if not isolate_roots:
+                from aisim_core.data.default_systems import DATASET_ENV
+                from aisim_core.sdk.perf_database import hardware_systems_paths
+                from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+                needs_operations = _operation_inputs_required(config)
+                if needs_operations:
+                    sources = _resolve_forward_pass_systems_paths(tuple(sources), require_directories=False)
+                elif sources:
+                    # Resolve an explicitly selected dataset in place, even on the first cold-cache call.
+                    sources = _resolve_forward_pass_systems_paths(
+                        tuple(sources),
+                        require_directories=False,
+                        cached_default_only=not bool(os.environ.get(DATASET_ENV)),
+                    )
+                # Keep authored roots (especially the default token) in config for a later re-ensure. Only the
+                # staging inputs use resolved paths, so changing the selected revision cannot retain the old one.
+                # Request roots win, but configured or implicit fallback roots still fill missing tables and policies.
+                if needs_operations and config.get("systems_paths"):
+                    # Request roots are overlays: the implicit default must also fill missing operation inputs.
+                    sources.extend(_resolve_forward_pass_systems_paths((), require_directories=False))
+                sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
-                str(p)
-                for p in _stageable_roots(config.get("systems_paths"), output_dir, include_active=not isolate_roots)
-                if not _is_generated_root(p)
+                str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
+            # The package supplies only a hardware definition, never policies or tables missing from selected roots.
+            try:
+                definition = _system_definition(
+                    entry.identity.hardware, [*roots, *([] if isolate_roots else [PACKAGED_SYSTEMS_DIR])]
+                )
+            except FpmContractError as exc:
+                raise LoaderError(str(exc)) from exc
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in
             # place, or a table that now resolves to another root, gets its own directory rather than replacing the
             # one an earlier configuration still points at. An unchanged plan reuses its directory.
@@ -963,7 +1023,11 @@ def _load(
             inputs = {
                 "roots": roots,
                 "staged": staged_inputs_digest(
-                    entry.identity.hardware, entry.identity.framework, entry.identity.framework_version, roots
+                    entry.identity.hardware,
+                    entry.identity.framework,
+                    entry.identity.framework_version,
+                    roots,
+                    system_definition=definition,
                 ),
                 "pair": pair,
             }
@@ -978,6 +1042,7 @@ def _load(
                 config=config,
                 systems_paths=roots,
                 isolate_systems_roots=True,
+                system_definition=definition,
             )
         manifest = read_entry_manifest(root, entry, config, loader)  # then verifies every declared artifact
         # Keyed by content: a configuration ID names an identity, so a dataset republished in place with corrected

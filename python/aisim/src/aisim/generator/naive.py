@@ -169,8 +169,11 @@ def _get_system_config(system_name: str) -> dict[str, Any]:
         "vram_per_gpu": _DEFAULT_VRAM_BYTES,
     }
 
+    # Resolver errors must stop sizing: using H200 defaults after a failed
+    # lookup can emit a deployment that cannot fit on the requested GPU.
+    systems_roots = perf_database.hardware_systems_paths()
     try:
-        for systems_root in perf_database.get_systems_paths():
+        for systems_root in systems_roots:
             system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
             if not os.path.isfile(system_yaml_path):
                 continue

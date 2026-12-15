@@ -23,6 +23,7 @@ an inconsistent category/purpose/identity and invalid paths.
 
 from __future__ import annotations
 
+import json
 import shutil
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -292,19 +293,27 @@ class FpmLoader(Loader):
         require_resources: bool = False,
         systems_paths: tuple[str, ...] | None = None,
         isolate_systems_roots: bool = False,
+        system_definition: str | Path | None = None,
     ) -> FpmData:
         """Verify and stage an entry; ``output_dir`` receives the staged ``systems`` root (library kind).
 
         ``require_resources`` raises :class:`FpmResourcesPendingError` when neither the user's ``fpm_profile`` nor the
         sidecar supplies resources, naming the fields to supply. Without it, a library without resources still loads
         for timing queries. ``isolate_systems_roots`` stages from ``systems_paths`` alone, without the active systems
-        roots as fallbacks.
+        roots as fallbacks. ``system_definition`` supplies hardware only, without adding an operation-data root.
         """
         root = Path(root)
         peek = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
         if any(a.role == ROLE_LIBRARY for a in peek.artifacts):
             return self._load_library(
-                root, manifest_path, output_dir, config, require_resources, systems_paths, isolate_systems_roots
+                root,
+                manifest_path,
+                output_dir,
+                config,
+                require_resources,
+                systems_paths,
+                isolate_systems_roots,
+                system_definition,
             )
         manifest = self.read_manifest(root, manifest_path, config)
         profiles = [a for a in manifest.artifacts if a.role == "fpm-profile"]
@@ -325,6 +334,7 @@ class FpmLoader(Loader):
         require_resources: bool,
         systems_paths: tuple[str, ...] | None,
         isolate_systems_roots: bool = False,
+        system_definition: str | Path | None = None,
     ) -> FpmData:
         user_profile = (config or {}).get("fpm_profile")
         if user_profile is not None and not isinstance(user_profile, Mapping):
@@ -388,6 +398,7 @@ class FpmLoader(Loader):
                 metadata_sha256=sidecar.sha256,
                 artifact_id=library.artifact_id,
                 include_active_roots=not isolate_systems_roots,
+                system_definition=system_definition,
             )
         except FpmContractError as exc:
             raise LoaderError(str(exc)) from exc
@@ -479,10 +490,26 @@ def _resolve_library_resources(
         if not has_config:
             metadata = None  # No requested deployment to match against the selector.
         else:
-            from aisim_core.sdk import RustForwardPassPerfModel
+            from aisim_core import RustForwardPassPerfModel
+            from aisim_core.sdk.rust_engine_step import (
+                _carries_state_snapshot,
+                _forward_pass_config_json,
+                _resolve_forward_pass_systems_paths,
+            )
 
-            # Canonical normalization owns defaults and aliases; do not assume omitted topology.
-            normalized = RustForwardPassPerfModel.normalize_config(out)
+            # Retain local-root validation before staging can replace an earlier output. Only expansion of
+            # default is deferred: selector matching needs identity, not the operation dataset.
+            if out.get("systems_paths"):
+                _resolve_forward_pass_systems_paths(
+                    tuple(out["systems_paths"]),
+                    require_directories=not _carries_state_snapshot(out.get("estimator_config")),
+                    preserve_default_tokens=True,
+                )
+            # Ask Rust for canonical defaults and aliases without Python's operation-root expansion.
+            # Selector matching needs identity only, including during preflight before staging has attached a root.
+            normalized = json.loads(
+                RustForwardPassPerfModel.normalize_config(_forward_pass_config_json(out, include_systems_paths=False))
+            )
             deployment = {
                 **normalized,
                 "dp": normalized["attention_dp"],

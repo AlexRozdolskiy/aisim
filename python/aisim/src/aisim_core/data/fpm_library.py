@@ -536,6 +536,7 @@ def stage_fpm_library(
     metadata_sha256: str | None = None,
     artifact_id: str | None = None,
     include_active_roots: bool = True,
+    system_definition: str | Path | None = None,
 ) -> StagedFpmLibrary:
     """Stage a library and its sidecar into a ``systems/`` root for ``best_available``.
 
@@ -543,6 +544,7 @@ def stage_fpm_library(
     (the active systems roots follow as a fallback unless ``include_active_roots`` is false, which keeps a pinned
     operation-data root from falling back to other tables), so operation data stays reachable while the FPM
     directory is isolated.
+    ``system_definition`` may supply a hardware-only fallback; it contributes no operation policies or tables.
     Sources outside the destination are linked, never modified; a schema-6 sidecar that needs recovery is
     rewritten in the staged copy. A recovered sidecar inside the destination is copied before replacement;
     the Parquet input must resolve outside the destination. ``output_dir`` is created (a previous staging there
@@ -578,7 +580,9 @@ def stage_fpm_library(
             "staged_metadata_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "recovered_fields": recovered,
         }
-    source_yaml = _system_definition(system, systems_paths)
+    source_yaml = (
+        Path(system_definition) if system_definition is not None else _system_definition(system, systems_paths)
+    )
     marker = {
         "system": system,
         "backend": backend,
@@ -842,7 +846,14 @@ def _system_definition(system: str, systems_paths: Sequence[str | Path]) -> Path
 ROOT_POLICY_FILES = ("perf_data_reuse_manifest.yaml", "query_versions.yaml", "attention_lane_defaults.yaml")
 
 
-def staged_inputs_digest(system: str, backend: str, backend_version: str, systems_paths: Sequence[str | Path]) -> str:
+def staged_inputs_digest(
+    system: str,
+    backend: str,
+    backend_version: str,
+    systems_paths: Sequence[str | Path],
+    *,
+    system_definition: str | Path | None = None,
+) -> str:
     """Digest of what a staging of ``system`` from ``systems_paths`` would copy and link.
 
     A staging copies the system definition and the root-level policy files from the first root that has each, and
@@ -855,9 +866,10 @@ def staged_inputs_digest(system: str, backend: str, backend_version: str, system
     with TemporaryDirectory(prefix="aisim-fpm-plan-") as scratch:
         build = Path(scratch)
         try:
-            _prepare_system_overlay(
-                build, _system_definition(system, systems_paths), backend, backend_version, systems_paths
+            source_yaml = (
+                Path(system_definition) if system_definition is not None else _system_definition(system, systems_paths)
             )
+            _prepare_system_overlay(build, source_yaml, backend, backend_version, systems_paths)
         except FpmContractError as error:
             # The staging reports its own error; do not share a directory with a valid plan.
             digest.update(f"unstageable\0{error}".encode())

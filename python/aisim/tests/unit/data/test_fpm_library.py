@@ -1066,7 +1066,7 @@ def test_ensure_library_isolates_effective_systems_roots(root, profile, tmp_path
         if explicit_roots:
             config["systems_paths"] = [str(systems)]
         else:
-            monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [str(systems)])
+            monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(systems)])
         result = ensure_data(config, pin)
         staged = Path(result.config["systems_paths"][0])
         inode = (staged / ".staged.json").stat().st_ino
@@ -3413,7 +3413,7 @@ def _active_systems_root(tmp_path, monkeypatch, marker):
     (active / "data/h200_sxm/vllm/0.25.1").mkdir(parents=True)
     (active / "data/h200_sxm/vllm/0.25.1/packaged_only.txt").write_text("packaged")
     yaml = (_stageable_roots(["default"], None)[0] / "h200_sxm.yaml").read_text()
-    monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [str(active)])
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(active)])
 
     def write(tag):
         (active / "h200_sxm.yaml").write_text(yaml + f"\n# fixture active root: {tag}\n")
@@ -3516,11 +3516,11 @@ def test_the_key_and_the_staging_read_the_same_active_roots(root, profile, tmp_p
     first, second = (_systems_root_with_tables(tmp_path, name, {f"gemm/vllm/0.25.1/{name}.txt": b"x"}) for name in "ab")
     reads = []
 
-    def changing_roots():  # the active roots change after the first read
+    def changing_roots(**_kwargs):  # the active roots change after the first read
         reads.append(1)
         return [str(first if len(reads) == 1 else second)]
 
-    monkeypatch.setattr(perf_database, "get_systems_paths", changing_roots)
+    monkeypatch.setattr(perf_database, "hardware_systems_paths", changing_roots)
     out = ensure_data(user_config(profile), DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "c"))
     staged = Path(out.config["systems_paths"][0])
     assert (staged / "data/h200_sxm/gemm/vllm/0.25.1/a.txt").exists()  # the roots the key describes
@@ -3537,6 +3537,20 @@ def test_a_malformed_timing_draft_leaves_the_previous_staging_intact(root, profi
         load(root, draft, tmp_path)
     assert marker.stat().st_ino == inode and first._staged.parquet_path.exists()
     assert load(root, user_config(profile), tmp_path).kind == "library"  # a valid draft still loads for timing
+
+
+def test_fpm_pin_uses_packaged_hardware_offline(root, profile, tmp_path, monkeypatch):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
+    pin = DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "empty-cache")
+    result = ensure_data(user_config(profile), pin)
+    assert (Path(result.config["systems_paths"][0]) / "h200_sxm.yaml").is_file()
 
 
 def test_repin_drops_the_generated_roots_of_an_earlier_pin(root, profile, tmp_path, monkeypatch):

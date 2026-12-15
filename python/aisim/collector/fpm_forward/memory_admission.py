@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from aisim.sdk.memory import KVCacheEstimator, kv_cache_budget_bytes
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.fpm_profile import FpmModelProfile
-from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
 
 from .capabilities import ModelCapabilityProfile
 from .types import ParallelTopology
@@ -86,6 +86,13 @@ class TopologyMemoryDecision:
         }
 
 
+def _gpu_capacity_bytes(system: str) -> int:
+    capacity = math.floor(float(load_system_spec(system, hardware_systems_paths())["gpu"]["mem_capacity"]))
+    if capacity <= 0:
+        raise ValueError(f"invalid GPU memory capacity for {system!r}: {capacity}")
+    return capacity
+
+
 def _estimate_dtype(
     *,
     backend: str,
@@ -99,6 +106,7 @@ def _estimate_dtype(
     max_batch_size: int | None = None,
     gpu_memory_utilization: float | None = None,
     worker_type: str | None = None,
+    gpu_capacity_bytes: int | None = None,
 ) -> DTypeMemoryEstimate:
     # Planner-owned capability data fails closed: resolve_model_capability
     # guarantees an fmha mapping for every resolved KV dtype, so a missing
@@ -129,9 +137,7 @@ def _estimate_dtype(
             max_num_tokens=max_new_tokens,
             max_batch_size=max_batch_size or resources.max_batch_size,
         )
-        capacity = math.floor(float(load_system_spec(system)["gpu"]["mem_capacity"]))
-        if capacity <= 0:
-            raise ValueError(f"invalid GPU memory capacity for {system!r}: {capacity}")
+        capacity = _gpu_capacity_bytes(system) if gpu_capacity_bytes is None else gpu_capacity_bytes
         budget = math.floor(
             kv_cache_budget_bytes(
                 capacity=capacity,
@@ -282,6 +288,7 @@ def filter_memory_infeasible_topologies(
     decisions = []
     admitted = []
     rejected_capacity = []
+    capacity = None
     for topology in topologies:
         resources = (
             fpm_profile.select(
@@ -300,6 +307,10 @@ def filter_memory_infeasible_topologies(
             if fpm_profile is not None
             else None
         )
+        # Capacity and hardware roots are invariant across this plan's topology/dtype cells. In particular,
+        # a partial optional operation cache must not be reverified for every cell.
+        if fpm_profile is not None and capacity is None:
+            capacity = _gpu_capacity_bytes(system)
         estimates = tuple(
             _estimate_dtype(
                 backend=backend,
@@ -313,6 +324,7 @@ def filter_memory_infeasible_topologies(
                 max_batch_size=max_batch_size,
                 gpu_memory_utilization=gpu_memory_utilization,
                 worker_type=worker_type,
+                gpu_capacity_bytes=capacity,
             )
             for kv_cache_dtype in capability.dtype.kv_cache_dtypes
         )

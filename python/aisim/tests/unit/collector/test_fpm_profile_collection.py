@@ -105,6 +105,9 @@ def no_models_or_timing_data(monkeypatch):
     for module in (models, memory, engine):
         monkeypatch.setattr(module, "get_model", forbidden)
     monkeypatch.setattr(memory_admission.KVCacheEstimator, "from_request", forbidden)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     for module in (capabilities, perf_database):
         monkeypatch.setattr(module, "get_database", forbidden)
         monkeypatch.setattr(module, "get_latest_database_version", forbidden)
@@ -329,6 +332,34 @@ def _onboard_collection_plan(tmp_path, document, overrides=None):
         options=FPMCollectionOptions.from_args(args),
         fpm_profile=draft.profile,
     )
+
+
+@pytest.mark.parametrize("root_source", ["environment", "sdk"])
+@pytest.mark.parametrize("target_override", [False, True])
+def test_onboarding_keeps_packaged_hardware_after_active_roots(
+    tmp_path, monkeypatch, no_models_or_timing_data, root_source, target_override
+):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    active = tmp_path / "systems"
+    active.mkdir()
+    (active / "b200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_bytes())
+    target = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
+    if target_override:
+        target["gpu"]["mem_capacity"] = 123_000_000_000
+        (active / "h200_sxm.yaml").write_text(yaml.safe_dump(target))
+    if root_source == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+    else:
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(active)])
+
+    plan = _onboard_collection_plan(tmp_path, _multimodal_config())
+    assert len(plan.cells) == 2
+    capacities = {
+        estimate.gpu_capacity_bytes for decision in plan.topology_memory_admission for estimate in decision.estimates
+    }
+    assert capacities == {int(target["gpu"]["mem_capacity"])}
 
 
 @pytest.mark.parametrize("declare_text_architecture", [False, True])
@@ -667,7 +698,7 @@ def test_runtime_graph_plan_defers_capture_axis_and_grid_counts(no_models_or_tim
 def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no_models_or_timing_data):
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000
-    monkeypatch.setattr(memory_admission, "load_system_spec", lambda _system: {"gpu": {"mem_capacity": 200e9}})
+    monkeypatch.setattr(memory_admission, "load_system_spec", lambda system, paths: {"gpu": {"mem_capacity": 200e9}})
     options = FPMCollectionOptions.from_args(
         cli._parser().parse_args([*_argv(profile), "--fpm-gpu-memory-utilization", "0.5"])
     )
@@ -686,6 +717,45 @@ def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no
         for decision in legacy.topology_memory_admission
         for estimate in decision.estimates
     )
+
+
+def test_profile_admission_resolves_capacity_once_per_plan(monkeypatch, no_models_or_timing_data):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward.types import ParallelTopology
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.fpm_profile import load_fpm_profile
+
+    lookups = []
+    profile = load_fpm_profile(_profile())
+    topologies = tuple(
+        ParallelTopology(tp=d.tp, pp=d.pp, dp=d.dp, moe_tp=d.moe_tp, moe_ep=d.moe_ep, cp=d.cp)
+        for d in profile.deployments
+    )
+    capability = SimpleNamespace(
+        aic_database_version="0.25.1",
+        dtype=SimpleNamespace(kv_cache_dtypes=("fp8",), fmha_by_kv_dtype={"fp8": "fp8"}),
+    )
+
+    def hardware_roots():
+        lookups.append(1)
+        return [str(PACKAGED_SYSTEMS_DIR)]
+
+    monkeypatch.setattr(memory_admission, "hardware_systems_paths", hardware_roots)
+    for expected_lookups in (1, 2):
+        admitted, decisions = memory_admission.filter_memory_infeasible_topologies(
+            backend="vllm",
+            model_path=profile.model,
+            system="b200_sxm",
+            capability=capability,
+            topologies=topologies,
+            max_new_tokens=8192,
+            fpm_profile=profile,
+        )
+        assert admitted == topologies and len(decisions) == 2
+        assert len(lookups) == expected_lookups  # A new plan rechecks the roots; its cells share the capacity.
+        assert all(decision.disposition == "admitted" for decision in decisions)
 
 
 @pytest.mark.parametrize("field,value", [("fmha_quant_mode", "bfloat16"), ("moe_backend", "flashinfer_cutlass")])

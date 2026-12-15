@@ -300,11 +300,33 @@ dataset revision pinned in `aisim_core/data/op_latency_pin.json` (a full commit 
 release): every `op-latency` entry is downloaded into the data cache, hash-verified, and written next to the
 packaged specs, profiles and version tables as one root that later processes reuse. The first use downloads about
 235 MB, under the 256 MiB auto-download threshold (files are fetched concurrently); a warm cache makes no
-network request. Missing, corrupt or offline-uncached data raises `missing-data`; there is no packaged fallback.
+network request. Missing, corrupt or offline-uncached operation data raises `missing-data`; there is no
+packaged fallback for operation tables.
+
+FPM-only hardware lookup can use packaged hardware definitions when the implicit default operation root is
+uncached. Local or cached operation roots still take precedence. An explicit `AISIM_OP_LATENCY_DATASET` selection
+retains normal online/offline resolution. Online `auto` requests resolve operation tables to preserve the
+`op_level`-first estimator search even when the dataset pin loads only FPM data. Offline `auto` may stage hardware
+alone unless operation timing is required by speculation, a vision encoder, SGLang DCP, AFD, or operation-only MoE
+controls (`moe_kernel_source`, EPLB, slots, or a nondefault `moe_backend`). Explicit `op_level` requests always
+resolve operation tables. During FPM-only staging, request
+`systems_paths` are overlays: their files take precedence, then SDK or environment roots supply fallback inputs.
+With neither override, the implicit default operation dataset is the fallback. Resolving that fallback can
+download data on a cold cache, even when the request roots already contain operation tables, and fails when
+offline and uncached. Set the SDK or environment root to a local directory to keep operation lookup local.
+Explicit `systems_paths` entries (including `default`) retain their order through configuration normalization.
+
+On this release branch, offline FPM-only staging is reachable through aggregated prediction when
+`AICONFIGURATOR_SYSTEMS_PATH` is unset. Disaggregated prediction and aggregated prediction with
+`AICONFIGURATOR_SYSTEMS_PATH=default` can still resolve the operation root before FPM staging and fail if it is
+uncached. The hardware-only staging fallback does not remove those compiler preflight requirements; prefetch
+the operation data for those paths. `perf-model check` and the `onboard collect-fpm` preview also use the
+hardware-only lookup, but their success does not establish offline support for every `predict` path.
 
 | Setting | Effect |
 |---|---|
-| `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
+| `systems_paths` | Use the named roots in order. FPM-only staging also resolves fallback roots as described above; the fallback or a literal `default` can download operation data. |
+| `AICONFIGURATOR_SYSTEMS_PATH` | Use the named root as the SDK fallback. A local directory needs no download; a literal `default` resolves the operation dataset. |
 | `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Read another revision instead of the pin. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Forbid downloads, move the cache, change the auto-download threshold (default 256 MiB). |

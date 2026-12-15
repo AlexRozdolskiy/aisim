@@ -552,13 +552,27 @@ class RustForwardPassPerfModel:
         for dataset selection to fill (expanding them would compose, and on a cold cache fetch, the default dataset).
         """
         import aisim_core
-        from aisim_core.data.ensure import pin_from_environment
+        from aisim_core.data.ensure import _is_generated_root, pin_from_environment
 
-        return json.loads(
+        normalized = json.loads(
             aisim_core.RustForwardPassPerfModel.normalize_config(
                 _forward_pass_config_json(config, resolve_default_systems_paths=pin_from_environment() is None)
             )
         )
+        roots = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
+        if (
+            roots
+            and not _carries_state_snapshot(normalized.get("estimator_config"))
+            and any(root.lower() == "default" for root in roots)
+            and _is_generated_root(roots[0])
+        ):
+            # Rust validates the current staged inputs, which omit default for hardware-only FPM construction.
+            # The public result is reusable: restore authored defaults in order without fetching them now.
+            # Snapshots retain Rust's resolved roots, including relocated packed performance data.
+            normalized["systems_paths"] = _resolve_forward_pass_systems_paths(
+                tuple(roots), require_directories=False, preserve_default_tokens=True
+            )
+        return normalized
 
     @staticmethod
     def learned_identity(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
@@ -1110,16 +1124,36 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
 
 
 def _forward_pass_config_json(
-    config: ForwardPassPerfModelConfig | Mapping[str, Any], *, resolve_default_systems_paths: bool = True
+    config: ForwardPassPerfModelConfig | Mapping[str, Any],
+    *,
+    resolve_default_systems_paths: bool = True,
+    include_systems_paths: bool = True,
 ) -> str:
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+    if not include_systems_paths:
+        # Identity-only preflight must keep SDK wire conversions without opening operation roots or expanding
+        # a literal default. The original request retains its ordered roots for subsequent data staging.
+        payload["systems_paths"] = []
+    elif payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+        from aisim_core.data.ensure import _is_generated_root, _operation_inputs_required
+
+        entries = tuple(payload.get("systems_paths") or ())
+        if (
+            entries
+            and isinstance(entries[0], str)
+            and _is_generated_root(entries[0])
+            and not _operation_inputs_required(payload)
+        ):
+            # Staging already overlaid the selected default inputs. Retain the authored token in the Python
+            # config for re-ensure, but do not resolve it again for this native construction (or fetch a cold
+            # operation dataset after staging an FPM-only request).
+            entries = tuple(entry for entry in entries if not isinstance(entry, str) or entry.lower() != "default")
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(
-            tuple(payload.get("systems_paths") or ()),
+            entries,
             require_directories=not _carries_state_snapshot(payload.get("estimator_config")),
             resolve_default=resolve_default_systems_paths,
         )
@@ -1180,7 +1214,12 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 
 
 def _resolve_forward_pass_systems_paths(
-    entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
+    entries: tuple[str, ...],
+    *,
+    require_directories: bool = True,
+    resolve_default: bool = True,
+    cached_default_only: bool = False,
+    preserve_default_tokens: bool = False,
 ) -> list[str]:
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if not entries:
@@ -1203,7 +1242,24 @@ def _resolve_forward_pass_systems_paths(
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")
-        path = _default_systems_root() if entry.lower() == "default" else os.path.abspath(os.path.expanduser(entry))
+        if entry.lower() == "default":
+            if preserve_default_tokens:
+                # Public normalization and local-root validation must retain authored defaults without fetching.
+                if entry not in resolved:
+                    resolved.append(entry)
+                continue
+            # Hardware-only lookup may omit an uncached implicit default. Schema normalization must retain
+            # explicit tokens and their order even when unset roots are left for dataset selection to fill.
+            if cached_default_only:
+                from aisim_core.data.default_systems import available_default_systems_path
+
+                path = available_default_systems_path()
+                if path is None:
+                    continue
+            else:
+                path = _default_systems_root()
+        else:
+            path = os.path.abspath(os.path.expanduser(entry))
         if require_directories and not os.path.isdir(path):
             raise ValueError(f"forward-pass systems path is not a directory: {path}")
         if path not in resolved:
