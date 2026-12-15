@@ -173,10 +173,26 @@ def _engine_args_payload(
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         if sample.get(f"{role}_num_gpu_blocks") is None:
-            payload = materialize_aic_num_gpu_blocks(
-                payload,
-                deployment_backend_version=sample.get("_kv_geometry_backend_version", backend_version),
-            )
+            from contextlib import nullcontext
+
+            from aisim_core.sdk.perf_database import _fresh_system_spec, hardware_systems_paths
+            from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+            release = sample.get("_kv_geometry_backend_version", backend_version)
+            timing = payload["timing_model"]
+            hardware_scope = nullcontext()
+            if (
+                sample.get("_snapshot_capacity_hardware")
+                and timing.get("type") in {"fixed", "polynomial"}
+                and release not in {None, "unknown", "current", "previous", "next"}
+            ):
+                roots = _snapshot_hardware_systems_paths(
+                    {"system": payload["aic_system"], "systems_paths": paths or hardware_systems_paths()}
+                )
+                payload.update(systems_path=roots, aic_backend_version=release)
+                hardware_scope = _fresh_system_spec(payload["aic_system"], roots)
+            with hardware_scope:
+                payload = materialize_aic_num_gpu_blocks(payload, deployment_backend_version=release)
         for name in (
             "systems_path",
             "aic_backend_version",
@@ -415,6 +431,18 @@ def build_backend_deployment(
         )
         or sample.get(f"{role}_num_gpu_blocks") is None
     }
+    if any(
+        (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
+        and sample.get(f"{role}_num_gpu_blocks") is None
+        for role in ("agg", "prefill", "decode")
+    ):
+        # Even a snapshot with recorded capacity supplies the release used to
+        # size a custom-timing companion that still needs inferred capacity.
+        geometry_roles.update(
+            role
+            for role, spec in forward_pass_estimators.items()
+            if (spec.config.get("estimator_config") or {}).get("state_snapshot") is not None
+        )
     if sample.get("kv_transfer_bytes_per_token") == "auto" and sample["deployment_mode"] == "disagg":
         # Grouped profiles derive transfer bytes from cache groups, without
         # scalar byte geometry or an estimator release lookup.
@@ -453,7 +481,14 @@ def build_backend_deployment(
             configs,
             hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
         )
-        sample = {**sample, "_kv_geometry_backend_version": release or backend_version}
+        sample = {
+            **sample,
+            "_kv_geometry_backend_version": release or backend_version,
+            "_snapshot_capacity_hardware": any(
+                (spec.config.get("estimator_config") or {}).get("state_snapshot") is not None
+                for spec in forward_pass_estimators.values()
+            ),
+        }
     mode = sample["deployment_mode"]
     if encoder is not None and mode not in {"agg", "disagg"}:
         raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")

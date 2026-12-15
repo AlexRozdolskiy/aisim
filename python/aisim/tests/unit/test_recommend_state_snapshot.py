@@ -5896,7 +5896,9 @@ def test_unknown_snapshots_with_fixed_capacity_need_no_previous_slot(tmp_path):
         runner.close()
 
 
-def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("transfer", [None, "auto", 16384])
+def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_path, monkeypatch, command, transfer):
     from aisim_core.sdk import memory
 
     model = _synthetic_alias_model(tmp_path)
@@ -5906,6 +5908,8 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_p
     (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
     raw = _planner_request(snapshot)
     raw["engine"].update(model=model, backend_version="current", systems_paths=[str(hardware)])
+    if transfer is not None:
+        raw["engine"]["kv_transfer"] = {"bytes_per_token": transfer, "bandwidth_gb_per_second": 50}
     raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(policy)]
     raw["engine"]["workers"]["prefill"].update(
         parallelism=deepcopy(_DECODE_SHAPE),
@@ -5922,7 +5926,14 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_p
     spec = prediction_to_replay_spec(_alias_prediction(raw))
     assert spec.backend_deployment.prefill_engine_args["num_gpu_blocks"] > 0
     assert releases and set(releases) == {"0.32.0"}
-    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    if command == "predict":
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        assert set(releases) == {"0.32.0"}
 
 
 def test_standalone_fitted_capacity_preserves_flat_hardware_root(tmp_path, monkeypatch):
@@ -6028,3 +6039,75 @@ def test_unknown_snapshot_inherits_previous_from_afd_pools(tmp_path, disagree):
             assert runner.run(spec).metrics["completed_requests"] == 8
         finally:
             runner.close()
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_replay_packed_snapshot_retains_authored_alias_policy(packed_capacity_request, tmp_path, fixed):
+    raw, _ = packed_capacity_request
+    raw = deepcopy(raw)
+    policy = _policy_root(tmp_path / "replay-policy", current="0.32.0")
+    raw["engine"].update(backend_version="current", systems_paths=[str(policy)])
+    if fixed:
+        raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    # Keep the authored alias in a public ReplaySpec, as SDK callers can do.
+    if not fixed:
+        args.pop("num_gpu_blocks", None)
+    spec = replace(
+        spec,
+        backend_deployment=replace(spec.backend_deployment, backend_version="current", agg_engine_args=args),
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+        (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.30.0'}}\n")
+        with pytest.raises(ValueError, match="conflict|resolve differently"):
+            runner.run(spec)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("version", ["current", "next"])
+def test_packed_policy_only_kv_relative_sdk_sweep(packed_capacity_request, tmp_path, version):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _ = packed_capacity_request
+    policy = tmp_path / "kv-policy"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    path = raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["state_snapshot"]["path"]
+    saved = {**_snapshot_config(path), "systems_paths": [str(policy)]}
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": raw["engine"]["model"],
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": version,
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "systems_paths": [str(Path(path) / "perf_db" / "systems")],
+            "agg_block_size": _BLOCK,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": saved},
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [256],
+        },
+        workload={"isl": 128, "osl": 16, "kv_load_ratio": 0.0001, "request_count": 8},
+        sweep={"max_rounds": 1, "max_trials": 1, "algorithm": "random", "candidates_per_round": 1, "parallel_evals": 1},
+        goal={"target": "throughput"},
+    )
+    config = SmartSearchConfig.model_validate(config.model_dump(mode="json"))
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    control = config.model_copy(
+        update={"search_space": config.search_space.model_copy(update={"backend_version": "0.32.0"})}
+    )
+    expected = sweeper.run(control)
+    result = sweeper.run(config)
+    assert result.counts.feasible == expected.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate], [reference] = result.selected_candidates, expected.selected_candidates
+    assert candidate.metrics["completed_requests"] == reference.metrics["completed_requests"] == 8
+    assert candidate.config["kv_load_capacity_tokens"] == reference.config["kv_load_capacity_tokens"] > 0
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert candidate.metrics[metric] == reference.metrics[metric]

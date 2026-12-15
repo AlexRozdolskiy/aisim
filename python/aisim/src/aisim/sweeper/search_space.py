@@ -468,10 +468,23 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": _estimator_preflight_kwargs(search_space, role, backend)["systems_paths"]}
 
 
+def _snapshot_custom_companion(search_space, role):
+    timing = getattr(search_space, f"{role}_timing_model")
+    return (
+        isinstance(timing, dict)
+        and timing.get("type") in {"fixed", "polynomial"}
+        and any(
+            snapshot is not None and snapshot.identity["backend_version"] != "unknown"
+            for other in ("agg", "prefill", "decode")
+            for snapshot in (search_space.state_snapshot_role(other),)
+        )
+    )
+
+
 def _snapshot_parallel_configs_for(search_space, role, *args, **kwargs):
-    """Topology sizing uses the snapshot's agreed release and selected hardware."""
+    """Snapshot timing and custom companions size at the agreed release."""
     snapshot = search_space.state_snapshot_role(role)
-    if snapshot is None:
+    if snapshot is None and not _snapshot_custom_companion(search_space, role):
         return parallel_configs_for(*args, **kwargs)
     from aisim_core.sdk.perf_database import _fresh_system_spec
 
@@ -485,7 +498,7 @@ def _snapshot_parallel_configs_for(search_space, role, *args, **kwargs):
     }
     # Unversioned fitted timing leaves release agreement to known companions;
     # fixed capacity must not require a slot from its own hardware policy.
-    if snapshot.identity["backend_version"] != "unknown":
+    if snapshot is not None and snapshot.identity["backend_version"] != "unknown":
         resolve_estimator_policy_alias(policy, role)
     kwargs["backend_version"] = policy["backend_version"]
     with _fresh_system_spec(policy["system"], kwargs["systems_paths"]):
@@ -508,6 +521,18 @@ def _estimator_preflight_kwargs(search_space, role, backend, *, require_director
     }
     # Dataset selection must honor the shared-layer choice a saved snapshot pins for construction.
     snapshot = search_space.state_snapshot_role(role)
+    if snapshot is None and _snapshot_custom_companion(search_space, role):
+        from aisim_core.sdk.perf_database import hardware_systems_paths
+        from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+        # A custom timing role has no operation-version policy. Match Predict:
+        # use its selected hardware and the release agreed by snapshot timing.
+        return {
+            "systems_paths": _snapshot_hardware_systems_paths(
+                {**dataset_config, "systems_paths": paths or hardware_systems_paths()}
+            ),
+            "backend_version": dataset_config["backend_version"],
+        }
     pinned = snapshot.estimator_controls() if snapshot is not None else {}
     if "enable_shared_layer" in pinned:
         dataset_config["enable_shared_layer"] = pinned["enable_shared_layer"]

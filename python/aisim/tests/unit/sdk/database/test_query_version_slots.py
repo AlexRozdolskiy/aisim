@@ -254,3 +254,61 @@ def test_snapshot_hardware_does_not_supply_policy_or_fleet_measurements(tmp_path
     ) == {"current": "1.0", "next": "1.0"}
     # Ordinary operation timing still needs data in its actual systems roots.
     assert pdb.get_version_slots("h200_sxm", "vllm", [str(policy)], hardware_paths=[str(hardware)]) is None
+
+
+def test_standalone_discovery_shares_fleet_scan(systems_root, monkeypatch):
+    from collections import Counter
+    from pathlib import Path
+
+    root = Path(systems_root)
+    (root / "h100_sxm.yaml").write_text("data_dir: data/h100_sxm\n")
+    _touch_data(root, "h100_sxm", "gemm", "trtllm", "1.3.0rc20")
+    scans = Counter()
+    scan = pdb._iter_backend_version_dirs
+
+    def count(data_dir, backend):
+        scans[data_dir, backend] += 1
+        return scan(data_dir, backend)
+
+    monkeypatch.setattr(pdb, "_iter_backend_version_dirs", count)
+    supported = pdb.get_supported_databases(systems_paths=systems_root)
+    assert supported["h100_sxm"]["trtllm"] == supported["h200_sxm"]["trtllm"]
+    assert supported["h200_sxm"]["trtllm"] == ["1.2.0rc5", "1.3.0rc20", "1.3.0rc23"]
+    # One enumeration, one presence check, one fleet scan for this system.
+    # Additional defaults-governed systems must reuse that fleet result.
+    assert scans[str(root / "data/h200_sxm"), "trtllm"] == 3
+
+
+def test_standalone_database_hits_reuse_fleet_scan(systems_root, monkeypatch):
+    scans = []
+    scan = pdb._iter_backend_version_dirs
+    database = object()
+    monkeypatch.setattr(pdb, "PerfDatabase", lambda *args, **kwargs: database)
+
+    def count(data_dir, backend):
+        scans.append((data_dir, backend))
+        return scan(data_dir, backend)
+
+    monkeypatch.setattr(pdb, "_iter_backend_version_dirs", count)
+    assert pdb.get_database("h200_sxm", "trtllm", "current", systems_root) is database
+    scans.clear()
+    for _ in range(30):
+        assert pdb.get_database("h200_sxm", "trtllm", "current", systems_root) is database
+    # Normal presence and selected-version checks remain; the fleet is warm.
+    assert len(scans) == 60
+
+
+def test_standalone_version_cache_refreshes_when_sdk_roots_reset(systems_root, monkeypatch):
+    from pathlib import Path
+
+    from aisim_core.data.ensure import data_download_budget
+
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "next", systems_root) == "1.3.0rc23"
+    _touch_data(Path(systems_root), "h200_sxm", "gemm", "trtllm", "1.5.0")
+    # A fresh prediction bypasses standalone SDK entries without clearing them.
+    with data_download_budget():
+        assert pdb.resolve_query_version("h200_sxm", "trtllm", "next", systems_root) == "1.5.0"
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "next", systems_root) == "1.3.0rc23"
+    monkeypatch.setattr(pdb, "_SYSTEMS_PATHS", pdb._SYSTEMS_PATHS)
+    pdb.set_systems_paths(systems_root)
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "next") == "1.5.0"

@@ -68,7 +68,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
     from aisim_core.sdk.perf_database import get_version_slots
 
     system, backend = config["system"], config["backend"]
-    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset, _packed_snapshot_systems_root
 
     if config.get("estimation_mode") == "fpm_learned" and not _carries_state_snapshot(config.get("estimator_config")):
         # An explicit operation pin governs ordinary learned companions even
@@ -163,6 +163,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
             break
     # Packed roots still supply hardware for policy-only overrides. They must
     # never contribute their copied policy or single-system measurements.
+    packed_root = _packed_snapshot_systems_root(config.get("estimator_config"))
     hardware_roots = list(
         dict.fromkeys(
             [
@@ -173,10 +174,19 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
                     if root.strip().lower() != "default"
                 ),
                 *hardware_paths,
+                *([packed_root] if packed_root else []),
             ]
         )
     )
-    slots = get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
+    from aisim_core.data.ensure import data_download_budget
+
+    # Direct replay/SDK checks can run outside Predict's request scope. They
+    # still need fresh policy and fleet evidence rather than ordinary SDK
+    # discovery's process cache. Nested prediction requests retain their cache.
+    with data_download_budget():
+        slots = (
+            get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
+        )
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
     config["backend_version"] = slots[alias]

@@ -174,6 +174,8 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
 def _drop_systems_caches() -> None:
     _load_system_spec_from_paths.cache_clear()
     _cached_configured_database_view.cache_clear()
+    _load_query_slots_doc.cache_clear()
+    _derive_fleet_next.cache_clear()
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
     clear_all_op_caches()
@@ -326,8 +328,16 @@ class NoQueryableVersionsError(ValueError):
     """A version alias has no applicable policy or operation data."""
 
 
-def _request_cached(function):
-    """Cache preflight inputs and capacity only for one immutable prediction request."""
+def _request_cached(function=None, *, standalone=False):
+    """Cache immutable request inputs, optionally retaining bounded standalone SDK results.
+
+    Predictions always read fresh inputs at their request boundary. Standalone
+    SDK version discovery retains its historical explicit-invalidation lifetime;
+    changing SDK roots or calling cache_clear also drops these bounded entries.
+    """
+    if function is None:
+        return functools.partial(_request_cached, standalone=standalone)
+    sdk_cached = functools.lru_cache(maxsize=128)(function) if standalone else function
 
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
@@ -335,7 +345,7 @@ def _request_cached(function):
 
         request = _download_budgets.get()
         if request is None:
-            return function(*args, **kwargs)
+            return sdk_cached(*args, **kwargs)
         key = (function.__module__, function.__qualname__, args, tuple(sorted(kwargs.items())))
         if key not in request.preflight_cache:
             request.preflight_cache[key] = function(*args, **kwargs)
@@ -347,6 +357,8 @@ def _request_cached(function):
         request = _download_budgets.get()
         if request is not None:
             request.preflight_cache.clear()
+        if standalone:
+            sdk_cached.cache_clear()
 
     wrapped.cache_clear = clear
     return wrapped
@@ -449,7 +461,7 @@ def get_version_slots(
     return slots
 
 
-@_request_cached
+@_request_cached(standalone=True)
 def _derive_fleet_next(
     systems_paths: tuple[str, ...], backend: str, current: str, exclude_systems: frozenset[str] = frozenset()
 ) -> str | None:

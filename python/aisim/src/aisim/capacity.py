@@ -191,10 +191,13 @@ def materialize_aic_num_gpu_blocks(
             if "worker_type" in lowered and lowered["worker_type"] != resolved["worker_type"]:
                 raise ValueError("worker_type conflicts with canonical timing configuration")
             lowered["timing_model"] = {**timing, "config": {**resolved, **memory_fields}}
-            if snapshot is not None and any(root.strip().lower() == "default" for root in timing_system_roots or ()):
+            if snapshot is not None:
                 # Capacity uses normalized restoration inputs below. Replay
                 # still needs the authored policy to check saved aliases.
-                lowered["timing_model"]["config"]["systems_paths"] = timing_system_roots
+                policy_roots = timing_system_roots or raw.get("systems_path") or []
+                if isinstance(policy_roots, str):
+                    policy_roots = [policy_roots]
+                lowered["timing_model"]["config"]["systems_paths"] = policy_roots
             for names, expected in (
                 (("tensor_parallel_size", "aic_tp_size"), resolved["tp"]),
                 (("dp_size", "aic_attention_dp_size"), resolved["attention_dp"]),
