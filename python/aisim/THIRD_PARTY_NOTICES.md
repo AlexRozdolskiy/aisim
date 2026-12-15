@@ -28,6 +28,28 @@ notice does not mean that a configuration is still packaged: the repository-root
 `scripts/ci/bundled_configs.json` inventory, which CI checks the source tree and the
 wheel against, lists none.
 
+## Developer Certificate of Origin 1.1
+
+`src/aisim_core/data/dataset_files/CONTRIBUTING.md` reproduces the Developer
+Certificate of Origin 1.1 published by The Linux Foundation at
+https://developercertificate.org/. The certificate text is copied verbatim from
+the DCO block in `CONTRIBUTING.md` in `opencontainers/runc`, release `v1.2.0`
+at immutable commit `0b9fa21be2bcba45f6d9d748b4bcf70cfbffbc19`.
+
+Upstream source:
+https://github.com/opencontainers/runc/blob/0b9fa21be2bcba45f6d9d748b4bcf70cfbffbc19/CONTRIBUTING.md
+
+Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
+
+The certificate's own permission applies to this text and is retained in the
+contribution guide:
+
+> Everyone is permitted to copy and distribute verbatim copies of this
+> license document, but changing it is not allowed.
+
+The certificate text is unmodified. The surrounding contribution guidance is
+AISim-specific.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
