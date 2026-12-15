@@ -1377,6 +1377,10 @@ def _resolve_forward_pass_systems_paths(
         # Unset roots follow the SDK's configured roots. With no override held, an environment root is used before
         # the default dataset is composed (and, on a cold cache, fetched).
         if env_root is not None and active is None:
+            # The environment names a directory. Only SDK/request entries
+            # interpret a literal "default" as the default-dataset token.
+            if env_root.strip():
+                env_root = os.path.abspath(os.path.expanduser(env_root))
             entries = (env_root,)
         else:
             if not resolve_default and active is None:

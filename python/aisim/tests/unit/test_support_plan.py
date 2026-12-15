@@ -73,7 +73,8 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
         ("hardware-override-observed-kv-plan.json", "GPU memory budget is smaller than the recorded runtime KV"),
     ],
 )
-def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal):
+@pytest.mark.parametrize("mixed_default", [False, True])
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal, mixed_default):
     import yaml
     from collector.fpm_forward import cli as collector_cli
     from collector.fpm_forward import entry
@@ -92,12 +93,22 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
     override.mkdir()
     sdk_hardware = override / f"{gpu}.yaml"
     sdk_hardware.write_text(f"gpu: {{mem_capacity: {frozen['sdk_capacity_bytes']}}}\n")
-    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    if mixed_default:
+        custom = tmp_path / "custom"
+        custom.mkdir()
+        with monkeypatch.context() as patch:
+            patch.setattr(perf_database, "_default_systems_path", lambda: str(override))
+            perf_database.set_systems_paths([str(custom), "default"])
+        monkeypatch.setattr("aisim_core.data.default_systems.resolved_default_systems_path", lambda: str(override))
+    else:
+        perf_database.set_systems_paths([str(override)])
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("legacy verification composed operation data")
 
     monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", forbidden)
     root = tmp_path / "campaign"
     root.mkdir()
     # Grouped native sizing also validates checkpoint architecture. Keep that
@@ -184,6 +195,41 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
         with pytest.raises(ValueError, match=refusal):
             check_plan(request, root)
+
+
+@pytest.mark.parametrize("cached_default", [False, True])
+@pytest.mark.parametrize("default_first", [False, True])
+def test_legacy_mixed_roots_preserve_order_without_composing_default(
+    tmp_path, monkeypatch, cached_default, default_first
+):
+    import yaml
+
+    from aisim.support.plan import _legacy_hardware_path
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/hardware-override-plan.json"
+    frozen = json.loads(fixture.read_text())
+    request = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"]))
+    custom, composed = tmp_path / "custom", tmp_path / "composed"
+    for root in (custom, composed):
+        root.mkdir()
+        (root / f"{request.identity.gpu}.yaml").write_text("gpu: {mem_capacity: 100000000000}\n")
+    monkeypatch.chdir(tmp_path)
+    # A literal working-directory name must not stand in for the SDK token.
+    (tmp_path / "default").mkdir()
+    (tmp_path / "default" / f"{request.identity.gpu}.yaml").write_text("invalid: decoy\n")
+    roots = ["default", str(custom)] if default_first else [str(custom), "default"]
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", roots)
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.resolved_default_systems_path",
+        lambda: str(composed) if cached_default else None,
+    )
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("legacy lookup composed operation data"),
+    )
+    expected = composed if cached_default and default_first else custom
+    assert _legacy_hardware_path(request) == expected / f"{request.identity.gpu}.yaml"
 
 
 def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_path, monkeypatch):

@@ -2247,9 +2247,13 @@ def _materialize_engine_role(
             }
         if restored is not timing_config:
             rank["timing_model"] = {**timing, "config": restored}
-        if not num_gpu_blocks_is_explicit and (
-            timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
-            or (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+        if (
+            not num_gpu_blocks_is_explicit
+            and (
+                timing_config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+                or (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None
+            )
+            and _recorded_kv_blocks(timing_config, rank) is None
         ):
             # Native construction restores the saved alias again. Keep the
             # agreed memory release on the execution wire, outside its identity.

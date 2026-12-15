@@ -1937,6 +1937,82 @@ def test_snapshot_recorded_capacity_replays_without_authored_hardware(tmp_path, 
         runner.close()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("recorded_limit", [False, True])
+def test_saved_alias_recorded_capacity_replays_without_policy_root(tmp_path, monkeypatch, nested, recorded_limit):
+    from aisim.sweeper import BackendDeploymentSpec, ReplaySpec
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(
+        tmp_path, model, "aggregated", "current", backend="vllm", deployment_limits=_LIMITS if recorded_limit else {}
+    )
+    config = _snapshot_config(snapshot)
+    config["systems_paths"] = [str(tmp_path / "old-host-policy")]
+    if recorded_limit:
+        assert config["deployment_limits"]["max_kv_tokens"] == 16384
+    rank = {
+        "block_size": _BLOCK,
+        "timing_model": {"type": "external", "provider": "aic", "config": config},
+    }
+    spec = ReplaySpec(
+        backend_deployment=BackendDeploymentSpec(
+            deployment_mode="agg",
+            backend="vllm",
+            backend_version="",
+            agg_engine_args={"rank": rank} if nested else rank,
+            num_workers=1,
+        ),
+        workload={"isl": 128, "osl": 16, "concurrency": 4, "num_request_ratio": 2},
+        goal={"target": "throughput"},
+    )
+    if recorded_limit:
+        monkeypatch.setattr(
+            "aisim.sweeper.forward_pass_estimator.resolve_estimator_policy_alias",
+            lambda *_: pytest.fail("recorded KV capacity reopened the saved alias policy"),
+        )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        if not recorded_limit:
+            with pytest.raises(
+                ValueError, match="cannot resolve engine.backend_version='current'|systems path.*old-host"
+            ):
+                runner.run(spec)
+            return
+        report = runner.run(spec)
+        assert report.metrics["completed_requests"] == 8
+        # The independent one-leaf forest fixes every fitted pass at 5 ms.
+        assert report.metrics["mean_tpot_ms"] == pytest.approx(5.0)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("environment_path", ["relative", "absolute"])
+def test_snapshot_alias_uses_literal_environment_default_directory(tmp_path, monkeypatch, environment_path):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.30.0", backend="vllm")
+    policy = _policy_root(tmp_path / "default", current="0.30.0")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default" if environment_path == "relative" else str(policy))
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_backend_version",
+        lambda *_args, **_kwargs: pytest.fail("environment directory selected the default fleet policy"),
+    )
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="current")
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    assert spec.backend_deployment.backend_version == "0.30.0"
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    # No fallback to the fleet's previous slot when this directory omits it.
+    raw["engine"]["backend_version"] = "previous"
+    with pytest.raises(ValueError, match="previous"):
+        prediction_to_replay_spec(_alias_prediction(raw))
+
+
 @pytest.fixture
 def learned_default_policy(tmp_path, monkeypatch):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
