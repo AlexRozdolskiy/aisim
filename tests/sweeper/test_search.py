@@ -1649,6 +1649,52 @@ def test_materialization_preserves_resolved_estimator_or_reports_failure(monkeyp
         }
 
 
+@pytest.mark.parametrize(
+    "message,outcome,category",
+    [
+        ("Invalid quantized MoE configuration: expert shard is not aligned", "infeasible", "kv_capacity"),
+        ("num_heads must be divisible by tp_size", "failed", "candidate_materialization"),
+        ("unexpected memory estimation failure", "failed", "candidate_materialization"),
+    ],
+)
+def test_kv_load_materialization_preserves_shard_capacity_outcome(monkeypatch, tmp_path, message, outcome, category):
+    from aisim.sweeper import kv_estimate, kv_load
+
+    config = _pareto_config()
+    config.search_space.backend_version = "preflight-version"
+    config.search_space.agg_timing_model = {
+        "type": "external",
+        "provider": "aic",
+        "config": {"backend_version": "custom-version", "systems_paths": [str(tmp_path)]},
+    }
+    seen_versions = []
+
+    def reject_shard(*args, backend_version, **kwargs):
+        seen_versions.append(backend_version)
+        raise ValueError(message)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_cache", reject_shard)
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    try:
+        prepared, error = search_mod._materialize_one(
+            {**_selection(256), "kv_load_ratio": 1.0},
+            _pc(),
+            config=config,
+            goal=config.goal,
+            providers={},
+            provider_plans={},
+            runner_factory=_FakeRunnerFactory(),
+        )
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()
+
+    assert seen_versions == ["custom-version"]
+    assert prepared is None
+    assert error.outcome == outcome
+    assert error.reason_category.value == category
+    assert message in error.reason
+
+
 def test_on_candidate_fires_once_per_feasible_outcome_in_suggestion_order(monkeypatch):
     branch = _branch(_pc())  # 8 GPUs
     _stub(monkeypatch, branch)

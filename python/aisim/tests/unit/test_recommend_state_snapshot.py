@@ -4080,6 +4080,10 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path, monkeypa
         identity[name] = identity[name] == "True"
     raw = _planner_request(None)
     raw["engine"].update(model=model_path, backend_version="current")
+    if tensor != 1:
+        # Sizing skips a shape that no peer can share the GPU budget with. Leave
+        # room for a one-GPU peer so that the TP=2 shape without data is probed.
+        raw["optimization"]["constraints"]["max_candidate_gpus"] = 3
     paths = {}
     for role, latency in (("prefill", 3.0), ("decode", 5.0)):
         policy = _policy_root(tmp_path / role, current="1.0")

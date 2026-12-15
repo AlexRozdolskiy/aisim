@@ -274,6 +274,15 @@ default), AISim picks `relative` for the whole corpus if any child request
 is earlier than its subagent marker, and `absolute` otherwise. The chosen basis
 is reported as `weka_nested_timestamp_basis`.
 
+The delay between consecutive requests of a conversation is the recorded idle
+gap: the later request's `t` minus the earlier request's `t + api_time`, never
+below zero. A missing or null `api_time` counts as zero, so that gap is the
+whole distance between the two starts. The recorded `think_time` is not used.
+This is the default of AIPerf and the AgentX client
+([`_end_to_start_delay_ms`](https://github.com/SemiAnalysisAI/aiperf/blob/754356e9a39acc6cc6afb242d123bb57c3fb6f75/src/aiperf/dataset/loader/weka_trace.py#L131)),
+which read `think_time` only under `--use-think-time-only`; AISim has no
+equivalent option.
+
 <a id="weka-chat-template"></a>
 
 A Weka `in` counts message content. A chat client also sends the tokens that

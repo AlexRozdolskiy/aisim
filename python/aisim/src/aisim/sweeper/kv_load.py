@@ -14,7 +14,13 @@ from aisim_core.sdk.perf_database import _request_cached
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import resolve_systems_paths
-from .kv_estimate import DEFAULT_MEMORY_FRACTION, NoGroupedKVCapacity, estimate_grouped_cache_budget, estimate_kv_tokens
+from .kv_estimate import (
+    DEFAULT_MEMORY_FRACTION,
+    NoGroupedKVCapacity,
+    QuantizedShardRejection,
+    estimate_grouped_cache_budget,
+    estimate_kv_tokens,
+)
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from .sample import sample_systems_paths
 
@@ -71,26 +77,31 @@ def _per_rank_capacity_tokens(
     # hardware catalog out of that decision, including for KV-relative load.
     # The flag is part of the cache key so ordinary sizing keeps its gate.
     scope = _fresh_system_spec(hardware_sku, list(systems_paths)) if snapshot_hardware else nullcontext()
-    with scope:
-        tokens = estimate_kv_tokens(
-            shape,
-            model_name=model_name,
-            hardware_sku=hardware_sku,
-            backend=backend,
-            backend_version=backend_version,
-            systems_paths=list(systems_paths),
-            max_num_tokens=max_num_tokens,
-            max_batch_size=max_batch_size,
-            memory_fraction=memory_fraction,
-            nextn=nextn,
-            **({"context_length": context_length} if context_length is not None else {}),
-            **(
-                {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
-                if fpm_profile_json is not None
-                else {}
-            ),
-            **({"model_controls": dict(model_controls)} if model_controls else {}),
-        )
+    try:
+        with scope:
+            tokens = estimate_kv_tokens(
+                shape,
+                model_name=model_name,
+                hardware_sku=hardware_sku,
+                backend=backend,
+                backend_version=backend_version,
+                systems_paths=list(systems_paths),
+                max_num_tokens=max_num_tokens,
+                max_batch_size=max_batch_size,
+                memory_fraction=memory_fraction,
+                nextn=nextn,
+                **({"context_length": context_length} if context_length is not None else {}),
+                **(
+                    {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
+                    if fpm_profile_json is not None
+                    else {}
+                ),
+                **({"model_controls": dict(model_controls)} if model_controls else {}),
+            )
+    except QuantizedShardRejection as exc:
+        # Enumeration must distinguish a rejected build from an estimated
+        # capacity. A selected trial still has the historical KV outcome.
+        raise InfeasibleKVCapacity(str(exc)) from exc
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
