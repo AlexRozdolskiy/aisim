@@ -21,7 +21,7 @@ import yaml
 from aisim_core.sdk import common
 from aisim_core.sdk.common import PerfDataFilename
 from aisim_core.sdk.errors import PerfDataNotAvailableError
-from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
+from aisim_core.sdk.system_spec import SystemSpec, _HardwareLoader, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
@@ -361,7 +361,7 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
         if os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    document = yaml.load(f, Loader=_SLOT_YAML_LOADER)
+                    document = yaml.load(f, Loader=_HardwareLoader)
                 _validate_version_policy(document)
                 return document
             except (OSError, ValueError, yaml.YAMLError) as e:

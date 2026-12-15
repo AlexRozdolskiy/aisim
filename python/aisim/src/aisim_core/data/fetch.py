@@ -1085,8 +1085,11 @@ def _load_entry_manifests(
     offline: bool = False,
     max_bytes: int | None = None,
     _accounting: FetchPlan | None = None,
+    allow_missing: bool = False,
 ) -> list[Manifest]:
     """Read verified selected manifests without planning or fetching their artifacts."""
+    if allow_missing and not offline:
+        raise ValueError("allow_missing requires offline manifest discovery")
     selection.validate()
     if selection.category != category:
         raise SelectionError("manifest selection must name the requested category")
@@ -1117,6 +1120,8 @@ def _load_entry_manifests(
         ref = _ref(entry.manifest, "manifest", category_roots)
         raw = planner.read(ref)
         if raw is None:
+            if allow_missing:
+                continue
             raise OfflineMissingError([ref.path])
         try:
             manifest = Manifest.model_validate_json(raw)

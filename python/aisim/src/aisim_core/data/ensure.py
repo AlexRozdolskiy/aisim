@@ -821,15 +821,25 @@ def _measurement_versions(index, pin, transport, out, system, backend, document)
                         category="op-latency", configuration_ids=tuple(entry.configuration_id for entry in entries)
                     ),
                 )
-                try:
-                    manifests = read(
-                        "op-latency", repo=pin.repo, revision=pin.revision, cache=Cache(pin.cache_dir), offline=True
-                    )
-                except (OfflineMissingError, RevisionError, IntegrityError) as exc:
+                manifests = read(
+                    "op-latency",
+                    repo=pin.repo,
+                    revision=pin.revision,
+                    cache=Cache(pin.cache_dir),
+                    offline=True,
+                    allow_missing=True,
+                )
+                # One verified measurement establishes this fleet release.
+                # Missing unrelated manifests cannot make a newer release
+                # appear, so require them only if cached evidence is absent.
+                has_measurement = any(
+                    artifact.role == "operation-measurements"
+                    for manifest in manifests
+                    for artifact in manifest.artifacts
+                )
+                if not has_measurement and len(manifests) < len(entries):
                     if pin.offline:
-                        raise MissingDataError(
-                            f"offline: operation measurement manifests are not usable: {exc}"
-                        ) from exc
+                        raise MissingDataError("offline: operation measurement manifests are not fully cached")
                     manifests = _fetch_preselection(read, "op-latency", pin, transport, out)
         except (LoaderError, ValueError) as exc:
             raise MissingDataError(f"cannot read operation measurement manifests: {exc}") from exc
@@ -1414,11 +1424,13 @@ def _load(
             config = _drop_generated_roots(_drop_generated_library_path(config))
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
-                from aisim_core.sdk.perf_database import explicit_systems_paths
+                from aisim_core.sdk.perf_database import _DefaultSystemsPaths, explicit_systems_paths, get_systems_paths
 
                 # FPM-only pins must work on a cold offline cache. Overlay only intentionally configured op-data
                 # sources; an earlier default-dataset lookup must not silently add operation tables or policies.
                 active = explicit_systems_paths()
+                if isinstance(active, _DefaultSystemsPaths):
+                    active = get_systems_paths()
                 env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
                 if active is None and env_root is not None and not env_root.strip():
                     raise ValueError("systems_paths entries must be nonempty strings")

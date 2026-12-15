@@ -221,3 +221,20 @@ def test_policy_and_fleet_cache_lifetime_is_one_request(systems_root):
         refreshed = pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
         assert refreshed["current"] == "1.3.0rc22"
         assert refreshed["next"] == "1.4.0"
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "defaults: {vllm: {current: '1.0', current: '2.0'}}\n",
+        "defaults: {vllm: {current: '1.0'}}\ndefaults: {vllm: {current: '2.0'}}\n",
+        "overrides: {h200_sxm: {vllm: {current: '1.0', current: '2.0'}}}\n",
+    ],
+)
+def test_snapshot_policy_rejects_duplicate_keys_without_operation_data(tmp_path, policy):
+    (tmp_path / "h200_sxm.yaml").write_text("gpu: {}\nnode: {}\n")
+    (tmp_path / "query_versions.yaml").write_text(policy)
+    with pytest.raises(ValueError, match="invalid version policy.*duplicate YAML key"):
+        pdb.get_version_slots("h200_sxm", "vllm", [str(tmp_path)], snapshot_backed=True)
+    (tmp_path / "query_versions.yaml").write_text("defaults: {vllm: {current: '1.0'}}\n")
+    assert pdb.get_version_slots("h200_sxm", "vllm", [str(tmp_path)], snapshot_backed=True)["current"] == "1.0"

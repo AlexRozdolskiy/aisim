@@ -42,7 +42,6 @@ from typing import Any
 from tqdm import tqdm
 
 from aisim_core.data.ensure import data_download_budget, resolved_data_revisions
-from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
@@ -652,13 +651,11 @@ def _materialize_one(
             )
             snapshot_constrained = config.search_space.snapshot_version_alias is not None or any(
                 spec.config.get("estimator_config", {}).get("state_snapshot")
-                and (
-                    spec.backend_version not in (None, UNKNOWN_IDENTITY)
-                    or config.search_space.requested_backend_version(selection["backend"])
-                    not in (None, "current", "previous", "next")
-                )
                 for spec in forward_pass_estimators.values()
             )
+            # An unknown snapshot still needs its companion's validated release
+            # for geometry and inferred capacity in a saved replay. Ordinary
+            # learned artifacts retain their existing deployment spelling.
             backend_version = (
                 (
                     agreed_version
@@ -851,7 +848,11 @@ def _materialize_one(
                         f"workers.{role} hybrid KV capacity {checkpoint_capacity} tokens per rank "
                         f"with a prefill checkpoint cannot hold context_length={context}"
                     )
-            replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
+            replay_spec = replace(
+                replay_spec,
+                backend_deployment=compiled.backend_deployment,
+                data_revisions=resolved_data_revisions(),
+            )
             runner_factory.capabilities().require_compatible(replay_spec)
             sample["deployment_artifact_generation_supported"] = False
         if encoder is not None and prediction_config_factory is not None:

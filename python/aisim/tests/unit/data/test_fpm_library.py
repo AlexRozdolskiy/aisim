@@ -3403,23 +3403,7 @@ def _write_entry_catalog(root):
     )
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
-    root,
-    operation_tree,  # noqa: F811
-    tmp_path,
-    monkeypatch,
-    shared,
-):
-    from contextlib import contextmanager
-
-    from aisim_core.data import default_systems as ds
-    from aisim_core.data import ensure as ensure_mod
-    from aisim_core.data.ensure import DataPin, data_download_budget, ensure_data, shared_data_download_budget
-    from aisim_core.sdk import perf_database
-    from tests.unit.data.test_fetch import FakeTransport
-    from tests.unit.data.test_op_publish import _build
-
+def _synthetic_staging_profile(tmp_path):
     # A complete synthetic profile avoids private checkpoint fixtures while
     # still exercising the real FPM loader, staging, and default-fleet lookup.
     checkpoint = tmp_path / "checkpoint"
@@ -3458,8 +3442,29 @@ def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
             }
         ],
     }
+    return profile, resources
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_fpm_staging_reuses_the_default_fleet_pin_reservation(
+    root,
+    operation_tree,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    shared,
+):
+    from contextlib import contextmanager
+
+    from aisim_core.data import default_systems as ds
+    from aisim_core.data import ensure as ensure_mod
+    from aisim_core.data.ensure import DataPin, data_download_budget, ensure_data, shared_data_download_budget
+    from aisim_core.sdk import perf_database
+    from tests.unit.data.test_fetch import FakeTransport
+    from tests.unit.data.test_op_publish import _build
+
+    profile, resources = _synthetic_staging_profile(tmp_path)
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
-    make_entry(root, profile, resources=resources, model=str(checkpoint))
+    make_entry(root, profile, resources=resources, model=profile["model"])
     _write_entry_catalog(root)
     operations = tmp_path / "published-operations"
     _build(operation_tree, operations)
@@ -4335,3 +4340,44 @@ def test_invalid_explicit_roots_reject_before_staging(root, profile, tmp_path, m
         with pytest.raises(MissingDataError, match="systems path is not a directory"):
             RustForwardPassPerfModel.best_available(config, dataset=pin)
         assert not list(cache.rglob(".staged.json"))
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_fpm_staging_expands_sdk_default_in_the_active_request(root, tmp_path, monkeypatch, restored):
+    from aisim_core.data.ensure import DataPin, data_download_budget, ensure_data, resolved_data_revisions
+    from aisim_core.sdk import perf_database
+
+    profile, resources = _synthetic_staging_profile(tmp_path)
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    make_entry(root, profile, resources=resources, model=profile["model"])
+    _write_entry_catalog(root)
+    roots = {}
+    for revision, rows in (("a" * 40, 3), ("b" * 40, 4)):
+        source = tmp_path / revision
+        table = source / "data/h200_sxm/vllm/0.25.1/operation.parquet"
+        table.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"row": list(range(rows))}), table)
+        (source / "query_versions.yaml").write_text(
+            f"# revision {revision}\ndefaults: {{vllm: {{current: '0.25.1'}}}}\n"
+        )
+        roots[revision] = str(source)
+
+    def default_root():
+        revisions = resolved_data_revisions() or ()
+        return roots[next((sha for repo, ref, sha in revisions if (repo, ref) == ("o/ops", "main")), "a" * 40)]
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", default_root)
+    perf_database.set_systems_paths("default")
+    if restored:
+        perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
+    assert perf_database.get_systems_paths() == [roots["a" * 40]]
+    with data_download_budget(revisions=(("o/ops", "main", "b" * 40),)):
+        assert perf_database.get_systems_paths() == [roots["b" * 40]]
+        result = ensure_data(
+            user_config(profile), DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "cache")
+        )
+    staged = Path(result.config["systems_paths"][0])
+    assert pq.ParquetFile(staged / "data/h200_sxm/vllm/0.25.1/operation.parquet").metadata.num_rows == 4
+    assert (staged / "query_versions.yaml").read_text().startswith("# revision " + "b" * 40)

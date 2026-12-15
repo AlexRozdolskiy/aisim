@@ -905,3 +905,35 @@ def test_standalone_learned_geometry_validates_alias_against_deployment(tmp_path
         assert versions == ["0.32.0"]
         assert deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "current"
         assert deployment.backend_version == "0.32.0"
+
+
+@pytest.mark.parametrize("unused_bytes", ["auto", 128])
+def test_fixed_capacity_estimator_needs_no_unused_geometry_policy(tmp_path, unused_bytes):
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+
+    (tmp_path / "query_versions.yaml").write_text("overrides: {a100_sxm: {sglang: {current: '0.5.23'}}}\n")
+    sample = unroll_sample(
+        search_space=_space(hardware_sku="a100_sxm", agg_kv_bytes_per_token=unused_bytes),
+        selection=_agg_selection(backend="sglang"),
+        parallel_config=AGG_MOE,
+    )
+    sample["agg_num_gpu_blocks"] = 1024
+    identity = {
+        "model": "example/model",
+        "system": "a100_sxm",
+        "backend": "sglang",
+        "backend_version": "previous",
+        "worker_type": "aggregated",
+        "estimation_mode": "fpm_learned",
+        "systems_paths": [str(tmp_path)],
+        "tp": 4,
+        "pp": 1,
+        "attention_dp": 1,
+        "moe_tp_size": 1,
+        "moe_ep_size": 4,
+    }
+    deployment = build_backend_deployment(
+        sample, backend_version="previous", forward_pass_estimators={"agg": ForwardPassEstimatorSpec(config=identity)}
+    )
+    assert deployment.agg_engine_args["num_gpu_blocks"] == 1024
+    assert deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "previous"

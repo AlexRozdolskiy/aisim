@@ -1567,7 +1567,13 @@ def _worker_engine_args(
                 for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
                 if other is not None and not is_afd_worker(other) and other.timing.type == "default"
             )
-            if snapshot_constrained:
+            if snapshot_constrained and payload["aic_backend_version"] not in {
+                "current",
+                "previous",
+                "next",
+                "unknown",
+                None,
+            }:
                 from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
                 roots = _snapshot_hardware_systems_paths(

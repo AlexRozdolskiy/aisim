@@ -2360,3 +2360,71 @@ def test_rootless_learned_inferred_capacity_uses_default_policy_offline(
         assert runner.run(spec).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+def test_fixed_prefill_with_unknown_snapshot_uses_ordinary_alias_capacity(native_dataset, tmp_path, monkeypatch):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _planner_request, _synthetic_alias_snapshot
+
+    _, systems, config = native_dataset
+    snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "decode", "unknown", backend="vllm")
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=config.model, backend_version="current", systems_paths=[str(systems)])
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = {"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1}
+    raw["engine"]["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    raw["engine"]["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    aliased = prediction_to_replay_spec(_alias_prediction(raw))
+    raw["engine"]["backend_version"] = "1.0"
+    literal = prediction_to_replay_spec(_alias_prediction(raw))
+    assert (
+        aliased.backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        == literal.backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        > 0
+    )
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        actual, expected = runner.run(aliased), runner.run(literal)
+    finally:
+        runner.close()
+    assert actual.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
+    assert actual.metrics["mean_ttft_ms"] == expected.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+def test_packed_op_level_alias_request_saves_concrete_identity_and_replays(
+    native_dataset, tmp_path, monkeypatch, alias
+):
+    import aisim_core
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _planner_request, _synthetic_alias_snapshot
+
+    _, systems, config = native_dataset
+    (systems / "query_versions.yaml").write_text("defaults: {vllm: {current: '1.0', previous: '1.0'}}\n")
+    # Even the direct native constructor resolves the authored alias before
+    # saving provenance. Exercise the actual writer, without editing manifests.
+    payload = {**config.to_dict(), "backend_version": alias, "kv_block_size": 16}
+    native = res.RustForwardPassPerfModel(aisim_core.RustForwardPassPerfModel.best_available(json.dumps(payload)))
+    snapshot = tmp_path / "packed-alias"
+    try:
+        native.save_state_snapshot(snapshot, include_perf_db=True)
+    finally:
+        native.close()
+    assert json.loads((snapshot / "config.json").read_text())["backend_version"] == "1.0"
+    decode = _synthetic_alias_snapshot(tmp_path, config.model, "decode", "1.0", backend="vllm")
+    raw = _planner_request(decode)
+    raw["engine"].update(model=config.model, backend_version=alias, systems_paths=[str(systems)])
+    raw["engine"]["workers"]["prefill"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = {"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()

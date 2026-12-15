@@ -227,6 +227,12 @@ print(json.dumps({'reason': result.reason}))
 
 @pytest.mark.parametrize("hit", [False, True])
 def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatch, hit):
+    from contextvars import Context
+
+    def request():
+        with data_download_budget():
+            return ds.default_systems_path(transport=transport)
+
     class Moving(DirTransport):
         revision = SHA
 
@@ -236,7 +242,7 @@ def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatc
     transport = Moving(published)
     monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
     if hit:
-        ds.default_systems_path(transport=transport)
+        request()
 
     class Interleaved(dict):
         armed = True
@@ -245,7 +251,7 @@ def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatc
             if self.armed:
                 self.armed = False
                 transport.revision = "c" * 40
-                ds.default_systems_path(transport=transport)
+                Context().run(request)
 
         def get(self, key):
             captured = super().get(key)
@@ -261,7 +267,7 @@ def test_default_cache_returns_the_root_of_its_own_request(published, monkeypatc
     # Deterministically interleave another complete request after A captures
     # its hit, or publishes its newly composed root, but before A returns.
     monkeypatch.setattr(ds, "_resolved", Interleaved(ds._resolved))
-    root = Path(ds.default_systems_path(transport=transport))
+    root = Path(request())
     assert json.loads((root / ds.MARKER).read_text())["revision"] == SHA
     assert next(iter(ds._resolved.values()))[0] == "c" * 40
 
@@ -286,7 +292,8 @@ def test_named_historical_default_survives_saved_source_while_unset_roots_use_it
     mapping = config.to_dict()
     [first] = mapping["systems_paths"]
     transport.revision = "c" * 40
-    assert ds.default_systems_path() != first
+    with data_download_budget():
+        assert ds.default_systems_path() != first
     saved = ensure_mod.DataPin(repo="o/saved", revision=SHA, saved_source=True)
     selected = []
     monkeypatch.setattr(ensure_mod, "ensure_data", lambda payload, pin: selected.append(pin) or "saved source")
@@ -752,7 +759,8 @@ def test_explicit_historical_default_roots_survive_environment_override(publishe
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     first = ds.default_systems_path()
     transport.revision = "c" * 40
-    second = ds.default_systems_path()
+    with data_download_budget():
+        second = ds.default_systems_path()
     assert first != second and ds.is_resolved_default_systems_path(first)
     environment = tmp_path / "environment"
     environment.mkdir()
@@ -1390,3 +1398,54 @@ def test_hardware_marker_follows_environment_after_cache_change(tmp_path, monkey
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(current))
     ds.clear_default_systems_cache()
     assert db.hardware_systems_paths()[0] == str(old if explicit else current)
+
+
+def test_warm_symbolic_default_survives_revision_endpoint_outage(published, monkeypatch):
+    class OutageTransport(DirTransport):
+        unavailable = False
+
+        def resolve_revision(self, *args):
+            if self.unavailable:
+                raise ConnectionError("revision endpoint unavailable")
+            return SHA
+
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    transport = OutageTransport(published)
+    first = ds.default_systems_path(transport=transport)
+    transport.unavailable = True
+    assert ds.default_systems_path(transport=transport) == first
+    assert Path(first, "h200_sxm.yaml").is_file()
+    # New requests still resolve symbolic refs rather than freezing a process cache.
+    with data_download_budget(), pytest.raises(ConnectionError, match="endpoint unavailable"):
+        ds.default_systems_path(transport=transport)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_next_reuses_cached_measurement_without_unrelated_fleet_manifests(tree, tmp_path, monkeypatch, offline):
+    from aisim_core.data.fetch import Cache, Selection, fetch
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    other = tree / "data/b200_sxm/gemm/vllm/2.0"
+    other.mkdir(parents=True)
+    shutil.copyfile(tree / "data/h200_sxm/gemm/vllm/2.0/other_perf.parquet", other / "other_perf.parquet")
+    published = tmp_path / "published-next"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    # Fetch only H200's newest measurements, leaving B200's manifest absent.
+    fetch(
+        Selection(category="op-latency", hardware="h200_sxm", framework_version="2.0"),
+        repo="o/n",
+        revision=SHA,
+        transport=transport,
+        cache=Cache(tmp_path / "cache"),
+    )
+    before = list(transport.opened)
+    if offline:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    assert transport.opened == before
+    assert not any("b200_sxm" in path for path in transport.opened)

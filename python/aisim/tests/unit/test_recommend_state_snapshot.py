@@ -1967,10 +1967,13 @@ def test_saved_alias_recorded_capacity_replays_without_policy_root(tmp_path, mon
         goal={"target": "throughput"},
     )
     if recorded_limit:
-        monkeypatch.setattr(
+        for resolver in (
+            "aisim_core.sdk.version_policy.resolve_estimator_policy_alias",
             "aisim.sweeper.forward_pass_estimator.resolve_estimator_policy_alias",
-            lambda *_: pytest.fail("recorded KV capacity reopened the saved alias policy"),
-        )
+        ):
+            monkeypatch.setattr(
+                resolver, lambda *_: pytest.fail("recorded KV capacity reopened the saved alias policy")
+            )
     runner = EngineReplayRunnerFactory().create(0)
     try:
         if not recorded_limit:
@@ -3225,6 +3228,7 @@ def test_mixed_op_level_and_learned_recommendation_preserves_artifact_alias(tmp_
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
     assert candidate.prediction_config["engine"]["backend_version"] == "current"
+    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "current"
     replayed = _replay(candidate.prediction_config)
     assert replayed.metrics["completed_requests"] == 8
     assert replayed.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
@@ -3737,7 +3741,8 @@ def test_unknown_snapshot_replays_with_an_alias_bound_learned_role(
     result = _planner_run(raw)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
-    assert candidate.config["backend_version"] == "current"
+    assert candidate.config["backend_version"] == "1.0"
+    assert candidate.prediction_config["engine"]["backend_version"] == "1.0"
     assert {
         role: estimator["config"]["backend_version"]
         for role, estimator in candidate.config["forward_pass_estimators"].items()
@@ -4696,13 +4701,14 @@ def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknow
         assert result.metrics[metric] == expected.metrics[metric]
 
 
-def test_snapshot_learned_companion_kv_load_uses_agreed_release(tmp_path):
+@pytest.mark.parametrize("saved_version", ["0.5.23", "unknown"])
+def test_snapshot_learned_companion_kv_load_uses_agreed_release(tmp_path, saved_version):
     model = _synthetic_alias_model(tmp_path)
     path = Path(model) / "config.json"
     config = json.loads(path.read_text())
     config.update(architectures=["LlamaForCausalLM"], model_type="llama")
     path.write_text(json.dumps(config))
-    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "0.5.23")
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", saved_version)
     policy = _policy_root(tmp_path / "hardware-only", current="unused")
     (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
     artifact = _frozen_forest(tmp_path / "companion.json", "decode")
@@ -4741,6 +4747,23 @@ def test_snapshot_learned_companion_kv_load_uses_agreed_release(tmp_path):
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert replayed.metrics[metric] == candidate.metrics[metric]
     assert json.loads(artifact.read_text()) == bound
+    from aisim.sweeper.replay import BackendDeploymentSpec, ForwardPassEstimatorSpec, ReplaySpec, canonical_json
+
+    spec = prediction_to_replay_spec(_alias_prediction(candidate.prediction_config))
+    payload = json.loads(canonical_json(spec))
+    deployment = payload.pop("backend_deployment")
+    deployment["forward_pass_estimators"] = {
+        role: ForwardPassEstimatorSpec(**value) for role, value in deployment["forward_pass_estimators"].items()
+    }
+    saved = ReplaySpec(backend_deployment=BackendDeploymentSpec(**deployment), **payload)
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.25'}}\n")
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        with pytest.raises(ValueError, match="conflict|inconsistent"):
+            runner.run(saved)
+    finally:
+        runner.close()
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23'}}\n")
     # A separately bound literal artifact supplies the capacity and timing control.
     literal_artifact = tmp_path / "literal.json"
     literal_artifact.write_text(json.dumps(bound))

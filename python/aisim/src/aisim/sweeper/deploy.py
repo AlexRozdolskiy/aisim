@@ -402,14 +402,32 @@ def build_backend_deployment(
 ) -> BackendDeploymentSpec:
     """Build the Dynamo-independent backend part of a :class:`ReplaySpec`."""
     forward_pass_estimators = dict(forward_pass_estimators or {})
-    if forward_pass_estimators and (
-        sample.get("kv_transfer_bytes_per_token") == "auto"
-        or any(sample.get(f"{role}_kv_bytes_per_token") == "auto" for role in ("agg", "prefill", "decode"))
-    ):
+    geometry_roles = {
+        role
+        for role in forward_pass_estimators
+        if (
+            sample.get(f"{role}_native_host_offload") is not None and sample.get(f"{role}_kv_bytes_per_token") == "auto"
+        )
+        or sample.get(f"{role}_num_gpu_blocks") is None
+    }
+    if sample.get("kv_transfer_bytes_per_token") == "auto" and sample["deployment_mode"] == "disagg":
+        # Grouped profiles derive transfer bytes from cache groups, without
+        # scalar byte geometry or an estimator release lookup.
+        grouped = (
+            sample.get("fpm_profile") is not None
+            and _profile_deployment(
+                sample, "prefill", backend_version=backend_version, profile=_profile_loader(sample)()
+            ).resources.cache_layout
+            == "grouped"
+        )
+        if not grouped:
+            geometry_roles.update(role for role in ("prefill", "decode") if role in forward_pass_estimators)
+    if geometry_roles:
         from .forward_pass_estimator import require_agreed_estimator_versions, resolve_estimator_policy_alias
 
         configs = {}
-        for role, spec in forward_pass_estimators.items():
+        for role in sorted(geometry_roles):
+            spec = forward_pass_estimators[role]
             policy = dict(spec.config)
             if policy.get("system") == "unknown":
                 policy["system"] = _role_hardware_sku(sample, role)

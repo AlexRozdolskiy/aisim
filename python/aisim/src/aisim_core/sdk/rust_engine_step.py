@@ -1173,7 +1173,7 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
 
 def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
     """Native capacity's release and hardware, separate from restored timings."""
-    from aisim.sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
 
     # Resolve against the authored policy before default tokens or relocated
     # paths become hardware roots. Packed tables are not fleet policy.

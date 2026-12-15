@@ -114,7 +114,17 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     """The composed default ``systems/`` root (built on first use, then reused). Raises, never falls back."""
     settings = _settings(os.environ)
     key = (*settings, id(transport) if transport is not None else None)
+    from aisim_core.data.ensure import _download_budgets
+
+    # Outside an immutable request, reuse the already composed default even
+    # when a symbolic revision endpoint is temporarily unavailable.
+    if _download_budgets.get() is None:
+        cached = _resolved.get(key)
+        if cached is not None:
+            return cached[1]
     pin, transport = _resolved_pin(_default_pin(settings), transport)
+    # Capture the cache entry after pinning this request, so an interleaved
+    # request cannot replace either the release or the root we return.
     cached = _resolved.get(key)
     if cached is not None and cached[0] == pin.revision:
         return cached[1]

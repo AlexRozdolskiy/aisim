@@ -2126,3 +2126,81 @@ def test_min_gpus_applies_aiperf_constraints_only_when_strict(monkeypatch, stric
     else:
         assert [candidate.used_gpus for candidate in result.selected_candidates] == [1]
         assert not rejected
+
+
+def test_mtp_state_recompile_preserves_newly_resolved_dataset_pin(monkeypatch):
+    from aisim import compiler
+    from aisim_core.data.ensure import DataPin, _resolved_pin, data_download_budget
+
+    config = _config()
+    config.search_space.agg_num_gpu_blocks = 128
+    _stub(monkeypatch, _branch(_pc()))
+    unroll = search_mod.unroll_sample
+
+    def with_depth(*args, **kwargs):
+        return {**unroll(*args, **kwargs), "mtp_depth": 0}
+
+    monkeypatch.setattr(search_mod, "unroll_sample", with_depth)
+    original_compile = compiler.prediction_to_replay_spec
+    sha = "a" * 40
+
+    class RevisionTransport:
+        def resolve_revision(self, repo, revision):
+            return sha
+
+    def recompile(prediction):
+        # A source first touched by state-cache recompilation joins the real
+        # request revision map. No download is needed to resolve this fixture.
+        _resolved_pin(DataPin(repo="o/state", revision="main"), RevisionTransport())
+        return original_compile(prediction)
+
+    monkeypatch.setattr(compiler, "prediction_to_replay_spec", recompile)
+
+    def prediction(sample, spec):
+        return {
+            "engine": {
+                "model": "synthetic/state-cache",
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.32.0",
+                "mode": "aggregated",
+                "context_length": 128,
+                "workers": {
+                    "aggregated": {
+                        "parallelism": {"tensor": 1, "replicas": 1},
+                        "scheduler": {"max_batched_tokens": 128, "max_sequences": 1},
+                        "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
+                        "kv_cache": {
+                            "block_size": 16,
+                            "bytes_per_token": 128,
+                            "capacity": {"type": "fixed", "blocks": 128},
+                            "state_cache": {"bytes_per_request": 4096},
+                        },
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 4},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 2},
+            },
+        }
+
+    class StateRunnerFactory(_FakeRunnerFactory):
+        def capabilities(self):
+            return RunnerCapabilities(supported_backend_topologies=(("*", "*"),), supports_state_cache=True)
+
+    with data_download_budget():
+        prepared, error = search_mod._materialize_one(
+            _selection(256),
+            _pc(),
+            config=config,
+            goal=config.goal,
+            providers={},
+            provider_plans={},
+            runner_factory=StateRunnerFactory(),
+            prediction_config_factory=prediction,
+        )
+    assert error is None, error
+    assert prepared.replay_spec.data_revisions == (("o/state", "main", sha),)
+    assert prepared.replay_spec.backend_deployment.agg_engine_args["state_cache"]["bytes_per_request"] == 4096
