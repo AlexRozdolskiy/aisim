@@ -956,6 +956,7 @@ def test_profile_kv_load_cache_keeps_resource_identity_without_model_constructio
     from aisim.sweeper import kv_load
     from aisim.sweeper.config import Workload
     from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim_core.data.ensure import data_download_budget
 
     sample = {
         "deployment_mode": "agg",
@@ -980,7 +981,8 @@ def test_profile_kv_load_cache_keeps_resource_identity_without_model_constructio
     monkeypatch.setattr(kv_load, "estimate_kv_tokens", estimate)
     kv_load._per_rank_capacity_tokens.cache_clear()
     capacities = []
-    try:
+    # Capacity is memoized per prediction request, so one request spans the loop.
+    with data_download_budget():
         for resources in (profile, larger, profile):
             if source == "resolved":
                 sample["forward_pass_estimators"] = {"agg": {"config": {"fpm_profile": resources}}}
@@ -997,8 +999,6 @@ def test_profile_kv_load_cache_keeps_resource_identity_without_model_constructio
             capacities.append(result.role_capacity_tokens["agg"])
         assert capacities[0] == capacities[2] > capacities[1]
         assert seen == [profile, larger]
-    finally:
-        kv_load._per_rank_capacity_tokens.cache_clear()
 
 
 @pytest.mark.parametrize("decode_context", [1024, 512])
