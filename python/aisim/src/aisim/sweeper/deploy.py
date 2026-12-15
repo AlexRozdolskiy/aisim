@@ -173,7 +173,10 @@ def _engine_args_payload(
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         if sample.get(f"{role}_num_gpu_blocks") is None:
-            payload = materialize_aic_num_gpu_blocks(payload)
+            payload = materialize_aic_num_gpu_blocks(
+                payload,
+                deployment_backend_version=sample.get("_kv_geometry_backend_version", backend_version),
+            )
         for name in (
             "systems_path",
             "aic_backend_version",

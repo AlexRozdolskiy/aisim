@@ -706,7 +706,7 @@ def test_fixed_timing_preserves_aic_identity_for_stack_adapters(monkeypatch):
     monkeypatch.setattr(
         deploy_module,
         "materialize_aic_num_gpu_blocks",
-        lambda payload: {**payload, "num_gpu_blocks": 321},
+        lambda payload, **kwargs: {**payload, "num_gpu_blocks": 321},
     )
     deployment = _agg_deployment(
         selection=_agg_selection(
@@ -790,7 +790,7 @@ def test_fixed_timing_drops_the_forward_model_field(monkeypatch):
     monkeypatch.setattr(
         deploy_module,
         "materialize_aic_num_gpu_blocks",
-        lambda payload: {**payload, "num_gpu_blocks": 321},
+        lambda payload, **kwargs: {**payload, "num_gpu_blocks": 321},
     )
     deployment = _agg_deployment(
         space=_space(agg_forward_model="fpm"),

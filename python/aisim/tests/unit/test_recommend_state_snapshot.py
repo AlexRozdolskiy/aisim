@@ -1908,6 +1908,148 @@ def _synthetic_alias_snapshot(
     return snapshot
 
 
+@pytest.mark.parametrize("canonical_companion", [False, True])
+@pytest.mark.parametrize(
+    ("saved_version", "recorded_limit"), [("unknown", False), ("unknown", True), ("current", False)]
+)
+def test_external_snapshot_capacity_receives_deployment_release(
+    tmp_path, monkeypatch, canonical_companion, saved_version, recorded_limit
+):
+    from aisim.sweeper import deploy
+    from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sample import unroll_sample
+    from aisim_core.sdk import memory
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "hardware", current="0.32.0")
+    prefill = _synthetic_alias_snapshot(
+        tmp_path, model, "prefill", saved_version, backend="vllm", deployment_limits=_LIMITS if recorded_limit else {}
+    )
+    decode = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.32.0", backend="vllm")
+    space = SearchSpace(
+        model_name=model,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version="0.32.0",
+        deployment_mode=["disagg"],
+        systems_paths=[str(policy)],
+        prefill_block_size=_BLOCK,
+        decode_block_size=_BLOCK,
+        kv_transfer_bytes_per_token="auto" if canonical_companion else None,
+        prefill_timing_model={"type": "external", "provider": "aic", "config": _snapshot_config(prefill)},
+        decode_timing_model=None
+        if canonical_companion
+        else {"type": "external", "provider": "aic", "config": _snapshot_config(decode)},
+        role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(decode)}}}}
+        if canonical_companion
+        else {},
+    )
+    rank = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "disagg",
+            "backend": "vllm",
+            "prefill_max_num_batched_tokens": 8192,
+            "prefill_max_num_seqs": 256,
+            "decode_max_num_batched_tokens": 8192,
+            "decode_max_num_seqs": 256,
+        },
+        parallel_config=DisaggParallelConfig(prefill=rank, decode=rank),
+    )
+    estimators = ForwardPassEstimatorResolver(space).resolve_candidate(sample)
+    handoffs, releases = [], []
+    materialize = deploy.materialize_aic_num_gpu_blocks
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record_handoff(payload, **kwargs):
+        handoffs.append(kwargs.get("deployment_backend_version"))
+        return materialize(payload, **kwargs)
+
+    def record(*args, **kwargs):
+        releases.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(deploy, "materialize_aic_num_gpu_blocks", record_handoff)
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    if saved_version == "unknown" and not recorded_limit:
+        # An agreed release does not relax the fitted model's capacity contract.
+        with pytest.raises(ValueError, match="cannot estimate KV-cache capacity.*unknown backend_version"):
+            deploy.build_backend_deployment(sample, backend_version="0.32.0", forward_pass_estimators=estimators)
+    else:
+        deployment = deploy.build_backend_deployment(
+            sample, backend_version="0.32.0", forward_pass_estimators=estimators
+        )
+        assert deployment.prefill_engine_args["num_gpu_blocks"] > 0
+        if recorded_limit:
+            assert deployment.prefill_engine_args["num_gpu_blocks"] == _LIMITS["max_kv_tokens"] // _BLOCK
+        assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == saved_version
+    assert handoffs and set(handoffs) == {"0.32.0"}
+    assert releases == (["0.32.0"] if saved_version == "current" else [])
+    assert _snapshot_config(prefill)["backend_version"] == saved_version
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("saved_system", ["unknown", _SYSTEM])
+def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(tmp_path, monkeypatch, role, saved_system):
+    from aisim.sweeper import kv_load
+    from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sample import unroll_sample
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    worker = "aggregated" if role == "agg" else role
+    snapshot = _synthetic_alias_snapshot(
+        tmp_path, model, worker, "current", backend="vllm", system=saved_system, deployment_limits={}
+    )
+    policy = tmp_path / "policy-only"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    hardware = _policy_root(tmp_path / "hardware", current="0.35.0")
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", hardware)
+    saved = {**_snapshot_config(snapshot), "systems_paths": [str(policy), str(hardware)]}
+    mode = "agg" if role == "agg" else "disagg"
+    space = SearchSpace(
+        model_name=model,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        deployment_mode=[mode],
+        **{
+            f"{role}_block_size": _BLOCK,
+            f"{role}_timing_model": {"type": "external", "provider": "aic", "config": saved},
+        },
+        **({f"{role}_hardware_sku": "b200_sxm"} if role != "agg" else {}),
+    )
+    rank = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    roles = ["agg"] if mode == "agg" else ["prefill", "decode"]
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": mode,
+            "backend": "vllm",
+            **{f"{r}_max_num_batched_tokens": 8192 for r in roles},
+            **{f"{r}_max_num_seqs": 256 for r in roles},
+        },
+        parallel_config=rank if mode == "agg" else DisaggParallelConfig(prefill=rank, decode=rank),
+    )
+    seen = []
+    estimate = kv_load.estimate_kv_tokens
+
+    def record(*args, **kwargs):
+        seen.append((kwargs["hardware_sku"], kwargs["backend_version"], kwargs["systems_paths"]))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", record)
+    tokens = kv_load._role_capacity_tokens(sample, role=role, config=rank, backend_version="current")
+    expected_system = "b200_sxm" if saved_system == "unknown" and role != "agg" else _SYSTEM
+    assert tokens >= _BLOCK
+    assert seen == [(expected_system, "0.32.0", [str(hardware)])]
+    assert saved["system"] == saved_system
+    assert saved["backend_version"] == "current"
+    assert _snapshot_config(snapshot)["system"] == saved_system
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_snapshot_recorded_capacity_replays_without_authored_hardware(tmp_path, nested):
     from aisim.runner import _materialize_engine_execution_spec

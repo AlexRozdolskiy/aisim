@@ -13,6 +13,7 @@ from typing import Any
 from aisim_core.sdk.perf_database import _request_cached
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
+from .deploy import _role_hardware_sku
 from .forward_pass_estimator import resolve_systems_paths
 from .kv_estimate import (
     DEFAULT_MEMORY_FRACTION,
@@ -136,6 +137,10 @@ def _role_capacity_tokens(
                     raise ValueError(f"{role} external AIC timing config must be a mapping")
             else:
                 resolved = {}
+        if resolved.get("system") == "unknown":
+            # The saved timing identity stays immutable; policy and capacity
+            # use the hardware on which this role will actually run.
+            resolved = {**resolved, "system": _role_hardware_sku(sample, role)}
         roots = resolved.get("systems_paths")
         if not roots and resolved.get("systems_path"):
             roots = [resolved["systems_path"]]
