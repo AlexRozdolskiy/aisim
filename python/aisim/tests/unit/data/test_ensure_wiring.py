@@ -501,7 +501,7 @@ def test_request_roots_keep_the_configured_order_when_an_environment_root_is_set
     assert request_systems_paths(["default", str(custom)]) == ("default", str(custom))
 
 
-@pytest.mark.parametrize("how", ["environment", "set_systems_paths"])
+@pytest.mark.parametrize("how", ["environment", "set_systems_paths", "restore_systems_paths"])
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
 def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_names_them(
     native_dataset,  # noqa: F811
@@ -519,6 +519,8 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
     own.mkdir()
     if how == "environment":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(own))
+    elif how == "restore_systems_paths":
+        perf_database.restore_systems_paths([str(own)])
     else:
         perf_database.set_systems_paths([str(own)])
 
@@ -535,6 +537,22 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
     perf_database.set_systems_paths(None)
     _, request = _sweeper_request(config.model, mode=mode)
     assert res._ensure_dataset(request, None) is not None
+
+
+def test_restored_concrete_sdk_roots_reach_native_estimator_offline(native_dataset, monkeypatch):  # noqa: F811
+    from aisim_core.data.config import InitConfig, save_config
+
+    _, systems, config = native_dataset
+    save_config(InitConfig(mode="on-demand", repo="unavailable/saved", revision=SHA))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    perf_database.restore_systems_paths([str(systems)])
+    model = res.RustForwardPassPerfModel.best_available(replace(config, systems_paths=()))
+    try:
+        assert model.dataset_revisions == {}
+        assert Path(model.diagnostics()["provenance"]["selected_systems_root"]) == systems
+        assert model.predict_prefill_latency(1, 4) >= 7.0  # the fixture's measured attention term
+    finally:
+        model.close()
 
 
 @pytest.mark.parametrize("mode", ["op_level", "auto"])

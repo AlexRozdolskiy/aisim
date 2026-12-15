@@ -197,13 +197,14 @@ def _role_capacity_tokens(
             from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
             # Match replay's fitted sizing and custom companions: keep the
-            # agreed release and freeze the first hardware definition.
+            # agreed release and freeze the first hardware definition. An
+            # empty snapshot selection lets its packed hardware take priority.
             capacity_roots = tuple(
                 _snapshot_hardware_systems_paths(
                     {
                         **resolved,
                         "system": hardware_sku,
-                        "systems_paths": roots or hardware_systems_paths(),
+                        "systems_paths": roots if snapshot else roots or hardware_systems_paths(),
                     }
                 )
             )

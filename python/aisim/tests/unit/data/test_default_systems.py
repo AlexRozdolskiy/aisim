@@ -1549,6 +1549,24 @@ def test_snapshot_policy_preserves_integrity_guards(published, tmp_path, monkeyp
         ds.default_backend_version("h200_sxm", "vllm", "current")
 
 
+def test_embedded_and_composed_policy_reject_duplicate_keys(tree, tmp_path, monkeypatch):
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    policy_path = tree / "query_versions.yaml"
+    policy_path.write_text(policy_path.read_text().replace('current: "2.0"', 'current: "1.0", current: "2.0"'))
+    published = tmp_path / "duplicate-policy"
+    _build(tree, published)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+
+    # Publication checksums are valid. Both the embedded snapshot policy and
+    # the same YAML reconstructed beside the operation tables must reject it.
+    with pytest.raises(MissingDataError, match="duplicate YAML key"):
+        ds.default_backend_version("h200_sxm", "vllm", "current")
+    root = ds.default_systems_path()
+    with pytest.raises(ValueError, match="duplicate YAML key"):
+        get_version_slots("h200_sxm", "vllm", [root], snapshot_backed=True)
+
+
 @pytest.mark.parametrize("probe", [False, True, "understated"])
 def test_legacy_lookup_files_obey_fleet_cap(published, tmp_path, probe):
     from aisim_core.data.fetch import Cache, Selection, plan

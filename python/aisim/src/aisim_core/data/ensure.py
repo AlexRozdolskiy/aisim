@@ -1009,7 +1009,9 @@ def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData,
             path = paths.get(name)
         if path is None or not Path(path).is_file():
             raise MissingDataError(f"{where} publishes no {name}; the backend version cannot be resolved")
-        document = yaml.safe_load(lookup_yaml(Path(path)))
+        from aisim_core.sdk.system_spec import _HardwareLoader
+
+        document = yaml.load(lookup_yaml(Path(path)), Loader=_HardwareLoader)
         if not isinstance(document, dict):
             raise ValueError("version policy must be a mapping")
     except (LoaderError, ValueError, SelectionError) as exc:

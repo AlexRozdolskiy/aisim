@@ -5942,12 +5942,7 @@ def test_native_snapshot_checks_capacity_release(tmp_path, capacity_version, sta
     if capacity_version == "0.32.0":
         assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
     else:
-        message = (
-            "snapshot capacity requires an agreed concrete backend version"
-            if standalone and capacity_version == "previous"
-            else "capacity_backend_version.*conflicts"
-        )
-        with pytest.raises(RuntimeError, match=message):
+        with pytest.raises(RuntimeError, match="capacity_backend_version.*conflicts"):
             _runtime.run_replay_json(json.dumps(wire))
 
 
@@ -6176,6 +6171,49 @@ def test_default_custom_companion_uses_hardware_without_composition(tmp_path, mo
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
         assert result.selected_candidates[0].metrics["completed_requests"] == 8
     assert seen and all(version == "0.32.0" and paths == expected_roots for version, paths in seen)
+
+
+@pytest.mark.parametrize("backend_version", ["1.0", "current"])
+@pytest.mark.parametrize("flat_root", [False, True])
+def test_direct_standalone_fitted_replay_resolves_default_roots(
+    tmp_path, learned_default_policy, backend_version, flat_root
+):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=model, backend_version=backend_version, systems_paths=[str(learned_default_policy)])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": _BLOCK},
+        timing={
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+        },
+    )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        control = runner.run(spec)
+        args = deepcopy(spec.backend_deployment.agg_engine_args)
+        # Direct SDK clients may hand replay the symbolic default without
+        # passing it through prediction compilation first.
+        args["timing_model"]["config"]["systems_paths"] = ["default"]
+        if flat_root:
+            args["timing_model"]["config"].pop("systems_paths")
+            args["systems_path"] = "default"
+        direct = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args=args))
+        wire = _materialize_engine_execution_spec(direct, trace_block_size=_BLOCK, record_per_request=True)
+        timing = wire["spec"]["engine"]["rank"]["timing_model"]["config"]
+        actual = runner.run(direct)
+        assert timing["systems_paths"] == [str(learned_default_policy)]
+        assert timing["capacity_backend_version"] == "1.0"
+    finally:
+        runner.close()
+    assert actual.metrics["completed_requests"] == control.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert actual.metrics[metric] == control.metrics[metric]
 
 
 def test_standalone_fitted_capacity_preserves_flat_hardware_root(tmp_path, monkeypatch):

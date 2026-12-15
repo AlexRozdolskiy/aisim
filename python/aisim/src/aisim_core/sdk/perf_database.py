@@ -211,7 +211,6 @@ def restore_systems_paths(previous: list[str] | None) -> None:
         return
     if previous is not None:
         set_systems_paths(previous)
-        _SYSTEMS_PATHS = list(_SYSTEMS_PATHS)
         return
     _SYSTEMS_PATHS = None
     _drop_systems_caches()
