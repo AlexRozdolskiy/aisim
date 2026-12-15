@@ -820,7 +820,23 @@ def _measurement_versions(
         entries = by_version[version]
         try:
             if pin.local_root is not None:
-                manifests = [read_entry_manifest(Path(pin.local_root), entry, roles=()) for entry in entries]
+                manifests = []
+                for entry in entries:
+                    try:
+                        manifests.append(read_entry_manifest(Path(pin.local_root), entry, roles=()))
+                    except ValueError as exc:
+                        # Only absence is optional in a selective local cache;
+                        # malformed, replaced or foreign manifests still fail.
+                        if not str(exc).startswith("missing dataset artifact: ") or os.path.lexists(
+                            Path(pin.local_root) / entry.manifest.path
+                        ):
+                            raise
+                if len(manifests) < len(entries) and not any(
+                    artifact.role == "operation-measurements"
+                    for manifest in manifests
+                    for artifact in manifest.artifacts
+                ):
+                    raise MissingDataError("local operation measurement manifests are not fully cached")
             else:
                 read = partial(
                     _load_entry_manifests,

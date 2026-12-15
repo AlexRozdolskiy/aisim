@@ -670,7 +670,7 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
-def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, concrete=False):
+def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, concrete=False, packed_root=None):
     """Validate a request against a snapshot, preserving its saved spelling."""
     from .forward_pass_estimator import resolve_estimator_policy_alias
 
@@ -686,7 +686,7 @@ def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, conc
     # roots (or the default fleet), independently of the snapshot's timings.
     def release(version):
         policy = {"system": system, "backend": backend, "systems_paths": roots, "backend_version": version}
-        resolve_estimator_policy_alias(policy, role)
+        resolve_estimator_policy_alias(policy, role, hardware_paths=(packed_root,) if packed_root else ())
         return policy["backend_version"]
 
     requested = release(alias)
@@ -727,6 +727,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                 backend=backend,
                 roots=controls.get("systems_paths", value.get("systems_paths")),
                 role=snapshot.role,
+                packed_root=snapshot.packed_root,
                 concrete=True,
             )
         require_agreed_backend_versions(versions)
@@ -760,6 +761,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     backend=backend,
                     roots=controls.get("systems_paths", value.get("systems_paths")),
                     role=snapshot.role,
+                    packed_root=snapshot.packed_root,
                 )
             # Companion policies depend on concrete candidate topology and
             # constructor root selection, including each AFD pool. Check the
@@ -773,6 +775,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     backend=backend,
                     roots=controls.get("systems_paths", value.get("systems_paths")),
                     role=owner.role,
+                    packed_root=owner.packed_root,
                     concrete=True,
                 )
             if current in aliases:
@@ -790,6 +793,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                         backend=backend,
                         roots=controls.get("systems_paths", value.get("systems_paths")),
                         role=snapshot.role,
+                        packed_root=snapshot.packed_root,
                     )
             else:
                 raise _conflict(owner, "engine.backend_version", current, version)

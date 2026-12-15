@@ -200,7 +200,7 @@ def _snapshot_backend_version(
     version = engine.backend_version
     if worker.timing.type != "default":
         return version
-    from .sweeper.state_snapshot import resolve_snapshot_version, saved_snapshot_config
+    from .sweeper.state_snapshot import packed_systems_root, resolve_snapshot_version, saved_snapshot_config
 
     if saved is None:
         controls = worker.timing.estimator_config
@@ -232,6 +232,7 @@ def _snapshot_backend_version(
         backend=engine.backend,
         roots=worker.timing.systems_paths or engine.systems_paths,
         role=role,
+        packed_root=packed_systems_root(saved.get("estimator_config")),
         concrete=True,
     )
 
@@ -1703,6 +1704,7 @@ def _worker_engine_args(
                 backend=backend,
                 roots=timing.systems_paths or engine.systems_paths,
                 role=role,
+                packed_root=_packed_snapshot_systems_root(saved.get("estimator_config")),
             )
 
         # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,

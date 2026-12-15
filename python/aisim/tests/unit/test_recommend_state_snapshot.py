@@ -1915,7 +1915,7 @@ def _synthetic_alias_snapshot(
 def test_external_snapshot_capacity_receives_deployment_release(
     tmp_path, monkeypatch, canonical_companion, saved_version, recorded_limit
 ):
-    from aisim.sweeper import deploy
+    from aisim.sweeper import deploy, kv_load
     from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
     from aisim.sweeper.sample import unroll_sample
     from aisim_core.sdk import memory
@@ -1977,6 +1977,13 @@ def test_external_snapshot_capacity_receives_deployment_release(
         # An agreed release does not relax the fitted model's capacity contract.
         with pytest.raises(ValueError, match="cannot estimate KV-cache capacity.*unknown backend_version"):
             deploy.build_backend_deployment(sample, backend_version="0.32.0", forward_pass_estimators=estimators)
+        with pytest.raises(ValueError, match="cannot estimate KV-cache capacity.*unknown backend_version"):
+            kv_load._role_capacity_tokens(sample, role="prefill", config=rank, backend_version="0.32.0")
+        # An explicit capacity needs no inferred backend identity.
+        fixed = {**sample, "prefill_num_gpu_blocks": 64}
+        assert (
+            kv_load._role_capacity_tokens(fixed, role="prefill", config=rank, backend_version="0.32.0") == 64 * _BLOCK
+        )
     else:
         deployment = deploy.build_backend_deployment(
             sample, backend_version="0.32.0", forward_pass_estimators=estimators
@@ -1985,6 +1992,8 @@ def test_external_snapshot_capacity_receives_deployment_release(
         if recorded_limit:
             assert deployment.prefill_engine_args["num_gpu_blocks"] == _LIMITS["max_kv_tokens"] // _BLOCK
         assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == saved_version
+        tokens = kv_load._role_capacity_tokens(sample, role="prefill", config=rank, backend_version="0.32.0")
+        assert tokens == deployment.prefill_engine_args["num_gpu_blocks"] * _BLOCK
     assert handoffs and set(handoffs) == {"0.32.0"}
     assert releases == (["0.32.0"] if saved_version == "current" else [])
     assert _snapshot_config(prefill)["backend_version"] == saved_version
@@ -5310,6 +5319,42 @@ def test_packed_capacity_falls_back_to_saved_hardware_for_policy_only_roots(pack
     assert [report["completed_requests"] for report in reports] == [8, 8]
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert reports[0][metric] == reports[1][metric]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("newer_fleet", [False, True])
+def test_packed_snapshot_alias_with_policy_only_roots(packed_capacity_request, tmp_path, command, newer_fleet):
+    raw, _ = packed_capacity_request
+    policy = tmp_path / "policy-only-alias"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0', previous: '0.30.0'}}\n")
+    # A newer B200 fleet release must win over the snapshot's H200-only
+    # measurements. The packed root supplies hardware, never fleet policy.
+    if newer_fleet:
+        shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", policy)
+        measured = policy / "data/b200_sxm/gemm/vllm/0.33.0"
+        measured.mkdir(parents=True)
+        (measured / "gemm_perf.parquet").touch()  # presence evidence, never priced
+    request = deepcopy(raw)
+    request["engine"]["systems_paths"] = [str(policy)]
+    assert not (policy / f"{_SYSTEM}.yaml").exists()
+    reports = []
+    for version in ("0.32.0", "current") if newer_fleet else ("0.32.0", "current", "next"):
+        request["engine"]["backend_version"] = version
+        assert _compile_alias_request(request, command).backend_version == "0.32.0"
+        if command == "predict":
+            reports.append(_replay(_alias_prediction(request).model_dump(mode="json")).metrics)
+    rejected = [("previous", "0.30.0")]
+    if newer_fleet:
+        rejected.append(("next", "0.33.0"))
+    for alias, resolved in rejected:
+        request["engine"]["backend_version"] = alias
+        with pytest.raises(ValueError, match=rf"{alias}.*{resolved}.*snapshot records.*0.32.0"):
+            _compile_alias_request(request, command)
+    if reports:
+        assert all(report["completed_requests"] == 8 for report in reports)
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert all(report[metric] == reports[0][metric] for report in reports)
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])

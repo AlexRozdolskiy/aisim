@@ -60,8 +60,8 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
     return tuple(dict.fromkeys(normalize(entry) for entry in entries))
 
 
-def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
-    """Resolve a self-contained estimator's version without requiring operation data."""
+def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardware_paths: tuple[str, ...] = ()) -> None:
+    """Resolve a self-contained estimator's version; fallback hardware never supplies fleet policy or data."""
     alias = config.get("backend_version")
     if alias not in {"current", "previous", "next"}:
         return
@@ -172,6 +172,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
                     for root in requested_roots
                     if root.strip().lower() != "default"
                 ),
+                *hardware_paths,
             ]
         )
     )

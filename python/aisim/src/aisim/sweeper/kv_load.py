@@ -141,6 +141,11 @@ def _role_capacity_tokens(
             # The saved timing identity stays immutable; policy and capacity
             # use the hardware on which this role will actually run.
             resolved = {**resolved, "system": _role_hardware_sku(sample, role)}
+        from ..capacity import _recorded_kv_blocks
+
+        # Match deployment sizing before substituting an agreed release for
+        # an immutable fitted identity. Unknown facts cannot price capacity.
+        recorded = _recorded_kv_blocks(resolved, {"block_size": block_size})
         roots = resolved.get("systems_paths")
         if not roots and resolved.get("systems_path"):
             roots = [resolved["systems_path"]]
@@ -162,6 +167,8 @@ def _role_capacity_tokens(
                 {"snapshot": saved_policy["backend_version"], "deployment": deployment_policy["backend_version"]}
             )
             capacity_version = deployment_policy["backend_version"]
+        if recorded is not None:
+            return recorded * block_size * config.shape.dp * config.replicas
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))

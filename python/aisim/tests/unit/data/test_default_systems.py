@@ -1479,7 +1479,8 @@ def test_warm_symbolic_default_survives_revision_endpoint_outage(published, monk
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_next_reuses_cached_measurement_without_unrelated_fleet_manifests(tree, tmp_path, monkeypatch, offline):
+@pytest.mark.parametrize("source", ["local", "remote"])
+def test_next_reuses_cached_measurement_without_unrelated_fleet_manifests(tree, tmp_path, monkeypatch, offline, source):
     from aisim_core.data.fetch import Cache, Selection, fetch
 
     (tree / "query_versions.yaml").write_text(
@@ -1501,9 +1502,54 @@ def test_next_reuses_cached_measurement_without_unrelated_fleet_manifests(tree, 
         transport=transport,
         cache=Cache(tmp_path / "cache"),
     )
+    if source == "local":
+        local = Cache(tmp_path / "cache").commit_root("o/n", SHA)
+        monkeypatch.setenv(ds.LOCAL_ENV, str(local))
     before = list(transport.opened)
     if offline:
         monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    if source == "local":
+        from aisim_core.data.ensure import pinned_backend_version
+
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(local))
+        monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency")
+        assert pinned_backend_version("h200_sxm", "vllm", "next") == "2.0"
     assert transport.opened == before
     assert not any("b200_sxm" in path for path in transport.opened)
+
+
+@pytest.mark.parametrize("damage", ["missing-newer", "corrupt-same-release", "directory-same-release"])
+def test_selective_local_next_requires_complete_newer_evidence(tree, tmp_path, monkeypatch, damage):
+    from aisim_core.data.fetch import Cache, Selection, fetch
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    version = "3.0" if damage == "missing-newer" else "2.0"
+    other = tree / f"data/b200_sxm/gemm/vllm/{version}"
+    other.mkdir(parents=True)
+    shutil.copyfile(tree / "data/h200_sxm/gemm/vllm/2.0/other_perf.parquet", other / "other_perf.parquet")
+    published = tmp_path / "published-incomplete"
+    _build(tree, published)
+    cache = Cache(tmp_path / "cache")
+    fetch(
+        Selection(category="op-latency", hardware="h200_sxm", framework_version="2.0"),
+        repo="o/n",
+        revision=SHA,
+        transport=DirTransport(published),
+        cache=cache,
+    )
+    local = cache.commit_root("o/n", SHA)
+    if damage != "missing-newer":
+        index = json.loads((published / "catalog/op-latency.json").read_text())
+        entry = next(entry for entry in index["entries"] if entry["identity"]["hardware"] == "b200_sxm")
+        manifest = local / entry["manifest"]["path"]
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        if damage == "directory-same-release":
+            manifest.mkdir()
+        else:
+            manifest.write_text("corrupt")
+    monkeypatch.setenv(ds.LOCAL_ENV, str(local))
+    with pytest.raises(MissingDataError, match="not fully cached|integrity mismatch|missing dataset artifact"):
+        ds.default_backend_version("h200_sxm", "vllm", "next")
