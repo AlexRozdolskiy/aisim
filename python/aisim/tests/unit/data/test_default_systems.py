@@ -610,6 +610,54 @@ def test_local_catalog_replacement_refreshes_policy_and_composed_root(tree, tmp_
         assert perf_database.get_version_slots("h200_sxm", "vllm", [second])["current"] == "2.0"
 
 
+@pytest.mark.parametrize("replace_at", ["composition", "loading"])
+@pytest.mark.parametrize("warm_replacement", [False, True])
+def test_local_catalog_change_during_composition_does_not_publish_the_wrong_revision(
+    tree, tmp_path, monkeypatch, replace_at, warm_replacement
+):
+    from aisim_core.sdk import perf_database
+
+    versions = []
+    for version in ("1.0", "2.0"):
+        (tree / "query_versions.yaml").write_text(
+            f"schema_version: 1\ndefaults: {{vllm: {{current: '{version}', previous: null}}}}\noverrides: {{}}\n"
+        )
+        directory = tmp_path / version
+        _build(tree, directory)
+        versions.append(directory)
+    original, replacement = versions
+    published = tmp_path / "published"
+
+    def publish(source):
+        shutil.rmtree(published, ignore_errors=True)
+        shutil.copytree(source, published)
+
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    if warm_replacement:
+        publish(replacement)
+        ds.default_systems_path()
+    publish(original)
+    cached = ds._resolved.copy()
+    hook = "_compose" if replace_at == "composition" else "load_op_latency_tree"
+    compose_or_load = getattr(ds, hook)
+
+    def replace_then_load(*args, **kwargs):
+        publish(replacement)
+        return compose_or_load(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ds, hook, replace_then_load)
+        with pytest.raises(MissingDataError, match="catalog.*changed"):
+            ds.default_systems_path()
+    assert ds._resolved == cached
+    # Returning to A must not reuse a root built from B, including a B root
+    # that was already on disk before this request started.
+    publish(original)
+    root = ds.default_systems_path()
+    assert ds.resolved_default_systems_path() == root
+    assert perf_database.get_version_slots("h200_sxm", "vllm", [root])["current"] == "1.0"
+
+
 @pytest.mark.parametrize("offline", [False, True])
 def test_next_repairs_corrupt_cached_manifest_only_online(tree, tmp_path, monkeypatch, offline):
     from aisim_core.data.fetch import Cache, IntegrityError

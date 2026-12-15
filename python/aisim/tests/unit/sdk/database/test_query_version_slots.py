@@ -180,6 +180,43 @@ def test_malformed_policy_is_not_absence(tmp_path, policy):
     assert not isinstance(excinfo.value, pdb.NoQueryableVersionsError)
 
 
+@pytest.mark.parametrize("mode", ["fpm_learned", "fpm_regression"])
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("policy", [None, "defaults: {}\n", "defaults: {sglang: {current: '1.0'}}\n"])
+def test_fitted_missing_alias_has_typed_absence(tmp_path, mode, alias, policy):
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+
+    if policy is not None:
+        (tmp_path / "query_versions.yaml").write_text(policy)
+    config = {
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": alias,
+        "estimation_mode": mode,
+        "systems_paths": [str(tmp_path)],
+    }
+    with pytest.raises(pdb.NoQueryableVersionsError, match="cannot resolve engine.backend_version"):
+        resolve_estimator_policy_alias(config, "decode")
+
+
+@pytest.mark.parametrize("mode", ["fpm_learned", "fpm_regression"])
+@pytest.mark.parametrize("policy", ["defaults: [", "[]", "null", "defaults: []", "defaults: {vllm: []}"])
+def test_fitted_malformed_policy_is_not_absence(tmp_path, mode, policy):
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+
+    (tmp_path / "query_versions.yaml").write_text(policy)
+    config = {
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "current",
+        "estimation_mode": mode,
+        "systems_paths": [str(tmp_path)],
+    }
+    with pytest.raises(ValueError, match="invalid version policy") as excinfo:
+        resolve_estimator_policy_alias(config, "decode")
+    assert not isinstance(excinfo.value, pdb.NoQueryableVersionsError)
+
+
 def test_supported_databases_enumerate_slots(systems_root):
     sup = pdb.get_supported_databases(systems_paths=systems_root)
     assert sup["h200_sxm"]["trtllm"] == ["1.2.0rc5", "1.3.0rc20", "1.3.0rc23"]

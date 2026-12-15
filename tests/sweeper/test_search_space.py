@@ -2712,8 +2712,9 @@ def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("unavailable_role", ["prefill", "decode"])
 @pytest.mark.parametrize("policy_failure", ["missing-slot", "missing-backend", "malformed"])
+@pytest.mark.parametrize("estimation_mode", ["auto", "fpm_learned"])
 def test_canonical_capacity_diagnostic_keeps_unavailable_backend_local(
-    tmp_path, monkeypatch, tiny_dense_model, unavailable_role, policy_failure
+    tmp_path, monkeypatch, tiny_dense_model, unavailable_role, policy_failure, estimation_mode
 ):
     from types import SimpleNamespace
 
@@ -2745,13 +2746,40 @@ def test_canonical_capacity_diagnostic_keeps_unavailable_backend_local(
         empty = root / "empty"
         empty.mkdir()
         roots[role] = [str(root), str(empty)]
+    controls = {}
+    for role, paths in roots.items():
+        controls[role] = {"systems_paths": paths, "estimation_mode": estimation_mode}
+        if estimation_mode == "fpm_learned":
+            artifact = tmp_path / f"{role}-forest.json"
+            artifact.write_text(
+                json.dumps(
+                    {
+                        "schema": "aic_fpm_learned_forward_perf",
+                        "schema_version": 1,
+                        "worker_type": role,
+                        "target": "ms",
+                        "features": ["num_decode_requests"],
+                        "stores": {
+                            f"pure_{role}": {
+                                "baseline": 1.0,
+                                "trees": [
+                                    {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
+                                ],
+                            }
+                        },
+                    }
+                )
+            )
+            controls[role]["estimator_config"] = {
+                "fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}
+            }
     config = _config(
         model_name=str(tiny_dense_model),
         deployment_mode=["disagg"],
         backend=["sglang", "vllm"],
         backend_version={"sglang": "previous", "vllm": "previous"},
         gpu_budget=2,
-        role_estimator_controls={role: {"systems_paths": paths} for role, paths in roots.items()},
+        role_estimator_controls=controls,
     )
     visited = []
     resolve_shape = ForwardPassEstimatorResolver.resolve_shape
@@ -2774,11 +2802,16 @@ def test_canonical_capacity_diagnostic_keeps_unavailable_backend_local(
         assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
         assert branch.knob_choices["backend"] == ["vllm"]
         assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
-        assert {(backend, role) for backend, role in visited if backend == "vllm"} == {
-            ("vllm", "prefill"),
-            ("vllm", "decode"),
-        }
-    assert ("sglang", unavailable_role) in visited
+        if estimation_mode == "auto":
+            assert {(backend, role) for backend, role in visited if backend == "vllm"} == {
+                ("vllm", "prefill"),
+                ("vllm", "decode"),
+            }
+    if estimation_mode == "auto":
+        assert ("sglang", unavailable_role) in visited
+    else:
+        # Learned roles resolve policy before the canonical timing probes.
+        assert visited == []
 
 
 @pytest.mark.parametrize("policy", ["defaults: [", "defaults: []", "defaults: {sglang: []}"])

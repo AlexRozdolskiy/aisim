@@ -50,13 +50,21 @@ class OpTreeLoad:
     seconds: float
 
 
-def _op_latency_index(tree: Path) -> CategoryIndex:
+def _op_latency_index(tree: Path, *, catalog_revision: str | None = None) -> CategoryIndex:
     tree = Path(tree)
-    dataset = DatasetIndex.model_validate_json(_file(tree, DATASET_INDEX_PATH).read_bytes())
+    catalog = _file(tree, DATASET_INDEX_PATH).read_bytes()
+    if catalog_revision is not None and hashlib.sha256(catalog).hexdigest() != catalog_revision:
+        raise LoaderError("local catalog changed after its revision was pinned; retry with a stable dataset")
+    dataset = DatasetIndex.model_validate_json(catalog)
     reference = dataset.categories.get("op-latency")
     if reference is None:
         raise LoaderError(f"{tree} has no op-latency category")
-    return CategoryIndex.model_validate_json(_verify(tree, reference.index).read_bytes())
+    # Parse the exact verified bytes, rather than reopening a mutable catalog
+    # after verification. The caller can retain this index throughout a load.
+    content = _verify(tree, reference.index).read_bytes()
+    if len(content) != reference.index.bytes or hashlib.sha256(content).hexdigest() != reference.index.sha256:
+        raise ValueError(f"artifact integrity mismatch: {reference.index.path}")
+    return CategoryIndex.model_validate_json(content)
 
 
 def op_latency_entries(
@@ -66,7 +74,12 @@ def op_latency_entries(
     framework: Iterable[str] | None = None,
 ) -> list[Entry]:
     """Catalog entries of the ``op-latency`` category under ``tree`` (verified index files)."""
-    index = _op_latency_index(tree)
+    return _select_entries(_op_latency_index(tree), hardware, framework)
+
+
+def _select_entries(
+    index: CategoryIndex, hardware: Iterable[str] | None, framework: Iterable[str] | None
+) -> list[Entry]:
     hardware, framework = set(hardware or ()), set(framework or ())
     return [
         e
@@ -163,7 +176,10 @@ def verify_op_latency_support(tree: Path) -> None:
     Reusing a composed root is only safe after this passes, exactly as a cold build requires.
     """
     tree = Path(tree)
-    index = _op_latency_index(tree)
+    _verify_op_latency_support(tree, _op_latency_index(tree))
+
+
+def _verify_op_latency_support(tree: Path, index: CategoryIndex) -> None:
     if "support" in index.model_fields_set:
         # Only an index that omits the field entirely is a legacy local layout. An indexed layout must pin
         # both policies before they can affect version or donor selection, even with an explicit version.
@@ -183,6 +199,7 @@ def load_op_latency_tree(
     framework: Iterable[str] | None = None,
     entries: Sequence[Entry] | None = None,
     packaged_systems: Path | None = PACKAGED_SYSTEMS_DIR,
+    catalog_revision: str | None = None,
 ) -> OpTreeLoad:
     """Verify the selected entries of ``tree`` and write one ``systems/`` root at ``destination``.
 
@@ -190,13 +207,16 @@ def load_op_latency_tree(
     after the copy. ``packaged_systems=None`` skips copying specs and other non-op files (the root then holds only
     what the tree publishes). ``entries`` names catalog entries already chosen by the caller (for example by a
     version-aware :class:`~aisim_core.data.fetch.Selection`); ``hardware`` and ``framework`` are ignored then.
+    ``catalog_revision`` binds the load to the SHA-256 of a local ``catalog/dataset.json``. The verified index is
+    retained for the entire load, so replacing the source catalog cannot change the selected entries or lookups.
     """
     started = time.perf_counter()
     tree, destination = Path(tree), Path(destination).absolute()
     if destination.exists():
         raise FileExistsError(f"{destination} already exists; choose a new directory")
+    index = _op_latency_index(tree, catalog_revision=catalog_revision)
     if entries is None:
-        entries = op_latency_entries(tree, hardware=hardware, framework=framework)
+        entries = _select_entries(index, hardware, framework)
     if not entries:
         raise LoaderError("no op-latency entries selected")
     destination.mkdir(parents=True)
@@ -223,7 +243,7 @@ def load_op_latency_tree(
                 _verify(destination, artifact.model_copy(update={"path": artifact.runtime_path}))
                 files, size = files + 1, size + artifact.bytes
                 runtime.add(artifact.runtime_path)
-        lookups = _write_lookup_yaml(tree, destination)
+        lookups = _write_lookup_yaml(tree, destination, index)
         if packaged_systems is not None:
             for source in sorted(Path(packaged_systems).iterdir()):
                 if source.name == _DATA_DIR or (destination / source.name).exists():
@@ -281,7 +301,7 @@ def lookup_yaml(path: Path) -> bytes:
     return text
 
 
-def _write_lookup_yaml(tree: Path, destination: Path) -> tuple[str, ...]:
+def _write_lookup_yaml(tree: Path, destination: Path, index: CategoryIndex) -> tuple[str, ...]:
     """Rebuild the lookup YAML files from the source text embedded in their pinned Parquet tables.
 
     The tables are bound to the category index (``support``) and verified against its digests before their
@@ -289,8 +309,8 @@ def _write_lookup_yaml(tree: Path, destination: Path) -> tuple[str, ...]:
     for a pinned lookup. A tree whose index predates ``support`` can still be read from a local directory, with
     only the checksum embedded in the file to guard it.
     """
-    verify_op_latency_support(tree)
-    support = {a.path: a for a in _op_latency_index(tree).support}
+    _verify_op_latency_support(tree, index)
+    support = {a.path: a for a in index.support}
     written = []
     for name in (REUSE_MANIFEST_NAME, QUERY_VERSIONS_NAME):
         relative = f"{DATA_PREFIX}/{name}.parquet"

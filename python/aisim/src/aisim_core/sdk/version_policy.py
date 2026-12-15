@@ -77,7 +77,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
     alias = config.get("backend_version")
     if alias not in {"current", "previous", "next"}:
         return
-    from aisim_core.sdk.perf_database import get_version_slots
+    from aisim_core.sdk.perf_database import NoQueryableVersionsError, get_version_slots
 
     system, backend = config["system"], config["backend"]
     from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset, _packed_snapshot_systems_root
@@ -162,7 +162,9 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
             if os.path.isfile(os.path.join(os.path.expanduser(root), "query_versions.yaml")):
                 policy = _load_query_slots_doc((os.path.abspath(os.path.expanduser(root)),))
                 if policy is None:
-                    raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+                    raise NoQueryableVersionsError(
+                        f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}"
+                    )
                 break
         config["backend_version"] = default_backend_version(
             system,
@@ -206,5 +208,7 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
             get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
         )
     if alias not in slots:
-        raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+        raise NoQueryableVersionsError(
+            f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}"
+        )
     config["backend_version"] = slots[alias]

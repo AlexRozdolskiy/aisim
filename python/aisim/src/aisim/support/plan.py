@@ -83,9 +83,9 @@ def _legacy_hardware_path(request: SupportRequest) -> Path:
     """Locate the hardware used by the pre-offline planner, without composing op data."""
     from aisim_core.data.default_systems import resolved_default_systems_path
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.perf_database import _legacy_systems_paths
 
-    roots = explicit_systems_paths()
+    roots = _legacy_systems_paths()
     roots = [str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
     for directory in roots:
         if directory.strip().lower() == "default":

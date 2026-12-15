@@ -73,7 +73,7 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
         ("hardware-override-observed-kv-plan.json", "GPU memory budget is smaller than the recorded runtime KV"),
     ],
 )
-@pytest.mark.parametrize("mixed_default", [False, True])
+@pytest.mark.parametrize("mixed_default", [False, True, "new-request"])
 def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal, mixed_default):
     import yaml
     from collector.fpm_forward import cli as collector_cli
@@ -100,7 +100,27 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
         with monkeypatch.context() as patch:
             patch.setattr(perf_database, "_default_systems_path", lambda: str(override))
             perf_database.set_systems_paths([str(custom), "default"])
-        monkeypatch.setattr("aisim_core.data.default_systems.resolved_default_systems_path", lambda: str(override))
+        monkeypatch.setattr(
+            "aisim_core.data.default_systems.resolved_default_systems_path",
+            lambda: None if mixed_default == "new-request" else str(override),
+        )
+        if mixed_default == "new-request":
+            # A later request must retain symbolic roots for ordinary replay,
+            # while archived plans still verify against the SDK setup's root.
+            previous = perf_database.explicit_systems_paths()
+            assert previous == [str(custom), "default"]
+            perf_database.restore_systems_paths(None)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    perf_database,
+                    "_default_systems_path",
+                    lambda: pytest.fail("restoring SDK roots composed the new request's dataset"),
+                )
+                perf_database.restore_systems_paths(previous)
+                next_default = tmp_path / "next-default"
+                next_default.mkdir()
+                patch.setattr(perf_database, "_default_systems_path", lambda: str(next_default))
+                assert perf_database.get_systems_paths() == [str(custom), str(next_default)]
     else:
         perf_database.set_systems_paths([str(override)])
 

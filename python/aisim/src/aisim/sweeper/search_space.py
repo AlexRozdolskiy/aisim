@@ -689,7 +689,14 @@ def _heterogeneous_disagg_configs(
                         "estimation_mode": mode,
                         "estimator_config": controls.get("estimator_config", search_space.estimator_config),
                     }
-                    resolve_estimator_policy_alias(policy, role)
+                    from aisim_core.sdk.perf_database import NoQueryableVersionsError, UnlistedQueryVersionError
+
+                    try:
+                        resolve_estimator_policy_alias(policy, role)
+                    except (NoQueryableVersionsError, UnlistedQueryVersionError) as exc:
+                        if snapshot is not None:
+                            raise
+                        raise NoPerfDatabase(str(exc)) from exc
                     version = policy["backend_version"]
                 else:
                     from aisim_core.sdk.perf_database import (

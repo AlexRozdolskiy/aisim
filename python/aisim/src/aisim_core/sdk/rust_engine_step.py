@@ -1109,7 +1109,14 @@ def _rebase_packed_snapshot_roots(roots, packed: str) -> tuple[str, ...]:
     """Recognize save-time packed roots even after their original mount disappears."""
     saved_config = Path(packed).parents[1] / "config.json"
     saved_roots = json.loads(saved_config.read_text()).get("systems_paths") or ()
-    return tuple(packed if root in saved_roots else root for root in roots)
+
+    def normalize(root):
+        if not isinstance(root, str) or root.strip().lower() == "default":
+            return None
+        return os.path.normcase(os.path.realpath(os.path.expanduser(root)))
+
+    owned = {normalized for root in saved_roots if (normalized := normalize(root)) is not None}
+    return tuple(packed if normalize(root) in owned else root for root in roots)
 
 
 def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:

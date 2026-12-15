@@ -5453,8 +5453,9 @@ def test_fixed_capacity_packed_snapshot_ignores_old_host_roots(packed_capacity_r
 @pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize("version", ["0.32.0", "current"])
 @pytest.mark.parametrize("authored_roots", [False, True])
+@pytest.mark.parametrize("root_suffix", ["", "/"])
 def test_replay_relocated_packed_timing_config(
-    packed_capacity_request, tmp_path, monkeypatch, fixed, override, version, authored_roots
+    packed_capacity_request, tmp_path, monkeypatch, fixed, override, version, authored_roots, root_suffix
 ):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk.rust_engine_step import _snapshot_config
@@ -5476,6 +5477,7 @@ def test_replay_relocated_packed_timing_config(
     original.rename(moved)
     saved = _snapshot_config(moved)
     assert saved["systems_paths"] == [str(original / "perf_db" / "systems")]
+    saved["systems_paths"] = [root + root_suffix for root in saved["systems_paths"]]
     policy = _policy_root(tmp_path / "ambient-policy", current="0.32.0")
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(policy))
     raw = deepcopy(raw)

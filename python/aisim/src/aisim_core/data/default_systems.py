@@ -286,7 +286,7 @@ def _compose(
         index = tree / "catalog" / "dataset.json"
         if not index.is_file():
             raise MissingDataError(f"{LOCAL_ENV}={local} is not a dataset-layout directory (no catalog/dataset.json)")
-        name = "local-" + _local_catalog_revision(tree)[:16]
+        name = "local-" + revision[:16]
         source = {"source": "local", "root": local}
     else:
         sha = revision
@@ -302,7 +302,7 @@ def _compose(
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=".compose-")) / "systems"
     try:
-        load_op_latency_tree(tree, staging)
+        load_op_latency_tree(tree, staging, catalog_revision=revision if local is not None else None)
         (staging / MARKER).write_text(json.dumps(source, sort_keys=True) + "\n")
         try:
             os.rename(staging, destination)  # atomic; a concurrent process may have won

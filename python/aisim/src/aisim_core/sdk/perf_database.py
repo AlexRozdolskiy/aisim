@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 class _ExplicitSystemsPaths(list[str]):
     """Ordered SDK choices, with symbolic defaults and pinned concrete roots."""
 
+    def __init__(self, entries: Iterable[str], *, resolved_paths: Iterable[str]):
+        super().__init__(entries)
+        # Historical plan verification needs the setup-time expansion, even
+        # when a later request pins a different dataset. Replay uses the list.
+        self.resolved_paths = tuple(resolved_paths)
+
 
 class _DefaultSystemsPaths(list[str]):
     """Retain symbolic default discovery across revision and environment changes."""
@@ -166,7 +172,10 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     _SYSTEMS_PATHS = (
         _DefaultSystemsPaths(resolved_paths)
         if only_default
-        else _ExplicitSystemsPaths("default" if str(entry).strip().lower() == "default" else entry for entry in entries)
+        else _ExplicitSystemsPaths(
+            ("default" if str(entry).strip().lower() == "default" else entry for entry in entries),
+            resolved_paths=resolved_paths,
+        )
     )
     _drop_systems_caches()
 
@@ -186,15 +195,23 @@ def explicit_systems_paths() -> list[str] | None:
     return None if _SYSTEMS_PATHS is None else copy.copy(_SYSTEMS_PATHS)
 
 
+def _legacy_systems_paths() -> list[str] | None:
+    """Setup-time hardware roots for historical plans; never resolve a new default."""
+    if isinstance(_SYSTEMS_PATHS, _ExplicitSystemsPaths):
+        return list(_SYSTEMS_PATHS.resolved_paths)
+    return explicit_systems_paths()
+
+
 def restore_systems_paths(previous: list[str] | None) -> None:
     """Return to a state read earlier with ``explicit_systems_paths()``; ``None`` leaves the default unresolved."""
     global _SYSTEMS_PATHS
+    if isinstance(previous, (_DefaultSystemsPaths, _ExplicitSystemsPaths)):
+        _SYSTEMS_PATHS = copy.copy(previous)
+        _drop_systems_caches()
+        return
     if previous is not None:
         set_systems_paths(previous)
-        if isinstance(previous, _DefaultSystemsPaths):
-            _SYSTEMS_PATHS = _DefaultSystemsPaths(_SYSTEMS_PATHS)
-        elif not isinstance(previous, _ExplicitSystemsPaths):
-            _SYSTEMS_PATHS = list(_SYSTEMS_PATHS)
+        _SYSTEMS_PATHS = list(_SYSTEMS_PATHS)
         return
     _SYSTEMS_PATHS = None
     _drop_systems_caches()
