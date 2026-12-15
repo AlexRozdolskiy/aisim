@@ -259,7 +259,7 @@ name = "Online (wall-clock) replay"
 doc = "reference/cli.md#choose-an-execution-stack"
 # runner.py supported_execution_modes; offline-only gates in compiler.py, runner.py and sweeper/replay.py.
 cells = ["limited", "limited", "limited"]
-note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, tokenization, detokenization or extra CPU overhead costs, scheduler.launch, telemetry capture, AIPerf metric objectives, agentic G2 or a non-default agentic warmup policy; recommend is always offline."
+note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, tokenization, detokenization or extra CPU overhead costs, scheduler.launch, telemetry capture, AIPerf metric objectives or agentic G2; recommend is always offline."
 
 [[sections.rows]]
 name = "Vision-language on the language worker"
