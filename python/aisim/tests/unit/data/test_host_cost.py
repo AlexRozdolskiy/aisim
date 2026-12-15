@@ -6,6 +6,7 @@ import random
 
 import pytest
 
+from aisim.data_validate import validate_local
 from aisim_core.data.gpu_time import GpuTime
 from aisim_core.data.host_cost import check_entry, entry_directory, internal_record, read_fit, write_entry
 from aisim_core.data.redaction import DEFAULT_POLICY, scan_value
@@ -76,6 +77,24 @@ def test_rows_without_a_hash_component_are_supported(tmp_path):
     root = tmp_path / "dataset"
     path = write_entry(root, _run_dir(tmp_path, with_hash=False), system="h100_sxm", model=MODEL, gpu_time=None)
     assert check_entry(root, path).provenance["host_cost"]["gpu_time"] is None
+
+
+def test_local_validation_checks_host_fit_even_when_catalog_is_invalid(tmp_path):
+    root = tmp_path / "dataset"
+    path = write_entry(root, _run_dir(tmp_path), system="b300_sxm", model=MODEL, gpu_time=None)
+    assert validate_local(root)["ok"]
+    (root / "catalog").mkdir(exist_ok=True)
+    (root / "catalog/dataset.json").write_text("{}")
+    assert [f["check"] for f in validate_local(root)["findings"]] == ["dataset"]
+
+    document = json.loads((root / path).read_text())
+    document["provenance"]["host_cost"]["fit"]["per_input_token_us"] += 1.0
+    (root / path).write_text(json.dumps(document))
+    findings = validate_local(root)["findings"]
+    assert any(f["path"] == path and "stored fit differs" in f["message"] for f in findings)
+    del document["provenance"]["host_cost"]["fit"]
+    (root / path).write_text(json.dumps(document))
+    assert any(f["path"] == path and f["check"] == "manifest" for f in validate_local(root)["findings"])
 
 
 def test_a_tampered_table_or_fit_is_refused(tmp_path):

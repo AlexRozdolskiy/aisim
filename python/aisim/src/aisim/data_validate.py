@@ -33,6 +33,9 @@ from aisim_core.data.names_check import check_names, discover_manifests
 #: Categories with no offline manifest checker; their manifests get name checks and digest checks only.
 UNCHECKED_CATEGORIES = ("e2e", "eval", "systems")
 _ERRORS = (ValueError, ValidationError, LoaderError, OSError)
+# Host-cost fits are nested in free-form provenance. Missing or malformed
+# fields must produce findings in both catalog and individual entry checks.
+_LOCAL_ERRORS = (*_ERRORS, KeyError, TypeError)
 
 #: ``fn(root, manifest_path, manifest) -> list of finding dicts``; keyed by manifest category.
 EntryCheck = Callable[[Path, str, Manifest], list[dict[str, Any]]]
@@ -69,7 +72,7 @@ def validate_local(path: str | Path) -> dict[str, Any]:
             for reference in index.categories.values():
                 entries = CategoryIndex.model_validate_json(_verify(root, reference.index).read_bytes())
                 cataloged.update(entry.manifest.path for entry in entries.entries)
-        except _ERRORS as exc:
+        except _LOCAL_ERRORS as exc:
             findings.append(_finding("dataset", "catalog/dataset.json", f"{type(exc).__name__}: {exc}"))
     for manifest_file in manifests:
         relative = manifest_file.relative_to(root).as_posix()
@@ -81,10 +84,14 @@ def validate_local(path: str | Path) -> dict[str, Any]:
         if manifest.category in UNCHECKED_CATEGORIES:
             skipped.add(manifest.category)
         if relative not in cataloged:  # check_dataset already checked the catalog entries
-            check = check_envelope if manifest.category in UNCHECKED_CATEGORIES else check_manifest
+            if manifest.category == "host-cost":
+                # Partial trees and failed catalog checks still need the same fit validation as check_dataset.
+                from aisim_core.data.host_cost import check_entry as check
+            else:
+                check = check_envelope if manifest.category in UNCHECKED_CATEGORIES else check_manifest
             try:
                 check(root, relative)
-            except _ERRORS as exc:
+            except _LOCAL_ERRORS as exc:
                 findings.append(_finding("manifest", relative, f"{type(exc).__name__}: {exc}"))
         for check in ENTRY_CHECKS.get(manifest.category, ()):
             findings.extend(check(root, relative, manifest))
