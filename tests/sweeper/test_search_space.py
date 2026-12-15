@@ -2710,6 +2710,77 @@ def test_missing_alias_slot_keeps_other_backend_candidates(tmp_path, monkeypatch
     assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
 
 
+@pytest.mark.parametrize("unavailable_role", ["prefill", "decode"])
+@pytest.mark.parametrize("policy_failure", ["missing-slot", "missing-backend", "malformed"])
+def test_canonical_capacity_diagnostic_keeps_unavailable_backend_local(
+    tmp_path, monkeypatch, tiny_dense_model, unavailable_role, policy_failure
+):
+    from types import SimpleNamespace
+
+    import yaml
+
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim_core.sdk.perf_database import resolve_query_version
+
+    roots = {}
+    for role in ("prefill", "decode"):
+        root = tmp_path / role
+        root.mkdir()
+        (root / "gb200.yaml").write_text((PACKAGED_SYSTEMS_DIR / "gb200.yaml").read_text())
+        defaults = {backend: {"current": "2.0", "previous": "1.0"} for backend in ("sglang", "vllm")}
+        if role == unavailable_role:
+            if policy_failure == "missing-slot":
+                defaults["sglang"].pop("previous")
+            elif policy_failure == "missing-backend":
+                defaults.pop("sglang")
+            else:
+                defaults["sglang"] = []
+        (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": defaults}))
+        for backend in ("sglang", "vllm"):
+            # Availability markers only; no timing values are read by this test.
+            for version in ("1.0", "2.0"):
+                folder = root / "data" / "gb200" / "gemm" / backend / version
+                folder.mkdir(parents=True)
+                (folder / "gemm_perf.parquet").touch()
+        empty = root / "empty"
+        empty.mkdir()
+        roots[role] = [str(root), str(empty)]
+    config = _config(
+        model_name=str(tiny_dense_model),
+        deployment_mode=["disagg"],
+        backend=["sglang", "vllm"],
+        backend_version={"sglang": "previous", "vllm": "previous"},
+        gpu_budget=2,
+        role_estimator_controls={role: {"systems_paths": paths} for role, paths in roots.items()},
+    )
+    visited = []
+    resolve_shape = ForwardPassEstimatorResolver.resolve_shape
+
+    def resolve(self, backend, role, shape, block_size):
+        visited.append((backend, role))
+        if backend == "sglang" and role == unavailable_role:
+            return resolve_shape(self, backend, role, shape, block_size)
+        # Stub only successful timing selection. Failures, diagnostic KV
+        # sizing and version policy all exercise their production paths.
+        version = resolve_query_version("gb200", backend, "previous", systems_paths=roots[role])
+        return SimpleNamespace(backend_version=version, systems_paths=roots[role][:1])
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    if policy_failure == "malformed":
+        with pytest.raises(ValueError, match="invalid version policy"):
+            enumerate_branches(config)
+    else:
+        (branch,) = enumerate_branches(config)
+        assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
+        assert branch.knob_choices["backend"] == ["vllm"]
+        assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
+        assert {(backend, role) for backend, role in visited if backend == "vllm"} == {
+            ("vllm", "prefill"),
+            ("vllm", "decode"),
+        }
+    assert ("sglang", unavailable_role) in visited
+
+
 @pytest.mark.parametrize("policy", ["defaults: [", "defaults: []", "defaults: {sglang: []}"])
 def test_heterogeneous_sweep_does_not_skip_malformed_policy(tmp_path, monkeypatch, policy):
     (tmp_path / "query_versions.yaml").write_text(policy)

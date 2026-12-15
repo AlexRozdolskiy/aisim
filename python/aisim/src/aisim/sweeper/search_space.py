@@ -714,6 +714,8 @@ def _heterogeneous_disagg_configs(
         backend_version = next(iter(role_versions.values()), backend_version)
 
     if canonical_roles:
+        from aisim_core.sdk.perf_database import NoQueryableVersionsError, UnlistedQueryVersionError
+
         from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
         from .kv_estimate import _TP_DIVISIBILITY, IllegalParallelShape, estimate_kv_tokens
 
@@ -783,18 +785,28 @@ def _heterogeneous_disagg_configs(
                     # Let the memory probe classify a refusal with its original
                     # cause so enumeration can distinguish automatic shapes
                     # from authored pins and an entirely unsupported request.
-                    estimate_kv_tokens(
-                        shape,
-                        model_name=search_space.model_name,
-                        hardware_sku=role_hardware[role],
-                        backend=backend,
-                        backend_version=backend_version,
-                        systems_paths=role_roots(role)["systems_paths"],
-                        max_num_tokens=tokens,
-                        max_batch_size=sequences,
-                        memory_fraction=fraction,
-                        **_engine_memory_kwargs(search_space),
-                    )
+                    try:
+                        estimate_kv_tokens(
+                            shape,
+                            model_name=search_space.model_name,
+                            hardware_sku=role_hardware[role],
+                            backend=backend,
+                            backend_version=backend_version,
+                            systems_paths=role_roots(role)["systems_paths"],
+                            max_num_tokens=tokens,
+                            max_batch_size=sequences,
+                            memory_fraction=fraction,
+                            **_engine_memory_kwargs(search_space),
+                        )
+                    except ValueError as probe_error:
+                        # KV's optional fallback can wrap missing policy in a
+                        # plain ValueError. Preserve all other builder errors.
+                        unavailable = probe_error.__cause__ if type(probe_error) is ValueError else probe_error
+                        if not isinstance(unavailable, (NoQueryableVersionsError, UnlistedQueryVersionError)):
+                            raise
+                        # Slot availability is backend-local, including when
+                        # discovered by the diagnostic rather than preflight.
+                        raise NoPerfDatabase(str(unavailable)) from probe_error
                     raise NoPerfDatabase(str(exc)) from exc
             return max(capacities, default=0)
 
