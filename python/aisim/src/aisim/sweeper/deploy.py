@@ -13,7 +13,7 @@ from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_bloc
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
 from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
-from .sample import sample_systems_paths
+from .sample import sample_has_snapshot, sample_systems_paths
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
@@ -486,11 +486,13 @@ def build_backend_deployment(
         sample = {
             **sample,
             "_kv_geometry_backend_version": release or backend_version,
-            "_snapshot_capacity_hardware": any(
-                (spec.config.get("estimator_config") or {}).get("state_snapshot") is not None
-                for spec in forward_pass_estimators.values()
-            ),
         }
+    sample = {
+        **sample,
+        "_snapshot_capacity_hardware": sample_has_snapshot(
+            sample, estimator_configs=(spec.config for spec in forward_pass_estimators.values())
+        ),
+    }
     mode = sample["deployment_mode"]
     if encoder is not None and mode not in {"agg", "disagg"}:
         raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")

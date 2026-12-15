@@ -1180,7 +1180,7 @@ def _snapshot_hardware_systems_paths(config: Mapping[str, Any]) -> list[str]:
 
 
 def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Native capacity's release and hardware, separate from restored timings."""
+    """Native fitted capacity's release and hardware, separate from timing identity."""
     from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
 
     # Resolve against the authored policy before default tokens or relocated
@@ -1194,7 +1194,7 @@ def _snapshot_capacity_inputs(config: Mapping[str, Any]) -> dict[str, Any]:
         resolve_estimator_policy_alias(timing_policy, "snapshot timing")
         if timing_policy["backend_version"] != version:
             raise ValueError(
-                f"capacity_backend_version ({version!r}) conflicts with the snapshot "
+                f"capacity_backend_version ({version!r}) conflicts with the snapshot or fitted "
                 f"backend_version ({timing_version!r}, resolved to {timing_policy['backend_version']!r})"
             )
     roots = _snapshot_systems_paths(config)

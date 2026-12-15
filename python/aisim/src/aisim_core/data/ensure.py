@@ -611,6 +611,16 @@ def ensure_data(
     return out
 
 
+def _local_catalog_revision(root: Path) -> str:
+    """Content identity shared by local policy reads and composed operation roots."""
+    try:
+        return hashlib.sha256((root / "catalog/dataset.json").read_bytes()).hexdigest()
+    except OSError as exc:
+        raise MissingDataError(
+            f"{root} is not a dataset-layout directory (no readable catalog/dataset.json): {exc}"
+        ) from exc
+
+
 def _resolved_pin(pin: DataPin, transport: Transport | None):
     """Resolve one source against the request's immutable revision map."""
     if transport is None and pin.local_root is None and not pin.offline:
@@ -847,14 +857,21 @@ def _measurement_versions(
                         category="op-latency", configuration_ids=tuple(entry.configuration_id for entry in entries)
                     ),
                 )
-                manifests = read(
-                    "op-latency",
-                    repo=pin.repo,
-                    revision=pin.revision,
-                    cache=Cache(pin.cache_dir),
-                    offline=True,
-                    allow_missing=True,
-                )
+                try:
+                    manifests = read(
+                        "op-latency",
+                        repo=pin.repo,
+                        revision=pin.revision,
+                        cache=Cache(pin.cache_dir),
+                        offline=True,
+                        allow_missing=True,
+                    )
+                except IntegrityError:
+                    if pin.offline:
+                        raise
+                    # The verified online reader repairs cached corruption.
+                    # Keep its transfer under the same preselection budget.
+                    manifests = _fetch_preselection(read, "op-latency", pin, transport, out)
                 # One verified measurement establishes this fleet release.
                 # Missing unrelated manifests cannot make a newer release
                 # appear, so require them only if cached evidence is absent.

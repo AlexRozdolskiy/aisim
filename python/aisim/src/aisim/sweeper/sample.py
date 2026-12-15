@@ -13,6 +13,23 @@ from .afd_parallel import AFDTopology
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SearchSpace
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 
+
+def sample_has_snapshot(sample: dict[str, Any], *, estimator_configs=()) -> bool:
+    """Whether any canonical or external AIC timing role restores a snapshot."""
+    configs = [
+        *estimator_configs,
+        *(spec.get("config", {}) for spec in sample.get("forward_pass_estimators", {}).values()),
+    ]
+    configs.extend(
+        timing.get("config", {})
+        for role in ("agg", "prefill", "decode")
+        if isinstance(timing := sample.get(f"{role}_timing_model"), dict)
+        and timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+    )
+    return any((config.get("estimator_config") or {}).get("state_snapshot") is not None for config in configs)
+
+
 # Pinned deployment/runtime scalars folded in so the selected sample stands alone.
 _DEPLOYMENT_PINNED = (
     "model_name",

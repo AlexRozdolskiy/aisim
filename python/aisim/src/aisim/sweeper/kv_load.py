@@ -23,7 +23,7 @@ from .kv_estimate import (
     estimate_kv_tokens,
 )
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
-from .sample import sample_systems_paths
+from .sample import sample_has_snapshot, sample_systems_paths
 
 
 class InfeasibleKVCapacity(ValueError):
@@ -74,7 +74,7 @@ def _per_rank_capacity_tokens(
 ) -> int:
     from aisim_core.sdk.perf_database import _fresh_system_spec
 
-    # Snapshot policy has already agreed on backend_version. Keep the
+    # Fitted timing policy has already agreed on backend_version. Keep the
     # hardware catalog out of that decision, including for KV-relative load.
     # The flag is part of the cache key so ordinary sizing keeps its gate.
     scope = _fresh_system_spec(hardware_sku, list(systems_paths)) if snapshot_hardware else nullcontext()
@@ -153,7 +153,8 @@ def _role_capacity_tokens(
             roots = sample_systems_paths(sample, role)
         snapshot = (resolved.get("estimator_config") or {}).get("state_snapshot") is not None
         capacity_version = resolved.get("backend_version") or backend_version
-        if snapshot or resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}:
+        fitted_hardware = snapshot or resolved.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+        if fitted_hardware:
             from .forward_pass_estimator import require_agreed_backend_versions, resolve_estimator_policy_alias
 
             # Self-contained timing roles already agreed on a release. External
@@ -189,26 +190,25 @@ def _role_capacity_tokens(
         snapshot_companion = (
             (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
             and capacity_version not in {None, "unknown", "current", "previous", "next"}
-            and any(
-                (spec.get("config", {}).get("estimator_config") or {}).get("state_snapshot") is not None
-                for spec in sample.get("forward_pass_estimators", {}).values()
-            )
+            and sample_has_snapshot(sample)
         )
-        if snapshot_companion:
+        if fitted_hardware or snapshot_companion:
             from aisim_core.sdk.perf_database import hardware_systems_paths
             from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
-            # Match deployment sizing: custom timing shares the snapshot's
-            # agreed release, while its own roots supply only hardware.
+            # Match replay's fitted sizing and custom companions: keep the
+            # agreed release and freeze the first hardware definition.
             capacity_roots = tuple(
                 _snapshot_hardware_systems_paths(
-                    {"system": hardware_sku, "systems_paths": roots or hardware_systems_paths()}
+                    {
+                        **resolved,
+                        "system": hardware_sku,
+                        "systems_paths": roots or hardware_systems_paths(),
+                    }
                 )
             )
         else:
-            # Snapshot provenance retains authored policy roots. Hardware for
-            # sizing may instead live inside the packed snapshot.
-            capacity_roots = resolve_systems_paths(roots, dataset_config=resolved if snapshot else None)
+            capacity_roots = resolve_systems_paths(roots)
         per_rank_tokens = _per_rank_capacity_tokens(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
@@ -234,7 +234,7 @@ def _role_capacity_tokens(
             context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
             model_controls=tuple(model_controls.items()),
-            **({"snapshot_hardware": True} if snapshot or snapshot_companion else {}),
+            **({"snapshot_hardware": True} if fitted_hardware or snapshot_companion else {}),
         )
     # Dynamo's AIC estimator returns per-rank blocks. Offline replay models one
     # engine-wide KV pool, so attention-DP ranks contribute independent capacity;

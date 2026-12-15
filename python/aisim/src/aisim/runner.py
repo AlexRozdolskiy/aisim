@@ -2261,12 +2261,10 @@ def _materialize_engine_role(
             **rank["timing_model"],
             "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
         }
-        if capacity_inputs and (timing_config.get("estimator_config") or {}).get("state_snapshot") is None:
-            # Standalone fitted timings own no operation root. The native
-            # capacity callback must use the same hardware Python sized,
-            # while backend_version retains the artifact's authored alias.
-            rank["timing_model"]["config"]["systems_paths"] = capacity_inputs["systems_paths"]
-        elif (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None and timing_config.get(
+        # Standalone fitted capacity now resolves hardware from these same
+        # authored policy roots. Replacing rootless policy with a hardware-only
+        # packaged root would reinterpret an alias under the packaged catalog.
+        if (timing_config.get("estimator_config") or {}).get("state_snapshot") is not None and timing_config.get(
             "backend_version"
         ) not in {"current", "previous", "next"}:
             from aisim_core.sdk.rust_engine_step import (

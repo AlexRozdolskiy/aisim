@@ -2386,7 +2386,9 @@ def test_rootless_learned_inferred_capacity_uses_default_policy_offline(
     timing = rank["timing_model"]["config"]
     assert timing["backend_version"] == "current"
     assert timing["capacity_backend_version"] == "1.0"
-    assert timing["systems_paths"] == ([] if nested else [str(PACKAGED_SYSTEMS_DIR)])
+    # Hardware expansion must not become the authored alias policy. Both wire
+    # forms retain rootless timing and resolve the explicit default dataset.
+    assert timing["systems_paths"] == []
     if not nested:
         assert rank["num_gpu_blocks"] > 0
     runner = EngineReplayRunnerFactory().create(0)

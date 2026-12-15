@@ -579,6 +579,68 @@ def test_local_override_needs_no_network(published, monkeypatch):
     assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
 
 
+@pytest.mark.parametrize("in_request", [False, True])
+def test_local_catalog_replacement_refreshes_policy_and_composed_root(tree, tmp_path, monkeypatch, in_request):
+    from contextlib import nullcontext
+
+    from aisim_core.sdk import perf_database
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    with data_download_budget() if in_request else nullcontext():
+        first = ds.default_systems_path()
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '2.0', previous: '1.0'}}\noverrides: {}\n"
+    )
+    replacement = tmp_path / "replacement"
+    _build(tree, replacement)
+    shutil.rmtree(published)
+    shutil.copytree(replacement, published)
+    with data_download_budget() if in_request else nullcontext():
+        assert ds.resolved_default_systems_path() is None
+        assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+        second = ds.default_systems_path()
+        assert second != first
+        assert ds.resolved_default_systems_path() == second
+        assert perf_database.get_version_slots("h200_sxm", "vllm", [second])["current"] == "2.0"
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_next_repairs_corrupt_cached_manifest_only_online(tree, tmp_path, monkeypatch, offline):
+    from aisim_core.data.fetch import Cache, IntegrityError
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    entry = next(
+        entry
+        for entry in json.loads((published / "catalog/op-latency.json").read_bytes())["entries"]
+        if entry["identity"]["framework_version"] == "2.0"
+    )
+    cached = Cache().path_for("o/n", SHA, entry["manifest"]["path"])
+    cached.write_bytes(b"corrupt manifest")
+    transport.opened.clear()
+    if offline:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        with pytest.raises((IntegrityError, MissingDataError), match="verification|integrity"):
+            ds.default_backend_version("h200_sxm", "vllm", "next")
+        assert transport.opened == []
+    else:
+        assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+        assert transport.opened == [entry["manifest"]["path"]]
+        assert cached.read_bytes() == (published / entry["manifest"]["path"]).read_bytes()
+
+
 @pytest.mark.parametrize("discovered", [False, True])
 @pytest.mark.parametrize("explicit_default", [False, True])
 @pytest.mark.parametrize("source", ["local", "legacy", "remote"])

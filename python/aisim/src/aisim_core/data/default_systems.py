@@ -45,6 +45,7 @@ from aisim_core.data.ensure import (
     DataTooLargeError,
     EnsuredData,
     MissingDataError,
+    _local_catalog_revision,
     _pin_download_budget,
     _resolved_pin,
 )
@@ -118,7 +119,7 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
 
     # Outside an immutable request, reuse the already composed default even
     # when a symbolic revision endpoint is temporarily unavailable.
-    if _download_budgets.get() is None:
+    if settings[2] is None and _download_budgets.get() is None:
         cached = _resolved.get(key)
         if cached is not None:
             return cached[1]
@@ -161,7 +162,7 @@ def _default_pin(settings: tuple) -> DataPin:
     repo, revision, local, offline, cache_dir, max_bytes = settings
     return DataPin(
         repo=repo,
-        revision=revision,
+        revision=_local_catalog_revision(Path(local)) if local is not None else revision,
         local_root=Path(local) if local is not None else None,
         offline=offline,
         cache_dir=Path(cache_dir) if cache_dir is not None else None,
@@ -230,9 +231,13 @@ def resolved_default_systems_path() -> str | None:
         repo, revision, _ = _resolve_source(*settings[:2], None)
         # A probe must not refresh a moving ref. Match a revision already pinned
         # by this request, or reuse the last composed root outside a request.
-        pinned = next(
-            (sha for source, ref, sha in resolved_data_revisions() or () if (source, ref) == (repo, revision)),
-            revision if _FULL_SHA.fullmatch(revision) else None,
+        pinned = (
+            _local_catalog_revision(Path(settings[2]))
+            if settings[2] is not None
+            else next(
+                (sha for source, ref, sha in resolved_data_revisions() or () if (source, ref) == (repo, revision)),
+                revision if _FULL_SHA.fullmatch(revision) else None,
+            )
         )
         if pinned is None and _download_budgets.get() is not None:
             return None  # this request has not resolved the symbolic ref yet
@@ -281,7 +286,7 @@ def _compose(
         index = tree / "catalog" / "dataset.json"
         if not index.is_file():
             raise MissingDataError(f"{LOCAL_ENV}={local} is not a dataset-layout directory (no catalog/dataset.json)")
-        name = "local-" + hashlib.sha256(index.read_bytes()).hexdigest()[:16]
+        name = "local-" + _local_catalog_revision(tree)[:16]
         source = {"source": "local", "root": local}
     else:
         sha = revision

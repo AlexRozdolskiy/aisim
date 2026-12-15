@@ -2790,10 +2790,12 @@ fn aic_capacity_kwargs<'py>(
     } else {
         kwargs.set_item("systems_path", config.systems_path.as_deref())?;
     }
-    if let Some(roots) = config
-        .capacity_systems_paths
-        .as_ref()
-        .filter(|_| config.estimator_config.contains_key("state_snapshot"))
+    if (config.capacity_systems_paths.is_some()
+        && config.estimator_config.contains_key("state_snapshot"))
+        || matches!(
+            config.estimation_mode,
+            Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
+        )
     {
         // Restore rebases timing inputs, but the captured capacity roots can
         // still name the save-time packed directory. Resolve those roots and
@@ -2806,7 +2808,8 @@ fn aic_capacity_kwargs<'py>(
                 .unwrap_or_else(|| config.resolved_backend_version()),
             "timing_backend_version": config.backend_version,
             "estimation_mode": config.estimation_mode,
-            "systems_paths": roots,
+            "systems_paths": config.capacity_systems_paths.as_ref()
+                .unwrap_or(&config.systems_paths),
             "estimator_config": config.estimator_config,
         });
         let request =
@@ -2832,11 +2835,10 @@ fn call_aic_capacity<'py>(
         config.backend.as_str(),
     );
     if config.estimator_config.contains_key("state_snapshot")
-        || (config.capacity_backend_version.is_some()
-            && matches!(
-                config.estimation_mode,
-                Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
-            ))
+        || matches!(
+            config.estimation_mode,
+            Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
+        )
     {
         // Fitted timing and snapshot policy already resolved the sizing
         // release. A hardware-only root must not apply another catalog's
@@ -8560,6 +8562,16 @@ mod tests {
             config.backend_version = Some("current".into());
             config.capacity_backend_version = Some("1.0".into());
             config.estimation_mode = Some(EstimationMode::FpmRegression);
+            let policy = tempfile::tempdir().unwrap();
+            std::fs::write(
+                policy.path().join("query_versions.yaml"),
+                "defaults: {vllm: {current: '1.0'}}\n",
+            )
+            .unwrap();
+            std::fs::write(policy.path().join("h200_sxm.yaml"), "gpu: {}\nnode: {}\n").unwrap();
+            config.systems_path = None;
+            config.systems_paths = vec![policy.path().to_path_buf()];
+            config.system = "h200_sxm".into();
             let role = aggregated_role(&ReplayEngineConfig::default());
             let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
             assert_eq!(
@@ -8572,6 +8584,14 @@ mod tests {
                 "1.0"
             );
             assert_eq!(config.backend_version.as_deref(), Some("current"));
+            config.capacity_backend_version = Some("2.0".into());
+            assert!(
+                aic_capacity_kwargs(py, &config, &role)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicts")
+            );
+            config.capacity_backend_version = Some("1.0".into());
             assert!(
                 serde_json::to_value(
                     config

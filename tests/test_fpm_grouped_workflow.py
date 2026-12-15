@@ -277,7 +277,8 @@ def test_packed_grouped_snapshot_capacity_uses_requested_hardware(grouped_case, 
     finally:
         runner.close()
     assert len(capacities) >= 2
-    assert all(item == ([str(hardware)], "0.25.1", 7172) for item in capacities)
+    expected_roots = [str(hardware), *([str(tmp_path / "packed/perf_db/systems")] if include_default else [])]
+    assert all(item == (expected_roots, "0.25.1", 7172) for item in capacities)
 
 
 def _mixed_profile(profile):

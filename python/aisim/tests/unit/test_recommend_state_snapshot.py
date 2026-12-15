@@ -5606,6 +5606,18 @@ def test_learned_replay_capacity_keeps_later_runtime_metadata(tmp_path, capacity
     finally:
         runner.close()
 
+    if capacity == "default":
+        raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.001}
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        # Every request retains 128 input tokens and half its 16 output tokens.
+        # The reference above explicitly overrides GPU bytes independently of
+        # database root selection, so a later full-memory root cannot pass.
+        assert candidate.config["agg_kv_capacity_tokens"] == expected * _BLOCK
+        assert candidate.config["concurrency"] == max(1, int(expected * _BLOCK / 136 * 0.001))
+        assert candidate.metrics["completed_requests"] == 8
+
 
 @pytest.mark.parametrize("requested", ["0.32.0", "current"])
 @pytest.mark.parametrize("hardware_current", ["0.31.0", "0.35.0"])
@@ -6339,3 +6351,139 @@ def test_packed_policy_only_kv_relative_sdk_sweep(packed_capacity_request, tmp_p
     assert candidate.config["kv_load_capacity_tokens"] == reference.config["kv_load_capacity_tokens"] > 0
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert candidate.metrics[metric] == reference.metrics[metric]
+
+
+@pytest.mark.parametrize("capacity_version", ["0.32.0", "0.30.0", "current", None])
+def test_native_standalone_learned_capacity_checks_authored_alias(tmp_path, monkeypatch, capacity_version):
+    import hashlib
+
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.32.0", systems_paths=[str(hardware)])
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+        },
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    replay = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(replay, trace_block_size=_BLOCK, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.pop("num_gpu_blocks")
+    config = rank["timing_model"]["config"]
+    config.update(backend_version="current", capacity_backend_version=capacity_version)
+    wire["spec"]["engine"]["num_gpu_blocks_is_explicit"] = False
+    # A real standalone artifact can bind this alias under a named policy.
+    bound = json.loads(artifact.read_text())
+    identity_config = {
+        key: value for key, value in config.items() if key in ForwardPassPerfModelConfig.__dataclass_fields__
+    }
+    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(identity_config)}
+    artifact.write_text(json.dumps(bound))
+    config["estimator_config"]["fpm_learned"]["source_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    seen = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        seen.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    if capacity_version == "0.30.0":
+        with pytest.raises((ValueError, RuntimeError), match="capacity_backend_version.*conflicts"):
+            _runtime.run_replay_json(json.dumps(wire))
+        assert seen == []  # Reject before the native capacity callback.
+    else:
+        assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
+        assert seen == ["0.32.0"]
+    assert json.loads(artifact.read_text()) == bound
+
+
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, timing_type):
+    from aisim.sweeper import search as search_module
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import memory
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "policy", current="0.32.0")
+    hardware_path = policy / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(hardware_path.read_text())
+    spec["gpu"]["mem_capacity"] //= 2
+    hardware_path.write_text(yaml.safe_dump(spec))
+    metadata = default_systems_path()
+    roots = [str(policy), metadata]
+    saved = {**_snapshot_config(snapshot), "systems_paths": roots}
+    expected = memory.estimate_num_gpu_blocks(
+        model,
+        _SYSTEM,
+        "vllm",
+        "0.32.0",
+        scheduler_block_size=_BLOCK,
+        max_num_tokens=8192,
+        max_batch_size=1,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        systems_path=[metadata],
+        gpu_memory_capacity_bytes_override=spec["gpu"]["mem_capacity"],
+    )
+    timing = {"type": timing_type}
+    if timing_type == "fixed":
+        timing.update(prefill_ms=1.0, decode_ms=1.0)
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": model,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "0.32.0",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": roots,
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "prefill_timing_model": timing,
+            "decode_timing_model": {"type": "external", "provider": "aic", "config": saved},
+            "prefill_max_num_batched_tokens": [8192],
+            "prefill_max_num_seqs": [1],
+            "decode_max_num_batched_tokens": [8192],
+            "decode_max_num_seqs": [256],
+            "parallel_configs_by_mode": {
+                "disagg": [
+                    {
+                        "prefill": {"tp": 1, "attention_dp": 1, "moe_tp": 1, "moe_ep": 1},
+                        "decode": {"tp": 1, "attention_dp": 1, "moe_tp": 1, "moe_ep": 1},
+                    }
+                ]
+            },
+        },
+        workload={"isl": 128, "osl": 16, "kv_load_ratio": 0.0001, "request_count": 8},
+        sweep={"max_rounds": 1, "max_trials": 1, "algorithm": "random", "candidates_per_round": 1, "parallel_evals": 1},
+        goal={"target": "throughput"},
+    )
+    config = SmartSearchConfig.model_validate(config.model_dump(mode="json"))
+    deployments = []
+    build = search_module.build_backend_deployment
+
+    def record(*args, **kwargs):
+        deployment = build(*args, **kwargs)
+        deployments.append(deployment)
+        return deployment
+
+    monkeypatch.setattr(search_module, "build_backend_deployment", record)
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["prefill_kv_capacity_tokens"] == expected * _BLOCK
+    assert deployments and all(item.prefill_engine_args["num_gpu_blocks"] == expected for item in deployments)
+    assert candidate.metrics["completed_requests"] == 8
