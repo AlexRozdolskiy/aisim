@@ -402,6 +402,8 @@ def build_backend_deployment(
 ) -> BackendDeploymentSpec:
     """Build the Dynamo-independent backend part of a :class:`ReplaySpec`."""
     forward_pass_estimators = dict(forward_pass_estimators or {})
+    # The geometry check, the roles and the transfer size of a candidate share one load of its FPM profile.
+    fpm_profile = _profile_loader(sample)
     geometry_roles = {
         role
         for role in forward_pass_estimators
@@ -416,7 +418,7 @@ def build_backend_deployment(
         grouped = (
             sample.get("fpm_profile") is not None
             and _profile_deployment(
-                sample, "prefill", backend_version=backend_version, profile=_profile_loader(sample)()
+                sample, "prefill", backend_version=backend_version, profile=fpm_profile()
             ).resources.cache_layout
             == "grouped"
         )
@@ -515,8 +517,6 @@ def build_backend_deployment(
         from ..config.epd import encoder_metadata
 
         common["performance_model_metadata"]["encoder"] = encoder_metadata(encoder)
-    # The roles and the transfer size of a candidate share one load of its FPM profile.
-    fpm_profile = _profile_loader(sample)
     if mode == "agg":
         return BackendDeploymentSpec(
             agg_engine_args=_engine_args_payload(
