@@ -1814,7 +1814,9 @@ mod generated_replay_tests {
 mod wall_clock_tests {
     use super::*;
     use crate::engine::kv_connector_tests::{ok, serve};
-    use crate::engine::{Backend, EngineConfig, KvConnectorConfig, TimingModelConfig};
+    use crate::engine::{
+        Backend, EngineConfig, KvConnectorConfig, PassLaunchConfig, TimingModelConfig,
+    };
     use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
@@ -2019,6 +2021,65 @@ mod wall_clock_tests {
         assert!(wall_ms >= last_ms, "{wall_ms} < {last_ms}");
     }
 
+    const LAUNCH: PassLaunchConfig = PassLaunchConfig {
+        decode_ms: 8.0,
+        piecewise_ms: 12.0,
+        eager_ms: 20.0,
+        max_cudagraph_capture_size: 512,
+        eager_queue_fraction: 0.4,
+    };
+
+    #[rstest::rstest]
+    #[case::aggregated(ReplayTopology::aggregated(1), None)]
+    #[case::disaggregated(ReplayTopology::Disaggregated {
+        prefill: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        decode: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        handoff_latency_ms: 1.0,
+    }, None)]
+    #[case::aggregated_with_launch(ReplayTopology::aggregated(1), Some(LAUNCH))]
+    fn a_wall_clock_run_with_cpu_stages_reports_the_virtual_times(
+        #[case] topology: ReplayTopology,
+        #[case] launch: Option<PassLaunchConfig>,
+    ) {
+        let run = |wall_clock: bool| {
+            let mut engine = engine(None);
+            engine.rank.launch = launch;
+            let spec = spec(engine, topology.clone(), arrivals(&[0.0, 3.0, 120.0]));
+            let replayer = Replayer::new(spec, ReplayEngineFactory::new())
+                .unwrap()
+                .with_tokenization(1, 20.0, 1.0)
+                .unwrap()
+                .with_extra_cpu_overhead(2.0, 0.0)
+                .unwrap()
+                .with_detokenization(1, 3.0, 0.5)
+                .unwrap();
+            let report = if wall_clock {
+                replayer.with_wall_clock().run()
+            } else {
+                replayer.run()
+            }
+            .unwrap();
+            let mut records = report.per_request;
+            records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            records
+                .iter()
+                .map(|record| {
+                    (
+                        record.tokenized_ms,
+                        record.first_token_ms,
+                        record.terminal_time_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let online = run(true);
+        assert_eq!(online, run(false));
+        // 28 ms on the one tokenizer server, which the second request waits
+        // for, then 2 ms that no request waits for.
+        let tokenized_ms = online.iter().map(|times| times.0).collect::<Vec<_>>();
+        assert_eq!(tokenized_ms, [Some(30.0), Some(58.0), Some(150.0)]);
+    }
+
     #[test]
     fn a_connector_step_adds_its_loads_and_saves_to_the_pass() {
         let directory = tempfile::tempdir().unwrap();
@@ -2216,6 +2277,42 @@ mod wall_clock_tests {
         assert!(second_start < first_end);
     }
 
+    #[test]
+    fn a_tokenized_request_during_a_connector_step_does_not_wait_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let served = [0, 1].map(|worker| {
+            connector_worker(&directory.path().join(format!("kv-{worker}.sock")), None)
+        });
+        let mut spec = spec(
+            engine(Some(&directory.path().join("kv-{worker}.sock"))),
+            ReplayTopology::aggregated(2),
+            arrivals(&[0.0, 25.0]),
+        );
+        spec.adapters.placement.config = serde_json::json!({"session_affinity": true});
+        for (index, session) in ["a", "b"].into_iter().enumerate() {
+            spec.requests[index].session_id = Some(session.into());
+            spec.requests[index].turn_index = Some(0);
+        }
+
+        // The first request leaves its tokenizer at 20 ms and its worker
+        // loads until 120 ms. The second leaves the other worker's tokenizer
+        // at 45 ms, when that release is the only scheduled event.
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_tokenization(1, 20.0, 0.0)
+            .unwrap()
+            .with_wall_clock()
+            .run()
+            .unwrap();
+
+        let mut records = report.per_request.iter().collect::<Vec<_>>();
+        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        assert_eq!(records[1].tokenized_ms, Some(45.0));
+        let [(_, first_end), (second_start, _)] =
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
+        assert!(second_start < first_end);
+    }
+
     #[rstest::rstest]
     #[case::in_the_engine_process(true, |_| LOAD_MS, true)]
     #[case::in_a_worker_process(false, |_| LOAD_MS, false)]
@@ -2268,6 +2365,49 @@ mod wall_clock_tests {
                 "{first_tokens_ms:?}"
             );
         }
+    }
+
+    #[test]
+    fn outputs_a_connector_worker_held_are_detokenized_when_it_releases_them() {
+        const DETOKENIZE_MS: f64 = 7.0;
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+
+        // The worker holds the first pass's outputs until the second pass's
+        // step has run, as in the in-process case above.
+        let report = Replayer::new(
+            spec(
+                engine,
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0, 10.0]),
+            ),
+            ReplayEngineFactory::new(),
+        )
+        .unwrap()
+        .with_detokenization(1, DETOKENIZE_MS, 0.0)
+        .unwrap()
+        .with_wall_clock()
+        .run()
+        .unwrap();
+        worker.join().unwrap();
+
+        // The one detokenizer server takes the held outputs at their release
+        // and the second pass's outputs after them. Taken at the first pass's
+        // end, the held outputs would have reached the client before the
+        // second step ended.
+        let first_tokens_ms = first_tokens_ms(&report);
+        assert!(
+            first_tokens_ms[0] >= 2.0 * STEP_PASS_MS + DETOKENIZE_MS,
+            "{first_tokens_ms:?}"
+        );
+        let apart_ms = first_tokens_ms[1] - first_tokens_ms[0];
+        assert!(
+            (apart_ms - DETOKENIZE_MS).abs() < 1e-6,
+            "{first_tokens_ms:?}"
+        );
     }
 
     #[rstest::rstest]
