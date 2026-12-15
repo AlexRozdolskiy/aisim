@@ -172,20 +172,27 @@ def default_backend_version(
     pin = _default_pin(_settings(os.environ))
     if not extra_roots and policy is None:
         return _backend_version_from_pin(pin, system, backend, requested)
-    from aisim_core.data.ensure import _slot_version, _version_policy
+    from aisim_core.data.ensure import _measurement_versions, _slot_version, _version_policy
     from aisim_core.sdk.perf_database import _derive_fleet_next, _version_sort_tuple
 
     pin, transport = _resolved_pin(pin, None)
     out = EnsuredData(config={})
     with _pin_download_budget(out, pin):
         index, default_policy = _version_policy(pin, transport, out, allow_legacy_local=True)
-    document = default_policy if policy is None else policy
+        document = default_policy if policy is None else policy
+        next_versions = (
+            _measurement_versions(index, pin, transport, out, system, backend, document)
+            if requested == "next"
+            else None
+        )
     versions = {
         (entry.identity.hardware, entry.identity.framework, entry.identity.framework_version) for entry in index.entries
     }
-    version = _slot_version(system, backend, requested, versions, document, snapshot_backed=True)
+    version = _slot_version(
+        system, backend, requested, versions, document, snapshot_backed=True, next_versions=next_versions
+    )
     if requested == "next":
-        # The catalog supplies default-fleet availability; explicit roots add
+        # Verified manifests supply default-fleet measurements; explicit roots add
         # their actual measured versions. Reuse the SDK's override exclusion
         # and next derivation, without materializing placeholder tables.
         frozen = frozenset(hw for hw, settings in (document.get("overrides") or {}).items() if settings.get(backend))

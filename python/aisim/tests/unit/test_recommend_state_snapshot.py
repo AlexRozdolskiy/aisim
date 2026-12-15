@@ -5053,6 +5053,27 @@ def test_snapshot_policy_keeps_sdk_default_symbolic(packed_capacity_request, tmp
         runner.close()
 
 
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_fixed_capacity_packed_snapshot_ignores_old_host_roots(packed_capacity_request, tmp_path, command):
+    raw, _ = packed_capacity_request
+    raw = deepcopy(raw)
+    raw["engine"]["systems_paths"] = [str(tmp_path / "old-host-systems")]
+    raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        spec = prediction_to_replay_spec(_alias_prediction(candidate.prediction_config))
+    else:
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("override", [False, True])
 def test_replay_relocated_packed_timing_config(packed_capacity_request, tmp_path, monkeypatch, fixed, override):

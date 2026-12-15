@@ -47,6 +47,28 @@ def test_empty_environment_root_is_rejected(monkeypatch):
         perf_database.hardware_systems_paths()
 
 
+@pytest.mark.parametrize("sdk_default", [False, True])
+def test_environment_default_names_a_literal_hardware_directory(tmp_path, monkeypatch, sdk_default):
+    monkeypatch.chdir(tmp_path)
+    hardware = tmp_path / "default"
+    hardware.mkdir()
+    # Half the packaged H200 memory: choosing the packaged spec would expose
+    # twice the physical memory to capacity inference.
+    memory_bytes = 141 * 1024**3 // 2
+    (hardware / "h200_sxm.yaml").write_text(f"gpu: {{mem_capacity: {memory_bytes}}}\nnode: {{num_gpus_per_node: 8}}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    if sdk_default:
+        monkeypatch.setattr(
+            "aisim_core.data.default_systems.is_resolved_default_systems_path",
+            lambda root: root == str(PACKAGED_SYSTEMS_DIR),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(perf_database, "_default_systems_path", lambda: str(PACKAGED_SYSTEMS_DIR))
+            perf_database.set_systems_paths("default")
+    assert perf_database.hardware_systems_paths() == [str(hardware), os.fspath(PACKAGED_SYSTEMS_DIR)]
+    assert perf_database.load_hardware_spec("h200_sxm")["gpu"]["mem_capacity"] == memory_bytes
+
+
 def test_sdk_reset_restores_environment_without_resolving_default(tmp_path, monkeypatch):
     sdk = tmp_path / "sdk"
     sdk.mkdir()

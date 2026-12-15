@@ -590,6 +590,9 @@ def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
     (tree / "query_versions.yaml").write_text(
         'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: "0.9"}}\noverrides: {}\n'
     )
+    reuse_only = tree / "data/h200_sxm/gemm/vllm/3.0"
+    reuse_only.mkdir()
+    shutil.copy(reuse_only.parent / "2.0/reuse.yaml", reuse_only)
     published = tmp_path / "published"
     _build(tree, published)
     if source == "legacy":
@@ -894,6 +897,9 @@ def test_mixed_root_next_uses_cached_default_catalog_and_custom_fleet(tree, tmp_
     (tree / "query_versions.yaml").write_text(
         'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
     )
+    reuse_only = tree / "data/h200_sxm/gemm/vllm/3.0"
+    reuse_only.mkdir()
+    shutil.copy(reuse_only.parent / "2.0/reuse.yaml", reuse_only)
     published = tmp_path / "next-published"
     _build(tree, published)
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
@@ -909,6 +915,141 @@ def test_mixed_root_next_uses_cached_default_catalog_and_custom_fleet(tree, tmp_
     resolve_estimator_policy_alias(config, "decode")
     assert config["backend_version"] == "9.0"
     assert not list((tmp_path / "cache").rglob(ds.MARKER))
+
+
+@pytest.mark.parametrize("source", ["local", "remote"])
+@pytest.mark.parametrize("damage", ["digest", "identity"])
+def test_next_requires_verified_measurement_manifests(tree, tmp_path, monkeypatch, source, damage):
+    import hashlib
+
+    from aisim_core.data.fetch import IntegrityError
+
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    category_path = published / "catalog/op-latency.json"
+    category = json.loads(category_path.read_bytes())
+    entry = next(entry for entry in category["entries"] if entry["identity"]["framework_version"] == "2.0")
+    path = published / entry["manifest"]["path"]
+    manifest = json.loads(path.read_bytes())
+    manifest["identity"]["framework_version"] = "99.0"
+    path.write_text(json.dumps(manifest))
+    if damage == "identity":
+        # A valid digest must not authorize a manifest for another identity.
+        entry["manifest"].update(bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        category_path.write_text(json.dumps(category))
+        dataset_path = published / "catalog/dataset.json"
+        dataset = json.loads(dataset_path.read_bytes())
+        dataset["categories"]["op-latency"]["index"].update(
+            bytes=category_path.stat().st_size, sha256=hashlib.sha256(category_path.read_bytes()).hexdigest()
+        )
+        dataset_path.write_text(json.dumps(dataset))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    with pytest.raises((MissingDataError, IntegrityError), match="integrity|identity|checksum|size"):
+        ds.default_backend_version("h200_sxm", "vllm", "next")
+
+
+def test_next_manifest_reads_share_the_download_budget_and_work_offline(tree, tmp_path, monkeypatch):
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    reuse_only = tree / "data/h200_sxm/gemm/vllm/3.0"
+    reuse_only.mkdir()
+    shutil.copy(reuse_only.parent / "2.0/reuse.yaml", reuse_only)
+    published = tmp_path / "published"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    # Warm only the policy: manifest bytes must still fit the next request's allowance.
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    before = list(transport.opened)
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "1")
+    with pytest.raises(DataTooLargeError):
+        ds.default_backend_version("h200_sxm", "vllm", "next")
+    assert transport.opened == before
+    category = json.loads((published / "catalog/op-latency.json").read_bytes())
+    manifests = {
+        entry["identity"]["framework_version"]: entry["manifest"]
+        for entry in category["entries"]
+        if entry["identity"]["framework_version"] in {"2.0", "3.0"}
+    }
+    cap = sum(manifest["bytes"] for manifest in manifests.values()) - 1
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", str(cap))
+    with pytest.raises(DataTooLargeError):
+        ds.default_backend_version("h200_sxm", "vllm", "next")
+    assert manifests["3.0"]["path"] in transport.opened
+    assert manifests["2.0"]["path"] not in transport.opened
+    monkeypatch.delenv("AISIM_DATA_MAX_BYTES")
+    assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    assert any(path.endswith("manifest.json") for path in transport.opened)
+    assert not any(path.endswith("_perf.parquet") for path in transport.opened)
+    before = list(transport.opened)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    assert ds.default_backend_version("h200_sxm", "vllm", "next") == "2.0"
+    assert transport.opened == before
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("roots", [None, ["default"], ["default", "custom"]])
+def test_reuse_only_next_reaches_snapshot_replay(tree, tmp_path, monkeypatch, command, roots):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _planner_request,
+        _planner_run,
+        _synthetic_alias_model,
+        _synthetic_alias_snapshot,
+    )
+
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    reuse_only = tree / "data/h200_sxm/gemm/vllm/3.0"
+    reuse_only.mkdir()
+    shutil.copy(reuse_only.parent / "2.0/reuse.yaml", reuse_only)
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml", tree)
+    # Ordinary SDK discovery independently sees measured 2.0, not reuse-only 3.0.
+    assert perf_database.get_version_slots("h200_sxm", "vllm", [str(tree)])["next"] == "2.0"
+    published = tmp_path / "published"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    # Recommend revalidates the request in a fresh worker. A local published
+    # source survives that handoff without relying on the parent's test transport.
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "2.0", backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="next")
+    if roots is not None:
+        custom = tmp_path / "custom"
+        custom.mkdir()
+        raw["engine"]["systems_paths"] = [str(custom) if root == "custom" else root for root in roots]
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        metrics = candidate.metrics
+    else:
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+        assert spec.backend_deployment.backend_version == "2.0"
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            metrics = runner.run(spec).metrics
+        finally:
+            runner.close()
+    assert metrics["completed_requests"] == 8
+    # The independent one-leaf fitted forest costs 5 ms per pass.
+    assert metrics["mean_tpot_ms"] == pytest.approx(5.0)
 
 
 @pytest.mark.parametrize("concrete", [False, True])

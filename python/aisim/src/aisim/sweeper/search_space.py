@@ -482,6 +482,17 @@ def _estimator_preflight_kwargs(search_space, role, backend):
     pinned = snapshot.estimator_controls() if snapshot is not None else {}
     if "enable_shared_layer" in pinned:
         dataset_config["enable_shared_layer"] = pinned["enable_shared_layer"]
+    if (
+        snapshot is not None
+        and snapshot.packed_root is not None
+        and getattr(search_space, f"{role}_num_gpu_blocks") is not None
+        and (search_space.snapshot_version_alias or dataset_config["backend_version"])
+        not in (None, "current", "previous", "next")
+    ):
+        # Fixed capacity and a concrete release need neither external hardware
+        # nor alias policy. Keep a packed recommendation portable across hosts,
+        # using its bundled hardware for topology enumeration just as Core does.
+        return {"systems_paths": [str(snapshot.packed_root)], "backend_version": dataset_config["backend_version"]}
     resolved = resolve_estimator_preflight(paths, dataset_config=dataset_config)
     return {name: resolved[name] for name in ("systems_paths", "backend_version")}
 

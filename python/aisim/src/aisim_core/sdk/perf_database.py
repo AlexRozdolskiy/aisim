@@ -231,6 +231,10 @@ def hardware_systems_paths() -> list[str]:
 
     active = explicit_systems_paths()
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    if env_root is not None and env_root.strip():
+        # The environment names a directory, even when its literal name is
+        # "default". Only SDK entries interpret that spelling as a token.
+        env_root = os.path.abspath(os.path.expanduser(env_root))
     if active is None:
         active = [] if env_root is None else [env_root]
     elif env_root is not None and not isinstance(active, _ExplicitSystemsPaths) and _is_default_systems_roots(active):

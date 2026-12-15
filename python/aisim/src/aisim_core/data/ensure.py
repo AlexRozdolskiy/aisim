@@ -57,6 +57,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,7 @@ from aisim_core.data.fetch import (
     Selection,
     SelectionError,
     Transport,
+    _load_entry_manifests,
     _received_bytes,
     _ReceivedStream,
     _resolve_source,
@@ -768,9 +770,75 @@ def _resolve_backend_version(
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out, allow_legacy_local=snapshot_backed)
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
-    out.config["backend_version"] = _slot_version(
-        system, backend, requested, versions, query_versions, snapshot_backed=snapshot_backed
+    next_versions = (
+        _measurement_versions(index, pin, transport, out, system, backend, query_versions)
+        if requested == "next"
+        else None
     )
+    out.config["backend_version"] = _slot_version(
+        system,
+        backend,
+        requested,
+        versions,
+        query_versions,
+        snapshot_backed=snapshot_backed,
+        next_versions=next_versions,
+    )
+
+
+def _measurement_versions(index, pin, transport, out, system, backend, document) -> set[tuple[str, str, str]]:
+    """The highest fleet version with declared measurements, excluding reuse-only releases."""
+    from aisim_core.sdk.perf_database import _version_sort_tuple
+
+    overrides = document.get("overrides") or {}
+    current = (document.get("defaults") or {}).get(backend, {}).get("current")
+    if not current or overrides.get(system, {}).get(backend) is not None:
+        return set()  # no fleet next slot is defined for this system
+    frozen = {hw for hw, settings in overrides.items() if settings.get(backend)}
+    current_key = _version_sort_tuple(current)
+    by_version: dict[str, list[Entry]] = {}
+    for entry in index.entries:
+        identity = entry.identity
+        if (
+            identity.framework == backend
+            and identity.hardware not in frozen
+            and _version_sort_tuple(identity.framework_version) > current_key
+        ):
+            by_version.setdefault(identity.framework_version, []).append(entry)
+    # Once a measured release is found, older manifests cannot affect next.
+    # Avoid downloading them or requiring them in an offline policy cache.
+    for version in sorted(by_version, key=_version_sort_tuple, reverse=True):
+        entries = by_version[version]
+        try:
+            if pin.local_root is not None:
+                manifests = [read_entry_manifest(Path(pin.local_root), entry, roles=()) for entry in entries]
+            else:
+                read = partial(
+                    _load_entry_manifests,
+                    selection=Selection(
+                        category="op-latency", configuration_ids=tuple(entry.configuration_id for entry in entries)
+                    ),
+                )
+                try:
+                    manifests = read(
+                        "op-latency", repo=pin.repo, revision=pin.revision, cache=Cache(pin.cache_dir), offline=True
+                    )
+                except (OfflineMissingError, RevisionError, IntegrityError) as exc:
+                    if pin.offline:
+                        raise MissingDataError(
+                            f"offline: operation measurement manifests are not usable: {exc}"
+                        ) from exc
+                    manifests = _fetch_preselection(read, "op-latency", pin, transport, out)
+        except (LoaderError, ValueError) as exc:
+            raise MissingDataError(f"cannot read operation measurement manifests: {exc}") from exc
+        measured = {
+            (manifest.identity.hardware, manifest.identity.framework, manifest.identity.framework_version)
+            for manifest in manifests
+            if any(artifact.role == "operation-measurements" for artifact in manifest.artifacts)
+        }
+        if measured:
+            return measured
+    return set()
 
 
 class _CountingTransport:
@@ -941,6 +1009,7 @@ def _slot_version(
     document: Mapping[str, Any],
     *,
     snapshot_backed: bool = False,
+    next_versions=None,
 ) -> str:
     from aisim_core.sdk.perf_database import _version_sort_tuple
 
@@ -965,7 +1034,9 @@ def _slot_version(
         }
         current_key = _version_sort_tuple(slots["current"])
         newer = {
-            v for hw, fw, v in versions if fw == backend and hw not in frozen and _version_sort_tuple(v) > current_key
+            v
+            for hw, fw, v in (versions if next_versions is None else next_versions)
+            if fw == backend and hw not in frozen and _version_sort_tuple(v) > current_key
         }
         slots["next"] = max(newer, key=_version_sort_tuple) if newer else slots["current"]
     resolved = slots.get(requested or "current")

@@ -991,6 +991,59 @@ def load_category_index(
     return sha, index, dataset
 
 
+def _load_entry_manifests(
+    category: Category,
+    *,
+    selection: Selection,
+    repo: str,
+    revision: str,
+    transport: Transport | None = None,
+    cache: Cache | None = None,
+    offline: bool = False,
+    max_bytes: int | None = None,
+    _accounting: FetchPlan | None = None,
+) -> list[Manifest]:
+    """Read verified selected manifests without planning or fetching their artifacts."""
+    selection.validate()
+    if selection.category != category:
+        raise SelectionError("manifest selection must name the requested category")
+    repo, revision, transport = _resolve_source(repo, revision, transport, category)
+    cache = cache or Cache()
+    sha = resolve_revision(transport, repo, revision, offline=offline)
+    accounting = (
+        _accounting
+        if _accounting is not None
+        else FetchPlan(repo=repo, revision=sha, requested_revision=revision, offline=offline)
+    )
+    _, index, dataset = load_category_index(
+        category,
+        repo=repo,
+        revision=sha,
+        transport=transport,
+        cache=cache,
+        offline=offline,
+        max_bytes=max_bytes,
+        _accounting=accounting,
+    )
+    planner = _Planner(transport, cache, accounting, budget=max_bytes)
+    category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    manifests = []
+    for entry in index.entries:
+        if not selection.matches(entry):
+            continue
+        ref = _ref(entry.manifest, "manifest", category_roots)
+        raw = planner.read(ref)
+        if raw is None:
+            raise OfflineMissingError([ref.path])
+        try:
+            manifest = Manifest.model_validate_json(raw)
+        except ValidationError as exc:
+            raise IntegrityError(ref.path, f"invalid Manifest: {exc.error_count()} error(s)") from exc
+        _check_manifest(manifest, entry, ref.path)
+        manifests.append(manifest)
+    return manifests
+
+
 def fetch_support(
     category: Category,
     *,
