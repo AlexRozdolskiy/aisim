@@ -9,6 +9,7 @@ import csv
 import hashlib
 import json
 import logging
+import pickle
 import random
 import re
 from copy import deepcopy
@@ -7402,16 +7403,32 @@ def _edited(value):
 
 
 @reads_saved_config
-def test_grouped_cold_plan_with_another_reason_text_still_compares_every_other_field(grouped_case, tmp_path, capsys):
+def test_grouped_cold_plan_with_another_reason_text_still_compares_every_other_field(
+    grouped_case, tmp_path, capsys, monkeypatch
+):
     # Each edit of another field is refused with the same error whether the plan holds its own reason text or another.
-    from aisim.support.plan import check_plan
+    from aisim.support import plan as plan_module
 
     plan, request = _unmarked_cold_plan(grouped_case, tmp_path, capsys)
     path = plan / "support-plan.json"
     own = path.read_bytes()
-    check_plan(request, plan)
+    plan_module.check_plan(request, plan)
     _set_saved_reason(plan, "Another text.")
-    check_plan(request, plan)
+    plan_module.check_plan(request, plan)
+
+    # Only support-plan.json changes below. Reuse each historical rendering while
+    # check_plan still reads and verifies every edit. Include the request's field-set
+    # metadata in the key since the planner distinguishes omitted and explicit defaults.
+    render = plan_module._plan_documents
+    renderings = {}
+
+    def render_once(*args, **kwargs):
+        key = pickle.dumps((args, kwargs))
+        if key not in renderings:
+            renderings[key] = render(*args, **kwargs)
+        return deepcopy(renderings[key])
+
+    monkeypatch.setattr(plan_module, "_plan_documents", render_once)
     edits = 0
     for location, value in _leaves(json.loads(own)):
         if location == ("fpm", "prefix_caching_reason"):
@@ -7427,7 +7444,7 @@ def test_grouped_cold_plan_with_another_reason_text_still_compares_every_other_f
             parent[location[-1]] = _edited(value)
             path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
             with pytest.raises(ValueError) as error:
-                check_plan(request, plan)
+                plan_module.check_plan(request, plan)
             errors.append(str(error.value))
         assert errors[0] == errors[1], location
         edits += 1

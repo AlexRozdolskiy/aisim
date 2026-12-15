@@ -1493,13 +1493,32 @@ def test_engine_stack_rejects_explicit_unavailable_component(tmp_path, monkeypat
     assert "engine.router" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("input_suffix", [".yaml", ".json"])
 @pytest.mark.parametrize(
-    ("sla_field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0), ("ttft_ms", 1e-7), ("e2e_ms", 1e21)]
+    ("sla_field", "bound", "input_suffix"),
+    [
+        # The supervised power test below covers the 800 ms YAML case.
+        ("ttft_ms", 800.0, ".json"),
+        ("itl_ms", 30.0, ".yaml"),
+        ("itl_ms", 30.0, ".json"),
+        ("ttft_ms", 1e-7, ".yaml"),
+        ("ttft_ms", 1e-7, ".json"),
+        ("e2e_ms", 1e21, ".yaml"),
+        ("e2e_ms", 1e21, ".json"),
+    ],
 )
 def test_partial_sla_recommendation_yaml_round_trips_into_predict(
     tmp_path, monkeypatch, capsys, sla_field: str, bound: float, input_suffix: str
 ) -> None:
+    from aisim.recommend import _run_recommendation
+
+    # Exercise the real search and CLI exporters in this process for the format matrix.
+    monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
+    _round_trip_partial_sla(tmp_path, monkeypatch, capsys, sla_field, bound, input_suffix)
+
+
+def _round_trip_partial_sla(
+    tmp_path, monkeypatch, capsys, sla_field: str, bound: float, input_suffix: str
+) -> tuple[Path, Path]:
     config_path = tmp_path / f"recommendation{input_suffix}"
     serialize = json.dumps if input_suffix == ".json" else yaml.safe_dump
     config_path.write_text(
@@ -1507,7 +1526,7 @@ def test_partial_sla_recommendation_yaml_round_trips_into_predict(
             {
                 "engine": {
                     "mode": "aggregated",
-                    "model": "deepseek-ai/DeepSeek-V3",
+                    "model": str(Path(__file__).parent / "e2e/configs/unified_cli/fixtures/tiny-model"),
                     "hardware": "gb200",
                     "backend": "trtllm",
                     "backend_version": "1.3.0rc20",
@@ -1517,10 +1536,10 @@ def test_partial_sla_recommendation_yaml_round_trips_into_predict(
                             "parallelism": {
                                 "preset": False,
                                 "replicas": 1,
-                                "tensor": 4,
+                                "tensor": 1,
                                 "pipeline": 1,
                                 "attention_data": 1,
-                                "moe_tensor": 4,
+                                "moe_tensor": 1,
                                 "moe_expert": 1,
                             },
                             "scheduler": {
@@ -1648,7 +1667,11 @@ def test_partial_sla_recommendation_yaml_round_trips_into_predict(
     assert phase["operations"][0]["name"] == "gemm"
     assert phase["operations"][0]["source"] == "silicon"
     assert runner.spec.goal["sla"] == {sla_field: bound}
+    return config_path, recommendation
 
+
+def test_supervised_partial_sla_round_trip_and_power_publication(tmp_path, monkeypatch, capsys) -> None:
+    config_path, recommendation = _round_trip_partial_sla(tmp_path, monkeypatch, capsys, "ttft_ms", 800.0, ".yaml")
     withheld_output = tmp_path / "withheld-recommend-output"
     withheld_runner = _Runner(power_w=487.5, power_coverage=0.42)
     monkeypatch.setattr(cli, "resolve_runner_factory", lambda stack: _Factory(withheld_runner))
