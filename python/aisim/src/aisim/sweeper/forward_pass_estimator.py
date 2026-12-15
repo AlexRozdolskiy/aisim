@@ -295,9 +295,18 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
             config["backend_version"] = ensured.config["backend_version"]
             return
     if not config.get("systems_paths"):
-        from aisim_core.data.ensure import pinned_backend_version
+        from aisim_core.data.ensure import pin_from_environment, pinned_backend_version
 
-        pinned = pinned_backend_version(system, backend, alias)
+        pin = pin_from_environment()
+        # Match _ensure_dataset: standalone fitted timing does not opt into
+        # the operation source saved by init, including during capacity sizing.
+        skip_saved = (
+            pin is not None
+            and pin.saved_source
+            and config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
+            and not _carries_state_snapshot(config.get("estimator_config"))
+        )
+        pinned = None if skip_saved else pinned_backend_version(system, backend, alias)
         if pinned is not None:
             config["backend_version"] = pinned
             return
@@ -588,8 +597,6 @@ class ForwardPassEstimatorResolver:
         # A snapshot pins every estimator control; the candidate supplies the
         # engine identity, which restoration compares with the saved one.
         snapshot = self._search_space.state_snapshot_role(role)
-        from aisim_core.data.ensure import pin_from_environment
-
         pinned = snapshot.estimator_controls() if snapshot is not None else {}
         if snapshot is not None:
             controls, estimator_config = pinned, pinned["estimator_config"]
@@ -622,7 +629,7 @@ class ForwardPassEstimatorResolver:
             transfer_policy=controls.get("transfer_policy", transfer_policy),
             systems_paths=(
                 tuple(self._search_space.systems_paths_for(role) or ())
-                if snapshot is not None and pin_from_environment() is not None
+                if snapshot is not None
                 else request_systems_paths(self._search_space.systems_paths_for(role))
             ),
             fallback_policy=controls.get("fallback_policy", self._search_space.fallback_policy),

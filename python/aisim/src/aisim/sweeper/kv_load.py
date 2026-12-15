@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any
+
+from aisim_core.sdk.perf_database import _request_cached
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import resolve_systems_paths
@@ -45,7 +46,7 @@ class KVLoadResolution:
     role_request_cache_bytes: dict[str, int] = field(default_factory=dict)
 
 
-@cache
+@_request_cached
 def _per_rank_capacity_tokens(
     shape: ParallelShape,
     *,

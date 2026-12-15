@@ -71,8 +71,9 @@ def materialize_aic_num_gpu_blocks(
     *,
     memory_diagnostics: dict[str, Any] | None = None,
     deployment_backend_version: str | None = None,
+    capacity_inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return engine arguments with rank-local AIC KV capacity materialized."""
+    """Materialize rank-local KV capacity, optionally retaining its exact sizing inputs for native replay."""
 
     canonical_result = None
 
@@ -291,6 +292,8 @@ def materialize_aic_num_gpu_blocks(
         roots = _snapshot_hardware_systems_paths(capacity_request)
         capacity_systems_path = roots or None
         snapshot_hardware = bool(roots)
+        if capacity_inputs is not None:
+            capacity_inputs.update(backend_version=policy["backend_version"], systems_paths=roots)
         # Hardware discovery is local sizing state, not authored alias policy.
         lowered["timing_model"]["config"]["systems_paths"] = policy_roots
 

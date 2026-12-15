@@ -1663,7 +1663,9 @@ def test_snapshot_alias_recommendation_export_replays_with_the_explicit_pin(
     assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == direct.metrics["mean_tpot_ms"]
 
 
-@pytest.mark.parametrize("sdk_roots", ["unset", "default", "concrete", "restored_default"])
+@pytest.mark.parametrize(
+    "sdk_roots", ["unset", "default", "concrete", "restored_default", "mixed_default", "restored_mixed_default"]
+)
 def test_compiled_dataset_revision_survives_replay_process_handoff(native_dataset, tmp_path, monkeypatch, sdk_roots):
     import pickle
     import subprocess
@@ -1733,8 +1735,13 @@ def test_compiled_dataset_revision_survives_replay_process_handoff(native_datase
     if sdk_roots != "unset":
         with data_download_budget(revisions=(("org/dataset", "main", SHA2),)):
             default = ds.default_systems_path()
-            perf_database.set_systems_paths([default] if sdk_roots == "concrete" else "default")
-        if sdk_roots == "restored_default":
+            if "mixed" in sdk_roots:
+                custom = tmp_path / "empty-sdk-root"
+                custom.mkdir()
+                perf_database.set_systems_paths([str(custom), "default"])
+            else:
+                perf_database.set_systems_paths([default] if sdk_roots == "concrete" else "default")
+        if sdk_roots.startswith("restored_"):
             previous = perf_database.explicit_systems_paths()
             perf_database.set_systems_paths(None)
             perf_database.restore_systems_paths(previous)
@@ -2104,8 +2111,16 @@ def test_learned_policy_only_pin_supplies_hardware_and_validates_configuration_i
     transport = FakeTransport(files) if remote else None
     source = {"repo": REPO, "revision": SHA} if remote else {"local_root": two_families}
     kwargs = {**source, "categories": ("op-latency",), "cache_dir": tmp_path / "cache"}
-    out = ensure_data(config, DataPin(**kwargs, configuration_id=identity), transport=transport, op_latency_only=True)
-    assert out.config["backend_version"] == "2.0"
+    # The fixture publishes this ID at 1.0, while current resolves to 2.0.
+    with pytest.raises(MissingDataError, match="configuration.*(match|1.0|2.0)"):
+        ensure_data(config, DataPin(**kwargs, configuration_id=identity), transport=transport, op_latency_only=True)
+    out = ensure_data(
+        {**config, "backend_version": "1.0"},
+        DataPin(**kwargs, configuration_id=identity),
+        transport=transport,
+        op_latency_only=True,
+    )
+    assert out.config["backend_version"] == "1.0"
     root = Path(out.config["systems_paths"][0])
     assert (root / "h200_sxm.yaml").is_file()
     assert (root / "b200_sxm.yaml").is_file()
@@ -2114,6 +2129,34 @@ def test_learned_policy_only_pin_supplies_hardware_and_validates_configuration_i
         assert all("/gemm/" not in name and "/attention/" not in name for name in transport.opened)
     with pytest.raises(MissingDataError, match="configuration cfg-missing.*op-latency catalog"):
         ensure_data(config, DataPin(**kwargs, configuration_id="cfg-missing"), transport=transport)
+
+
+@pytest.mark.parametrize("mismatch", ["version", "hardware", "backend"])
+def test_learned_public_estimator_rejects_an_operation_id_for_another_role(two_families, tmp_path, mismatch):
+    from tests.unit.test_recommend_state_snapshot import _frozen_forest
+
+    index = json.loads((two_families / "catalog/op-latency.json").read_text())
+    identity = index["entries"][0]["configuration_id"]
+    config = {
+        **CONFIG,
+        "estimation_mode": "fpm_learned",
+        "worker_type": "aggregated",
+        "estimator_config": {
+            "fpm_learned": {
+                "artifact_path": str(_frozen_forest(tmp_path / "forest.json", "aggregated")),
+                "adaptation": "frozen",
+            }
+        },
+        **{
+            "version": {"backend_version": "current"},
+            "hardware": {"system": "b200_sxm"},
+            "backend": {"backend": "sglang"},
+        }[mismatch],
+    }
+    with pytest.raises(MissingDataError, match="configuration.*match"):
+        res.RustForwardPassPerfModel.best_available(
+            config, dataset=_pin(two_families, tmp_path, configuration_id=identity)
+        )
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
@@ -2165,6 +2208,84 @@ def test_learned_pin_preflight_retains_release_for_agreement_and_inferred_capaci
     for role in ("prefill", "decode"):
         args = getattr(spec.backend_deployment, f"{role}_engine_args")
         assert materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"] > 0
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("saved_source", [False, True])
+@pytest.mark.parametrize("identity_bound", [False, True])
+def test_rootless_learned_inferred_capacity_uses_default_policy_offline(
+    native_dataset, tmp_path, monkeypatch, saved_source, identity_bound
+):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_execution_spec
+    from aisim_core.data.config import InitConfig, save_config
+    from aisim_core.data.default_systems import default_backend_version
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _frozen_forest, _planner_request
+
+    published, _, config = native_dataset
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "offline-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    if saved_source:
+        save_config(InitConfig(mode="on-demand", repo="unavailable/saved", revision="a" * 40))
+    assert default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="current", estimation_mode="fpm_learned")
+    for role, worker in raw["engine"]["workers"].items():
+        worker.update(
+            parallelism={"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1},
+            kv_cache={"block_size": 16},
+            timing={
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / f"{role}.json", role)),
+                        "adaptation": "frozen",
+                    }
+                }
+            },
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    # A receiving SDK client can omit learned timing roots: its artifact owns
+    # timing, while capacity uses the cached request policy and local hardware.
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    args["timing_model"]["config"]["systems_paths"] = []
+    if identity_bound:
+        identity_config = dict(args["timing_model"]["config"])
+        for name in ("gpu_memory_utilization", "cuda_graph_reserved_bytes"):
+            identity_config.pop(name, None)
+        path = tmp_path / "aggregated.json"
+        forest = json.loads(path.read_text())
+        forest["metadata"] = {"identity": res.RustForwardPassPerfModel.learned_identity(identity_config)}
+        assert forest["metadata"]["identity"]["backend_version"] == "current"
+        path.write_text(json.dumps(forest))
+        # Recompile after binding so the canonical source digest names the
+        # final artifact, rather than the unbound bootstrap forest.
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+        args = deepcopy(spec.backend_deployment.agg_engine_args)
+        args["timing_model"]["config"]["systems_paths"] = []
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, agg_engine_args=args))
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("learned capacity must not compose operation tables"),
+    )
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=True)
+    rank = wire["spec"]["engine"]["rank"]
+    timing = rank["timing_model"]["config"]
+    assert timing["backend_version"] == "current"
+    assert timing["capacity_backend_version"] == "1.0"
+    assert timing["systems_paths"] == [str(PACKAGED_SYSTEMS_DIR)]
+    assert rank["num_gpu_blocks"] > 0
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(spec).metrics["completed_requests"] == 8

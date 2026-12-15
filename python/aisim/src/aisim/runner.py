@@ -1647,6 +1647,7 @@ def _materialize_engine_role(
         }
         memory_diagnostics[role] = role_memory
     capacity_materialized = False
+    capacity_inputs: dict[str, Any] = {}
     state_cache_from_profile = False
     num_gpu_blocks_is_explicit = False
     # A nested canonical timing config carries the CP knobs too; check them
@@ -1704,6 +1705,7 @@ def _materialize_engine_role(
             role_config = materialize_aic_num_gpu_blocks(
                 role_config,
                 deployment_backend_version=deployment_backend_version,
+                capacity_inputs=capacity_inputs,
                 **({"memory_diagnostics": role_memory} if role_memory is not None else {}),
             )
             if timing_only_width:
@@ -2251,7 +2253,7 @@ def _materialize_engine_role(
         ):
             # Native construction restores the saved alias again. Keep the
             # agreed memory release on the execution wire, outside its identity.
-            capacity_version = deployment_backend_version
+            capacity_version = capacity_inputs.get("backend_version") or deployment_backend_version
             if not capacity_version:
                 from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
 
@@ -2262,6 +2264,11 @@ def _materialize_engine_role(
                 **rank["timing_model"],
                 "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
             }
+            if capacity_inputs and (timing_config.get("estimator_config") or {}).get("state_snapshot") is None:
+                # Standalone fitted timings own no operation root. The native
+                # capacity callback must use the same hardware Python sized,
+                # while backend_version retains the artifact's authored alias.
+                rank["timing_model"]["config"]["systems_paths"] = capacity_inputs["systems_paths"]
     return {
         "dp_size": dp_size,
         "tensor_parallel_size": tensor_parallel_size,

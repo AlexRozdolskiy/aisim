@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 class _ExplicitSystemsPaths(list[str]):
-    """Concrete SDK roots retain their precedence even when they name a composed default."""
+    """Ordered SDK choices, with symbolic defaults and pinned concrete roots."""
 
 
 class _DefaultSystemsPaths(list[str]):
@@ -161,7 +161,13 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
         else [os.fspath(entry) for entry in raw_paths if entry is not None]
     )
     only_default = all(str(entry).strip().lower() == "default" for entry in entries)
-    _SYSTEMS_PATHS = _DefaultSystemsPaths(resolved_paths) if only_default else _ExplicitSystemsPaths(resolved_paths)
+    # A mixed list is explicit, but its default entries still belong to the
+    # receiving request's dataset revision. Never freeze their expansion here.
+    _SYSTEMS_PATHS = (
+        _DefaultSystemsPaths(resolved_paths)
+        if only_default
+        else _ExplicitSystemsPaths("default" if str(entry).strip().lower() == "default" else entry for entry in entries)
+    )
     _drop_systems_caches()
 
 
@@ -215,7 +221,7 @@ def get_systems_paths() -> list[str]:
         or (not isinstance(_SYSTEMS_PATHS, _ExplicitSystemsPaths) and _is_default_systems_roots(_SYSTEMS_PATHS))
     ):
         return [_default_systems_path()]
-    return list(_SYSTEMS_PATHS)
+    return _normalize_systems_paths(_SYSTEMS_PATHS)
 
 
 def hardware_systems_paths() -> list[str]:
@@ -232,7 +238,12 @@ def hardware_systems_paths() -> list[str]:
     if any(not isinstance(p, str) or not p.strip() for p in active):
         raise ValueError("systems_paths entries must be nonempty strings")
     return list(
-        dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in [*active, os.fspath(PACKAGED_SYSTEMS_DIR)])
+        dict.fromkeys(
+            os.fspath(PACKAGED_SYSTEMS_DIR)
+            if p.strip().lower() == "default"
+            else os.path.abspath(os.path.expanduser(p))
+            for p in [*active, os.fspath(PACKAGED_SYSTEMS_DIR)]
+        )
     )
 
 
@@ -312,26 +323,26 @@ class NoQueryableVersionsError(ValueError):
 
 
 def _request_cached(function):
-    """Cache policy and fleet discovery only for one immutable prediction request."""
+    """Cache preflight inputs and capacity only for one immutable prediction request."""
 
     @functools.wraps(function)
-    def wrapped(*args):
+    def wrapped(*args, **kwargs):
         from aisim_core.data.ensure import _download_budgets
 
         request = _download_budgets.get()
         if request is None:
-            return function(*args)
-        key = (function.__name__, args)
-        if key not in request.version_policy_cache:
-            request.version_policy_cache[key] = function(*args)
-        return request.version_policy_cache[key]
+            return function(*args, **kwargs)
+        key = (function.__module__, function.__qualname__, args, tuple(sorted(kwargs.items())))
+        if key not in request.preflight_cache:
+            request.preflight_cache[key] = function(*args, **kwargs)
+        return request.preflight_cache[key]
 
     def clear():
         from aisim_core.data.ensure import _download_budgets
 
         request = _download_budgets.get()
         if request is not None:
-            request.version_policy_cache.clear()
+            request.preflight_cache.clear()
 
     wrapped.cache_clear = clear
     return wrapped

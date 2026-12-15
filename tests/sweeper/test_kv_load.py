@@ -17,6 +17,7 @@ from aisim.sweeper.parallel_enum import (
 @pytest.mark.parametrize("source", ["resolved", "custom", "legacy_custom"])
 def test_capacity_cache_includes_resolved_root(tmp_path, monkeypatch, source):
     from aisim.sweeper import kv_load
+    from aisim_core.data.ensure import data_download_budget
 
     roots = [tmp_path / "first", tmp_path / "second"]
     for root in roots:
@@ -32,7 +33,7 @@ def test_capacity_cache_includes_resolved_root(tmp_path, monkeypatch, source):
     sample = _sample("agg")
     parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     capacities = []
-    try:
+    with data_download_budget():
         for root in [roots[0], roots[1], roots[0]]:
             if source == "resolved":
                 sample["forward_pass_estimators"] = {"agg": {"config": {"systems_paths": [str(root)]}}}
@@ -54,8 +55,6 @@ def test_capacity_cache_includes_resolved_root(tmp_path, monkeypatch, source):
             capacities.append(result.role_capacity_tokens["agg"])
         assert capacities == [6400, 12800, 6400]
         assert calls == [[str(roots[0])], [str(roots[1])]]
-    finally:
-        kv_load._per_rank_capacity_tokens.cache_clear()
 
 
 @pytest.mark.parametrize("custom_role", ["prefill", "decode"])

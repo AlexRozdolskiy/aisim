@@ -2811,7 +2811,16 @@ fn call_aic_capacity<'py>(
         config.system.as_str(),
         config.backend.as_str(),
     );
-    if config.estimator_config.contains_key("state_snapshot") {
+    if config.estimator_config.contains_key("state_snapshot")
+        || (config.capacity_backend_version.is_some()
+            && matches!(
+                config.estimation_mode,
+                Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
+            ))
+    {
+        // Fitted timing and snapshot policy already resolved the sizing
+        // release. A hardware-only root must not apply another catalog's
+        // version gate or reuse a stale prediction hardware definition.
         memory
             .getattr("_with_snapshot_hardware")?
             .call((estimate, args.0, args.1, args.2), Some(kwargs))

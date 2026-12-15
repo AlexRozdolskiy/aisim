@@ -4749,7 +4749,8 @@ def packed_capacity_request(tmp_path_factory):
 
 
 @pytest.mark.parametrize("ambient", [None, "environment", "sdk"])
-def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request, tmp_path, monkeypatch, ambient):
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_packed_omitted_roots_use_saved_hardware(packed_capacity_request, tmp_path, monkeypatch, ambient, command):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim.sweeper.forward_pass_estimator import resolve_estimator_preflight
     from aisim_core.sdk import memory, perf_database
@@ -4771,7 +4772,25 @@ def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request
     monkeypatch.setattr(
         "aisim_core.data.default_systems.default_systems_path", lambda: pytest.fail("expanded omitted snapshot roots")
     )
-    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    if command == "recommend":
+        from aisim.recommend import _candidate_prediction
+        from aisim.sweeper.search import Sweeper
+
+        # Stay in the SDK process so its configured roots reach construction.
+        config = CoreRecommendationConfig.model_validate(raw)
+        result = Sweeper(
+            runner_factory=EngineReplayRunnerFactory(),
+            show_progress=False,
+            prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                config, sample, spec, adapter_sections={}
+            ),
+        ).run(recommendation_to_sweeper(config))
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        spec = prediction_to_replay_spec(_alias_prediction(candidate.prediction_config))
+    else:
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
     config = spec.backend_deployment.agg_engine_args["timing_model"]["config"]
     assert config["systems_paths"] == []
     assert resolve_estimator_preflight(None, dataset_config=config)["systems_paths"] == [hardware]
@@ -4793,6 +4812,63 @@ def test_packed_predict_omitted_roots_use_saved_hardware(packed_capacity_request
     finally:
         runner.close()
     assert len(capacities) >= 2 and set(capacities) == {expected_blocks}
+
+
+def test_kv_fraction_sweeps_refresh_edited_snapshot_hardware(packed_capacity_request, tmp_path, record_property):
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _ = packed_capacity_request
+    raw = deepcopy(raw)
+    hardware = _policy_root(tmp_path / "hardware", current="0.32.0")
+    raw["engine"]["systems_paths"] = [str(hardware)]
+    snapshot = raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["state_snapshot"]["path"]
+    saved = {**_snapshot_config(snapshot), "systems_paths": [str(hardware)]}
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": raw["engine"]["model"],
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "0.32.0",
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "systems_paths": [str(hardware)],
+            "agg_block_size": _BLOCK,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": saved},
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [512],
+        },
+        workload={"isl": 128, "osl": 16, "kv_load_ratio": 0.0001, "request_count": 8},
+        sweep={"max_rounds": 1, "max_trials": 1, "algorithm": "random", "candidates_per_round": 1, "parallel_evals": 1},
+        goal={"target": "throughput"},
+    )
+    config = SmartSearchConfig.model_validate(config.model_dump(mode="json"))
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+
+    def sweep():
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+        wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+        expected_tokens = wire["spec"]["engine"]["rank"]["num_gpu_blocks"] * _BLOCK
+        result = sweeper.run(config)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        assert candidate.config["kv_load_capacity_tokens"] == expected_tokens
+        assert candidate.config["concurrency"] == max(1, int(0.0001 * (expected_tokens // 136)))
+        return expected_tokens
+
+    before = sweep()
+    path = hardware / f"{_SYSTEM}.yaml"
+    definition = yaml.safe_load(path.read_text())
+    definition["gpu"]["mem_capacity"] //= 2
+    path.write_text(yaml.safe_dump(definition))
+    after = sweep()
+    record_property("capacity_tokens", {"before": before, "after": after})
+    # Halving physical memory halves the gross budget, while weights and
+    # runtime reservations stay fixed, so the remaining KV pool falls further.
+    assert 0 < after < before / 2
 
 
 @pytest.mark.parametrize("invalid", ["gpu: {}", "node: {}", "gpu: []\nnode: {}", "{}", "- not-a-spec"])

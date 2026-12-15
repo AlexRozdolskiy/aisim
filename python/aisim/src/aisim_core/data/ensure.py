@@ -109,7 +109,7 @@ _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring
 class _RequestData:
     downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
     revisions: dict[tuple[str, str], str] = field(default_factory=dict)
-    version_policy_cache: dict[tuple, Any] = field(default_factory=dict)
+    preflight_cache: dict[tuple, Any] = field(default_factory=dict)
     shared_path: str | None = None
     directory: tempfile.TemporaryDirectory | None = None
 
@@ -573,12 +573,16 @@ def ensure_data(
                         raise MissingDataError(f"the op-latency catalog is unusable: {exc}") from exc
                 else:
                     index = _remote_category_index(pin, transport, category, out)
-                if (
-                    pin.configuration_id is not None
-                    and owner in (None, category)
-                    and pin.configuration_id not in {entry.configuration_id for entry in index.entries}
-                ):
-                    raise MissingDataError(f"configuration {pin.configuration_id} is not in the op-latency catalog")
+                if pin.configuration_id is not None and owner in (None, category):
+                    chosen = next((e for e in index.entries if e.configuration_id == pin.configuration_id), None)
+                    if chosen is None:
+                        raise MissingDataError(f"configuration {pin.configuration_id} is not in the op-latency catalog")
+                    selection = LOADERS[category]().select(out.config)
+                    if not selection.matches(chosen):
+                        raise MissingDataError(
+                            f"configuration {pin.configuration_id} does not match {_describe(selection)}",
+                            selection=selection,
+                        )
                 # The op tree uses the package's hardware definitions beside
                 # its verified tables. Learned preflight needs those same
                 # definitions, without composing or fetching any tables.
