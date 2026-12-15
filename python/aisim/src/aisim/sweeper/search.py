@@ -50,7 +50,11 @@ from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearch
 from .deploy import InfeasibleEngineSetting, _role_hardware_sku, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
-from .forward_pass_estimator import ForwardPassEstimatorResolver, require_agreed_estimator_versions
+from .forward_pass_estimator import (
+    ForwardPassEstimatorResolver,
+    require_agreed_backend_versions,
+    require_agreed_estimator_versions,
+)
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .model_hw import FixedCapacityResolver
@@ -653,6 +657,11 @@ def _materialize_one(
                 spec.config.get("estimator_config", {}).get("state_snapshot")
                 for spec in forward_pass_estimators.values()
             )
+            requested_version = config.search_space.requested_backend_version(selection["backend"])
+            if snapshot_constrained and requested_version not in {None, "unknown", "current", "previous", "next"}:
+                require_agreed_backend_versions(
+                    {"search": requested_version, **({"estimators": agreed_version} if agreed_version else {})}
+                )
             # An unknown snapshot still needs its companion's validated release
             # for geometry and inferred capacity in a saved replay. Ordinary
             # learned artifacts retain their existing deployment spelling.

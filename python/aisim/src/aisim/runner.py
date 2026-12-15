@@ -529,6 +529,37 @@ _AFD_TOPOLOGY_FIELDS = frozenset(AFDTopology.__dataclass_fields__) | {
 }
 
 
+def _afd_topology_geometry(topology, num_experts):
+    geometry = json.loads(
+        resolve_afd_parallelism(
+            topology["a_tp_size"],
+            topology["n_a_nodes"],
+            topology["n_f_nodes"],
+            topology["gpus_per_node"],
+            topology.get("f_moe_ep_size"),
+            num_experts,
+            f_gpus_per_node=topology.get("f_gpus_per_node"),
+        )
+    )
+    topology = {
+        **topology,
+        "f_moe_ep_size": geometry["f_moe_ep_size"],
+        "f_gpus_per_node": topology.get("f_gpus_per_node") or topology["gpus_per_node"],
+        "routing_location": topology.get("routing_location", AFD_DEFAULT_ROUTING_LOCATION),
+    }
+    validate_afd_routing_location(topology["routing_location"])
+    return topology, geometry
+
+
+def _afd_effective_nextn(raw, metadata):
+    raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
+    if raw_nextn is not None and metadata.get("nextn") is not None and raw_nextn != metadata["nextn"]:
+        raise ValueError("AFD nextn conflicts with performance model metadata")
+    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= 5):
+        raise ValueError("AFD aic_nextn must be an integer in 0..=5")
+    return raw_nextn if raw_nextn is not None else int(metadata.get("nextn") or 0)
+
+
 def _materialize_afd_engine_role(
     deployment: BackendDeploymentSpec,
     spec: ReplaySpec,
@@ -660,17 +691,7 @@ def _materialize_afd_engine_role(
         "n_f_nodes": _positive_int(topology.get("n_f_nodes"), "n_f_nodes"),
     }
     gpus_per_node = _positive_int(topology.get("gpus_per_node"), "gpus_per_node")
-    geometry = json.loads(
-        resolve_afd_parallelism(
-            a_pool["a_tp_size"],
-            a_pool["n_a_nodes"],
-            f_pool["n_f_nodes"],
-            gpus_per_node,
-            f_pool["f_moe_ep_size"],
-            num_experts,
-            f_gpus_per_node=topology.get("f_gpus_per_node"),
-        )
-    )
+    topology, geometry = _afd_topology_geometry(topology, num_experts)
     for name in ("a_replica_count", "f_rank_count", "a_gpu_count", "f_gpu_count", "f_moe_tp_size"):
         if name in topology and topology[name] != geometry[name]:
             raise InvalidRunnerError(f"AFD {name} disagrees with the pool geometry")
@@ -692,12 +713,7 @@ def _materialize_afd_engine_role(
     resolve_afd_estimator_roots(estimator_config)
     if isinstance(estimator_config.get("transfer_policy"), str):
         estimator_config["transfer_policy"] = [estimator_config["transfer_policy"]]
-    raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
-    if raw_nextn is not None and metadata.get("nextn") is not None and raw_nextn != metadata["nextn"]:
-        raise ValueError("AFD nextn conflicts with performance model metadata")
-    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= 5):
-        raise ValueError("AFD aic_nextn must be an integer in 0..=5")
-    nextn = raw_nextn if raw_nextn is not None else int(metadata.get("nextn") or 0)
+    nextn = _afd_effective_nextn(raw, metadata)
     context_length = metadata.get("context_length")
     if raw.get("max_model_len") is not None:
         if context_length is not None and raw["max_model_len"] != context_length:
@@ -954,13 +970,17 @@ def _materialize_deployment_role(
                 from .sweeper.forward_pass_estimator import resolve_afd_pool_version
 
                 metadata = deployment.performance_model_metadata[other_role]
+                afd_raw = dict(active_roles)[other_role]
+                topology, _ = _afd_topology_geometry(
+                    afd_raw["afd"], int(validate_afd_model(metadata["model"]).get("num_experts") or 0)
+                )
                 versions[other_role] = resolve_afd_pool_version(
                     metadata["model"],
                     deployment.backend,
                     backend_version,
-                    metadata["hardware"],
-                    dict(active_roles)[other_role]["afd"],
-                    metadata,
+                    str(metadata.get("hardware") or topology.get("a_system") or ""),
+                    topology,
+                    {**metadata, "nextn": _afd_effective_nextn(afd_raw, metadata)},
                 )
                 continue
             policy = {**identity, "backend_version": backend_version, "systems_paths": policy_roots[other_role]}
@@ -1670,6 +1690,82 @@ def _materialize_engine_role(
     # into AIC inputs, so a mismatch cannot size the KV cache for one topology
     # while the deployment reports another.
     _require_nested_context_parallel_match(role_config, parallel_config, role)
+    materialized_version_aliases = {}
+    timing = requested_rank.get("timing_model") if isinstance(requested_rank, Mapping) else None
+    uses_aic = timing is None or (
+        isinstance(timing, Mapping) and timing.get("type") == "external" and timing.get("provider") == "aic"
+    )
+    identity = timing.get("config", {}) if isinstance(timing, Mapping) else {}
+    identity = identity if isinstance(identity, Mapping) else {}
+    alias = identity.get("backend_version") or deployment_backend_version
+    if (
+        isinstance(requested_rank, Mapping)
+        and uses_aic
+        and alias in {"current", "previous", "next"}
+        and deployment_backend_version in (None, alias)
+        and identity.get("estimation_mode") not in {"fpm_learned", "fpm_regression"}
+        and not (identity.get("estimator_config") or {}).get("state_snapshot")
+        and ("rank" in role_config or not ({"estimation_mode", "estimator_config"} & identity.keys()))
+    ):
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        roots = resolve_systems_paths(_timing_policy_systems_paths(identity, requested_rank.get("systems_path")))
+        if len(roots) > 1:
+            # Resolve ordinary multi-root timing before capacity. A catalog at
+            # an incomplete first root cannot pin either replay or KV sizing.
+            overrides = _pop_aic_timing_overrides(dict(requested_rank), role)
+            request = {
+                "model": role_config.get("aic_model_path"),
+                "system": role_config.get("aic_system"),
+                "backend": deployment_backend,
+                "worker_type": role,
+                "tp": role_config.get("aic_tp_size", role_config.get("tensor_parallel_size", 1)),
+                "attention_dp": role_config.get("aic_attention_dp_size", role_config.get("dp_size", 1)),
+                "kv_block_size": requested_rank.get("block_size"),
+                "nextn": _pop_matching_aliases(dict(requested_rank), "nextn", ("aic_nextn", "nextn"), 0),
+                **overrides,
+                **identity,
+                "backend_version": alias,
+                "systems_paths": list(roots),
+            }
+            if requested_rank.get("speculation") is not None:
+                from .config.engine import SPECULATION_ADAPTER
+
+                request["speculation"] = SPECULATION_ADAPTER.validate_python(
+                    requested_rank["speculation"]
+                ).cost_config()
+            memory_fields = {
+                name: request.pop(name)
+                for name in (
+                    "gpu_memory_utilization",
+                    "mem_fraction_static",
+                    "free_gpu_memory_fraction",
+                    "cuda_graph_reserved_bytes",
+                )
+                if name in request
+            }
+            perf = RustForwardPassPerfModel.best_available(request)
+            try:
+                diagnostics = perf.diagnostics()
+                if diagnostics.get("readiness") != "ready":
+                    from .estimator_readiness import unready_estimator_message
+
+                    raise ValueError(unready_estimator_message(diagnostics))
+                selected = diagnostics["provenance"]["config"]
+            finally:
+                perf.close()
+            materialized_version_aliases[alias] = selected["backend_version"]
+            deployment_backend_version = selected["backend_version"]
+            rank = {
+                **requested_rank,
+                "timing_model": {"type": "external", "provider": "aic", "config": {**selected, **memory_fields}},
+            }
+            if "rank" in role_config:
+                role_config["rank"] = rank
+            else:
+                role_config = rank
     if "rank" not in role_config:
         state_cache = _manual_state_cache(role_config, deployment_backend, role)
         num_gpu_blocks_is_explicit = role_config.get("num_gpu_blocks") is not None
@@ -1918,7 +2014,7 @@ def _materialize_engine_role(
             "fpm_regression",
         }
         preserve_timing_alias = fitted_timing and identity.get("backend_version") in {"current", "previous", "next"}
-        resolved_versions = {}
+        resolved_versions = dict(materialized_version_aliases)
 
         def resolved_version(value):
             if value not in {"current", "previous", "next"}:
@@ -1945,10 +2041,7 @@ def _materialize_engine_role(
                 resolved = policy["backend_version"]
             else:
                 resolved = resolve_query_version(
-                    identity.get("system", system),
-                    backend,
-                    value,
-                    systems_paths=list(resolve_systems_paths(roots)),
+                    identity.get("system", system), backend, value, systems_paths=list(resolve_systems_paths(roots))
                 )
             resolved_versions[value] = resolved
             return resolved

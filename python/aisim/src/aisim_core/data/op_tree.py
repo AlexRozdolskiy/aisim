@@ -18,6 +18,7 @@ op-latency pin, so every operation family of one system/backend/version arrives 
 from __future__ import annotations
 
 import hashlib
+import io
 import shutil
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -27,7 +28,7 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-from aisim_core.data import CategoryIndex, DatasetIndex, Entry, Manifest, _file, _verify
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Entry, Manifest, _file, _verify
 from aisim_core.data.fetch import DATASET_INDEX_PATH
 from aisim_core.data.loaders import LoaderError, OpLatencyLoader
 from aisim_core.data.op_schema import DATA_PREFIX, QUERY_VERSIONS_NAME, REUSE_MANIFEST_NAME
@@ -291,9 +292,14 @@ def op_latency_inputs_digest(
     return digest.hexdigest()
 
 
-def lookup_yaml(path: Path) -> bytes:
+def lookup_yaml(path: Path, *, artifact: Artifact | None = None) -> bytes:
     """The source YAML a lookup Parquet table embeds, after checking its embedded checksum."""
-    metadata = pq.read_metadata(path).metadata or {}
+    content = path.read_bytes()
+    if artifact is not None and (
+        len(content) != artifact.bytes or hashlib.sha256(content).hexdigest() != artifact.sha256
+    ):
+        raise ValueError(f"artifact integrity mismatch: {artifact.path}")
+    metadata = pq.read_metadata(io.BytesIO(content)).metadata or {}
     text = metadata.get(_SOURCE_YAML_KEY)
     expected = metadata.get(b"aisim.source_sha256")
     if text is None or expected is None or hashlib.sha256(text).hexdigest() != expected.decode():
@@ -319,6 +325,6 @@ def _write_lookup_yaml(tree: Path, destination: Path, index: CategoryIndex) -> t
             _verify(Path(tree), support[relative])
         elif not path.is_file() or path.is_symlink():
             raise LoaderError(f"the dataset does not publish {relative}; it is required and has no packaged substitute")
-        (destination / f"{name}.yaml").write_bytes(lookup_yaml(path))
+        (destination / f"{name}.yaml").write_bytes(lookup_yaml(path, artifact=support.get(relative)))
         written.append(f"{name}.yaml")
     return tuple(written)

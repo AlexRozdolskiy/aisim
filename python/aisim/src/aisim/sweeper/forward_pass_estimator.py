@@ -95,21 +95,28 @@ def resolve_estimator_preflight(
         # Operation pins are complete before candidate topology enumeration.
         if pin is not None and "op-latency" in pin.categories:
             request = {**dataset_config, "systems_paths": request_systems_paths(configured)}
-            if _carries_state_snapshot(request.get("estimator_config")):
-                from aisim_core.data.ensure import ensure_data
-                from aisim_core.sdk.rust_engine_step import _names_systems_paths
+            from aisim_core.data.ensure import MissingVersionSlotError
 
-                ensured = (
-                    None
-                    if pin.saved_source and _names_systems_paths(request)
-                    else ensure_data(
-                        {**request, "estimation_mode": "fpm_learned", "fallback_policy": "deny"},
-                        pin,
-                        op_latency_only=True,
+            try:
+                if _carries_state_snapshot(request.get("estimator_config")):
+                    from aisim_core.data.ensure import ensure_data
+                    from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
+                    ensured = (
+                        None
+                        if pin.saved_source and _names_systems_paths(request)
+                        else ensure_data(
+                            {**request, "estimation_mode": "fpm_learned", "fallback_policy": "deny"},
+                            pin,
+                            op_latency_only=True,
+                        )
                     )
-                )
-            else:
-                ensured = _ensure_dataset(request, pin, op_latency_only=True)
+                else:
+                    ensured = _ensure_dataset(request, pin, op_latency_only=True)
+            except MissingVersionSlotError as exc:
+                from .kv_estimate import NoPerfDatabase
+
+                raise NoPerfDatabase(str(exc)) from exc
             if ensured is not None:
                 configured = ensured.config["systems_paths"]
                 resolved = ensured.config
@@ -289,10 +296,9 @@ def require_agreed_estimator_versions(
     versions = {}
     for role, config in known.items():
         config = dict(config)
-        if config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}:
-            if config.get("system") == UNKNOWN_IDENTITY and hardware_by_role is not None:
-                config["system"] = hardware_by_role[role]
-            resolve_estimator_policy_alias(config, role)
+        if config.get("system") == UNKNOWN_IDENTITY and hardware_by_role is not None:
+            config["system"] = hardware_by_role[role]
+        resolve_estimator_policy_alias(config, role)
         versions[role] = config["backend_version"]
     require_agreed_backend_versions(versions)
     return next(iter(versions.values()), None)

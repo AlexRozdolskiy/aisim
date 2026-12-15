@@ -468,15 +468,33 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": _estimator_preflight_kwargs(search_space, role, backend)["systems_paths"]}
 
 
+def _known_external_snapshots(search_space):
+    configs = {}
+    for role in ("agg", "prefill", "decode"):
+        timing = getattr(search_space, f"{role}_timing_model") or {}
+        config = timing.get("config") or {}
+        if (
+            timing.get("type") == "external"
+            and timing.get("provider") == "aic"
+            and (config.get("estimator_config") or {}).get("state_snapshot") is not None
+            and config.get("backend_version") not in (None, "unknown")
+        ):
+            configs[role] = config
+    return configs
+
+
 def _snapshot_custom_companion(search_space, role):
     timing = getattr(search_space, f"{role}_timing_model")
     return (
         isinstance(timing, dict)
         and timing.get("type") in {"fixed", "polynomial"}
-        and any(
-            snapshot is not None and snapshot.identity["backend_version"] != "unknown"
-            for other in ("agg", "prefill", "decode")
-            for snapshot in (search_space.state_snapshot_role(other),)
+        and (
+            bool(_known_external_snapshots(search_space))
+            or any(
+                snapshot is not None and snapshot.identity["backend_version"] != "unknown"
+                for other in ("agg", "prefill", "decode")
+                for snapshot in (search_space.state_snapshot_role(other),)
+            )
         )
     )
 
@@ -524,6 +542,23 @@ def _estimator_preflight_kwargs(search_space, role, backend, *, require_director
     if snapshot is None and _snapshot_custom_companion(search_space, role):
         from aisim_core.sdk.perf_database import hardware_systems_paths
         from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+        from .forward_pass_estimator import require_agreed_estimator_versions, resolve_estimator_policy_alias
+
+        configs = {}
+        for other, config in _known_external_snapshots(search_space).items():
+            saved = dict(config)
+            if saved.get("system") == "unknown":
+                saved["system"] = search_space.hardware_sku_for(other)
+            resolve_estimator_policy_alias(saved, other)
+            expected = {**saved, "backend_version": dataset_config["backend_version"]}
+            if expected["backend_version"] is not None:
+                resolve_estimator_policy_alias(expected, other)
+                configs[f"{other} request"] = expected
+            configs[other] = saved
+        release = require_agreed_estimator_versions(configs)
+        if release is not None:
+            dataset_config["backend_version"] = release
 
         # A custom timing role has no operation-version policy. Match Predict:
         # use its selected hardware and the release agreed by snapshot timing.
@@ -760,8 +795,18 @@ def _heterogeneous_disagg_configs(
                     return fixed
             tokens, sequences, fraction, _ = _role_runtime(search_space, backend, role)
             blocks = getattr(search_space, f"{role}_block_size")
+            bounds = search_space.engine_integer_log_ranges.get(f"{role}_block_size")
+            if bounds:
+                if bounds[1] - bounds[0] >= 64:
+                    # This is only an enumeration filter. A sampled subset
+                    # cannot disprove all cells in a large integer domain;
+                    # defer capacity/availability to exact candidate resolution.
+                    return (1 << 63) - 1
+                blocks = range(bounds[0], bounds[1] + 1)
+            else:
+                blocks = sorted(set(blocks)) if isinstance(blocks, list) else [blocks]
             capacities = []
-            for block_size in sorted(set(blocks)) if isinstance(blocks, list) else [blocks]:
+            for block_size in blocks:
                 try:
                     selected = estimator.resolve_shape(backend, role, shape, block_size)
                     capacities.append(

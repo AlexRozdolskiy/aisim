@@ -140,6 +140,7 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
             raise DataConflictError(f"resolved dataset revision for {repo}@{revision} must be a full commit SHA")
         if _FULL_SHA.fullmatch(revision) and revision != sha:
             raise DataConflictError(f"resolved dataset revision for {repo}@{revision} cannot remap an explicit SHA")
+        repo, revision, _ = _resolve_source(repo, revision, None)
         key = (repo, revision)
         if key in pinned and pinned[key] != sha:
             raise DataConflictError(f"conflicting resolved dataset revisions for {repo}@{revision}")
@@ -329,6 +330,10 @@ class MissingDataError(DataFetchError):
             "source": self.source,
             "selection": None if self.selection is None else {k: v for k, v in vars(self.selection).items() if v},
         }
+
+
+class MissingVersionSlotError(MissingDataError):
+    """A valid version policy has no requested slot for this backend/system."""
 
 
 class DataTooLargeError(DataFetchError):
@@ -671,12 +676,14 @@ def pinned_backend_version(system: str, backend: str, requested: str) -> str | N
     return _backend_version_from_pin(pin, system, backend, requested)
 
 
-def _backend_version_from_pin(pin: DataPin, system: str, backend: str, requested: str) -> str:
+def _backend_version_from_pin(
+    pin: DataPin, system: str, backend: str, requested: str, *, catalog_revision: str | None = None
+) -> str:
     """Resolve a fitted estimator's alias from verified policy/catalog inputs only."""
     pin, transport = _resolved_pin(pin, None)
     out = EnsuredData(config={"system": system, "backend": backend, "backend_version": requested})
     with _pin_download_budget(out, pin):
-        _resolve_backend_version(out, pin, transport, snapshot_backed=True)
+        _resolve_backend_version(out, pin, transport, snapshot_backed=True, catalog_revision=catalog_revision)
     return out.config["backend_version"]
 
 
@@ -766,7 +773,12 @@ _SLOT_ALIASES = ("current", "previous", "next")
 
 
 def _resolve_backend_version(
-    out: EnsuredData, pin: DataPin, transport: Transport | None, *, snapshot_backed: bool = False
+    out: EnsuredData,
+    pin: DataPin,
+    transport: Transport | None,
+    *,
+    snapshot_backed: bool = False,
+    catalog_revision: str | None = None,
 ) -> None:
     """Turn an omitted backend version or a slot alias into the literal version of the pinned dataset's policy.
 
@@ -780,7 +792,9 @@ def _resolve_backend_version(
     system, backend = out.config.get("system"), out.config.get("backend")
     if not system or not backend:
         return  # nothing to select; the category selection reports the missing field
-    index, query_versions = _version_policy(pin, transport, out, allow_legacy_local=snapshot_backed)
+    index, query_versions = _version_policy(
+        pin, transport, out, allow_legacy_local=snapshot_backed, catalog_revision=catalog_revision
+    )
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
     # Ordinary operation selection uses the index and loads only its selected
     # entries and donors. Snapshot policy has no required operation coordinate,
@@ -977,14 +991,21 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
             out.downloaded_bytes += counted.downloaded_bytes
 
 
-def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData, *, allow_legacy_local: bool = False):
+def _version_policy(
+    pin: DataPin,
+    transport: Transport | None,
+    out: EnsuredData,
+    *,
+    allow_legacy_local: bool = False,
+    catalog_revision: str | None = None,
+):
     """The op-latency category index of the pinned dataset and its parsed ``query_versions`` document."""
     name = f"{DATA_PREFIX}/{QUERY_VERSIONS_NAME}.parquet"
     where = str(pin.local_root) if pin.local_root is not None else f"{pin.repo}@{pin.revision}"
     try:
         if pin.local_root is not None:
             root = Path(pin.local_root).absolute()
-            index = _op_latency_index(root)
+            index = _op_latency_index(root, catalog_revision=catalog_revision)
             support = {a.path: a for a in index.support}
             if name in support:
                 path = _verify(root, support[name])
@@ -1011,7 +1032,8 @@ def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData,
             raise MissingDataError(f"{where} publishes no {name}; the backend version cannot be resolved")
         from aisim_core.sdk.system_spec import _HardwareLoader
 
-        document = yaml.load(lookup_yaml(Path(path)), Loader=_HardwareLoader)
+        artifact = next((a for a in index.support if a.path == name), None)
+        document = yaml.load(lookup_yaml(Path(path), artifact=artifact), Loader=_HardwareLoader)
         if not isinstance(document, dict):
             raise ValueError("version policy must be a mapping")
     except (LoaderError, ValueError, SelectionError) as exc:
@@ -1078,7 +1100,7 @@ def _slot_version(
     if not entry or not entry.get("current"):
         if requested is None and held:  # no authored policy: the latest version the dataset holds
             return max(held, key=_version_sort_tuple)
-        raise MissingDataError(
+        raise MissingVersionSlotError(
             f"no queryable versions are defined for {backend} on {system}; cannot resolve {requested!r}"
         )
     slots = {"current": str(entry["current"])}
@@ -1098,7 +1120,7 @@ def _slot_version(
         slots["next"] = max(newer, key=_version_sort_tuple) if newer else slots["current"]
     resolved = slots.get(requested or "current")
     if resolved is None:
-        raise MissingDataError(f"{backend} on {system} has no {requested!r} version; available slots: {slots}")
+        raise MissingVersionSlotError(f"{backend} on {system} has no {requested!r} version; available slots: {slots}")
     return resolved
 
 

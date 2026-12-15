@@ -423,27 +423,50 @@ def build_backend_deployment(
 ) -> BackendDeploymentSpec:
     """Build the Dynamo-independent backend part of a :class:`ReplaySpec`."""
     forward_pass_estimators = dict(forward_pass_estimators or {})
+    timing_configs = {role: spec.config for role, spec in forward_pass_estimators.items()}
+    roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+    for role in roles:
+        timing = sample.get(f"{role}_timing_model") or {}
+        if timing.get("type") == "external" and timing.get("provider") == "aic":
+            timing_configs[role] = timing["config"]
+
+    def needs_capacity(role):
+        from ..capacity import _recorded_kv_blocks
+        from ..config.engine import resolve_block_size
+
+        if sample.get(f"{role}_num_gpu_blocks") is not None:
+            return False
+        config = timing_configs.get(role, {})
+        if (config.get("deployment_limits") or {}).get("max_kv_tokens", "unknown") == "unknown":
+            # Leave unknown-identity capacity rejection to the materializer.
+            return True
+        return (
+            _recorded_kv_blocks(
+                config, {"block_size": resolve_block_size(sample["backend"], sample.get(f"{role}_block_size"))}
+            )
+            is None
+        )
+
     # The geometry check, the roles and the transfer size of a candidate share one load of its FPM profile.
     fpm_profile = _profile_loader(sample)
     geometry_roles = {
         role
-        for role in forward_pass_estimators
+        for role in timing_configs
         if (
             sample.get(f"{role}_native_host_offload") is not None and sample.get(f"{role}_kv_bytes_per_token") == "auto"
         )
-        or sample.get(f"{role}_num_gpu_blocks") is None
+        or needs_capacity(role)
     }
     if any(
-        (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
-        and sample.get(f"{role}_num_gpu_blocks") is None
-        for role in ("agg", "prefill", "decode")
+        (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"} and needs_capacity(role)
+        for role in roles
     ):
         # Even a snapshot with recorded capacity supplies the release used to
         # size a custom-timing companion that still needs inferred capacity.
         geometry_roles.update(
             role
-            for role, spec in forward_pass_estimators.items()
-            if (spec.config.get("estimator_config") or {}).get("state_snapshot") is not None
+            for role, config in timing_configs.items()
+            if (config.get("estimator_config") or {}).get("state_snapshot") is not None
         )
     if sample.get("kv_transfer_bytes_per_token") == "auto" and sample["deployment_mode"] == "disagg":
         # Grouped profiles derive transfer bytes from cache groups, without
@@ -456,14 +479,13 @@ def build_backend_deployment(
             == "grouped"
         )
         if not grouped:
-            geometry_roles.update(role for role in ("prefill", "decode") if role in forward_pass_estimators)
+            geometry_roles.update(role for role in ("prefill", "decode") if role in timing_configs)
     if geometry_roles:
         from .forward_pass_estimator import require_agreed_estimator_versions, resolve_estimator_policy_alias
 
         configs = {}
         for role in sorted(geometry_roles):
-            spec = forward_pass_estimators[role]
-            policy = dict(spec.config)
+            policy = dict(timing_configs[role])
             if policy.get("system") == "unknown":
                 policy["system"] = _role_hardware_sku(sample, role)
             authored = policy["backend_version"]
@@ -481,7 +503,7 @@ def build_backend_deployment(
             configs[role] = policy
         release = require_agreed_estimator_versions(
             configs,
-            hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
+            hardware_by_role={role: _role_hardware_sku(sample, role) for role in timing_configs},
         )
         sample = {
             **sample,

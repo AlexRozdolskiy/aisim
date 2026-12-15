@@ -1192,3 +1192,79 @@ def test_replaced_learned_artifact_reopens_binding_in_new_request(tmp_path, monk
     os.utime(artifact, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert artifact.stat().st_size == original.st_size
     construct("0.32.10")
+
+
+@pytest.mark.parametrize("route", ["fitted", "combined"])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_dataset_missing_slot_is_backend_local(native_dataset, tmp_path, monkeypatch, route, malformed):  # noqa: F811
+    import hashlib
+
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.sdk.perf_database import NoQueryableVersionsError
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+    from tests.unit.data.test_ensure_op_latency import _write_op_index
+    from tests.unit.data.test_op_publish import _build
+
+    _, systems, config = native_dataset
+    # Both backends have data. Only SGLang lacks previous in the valid policy.
+    for family in ("gemm", "attention"):
+        shutil.copytree(systems / "data/h200_sxm" / family / "vllm", systems / "data/h200_sxm" / family / "sglang")
+    (systems / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "2.0", previous: "1.0"}, '
+        'sglang: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    published = tmp_path / "two-backend-policy"
+    _build(systems, published)
+    if malformed:
+        path = published / "data/op-latency/query_versions.parquet"
+        table = pq.read_table(path)
+        text = b'defaults: {vllm: {current: "2.0", previous: "1.0"}, sglang: []}\n'
+        metadata = {
+            **table.schema.metadata,
+            b"aisim.source_yaml": text,
+            b"aisim.source_sha256": hashlib.sha256(text).hexdigest().encode(),
+        }
+        pq.write_table(table.replace_schema_metadata(metadata), path)
+        index = json.loads((published / "catalog/op-latency.json").read_bytes())
+        artifact = next(a for a in index["support"] if a["path"] == path.relative_to(published).as_posix())
+        artifact.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
+        _write_op_index(published, index)
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency,fpm" if route == "combined" else "op-latency")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "slot-cache"))
+    if route == "fitted":
+        policy = {
+            "model": config.model,
+            "system": "h200_sxm",
+            "backend": "sglang",
+            "backend_version": "previous",
+            "estimation_mode": "fpm_learned",
+        }
+        with pytest.raises(MissingDataError if malformed else NoQueryableVersionsError):
+            resolve_estimator_policy_alias(policy, "aggregated")
+    space = SmartSearchConfig(
+        search_space={
+            "model_name": config.model,
+            "hardware_sku": "h200_sxm",
+            "backend": ["sglang", "vllm"],
+            "backend_version": {"vllm": "previous", "sglang": "previous"},
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "agg_num_gpu_blocks": 4096,
+            "estimation_mode": "fpm_learned" if route == "fitted" else "auto",
+        },
+        workload={"isl": 4, "osl": 4, "concurrency": 1, "request_count": 2},
+        goal={"target": "throughput"},
+        sweep={"max_rounds": 1, "max_trials": 1},
+    )
+    if malformed:
+        with pytest.raises(MissingDataError, match="version policy"):
+            enumerate_branches(space)
+    else:
+        [branch] = enumerate_branches(space)
+        assert branch.knob_choices["backend"] == ["vllm"]
+        assert all(value == frozenset({"vllm"}) for value in branch.supported_backends.values())

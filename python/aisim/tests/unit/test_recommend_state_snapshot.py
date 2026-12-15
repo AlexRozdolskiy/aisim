@@ -4843,7 +4843,11 @@ def test_unknown_snapshot_inherits_release_from_ordinary_companion(tmp_path, exp
 
 
 @pytest.mark.parametrize("unknown_role", ["prefill", "decode"])
-def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknown_role):
+@pytest.mark.parametrize("requested", ["previous", "current"])
+@pytest.mark.parametrize("capacity_form", ["flat", "nested", "inferred"])
+def test_replay_unknown_snapshot_uses_companions_canonical_root(
+    tmp_path, monkeypatch, unknown_role, requested, capacity_form
+):
     model = _synthetic_alias_model(tmp_path)
     path = Path(model) / "config.json"
     config = json.loads(path.read_text())
@@ -4858,7 +4862,7 @@ def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknow
     gemm.symlink_to(data / _SYSTEM / "gemm" / "vllm" / "0.30.0", target_is_directory=True)
     (complete / "data").symlink_to(data, target_is_directory=True)
     raw = _planner_request(None)
-    raw["engine"].update(model=model, backend="vllm", backend_version="0.30.0")
+    raw["engine"].update(model=model, backend="vllm", backend_version="0.30.0" if requested == "previous" else "0.32.0")
     for role, worker in raw["engine"]["workers"].items():
         worker.update(
             parallelism=deepcopy(_DECODE_SHAPE),
@@ -4869,12 +4873,32 @@ def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknow
     control = prediction_to_replay_spec(_alias_prediction(raw))
     companion = "decode" if unknown_role == "prefill" else "prefill"
     args = deepcopy(getattr(control.backend_deployment, f"{companion}_engine_args"))
-    args["timing_model"]["config"].update(backend_version="previous", systems_paths=[str(incomplete), str(complete)])
+    if capacity_form == "nested":
+        from aisim.runner import _materialize_engine_execution_spec
+
+        wire = _materialize_engine_execution_spec(control, trace_block_size=_BLOCK, record_per_request=True)
+        args = {"rank": wire["spec"]["engine"][companion]["rank"]}
+    rank = args.get("rank", args)
+    rank["timing_model"]["config"].update(backend_version=requested, systems_paths=[str(incomplete), str(complete)])
+    releases = []
+    if capacity_form == "inferred":
+        from aisim_core.sdk import memory
+
+        rank.pop("num_gpu_blocks", None)
+        rank["timing_model"]["config"].pop("estimation_mode", None)
+        rank["timing_model"]["config"].pop("estimator_config", None)
+        estimate = memory.estimate_num_gpu_blocks
+
+        def record(*args, **kwargs):
+            releases.append(kwargs["backend_version"])
+            return estimate(*args, **kwargs)
+
+        monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
     # Public ReplaySpec inputs can retain an alias and multiple candidate roots.
     spec = replace(
         control,
         backend_deployment=replace(
-            control.backend_deployment, backend_version="previous", **{f"{companion}_engine_args": args}
+            control.backend_deployment, backend_version=requested, **{f"{companion}_engine_args": args}
         ),
     )
     runner = EngineReplayRunnerFactory().create(0)
@@ -4883,6 +4907,8 @@ def test_replay_unknown_snapshot_uses_companions_canonical_root(tmp_path, unknow
         result = runner.run(spec)
     finally:
         runner.close()
+    if capacity_form == "inferred":
+        assert releases and set(releases) == {"0.30.0" if requested == "previous" else "0.32.0"}
     assert result.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
     for metric in ("mean_ttft_ms", "mean_tpot_ms"):
         assert result.metrics[metric] == expected.metrics[metric]
@@ -6288,7 +6314,8 @@ def test_nested_learned_capacity_resolves_singular_timing_policy(tmp_path):
 
 
 @pytest.mark.parametrize("disagree", [False, True])
-def test_unknown_snapshot_inherits_previous_from_afd_pools(tmp_path, disagree):
+@pytest.mark.parametrize("omitted_defaults", [False, True])
+def test_unknown_snapshot_inherits_previous_from_afd_pools(tmp_path, disagree, omitted_defaults):
     from aisim.runner import _materialize_engine_execution_spec
 
     raw, version = _snapshot_with_afd_companion(tmp_path, known_version=False)
@@ -6304,6 +6331,16 @@ def test_unknown_snapshot_inherits_previous_from_afd_pools(tmp_path, disagree):
         shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", pool)
     else:
         decode = spec.backend_deployment.decode_engine_args
+    if omitted_defaults:
+        decode = deepcopy(decode)
+        decode["afd"].pop("routing_location", None)
+        decode["afd"].pop("f_moe_ep_size", None)
+        decode["afd"]["f_gpus_per_node"] = None
+        metadata = deepcopy(spec.backend_deployment.performance_model_metadata)
+        metadata["decode"].pop("hardware", None)
+        metadata["decode"].pop("nextn", None)
+        decode["aic_nextn"] = 0
+        spec = replace(spec, backend_deployment=replace(spec.backend_deployment, performance_model_metadata=metadata))
     (pool / "query_versions.yaml").write_text(yaml.safe_dump(doc))
     spec = replace(
         spec, backend_deployment=replace(spec.backend_deployment, backend_version="previous", decode_engine_args=decode)
@@ -6448,7 +6485,8 @@ def test_native_standalone_learned_capacity_checks_authored_alias(tmp_path, monk
 
 
 @pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
-def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, timing_type):
+@pytest.mark.parametrize("requested", ["0.32.0", "current"])
+def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, timing_type, requested):
     from aisim.sweeper import search as search_module
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search import Sweeper
@@ -6481,15 +6519,25 @@ def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, 
     timing = {"type": timing_type}
     if timing_type == "fixed":
         timing.update(prefill_ms=1.0, decode_ms=1.0)
+    prefill = _policy_root(tmp_path / "prefill-policy", current="0.35.0")
+    (prefill / f"{_SYSTEM}.yaml").write_text(hardware_path.read_text())
+    sizing_releases = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def estimate_capacity(*args, **kwargs):
+        sizing_releases.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", estimate_capacity)
     config = SmartSearchConfig(
         search_space={
             "model_name": model,
             "hardware_sku": _SYSTEM,
             "backend": ["vllm"],
-            "backend_version": "0.32.0",
+            "backend_version": requested,
             "deployment_mode": ["disagg"],
             "gpu_budget": 2,
-            "systems_paths": roots,
+            "systems_paths": [str(prefill), metadata],
             "prefill_block_size": _BLOCK,
             "decode_block_size": _BLOCK,
             "prefill_timing_model": timing,
@@ -6527,3 +6575,133 @@ def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, 
     assert candidate.config["prefill_kv_capacity_tokens"] == expected * _BLOCK
     assert deployments and all(item.prefill_engine_args["num_gpu_blocks"] == expected for item in deployments)
     assert candidate.metrics["completed_requests"] == 8
+    assert sizing_releases and set(sizing_releases) == {"0.32.0"}
+
+
+@pytest.mark.parametrize("disagree", [False, True])
+@pytest.mark.parametrize("decode_version", ["current", "0.32.0"])
+def test_op_level_snapshot_agreement_resolves_each_roles_saved_alias(tmp_path, disagree, decode_version):
+    from aisim.sweeper.forward_pass_estimator import require_agreed_estimator_versions
+
+    configs = {}
+    for role, version in (("prefill", "current"), ("decode", decode_version)):
+        policy = _policy_root(tmp_path / role, current="0.34.0" if disagree and role == "prefill" else "0.32.0")
+        configs[role] = {
+            "system": _SYSTEM,
+            "backend": "vllm",
+            "backend_version": version,
+            "estimation_mode": "op_level",
+            "systems_paths": [str(policy)],
+        }
+    saved = deepcopy(configs)
+    if disagree:
+        with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
+            require_agreed_estimator_versions(configs)
+    else:
+        assert require_agreed_estimator_versions(configs) == "0.32.0"
+    assert configs == saved
+
+
+def test_snapshot_literal_search_pin_cannot_drift_before_candidate_build(tmp_path):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "policy", current="0.32.0")
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "current", backend="vllm")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="0.32.0", systems_paths=[str(policy)])
+    config = SmartSearchConfig(
+        search_space=_space(raw),
+        workload={"isl": 128, "osl": 16, "concurrency": 1, "request_count": 8},
+        goal={"target": "throughput"},
+        sweep={"max_rounds": 1, "max_trials": 1, "algorithm": "random", "candidates_per_round": 1, "parallel_evals": 1},
+    )
+    assert config.search_space.backend_version == "0.32.0"
+    (policy / "query_versions.yaml").write_text('defaults: {vllm: {current: "0.34.0"}}\n')
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 0
+    assert any("inconsistent backend versions" in row.reason for row in result.candidates)
+
+
+@pytest.mark.parametrize("capacity", ["recorded", "inferred"])
+def test_rootless_recorded_capacity_needs_no_version_slot(tmp_path, monkeypatch, capacity):
+    from aisim.sweeper import deploy, kv_load
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec, ReplaySpec
+    from aisim.sweeper.sample import unroll_sample
+    from aisim_core.sdk.perf_database import NoQueryableVersionsError
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    config = {
+        "model": model,
+        "system": "a100_sxm",
+        "backend": "vllm",
+        "backend_version": "previous",
+        "worker_type": "aggregated",
+        "kv_block_size": _BLOCK,
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+        "deployment_limits": {"max_kv_tokens": 4096} if capacity == "recorded" else {},
+    }
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        resolved = perf.diagnostics()["provenance"]["config"]
+    finally:
+        perf.close()
+    space = SearchSpace(
+        model_name=model, hardware_sku="a100_sxm", backend=["vllm"], deployment_mode=["agg"], agg_block_size=_BLOCK
+    )
+    shape = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "vllm",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 256,
+        },
+        parallel_config=shape,
+    )
+    estimator = ForwardPassEstimatorSpec(config=resolved, diagnostics={"readiness": "ready"})
+    sample["forward_pass_estimators"] = {"agg": {"config": resolved}}
+    monkeypatch.setattr(
+        "aisim_core.sdk.version_policy.resolve_estimator_policy_alias",
+        lambda *a, **k: pytest.fail("recorded capacity looked up a slot"),
+    )
+
+    # The imported Sweeper alias is the sizing boundary; inferred capacity must
+    # still reach it and fail for the packaged A100 policy's absent previous.
+    def no_slot(*args, **kwargs):
+        raise NoQueryableVersionsError("no previous version")
+
+    if capacity == "inferred":
+        monkeypatch.setattr("aisim.sweeper.forward_pass_estimator.resolve_estimator_policy_alias", no_slot)
+        with pytest.raises(NoQueryableVersionsError, match="previous"):
+            kv_load._role_capacity_tokens(sample, role="agg", config=shape, backend_version="previous")
+        with pytest.raises(NoQueryableVersionsError, match="previous"):
+            deploy.build_backend_deployment(
+                sample, backend_version="previous", forward_pass_estimators={"agg": estimator}
+            )
+    else:
+        monkeypatch.setattr(
+            "aisim.sweeper.forward_pass_estimator.resolve_estimator_policy_alias",
+            lambda *a, **k: pytest.fail("recorded capacity looked up a slot"),
+        )
+        assert kv_load._role_capacity_tokens(sample, role="agg", config=shape, backend_version="previous") == 4096
+        deployment = deploy.build_backend_deployment(
+            sample, backend_version="previous", forward_pass_estimators={"agg": estimator}
+        )
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            spec = ReplaySpec(
+                backend_deployment=deployment,
+                workload={"isl": 128, "osl": 16, "request_count": 8},
+                goal={"target": "throughput"},
+                concurrency=1,
+            )
+            result = runner.run(spec)
+            assert result.metrics["completed_requests"] == 8
+        finally:
+            runner.close()

@@ -142,6 +142,11 @@ def _role_capacity_tokens(
         # Match deployment sizing before substituting an agreed release for
         # an immutable fitted identity. Unknown facts cannot price capacity.
         recorded = _recorded_kv_blocks(resolved, {"block_size": block_size})
+        if recorded is not None:
+            # Capacity is release-independent. Timing/deployment agreement is
+            # checked by candidate construction and replay, including the
+            # rootless learned shortcut for identical saved aliases.
+            return recorded * block_size * config.shape.dp * config.replicas
         if resolved.get("system") == "unknown":
             # Recorded capacity permits unknown hardware; policy still uses
             # the deployed SKU without changing the saved timing identity.
@@ -168,8 +173,6 @@ def _role_capacity_tokens(
                 {"snapshot": saved_policy["backend_version"], "deployment": deployment_policy["backend_version"]}
             )
             capacity_version = deployment_policy["backend_version"]
-        if recorded is not None:
-            return recorded * block_size * config.shape.dp * config.replicas
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))

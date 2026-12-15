@@ -1733,3 +1733,29 @@ def test_selective_local_next_requires_complete_newer_evidence(tree, tmp_path, m
         error, match="not fully cached|integrity mismatch|missing dataset artifact|cached manifest failed"
     ):
         ds.default_backend_version("h200_sxm", "vllm", "next")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("replace_catalog", [False, True])
+def test_default_policy_read_is_bound_to_captured_local_catalog(
+    published, tmp_path, monkeypatch, mixed, replace_catalog
+):
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    original = ds._default_pin
+
+    def captured(settings):
+        pin = original(settings)
+        if replace_catalog:
+            path = published / "catalog/dataset.json"
+            # A valid replacement with different bytes must not be served
+            # under the revision captured just before this publication.
+            path.write_text(json.dumps(json.loads(path.read_bytes()), indent=2))
+        return pin
+
+    monkeypatch.setattr(ds, "_default_pin", captured)
+    kwargs = {"extra_roots": (str(tmp_path),)} if mixed else {}
+    if replace_catalog:
+        with pytest.raises(MissingDataError, match="catalog changed.*retry"):
+            ds.default_backend_version("h200_sxm", "vllm", "current", **kwargs)
+    else:
+        assert ds.default_backend_version("h200_sxm", "vllm", "current", **kwargs) == "2.0"

@@ -2830,7 +2830,8 @@ def test_heterogeneous_sweep_does_not_skip_malformed_policy(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("available_block", [64, None])
-def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch, available_block):
+@pytest.mark.parametrize("log_range", [False, True])
+def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch, available_block, log_range):
     from types import SimpleNamespace
 
     from aisim.sweeper.forward_pass_estimator import (
@@ -2845,8 +2846,9 @@ def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch,
         deployment_mode=["disagg"],
         backend_version="current",
         systems_paths=roots,
-        prefill_block_size=[32, 64],
-        decode_block_size=[32, 64],
+        prefill_block_size=[32] if log_range else [32, 64],
+        decode_block_size=[32] if log_range else [32, 64],
+        engine_integer_log_ranges={"prefill_block_size": [32, 64], "decode_block_size": [32, 64]} if log_range else {},
     ).search_space
     visited = []
 
@@ -2871,7 +2873,9 @@ def test_canonical_capacity_tries_each_allowed_block_size(tmp_path, monkeypatch,
         assert search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=None) == [
             _DISAGG_DP1_CFG
         ]
-    assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]
+    assert visited == [
+        (role, block) for role in ("prefill", "decode") for block in (range(32, 65) if log_range else (32, 64))
+    ]
 
 
 def test_canonical_capacity_keeps_shape_that_fits_a_later_block_size(tmp_path, monkeypatch):
@@ -2910,3 +2914,30 @@ def test_canonical_capacity_keeps_shape_that_fits_a_later_block_size(tmp_path, m
         _DISAGG_DP1_CFG
     ]
     assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]
+
+
+def test_canonical_capacity_defers_large_block_ranges_without_expanding_them(tmp_path, monkeypatch):
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    space = _config(
+        deployment_mode=["disagg"],
+        backend_version="current",
+        systems_paths=roots,
+        prefill_block_size=[32],
+        decode_block_size=[32],
+        engine_integer_log_ranges={"prefill_block_size": [32, 1 << 40], "decode_block_size": [32, 1 << 40]},
+    ).search_space
+
+    def enumerate_role(*args, worker_type, fixed_capacity_resolver, **kwargs):
+        return [_AGG_CFG] if fixed_capacity_resolver("trtllm", worker_type, _AGG_CFG.shape) > 1024 else []
+
+    monkeypatch.setattr(
+        ForwardPassEstimatorResolver, "resolve_shape", lambda *a, **k: pytest.fail("expanded a large range")
+    )
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", enumerate_role)
+    assert search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=1024) == [
+        _DISAGG_DP1_CFG
+    ]

@@ -183,14 +183,22 @@ def default_backend_version(
 
     pin = _default_pin(_settings(os.environ))
     if not extra_roots and policy is None:
-        return _backend_version_from_pin(pin, system, backend, requested)
+        return _backend_version_from_pin(
+            pin, system, backend, requested, catalog_revision=pin.revision if pin.local_root is not None else None
+        )
     from aisim_core.data.ensure import _measurement_versions, _slot_version, _version_policy
     from aisim_core.sdk.perf_database import _derive_fleet_next, _version_sort_tuple
 
     pin, transport = _resolved_pin(pin, None)
     out = EnsuredData(config={})
     with _pin_download_budget(out, pin):
-        index, default_policy = _version_policy(pin, transport, out, allow_legacy_local=True)
+        index, default_policy = _version_policy(
+            pin,
+            transport,
+            out,
+            allow_legacy_local=True,
+            catalog_revision=pin.revision if pin.local_root is not None else None,
+        )
         document = default_policy if policy is None else policy
         explicit_next = None
         current = (document.get("defaults") or {}).get(backend, {}).get("current")

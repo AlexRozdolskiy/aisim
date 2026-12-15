@@ -161,3 +161,60 @@ def test_pinned_lookup_digest_is_still_required(published, tmp_path, name):
     with pytest.raises(ValueError, match="integrity mismatch"):
         load_op_latency_tree(root, tmp_path / "tampered", packaged_systems=None)
     assert not (tmp_path / "tampered").exists()
+
+
+@pytest.mark.parametrize("consumer", ["compose", "policy"])
+@pytest.mark.parametrize("replacement", ["before_read", "after_read"])
+def test_lookup_parses_only_the_verified_bytes(published, tmp_path, monkeypatch, consumer, replacement):
+    from pathlib import Path
+
+    from aisim_core.data import ensure, op_tree
+
+    _, root = published
+    path = root / "data/op-latency/query_versions.parquet"
+    table = pq.read_table(path)
+    metadata = dict(table.schema.metadata)
+    text = b'defaults: {vllm: {current: "replacement"}}\n'
+    metadata.update({b"aisim.source_yaml": text, b"aisim.source_sha256": hashlib.sha256(text).hexdigest().encode()})
+    replaced = tmp_path / "replacement.parquet"
+    pq.write_table(table.replace_schema_metadata(metadata), replaced)
+    replacement_bytes = replaced.read_bytes()
+    original_read = Path.read_bytes
+    original_lookup = op_tree.lookup_yaml
+
+    def lookup(lookup_path, **kwargs):
+        if replacement == "before_read" and lookup_path == path:
+            path.write_bytes(replacement_bytes)
+        return original_lookup(lookup_path, **kwargs)
+
+    def read(lookup_path):
+        content = original_read(lookup_path)
+        if replacement == "after_read" and lookup_path == path:
+            path.write_bytes(replacement_bytes)
+        return content
+
+    # Replace only after the index verification, immediately before or after
+    # the bytes handed to the metadata parser are captured.
+    def captured_lookup(lookup_path, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", read)
+            return lookup(lookup_path, **kwargs)
+
+    monkeypatch.setattr(op_tree, "lookup_yaml", captured_lookup)
+    monkeypatch.setattr(ensure, "lookup_yaml", captured_lookup)
+
+    def consume():
+        if consumer == "compose":
+            result = load_op_latency_tree(root, tmp_path / "composed", packaged_systems=None)
+            return (result.root / "query_versions.yaml").read_bytes()
+        _, policy = ensure._version_policy(ensure.DataPin(local_root=root), None, ensure.EnsuredData(config={}))
+        return policy["defaults"]["vllm"]["current"]
+
+    if replacement == "before_read":
+        with pytest.raises((ValueError, ensure.MissingDataError), match="integrity mismatch"):
+            consume()
+    else:
+        result = consume()
+        assert result != "replacement" and result != text
+        if consumer == "compose":
+            assert result == (published[0] / "query_versions.yaml").read_bytes()

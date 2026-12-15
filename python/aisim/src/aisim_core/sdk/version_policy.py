@@ -74,6 +74,16 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
 
 def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardware_paths: tuple[str, ...] = ()) -> None:
     """Resolve a self-contained estimator's version; fallback hardware never supplies fleet policy or data."""
+    from aisim_core.data.ensure import MissingVersionSlotError
+    from aisim_core.sdk.perf_database import NoQueryableVersionsError
+
+    try:
+        _resolve_estimator_policy_alias(config, role, hardware_paths=hardware_paths)
+    except MissingVersionSlotError as exc:
+        raise NoQueryableVersionsError(str(exc)) from exc
+
+
+def _resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardware_paths: tuple[str, ...]) -> None:
     alias = config.get("backend_version")
     if alias not in {"current", "previous", "next"}:
         return

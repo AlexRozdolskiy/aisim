@@ -1526,3 +1526,36 @@ def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(
         first = ensure_data(CONFIG, pin(tmp_path, max_bytes=cap), transport=transport)
         second = ensure_data({**CONFIG, "model": "m2"}, pin(tmp_path, max_bytes=cap), transport=transport)
     assert first.downloaded_bytes + second.downloaded_bytes == cap
+
+
+@pytest.mark.parametrize("scope", ["fresh", "nested", "shared"])
+def test_replay_revision_metadata_normalizes_symbolic_repository_aliases(tmp_path, scope):
+    from aisim_core.data.ensure import (
+        _resolved_pin,
+        data_download_budget,
+        resolved_data_revisions,
+        shared_data_download_budget,
+    )
+    from aisim_core.data.repos import PUBLIC_REPO, RETIRED_FPM_REPO
+
+    pins = ((RETIRED_FPM_REPO, "main", SHA), (PUBLIC_REPO, "main", SHA))
+    with nullcontext() if scope == "fresh" else data_download_budget():
+        ledger = shared_data_download_budget() if scope == "shared" else None
+        with data_download_budget(revisions=pins, shared_path=ledger):
+            # Offline resolution must consume the replay's SHA without asking
+            # a transport (or a cached branch ref) what main means now.
+            resolved, _ = _resolved_pin(DataPin(repo=RETIRED_FPM_REPO, revision="main", offline=True), None)
+            assert (resolved.repo, resolved.revision) == (PUBLIC_REPO, SHA)
+            assert resolved_data_revisions() == ((PUBLIC_REPO, "main", SHA),)
+            with (
+                pytest.raises(DataConflictError, match="conflicting resolved dataset revisions"),
+                data_download_budget(revisions=((PUBLIC_REPO, "main", "e" * 40),), shared_path=ledger),
+            ):
+                pytest.fail("two spellings cannot bind different commits")
+        with (
+            pytest.raises(DataConflictError, match="conflicting resolved dataset revisions"),
+            data_download_budget(revisions=(pins[0], (PUBLIC_REPO, "main", "e" * 40))),
+        ):
+            pytest.fail("duplicate aliases must be checked after normalization")
+    with data_download_budget(revisions=((RETIRED_FPM_REPO, SHA, SHA),)):
+        assert resolved_data_revisions() == ((RETIRED_FPM_REPO, SHA, SHA),)
