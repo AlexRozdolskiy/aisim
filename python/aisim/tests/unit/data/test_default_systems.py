@@ -319,10 +319,13 @@ def test_fleet_enforces_observed_transfer_total(published, tmp_path, monkeypatch
 
     class Buffered(DirTransport):
         received_bytes = 0
+        table_transfers = 0
 
         def open_file(self, repo, sha, path):
+            if path.endswith("_perf.parquet"):
+                self.table_transfers += 1
             for content in super().open_file(repo, sha, path):
-                self.received_bytes += len(content) + (cap if path.endswith("_perf.parquet") else 0) * overhead
+                self.received_bytes += len(content) + (cap if self.table_transfers > 1 else 0) * overhead
                 yield content
 
     transport = Buffered(published)
@@ -336,7 +339,7 @@ def test_fleet_enforces_observed_transfer_total(published, tmp_path, monkeypatch
         assert error.value.uncached_bytes == transport.received_bytes > cap
     else:
         ds.default_systems_path()
-    # Successful table transfers remain verified and usable after an overage.
+    # A table completed before the retry overage remains verified and usable.
     assert list(cache.commit_root("o/n", SHA).rglob("*_perf.parquet"))
 
 
@@ -1297,6 +1300,48 @@ def test_buffered_fleet_overage_blocks_admission_while_consumer_is_still_reading
     assert counted.downloaded_bytes == 250
 
 
+def test_fleet_stops_already_admitted_streams_after_shared_overage():
+    from aisim_core.data.fetch import PlannedFile, _ReceivedStream
+
+    reads, closed = [], []
+
+    class Buffered:
+        def open_file(self, repo, sha, path):
+            stream = _ReceivedStream()
+
+            def chunks():
+                try:
+                    reads.append(path)
+                    stream.progress.received_bytes = 101 if path == "retry" else 10
+                    yield b"x" * 10
+                    reads.append(path)
+                    yield b"y" * 40
+                finally:
+                    closed.append(path)
+
+            stream.iterator = chunks()
+            return stream
+
+    counted = ds._FleetCountingTransport(Buffered())
+    counted.limit(100, [PlannedFile(path, 50, None, "artifact", False) for path in ("peer", "retry")])
+    peer, retry = [counted.open_file("o/n", SHA, path) for path in ("peer", "retry")]
+    try:
+        # Interleave two in-flight transfers: both have passed admission and
+        # yielded a chunk before either consumer asks for the remainder.
+        assert next(peer) == b"x" * 10
+        assert next(retry) == b"x" * 10
+        for stream in (peer, retry):
+            with pytest.raises(DataTooLargeError):
+                next(stream)
+    finally:
+        peer.close()
+        retry.close()
+    assert reads == ["peer", "retry"]
+    assert sorted(closed) == ["peer", "retry"]
+    assert counted.downloaded_bytes == 111
+    assert counted._reserved == 0
+
+
 def test_rejected_queued_download_preserves_a_concurrently_cached_copy(tmp_path):
     import hashlib
 
@@ -1519,9 +1564,10 @@ def test_next_reuses_cached_measurement_without_unrelated_fleet_manifests(tree, 
     assert not any("b200_sxm" in path for path in transport.opened)
 
 
+@pytest.mark.parametrize("source", ["local", "remote"])
 @pytest.mark.parametrize("damage", ["missing-newer", "corrupt-same-release", "directory-same-release"])
-def test_selective_local_next_requires_complete_newer_evidence(tree, tmp_path, monkeypatch, damage):
-    from aisim_core.data.fetch import Cache, Selection, fetch
+def test_selective_local_next_requires_complete_newer_evidence(tree, tmp_path, monkeypatch, damage, source):
+    from aisim_core.data.fetch import Cache, IntegrityError, Selection, fetch
 
     (tree / "query_versions.yaml").write_text(
         "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
@@ -1550,6 +1596,12 @@ def test_selective_local_next_requires_complete_newer_evidence(tree, tmp_path, m
             manifest.mkdir()
         else:
             manifest.write_text("corrupt")
-    monkeypatch.setenv(ds.LOCAL_ENV, str(local))
-    with pytest.raises(MissingDataError, match="not fully cached|integrity mismatch|missing dataset artifact"):
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(local))
+    else:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    error = IntegrityError if source == "remote" and damage != "missing-newer" else MissingDataError
+    with pytest.raises(
+        error, match="not fully cached|integrity mismatch|missing dataset artifact|cached manifest failed"
+    ):
         ds.default_backend_version("h200_sxm", "vllm", "next")

@@ -2001,7 +2001,10 @@ def test_external_snapshot_capacity_receives_deployment_release(
 
 @pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
 @pytest.mark.parametrize("saved_system", ["unknown", _SYSTEM])
-def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(tmp_path, monkeypatch, role, saved_system):
+@pytest.mark.parametrize("capacity", ["default", "recorded", "fixed"])
+def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(
+    tmp_path, monkeypatch, role, saved_system, capacity
+):
     from aisim.sweeper import kv_load
     from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
     from aisim.sweeper.sample import unroll_sample
@@ -2010,7 +2013,13 @@ def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(tmp_path, mo
     model = _synthetic_alias_model(tmp_path)
     worker = "aggregated" if role == "agg" else role
     snapshot = _synthetic_alias_snapshot(
-        tmp_path, model, worker, "current", backend="vllm", system=saved_system, deployment_limits={}
+        tmp_path,
+        model,
+        worker,
+        "current",
+        backend="vllm",
+        system=saved_system,
+        deployment_limits=_LIMITS if capacity == "recorded" else {},
     )
     policy = tmp_path / "policy-only"
     policy.mkdir()
@@ -2042,6 +2051,8 @@ def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(tmp_path, mo
         },
         parallel_config=rank if mode == "agg" else DisaggParallelConfig(prefill=rank, decode=rank),
     )
+    if capacity == "fixed":
+        sample[f"{role}_num_gpu_blocks"] = 64
     seen = []
     estimate = kv_load.estimate_kv_tokens
 
@@ -2050,10 +2061,28 @@ def test_snapshot_kv_load_uses_deployed_hardware_for_unknown_system(tmp_path, mo
         return estimate(*args, **kwargs)
 
     monkeypatch.setattr(kv_load, "estimate_kv_tokens", record)
+    if saved_system == "unknown" and capacity == "default":
+        from aisim.capacity import materialize_aic_num_gpu_blocks
+
+        with pytest.raises(ValueError, match="cannot estimate KV-cache capacity.*unknown system"):
+            kv_load._role_capacity_tokens(sample, role=role, config=rank, backend_version="current")
+        with pytest.raises(ValueError, match="cannot estimate KV-cache capacity.*unknown system"):
+            materialize_aic_num_gpu_blocks(
+                {
+                    "timing_model": {"type": "external", "provider": "aic", "config": saved},
+                    "block_size": _BLOCK,
+                }
+            )
+        assert seen == []
+        return
     tokens = kv_load._role_capacity_tokens(sample, role=role, config=rank, backend_version="current")
     expected_system = "b200_sxm" if saved_system == "unknown" and role != "agg" else _SYSTEM
     assert tokens >= _BLOCK
-    assert seen == [(expected_system, "0.32.0", [str(hardware)])]
+    if capacity == "default":
+        assert seen == [(expected_system, "0.32.0", [str(hardware)])]
+    else:
+        assert tokens == (_LIMITS["max_kv_tokens"] if capacity == "recorded" else 64 * _BLOCK)
+        assert seen == []
     assert saved["system"] == saved_system
     assert saved["backend_version"] == "current"
     assert _snapshot_config(snapshot)["system"] == saved_system
@@ -5423,8 +5452,9 @@ def test_fixed_capacity_packed_snapshot_ignores_old_host_roots(packed_capacity_r
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize("version", ["0.32.0", "current"])
+@pytest.mark.parametrize("authored_roots", [False, True])
 def test_replay_relocated_packed_timing_config(
-    packed_capacity_request, tmp_path, monkeypatch, fixed, override, version
+    packed_capacity_request, tmp_path, monkeypatch, fixed, override, version, authored_roots
 ):
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk.rust_engine_step import _snapshot_config
@@ -5450,13 +5480,16 @@ def test_replay_relocated_packed_timing_config(
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(policy))
     raw = deepcopy(raw)
     raw["engine"]["backend_version"] = version
+    if authored_roots:
+        raw["engine"]["systems_paths"] = saved["systems_paths"]
     raw["engine"]["workers"]["aggregated"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(moved)}}}
     if fixed:
         raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
     if override:
         roots = [str(_policy_root(tmp_path / "override", current="0.32.0"))]
-        raw["engine"]["systems_paths"] = roots
-        saved["systems_paths"] = roots
+        configured = [*saved["systems_paths"], *roots] if authored_roots else roots
+        raw["engine"]["systems_paths"] = configured
+        saved["systems_paths"] = configured
     if not fixed:
         from aisim.sweeper.forward_pass_estimator import resolve_estimator_preflight
 
@@ -5872,7 +5905,8 @@ def test_rootless_fitted_snapshot_compiles_on_cold_offline_cache(tmp_path, monke
 
 
 @pytest.mark.parametrize("capacity_version", ["0.30.0", "previous", "0.32.0"])
-def test_native_snapshot_checks_capacity_release(tmp_path, capacity_version):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_native_snapshot_checks_capacity_release(tmp_path, capacity_version, standalone):
     from aisim import _runtime
     from aisim.runner import _materialize_engine_execution_spec
 
@@ -5886,11 +5920,18 @@ def test_native_snapshot_checks_capacity_release(tmp_path, capacity_version):
     wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
     rank = wire["spec"]["engine"]["rank"]
     rank.pop("num_gpu_blocks", None)
+    if standalone:
+        rank["timing_model"]["config"]["estimator_config"].pop("state_snapshot")
     rank["timing_model"]["config"]["capacity_backend_version"] = capacity_version
     if capacity_version == "0.32.0":
         assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 8
     else:
-        with pytest.raises(RuntimeError, match="capacity_backend_version.*conflicts"):
+        message = (
+            "snapshot capacity requires an agreed concrete backend version"
+            if standalone and capacity_version == "previous"
+            else "capacity_backend_version.*conflicts"
+        )
+        with pytest.raises(RuntimeError, match=message):
             _runtime.run_replay_json(json.dumps(wire))
 
 
@@ -5981,7 +6022,6 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.32.0", backend="vllm")
     policy = _policy_root(tmp_path / "snapshot-policy", current="0.32.0")
     hardware = _policy_root(tmp_path / "prefill-hardware", current="0.35.0")
-    (hardware / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
     raw = _planner_request(snapshot)
     raw["engine"].update(model=model, backend_version="current", systems_paths=[str(hardware)])
     if transfer is not None:
@@ -6001,6 +6041,10 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(
         return estimate(*args, **kwargs)
 
     monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    monkeypatch.setattr(
+        "aisim_core.sdk.perf_database.get_database",
+        lambda *args, **kwargs: pytest.fail("custom timing opened an operation catalog"),
+    )
     spec = prediction_to_replay_spec(_alias_prediction(raw))
     assert spec.backend_deployment.prefill_engine_args["num_gpu_blocks"] > 0
     assert releases and set(releases) == {"0.32.0"}
@@ -6023,6 +6067,92 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(
         for metric in ("mean_ttft_ms", "mean_tpot_ms"):
             assert replayed.metrics[metric] == candidate.metrics[metric]
         assert set(releases) == {"0.32.0"}
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("symlink", [False, True])
+@pytest.mark.parametrize("manifest_kind", ["vendor", "fitted-snapshot"])
+def test_snapshot_policy_keeps_roots_beside_unrelated_manifests(tmp_path, command, symlink, manifest_kind):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm")
+    directory = tmp_path / "vendor" if manifest_kind == "vendor" else snapshot
+    (directory / "perf_db").mkdir(parents=True)
+    root = _policy_root(directory / "perf_db" / "systems", current="0.32.0")
+    if manifest_kind == "vendor":
+        (directory / "manifest.json").write_text(json.dumps({"schema": "vendor-bundle"}))
+    # A fitted snapshot's nearby hardware root is independently configured;
+    # the snapshot identity never owned or packed it.
+    if symlink:
+        link = tmp_path / "linked-systems"
+        link.symlink_to(root, target_is_directory=True)
+        root = link
+    later = _policy_root(tmp_path / "later-policy", current="0.35.0")
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"].update(model=model, backend_version="current", systems_paths=[str(root), str(later)])
+    if command == "predict":
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+def test_packed_policy_filter_recognizes_symlinks_and_preserves_other_roots(packed_capacity_request, tmp_path):
+    from aisim_core.sdk.version_policy import _alias_policy_roots
+
+    raw, _ = packed_capacity_request
+    snapshot = raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["state_snapshot"]["path"]
+    link = tmp_path / "linked-packed-hardware"
+    link.symlink_to(Path(snapshot) / "perf_db" / "systems", target_is_directory=True)
+    roots = [str(tmp_path / "first-policy"), str(link), str(tmp_path / "second-policy")]
+    assert _alias_policy_roots(roots) == (roots[0], roots[2])
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+@pytest.mark.parametrize("roots", [None, "default", "custom-default"])
+def test_default_custom_companion_uses_hardware_without_composition(tmp_path, monkeypatch, command, timing_type, roots):
+    from aisim_core.sdk import memory
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "prefill-policy", current="0.32.0")
+    custom = _policy_root(tmp_path / "decode-hardware", current="0.35.0")
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    )
+    timing = (
+        {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0} if timing_type == "fixed" else {"type": "polynomial"}
+    )
+    raw["engine"]["workers"]["decode"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=timing)
+    if roots is not None:
+        raw["engine"]["systems_paths"] = ["default"] if roots == "default" else [str(custom), "default"]
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("snapshot companion composed operation tables"),
+    )
+    seen = []
+    estimate = memory.estimate_num_gpu_blocks
+
+    def record(*args, **kwargs):
+        seen.append((kwargs["backend_version"], kwargs["systems_path"]))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "estimate_num_gpu_blocks", record)
+    expected_root = str(custom) if roots == "custom-default" else str(PACKAGED_SYSTEMS_DIR)
+    if command == "predict":
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+    assert seen and all(version == "0.32.0" and paths == [expected_root] for version, paths in seen)
 
 
 def test_standalone_fitted_capacity_preserves_flat_hardware_root(tmp_path, monkeypatch):

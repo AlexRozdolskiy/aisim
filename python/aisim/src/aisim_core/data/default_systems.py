@@ -443,7 +443,13 @@ class _FleetCountingTransport:
 
         try:
             stream = _open_accounted_stream(self.transport, repo, sha, path, before_open=check_budget)
-            for chunk in stream:
+            iterator = iter(stream)
+            done = object()
+            while True:
+                check_budget()
+                chunk = next(iterator, done)
+                if chunk is done:
+                    break
                 yielded += len(chunk)
                 charge()
                 yield chunk

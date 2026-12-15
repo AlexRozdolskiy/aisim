@@ -137,15 +137,15 @@ def _role_capacity_tokens(
                     raise ValueError(f"{role} external AIC timing config must be a mapping")
             else:
                 resolved = {}
-        if resolved.get("system") == "unknown":
-            # The saved timing identity stays immutable; policy and capacity
-            # use the hardware on which this role will actually run.
-            resolved = {**resolved, "system": _role_hardware_sku(sample, role)}
         from ..capacity import _recorded_kv_blocks
 
         # Match deployment sizing before substituting an agreed release for
         # an immutable fitted identity. Unknown facts cannot price capacity.
         recorded = _recorded_kv_blocks(resolved, {"block_size": block_size})
+        if resolved.get("system") == "unknown":
+            # Recorded capacity permits unknown hardware; policy still uses
+            # the deployed SKU without changing the saved timing identity.
+            resolved = {**resolved, "system": _role_hardware_sku(sample, role)}
         roots = resolved.get("systems_paths")
         if not roots and resolved.get("systems_path"):
             roots = [resolved["systems_path"]]

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -23,7 +24,18 @@ def _alias_policy_roots(roots) -> tuple[str, ...]:
             and os.path.basename(parent) == "perf_db"
             and os.path.isfile(os.path.join(os.path.dirname(parent), "manifest.json"))
         ):
-            continue
+            directory = os.path.dirname(parent)
+            try:
+                with open(os.path.join(directory, "manifest.json"), encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+            except (FileNotFoundError, json.JSONDecodeError):
+                manifest = None
+            if isinstance(manifest, dict) and manifest.get("schema") == "aisimulate_fpm_state_snapshot":
+                from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
+
+                packed = _packed_snapshot_systems_root({"state_snapshot": {"path": directory}})
+                if packed is not None and os.path.realpath(packed) == path:
+                    continue
         result.append(root)
     return tuple(result)
 

@@ -573,7 +573,14 @@ impl AicTimingConfig {
     }
 
     fn validate_capacity_backend_version(&self) -> Result<()> {
-        if self.estimator_config.contains_key("state_snapshot")
+        if (self
+            .estimator_config
+            .get("state_snapshot")
+            .is_some_and(|value| !value.is_null())
+            || matches!(
+                self.estimation_mode,
+                Some(EstimationMode::FpmRegression | EstimationMode::FpmLearned)
+            ))
             && let (Some(timing), Some(capacity)) =
                 (&self.backend_version, &self.capacity_backend_version)
             && !["unknown", "current", "previous", "next"].contains(&timing.as_str())
@@ -581,7 +588,7 @@ impl AicTimingConfig {
         {
             ensure!(
                 timing == capacity,
-                "capacity_backend_version ({capacity}) conflicts with the snapshot backend_version ({timing})"
+                "capacity_backend_version ({capacity}) conflicts with the snapshot or fitted backend_version ({timing})"
             );
         }
         // Saved and learned identities may retain an alias or an unknown
@@ -8636,6 +8643,39 @@ mod tests {
             } else {
                 result.unwrap();
                 assert_eq!(role.rank.num_gpu_blocks, 321);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_fitted_capacity_rejects_conflicting_literal_release() {
+        for mode in [EstimationMode::FpmRegression, EstimationMode::FpmLearned] {
+            for timing in ["0.32.0", "current", "previous", "next"] {
+                let mut config = aic_config();
+                config.estimation_mode = Some(mode);
+                config.backend_version = Some(timing.into());
+                config.capacity_backend_version = Some("0.30.0".into());
+                let mut role = aggregated_role(&ReplayEngineConfig::default());
+                let mut estimated = false;
+                let result = materialize_aic_capacity(&config, &mut role, false, |_, _| {
+                    estimated = true;
+                    Ok(321)
+                });
+                if timing == "0.32.0" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("capacity_backend_version")
+                    );
+                    assert!(!estimated);
+                } else {
+                    result.unwrap();
+                    assert!(estimated);
+                    assert_eq!(role.rank.num_gpu_blocks, 321);
+                }
+                config.capacity_backend_version = Some(timing.into());
+                config.validate_capacity_backend_version().unwrap();
             }
         }
     }

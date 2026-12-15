@@ -684,6 +684,11 @@ def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, conc
     # Packed data covers only the saved system, so it cannot establish the
     # fleet-wide `next` slot. Interpret aliases under the request's policy
     # roots (or the default fleet), independently of the snapshot's timings.
+    if packed_root is not None:
+        from aisim_core.sdk.rust_engine_step import _rebase_packed_snapshot_roots
+
+        roots = _rebase_packed_snapshot_roots(roots or (), packed_root)
+
     def release(version):
         policy = {"system": system, "backend": backend, "systems_paths": roots, "backend_version": version}
         resolve_estimator_policy_alias(policy, role, hardware_paths=(packed_root,) if packed_root else ())

@@ -1135,6 +1135,8 @@ def _load_entry_manifests(
         ref = _ref(entry.manifest, "manifest", category_roots)
         raw = planner.read(ref)
         if raw is None:
+            if os.path.lexists(cache.path_for(repo, sha, ref.path)):
+                raise IntegrityError(ref.path, "cached manifest failed verification")
             if allow_missing:
                 continue
             raise OfflineMissingError([ref.path])

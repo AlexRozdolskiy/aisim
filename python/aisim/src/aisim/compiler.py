@@ -560,8 +560,18 @@ def _deployment(
         from aisim_core.sdk.perf_database import load_system_spec
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_estimator_preflight
+        from .sweeper.state_snapshot import saved_snapshot_config
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        snapshot_constrained = any(
+            saved_snapshot_config(
+                worker.timing.estimator_config
+                if worker.timing.estimator_config is not None
+                else engine.estimator_config
+            )
+            for worker in workers
+            if worker is not None and worker.timing.type == "default"
+        )
         resolve_role_versions = engine.backend_version is None and any(
             worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
             for worker in workers
@@ -600,7 +610,24 @@ def _deployment(
                 # Dataset selection must honor the same shared-layer choice as construction.
                 if engine.enable_shared_layer is not None:
                     dataset_config["enable_shared_layer"] = engine.enable_shared_layer
-            preflight = resolve_estimator_preflight(paths, dataset_config=dataset_config)
+            if (
+                worker is not None
+                and worker.timing.type != "default"
+                and snapshot_constrained
+                and _kv_sizing_backend_version(engine, worker, role)
+                not in {None, "unknown", "current", "previous", "next"}
+            ):
+                from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+                # Snapshot companions need hardware before any explicit
+                # default token can expand into the operation fleet.
+                preflight = {
+                    "systems_paths": _snapshot_hardware_systems_paths(
+                        {"system": worker.hardware or engine.hardware, "systems_paths": paths}
+                    )
+                }
+            else:
+                preflight = resolve_estimator_preflight(paths, dataset_config=dataset_config)
             root_kwargs[role] = {"systems_paths": preflight["systems_paths"]}
             preflight_versions[role] = preflight.get("backend_version")
             if (
@@ -1460,7 +1487,22 @@ def _worker_engine_args(
         payload["speculation"] = engine.speculation.model_dump(mode="json")
     if engine.backend_version is not None:
         payload["aic_backend_version"] = engine.backend_version
-    if engine.systems_paths is not None and worker.timing.type != "default":
+    snapshot_companion = False
+    capacity_version = None
+    if worker.timing.type != "default" and capacity.type == "default" and cache.state_cache is None:
+        from .sweeper.state_snapshot import saved_snapshot_config
+
+        snapshot_companion = any(
+            saved_snapshot_config(
+                other.timing.estimator_config if other.timing.estimator_config is not None else engine.estimator_config
+            )
+            for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
+            if other is not None and not is_afd_worker(other) and other.timing.type == "default"
+        )
+        if snapshot_companion:
+            capacity_version = _kv_sizing_backend_version(engine, worker, role)
+            snapshot_companion = capacity_version not in {None, "unknown", "current", "previous", "next"}
+    if engine.systems_paths is not None and worker.timing.type != "default" and not snapshot_companion:
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 
         payload["systems_path"] = list(resolve_systems_paths(engine.systems_paths))
@@ -1554,21 +1596,12 @@ def _worker_engine_args(
         if capacity.type == "default" and cache.state_cache is None:
             # Custom timing has no release policy of its own. Capacity uses
             # the same agreed snapshot identity as automatic KV transfers.
-            payload["aic_backend_version"] = _kv_sizing_backend_version(engine, worker, role)
+            payload["aic_backend_version"] = (
+                capacity_version if snapshot_companion else _kv_sizing_backend_version(engine, worker, role)
+            )
             from aisim_core.sdk.perf_database import _fresh_system_spec, hardware_systems_paths
 
-            from .sweeper.state_snapshot import saved_snapshot_config
-
-            snapshot_constrained = any(
-                saved_snapshot_config(
-                    other.timing.estimator_config
-                    if other.timing.estimator_config is not None
-                    else engine.estimator_config
-                )
-                for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
-                if other is not None and not is_afd_worker(other) and other.timing.type == "default"
-            )
-            if snapshot_constrained and payload["aic_backend_version"] not in {
+            if snapshot_companion and payload["aic_backend_version"] not in {
                 "current",
                 "previous",
                 "next",

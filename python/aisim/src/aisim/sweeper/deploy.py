@@ -122,7 +122,15 @@ def _engine_args_payload(
             raise ValueError("decode_radix_cache is incompatible with speculative decoding for SGLang decode")
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
     paths = sample_systems_paths(sample, role)
-    if paths is not None and sample.get(f"{role}_timing_model") is not None:
+    timing = sample.get(f"{role}_timing_model") or {}
+    release = sample.get("_kv_geometry_backend_version", backend_version)
+    snapshot_companion = (
+        sample.get("_snapshot_capacity_hardware")
+        and timing.get("type") in {"fixed", "polynomial"}
+        and release not in {None, "unknown", "current", "previous", "next"}
+        and sample.get(f"{role}_num_gpu_blocks") is None
+    )
+    if paths is not None and timing and not snapshot_companion:
         from .forward_pass_estimator import resolve_systems_paths
 
         payload["systems_path"] = list(resolve_systems_paths(paths))
@@ -178,14 +186,8 @@ def _engine_args_payload(
             from aisim_core.sdk.perf_database import _fresh_system_spec, hardware_systems_paths
             from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
 
-            release = sample.get("_kv_geometry_backend_version", backend_version)
-            timing = payload["timing_model"]
             hardware_scope = nullcontext()
-            if (
-                sample.get("_snapshot_capacity_hardware")
-                and timing.get("type") in {"fixed", "polynomial"}
-                and release not in {None, "unknown", "current", "previous", "next"}
-            ):
+            if snapshot_companion:
                 roots = _snapshot_hardware_systems_paths(
                     {"system": payload["aic_system"], "systems_paths": paths or hardware_systems_paths()}
                 )
