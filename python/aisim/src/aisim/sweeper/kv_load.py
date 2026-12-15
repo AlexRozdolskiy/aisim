@@ -185,21 +185,40 @@ def _role_capacity_tokens(
                 reserved_bytes=int(vision["cache_mib"]) << 20,
                 encoder_parallel=str(vision["encoder_parallel"]),
             )
+        hardware_sku = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
+        snapshot_companion = (
+            (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
+            and capacity_version not in {None, "unknown", "current", "previous", "next"}
+            and any(
+                (spec.get("config", {}).get("estimator_config") or {}).get("state_snapshot") is not None
+                for spec in sample.get("forward_pass_estimators", {}).values()
+            )
+        )
+        if snapshot_companion:
+            from aisim_core.sdk.perf_database import hardware_systems_paths
+            from aisim_core.sdk.rust_engine_step import _snapshot_hardware_systems_paths
+
+            # Match deployment sizing: custom timing shares the snapshot's
+            # agreed release, while its own roots supply only hardware.
+            capacity_roots = tuple(
+                _snapshot_hardware_systems_paths(
+                    {"system": hardware_sku, "systems_paths": roots or hardware_systems_paths()}
+                )
+            )
+        else:
+            # Snapshot provenance retains authored policy roots. Hardware for
+            # sizing may instead live inside the packed snapshot.
+            capacity_roots = resolve_systems_paths(roots, dataset_config=resolved if snapshot else None)
         per_rank_tokens = _per_rank_capacity_tokens(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
-            hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
+            hardware_sku=hardware_sku,
             backend=str(resolved.get("backend", sample["backend"])),
             # Agreement has already resolved the deployment release under the
             # authored policy. Fitted timing keeps its saved alias, but its
             # hardware-only root must not reinterpret that alias for capacity.
             backend_version=capacity_version,
-            # Snapshot provenance retains authored policy roots. Hardware for
-            # sizing may instead live inside the packed snapshot.
-            systems_paths=resolve_systems_paths(
-                roots,
-                dataset_config=resolved if snapshot else None,
-            ),
+            systems_paths=capacity_roots,
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(
@@ -215,7 +234,7 @@ def _role_capacity_tokens(
             context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
             model_controls=tuple(model_controls.items()),
-            **({"snapshot_hardware": True} if snapshot else {}),
+            **({"snapshot_hardware": True} if snapshot or snapshot_companion else {}),
         )
     # Dynamo's AIC estimator returns per-rank blocks. Offline replay models one
     # engine-wide KV pool, so attention-DP ranks contribute independent capacity;

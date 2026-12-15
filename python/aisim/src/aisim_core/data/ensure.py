@@ -772,9 +772,12 @@ def _resolve_backend_version(
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out, allow_legacy_local=snapshot_backed)
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
+    # Ordinary operation selection uses the index and loads only its selected
+    # entries and donors. Snapshot policy has no required operation coordinate,
+    # so its fleet next slot instead needs verified measurement evidence.
     next_versions = (
         _measurement_versions(index, pin, transport, out, system, backend, query_versions)
-        if requested == "next"
+        if requested == "next" and snapshot_backed
         else None
     )
     out.config["backend_version"] = _slot_version(

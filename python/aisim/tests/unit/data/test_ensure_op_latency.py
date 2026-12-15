@@ -1000,6 +1000,40 @@ def test_ensuring_the_real_configuration_connected_makes_the_offline_run_complet
     assert (Path(out.config["systems_paths"][0]) / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
 
 
+@pytest.mark.parametrize("source", ["remote-cache", "local-copy"])
+def test_offline_next_prepares_selectively_cached_reuse_without_fleet_manifests(tree, tmp_path, source):  # noqa: F811
+    from dataclasses import replace
+
+    from aisim_core.data.fetch import Cache
+
+    from .test_fetch import FakeTransport
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    other = tree / "data/b200_sxm/gemm/vllm/2.0"
+    other.mkdir(parents=True)
+    shutil.move(tree / "data/h200_sxm/gemm/vllm/2.0/other_perf.parquet", other / "other_perf.parquet")
+    published = tmp_path / "selective-published"
+    _build(tree, published)
+    cache = tmp_path / "selective-cache"
+    pin = DataPin(repo="org/dataset", revision="a" * 40, categories=("op-latency",), cache_dir=cache)
+    transport = FakeTransport(_tree_files(published))
+    ensure_data({**CONFIG, "backend_version": "2.0"}, pin, transport=transport)
+    assert not any("b200_sxm" in path for path in transport.opened)
+    cached = Cache(cache).commit_root(pin.repo, pin.revision)
+    if source == "local-copy":
+        local = tmp_path / "air-gapped-copy"
+        shutil.copytree(cached, local)
+        pin = replace(pin, local_root=local, cache_dir=tmp_path / "fresh-cache")
+    out = ensure_data({**CONFIG, "backend_version": "next"}, replace(pin, offline=True))
+    assert out.config["backend_version"] == "2.0"
+    root = Path(out.config["systems_paths"][0])
+    assert (root / "data/h200_sxm/gemm/vllm/2.0/reuse.yaml").is_file()
+    assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+    assert not (root / "data/b200_sxm").exists()
+
+
 @pytest.mark.parametrize("victim", ["query_versions.yaml", "perf_data_reuse_manifest.yaml", "h200_sxm.yaml"])
 def test_copied_specs_and_generated_lookups_are_verified_before_a_root_is_reused(two_families, tmp_path, victim):
     first = Path(ensure_data(dict(CONFIG), _pin(two_families, tmp_path)).config["systems_paths"][0])

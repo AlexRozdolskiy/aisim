@@ -5898,7 +5898,10 @@ def test_unknown_snapshots_with_fixed_capacity_need_no_previous_slot(tmp_path):
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("transfer", [None, "auto", 16384])
-def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_path, monkeypatch, command, transfer):
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(
+    tmp_path, monkeypatch, command, transfer, timing_type
+):
     from aisim_core.sdk import memory
 
     model = _synthetic_alias_model(tmp_path)
@@ -5913,7 +5916,9 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_p
     raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(policy)]
     raw["engine"]["workers"]["prefill"].update(
         parallelism=deepcopy(_DECODE_SHAPE),
-        timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        timing=(
+            {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0} if timing_type == "fixed" else {"type": "polynomial"}
+        ),
     )
     releases = []
     estimate = memory.estimate_num_gpu_blocks
@@ -5933,6 +5938,17 @@ def test_fixed_prefill_sizes_at_snapshot_release_without_operation_catalog(tmp_p
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
         [candidate] = result.selected_candidates
         assert candidate.metrics["completed_requests"] == 8
+        assert set(releases) == {"0.32.0"}
+        expected_blocks = spec.backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.0001}
+        relative = _planner_run(raw)
+        assert relative.counts.feasible == 1, [record.reason for record in relative.candidates]
+        [candidate] = relative.selected_candidates
+        assert candidate.config["prefill_kv_capacity_tokens"] == expected_blocks * _BLOCK
+        assert candidate.metrics["completed_requests"] == 8
+        replayed = _replay(candidate.prediction_config)
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert replayed.metrics[metric] == candidate.metrics[metric]
         assert set(releases) == {"0.32.0"}
 
 
