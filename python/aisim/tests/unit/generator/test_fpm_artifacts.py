@@ -2051,6 +2051,17 @@ def test_fpm_rejects_invalid_placement_names(field, value):
         _render(params)
 
 
+def test_fpm_single_node_validates_clique_label_without_adding_affinity():
+    params = _tdep_params(2, 2)
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "example.com/clique"
+    pod = _k8s_document(_render(params), "Pod")
+    assert "podAffinity" not in (pod["spec"].get("affinity") or {})
+
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "bad key"
+    with pytest.raises(ValueError, match="fpm_nvlink_clique_label"):
+        _render(params)
+
+
 @pytest.mark.parametrize(
     ("override", "owned"),
     [

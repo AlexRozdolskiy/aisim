@@ -809,6 +809,7 @@ def _lower_worker_to_resource(
     k8s = context.get("K8sConfig") or {}
     if not isinstance(k8s, dict):
         raise TypeError("K8sConfig must be a mapping")
+    clique_label = _nvlink_clique_label(k8s)
     compute_domain_channel = compute_domain.channel_name if compute_domain is not None else None
     if compute_domain_channel is not None and (
         not isinstance(compute_domain_channel, str) or not compute_domain_channel
@@ -825,7 +826,7 @@ def _lower_worker_to_resource(
     )
     metadata = _resource_metadata(context)
     if preserve_compute_domain:
-        _bind_nvlink_domain(pod_spec, k8s, metadata)
+        _bind_nvlink_domain(pod_spec, k8s, metadata, clique_label)
     if topology["node_count"] == 1:
         return {
             "apiVersion": "v1",
@@ -900,7 +901,22 @@ def _external_claim_template(k8s: dict[str, Any]) -> str | None:
     return name
 
 
-def _bind_nvlink_domain(pod_spec: dict[str, Any], k8s: dict[str, Any], metadata: dict[str, Any]) -> None:
+def _nvlink_clique_label(k8s: dict[str, Any]) -> str | None:
+    clique_label = k8s.get("fpm_nvlink_clique_label")
+    if clique_label in (None, ""):
+        return None
+    if not isinstance(clique_label, str):
+        raise TypeError("K8sConfig.fpm_nvlink_clique_label must be a node label key")
+    if len(clique_label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH or not re.fullmatch(
+        FPM_K8S_LABEL_KEY, clique_label
+    ):
+        raise ValueError("K8sConfig.fpm_nvlink_clique_label must be a Kubernetes label key")
+    return clique_label
+
+
+def _bind_nvlink_domain(
+    pod_spec: dict[str, Any], k8s: dict[str, Any], metadata: dict[str, Any], clique_label: str | None
+) -> None:
     """Keep every pod of a multi-node MNNVL worker in one ComputeDomain and one NVLink clique."""
 
     template = _external_claim_template(k8s)
@@ -911,15 +927,8 @@ def _bind_nvlink_domain(pod_spec: dict[str, Any], k8s: dict[str, Any], metadata:
     # Opt-in: not every cluster labels its nodes with their NVLink clique, and a required affinity on a missing
     # label keeps the pods Pending. With a label, an IMEX channel that connects only one clique gets all pods of
     # this workload on nodes that share the label value.
-    clique_label = k8s.get("fpm_nvlink_clique_label")
-    if clique_label in (None, ""):
+    if clique_label is None:
         return
-    if not isinstance(clique_label, str):
-        raise TypeError("K8sConfig.fpm_nvlink_clique_label must be a node label key")
-    if len(clique_label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH or not re.fullmatch(
-        FPM_K8S_LABEL_KEY, clique_label
-    ):
-        raise ValueError("K8sConfig.fpm_nvlink_clique_label must be a Kubernetes label key")
     term = {
         "labelSelector": {
             "matchLabels": {
