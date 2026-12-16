@@ -11,7 +11,7 @@ accuracy are separate outcomes.
 
 - [Release artifacts and qualification](release.md)
 - [Accuracy validation, dashboard publication, and weekly reporting](accuracy.md)
-- [AIConfigurator synchronization and source provenance](aic-sync.md)
+- [AIConfigurator import and source provenance](aic-sync.md)
 - [Development setup](../../DEVELOPMENT.md) and [review policy](../../REVIEW.md)
 
 Run the commands below from the repository root. CI entrypoints are grouped by

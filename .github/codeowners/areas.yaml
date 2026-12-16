@@ -114,7 +114,6 @@ areas:
       - pytest.ini
       - scripts/
       - benchmarks/
-      - tests/test_aic_sync.py
       - tests/test_cloud_agent_install.py
       - tests/test_ci_workflow_contracts.py
       - tests/test_fast_ci_policy.py
@@ -260,8 +259,6 @@ shared:
     owners: [forward-pass-engine, maintainers]
   - glob: docs/ci/aic-sync.md
     owners: [forward-pass-engine, infra, maintainers]
-  - glob: tests/test_aic_sync.py
-    owners: [infra, maintainers]
   - glob: tests/test_ci_workflow_contracts.py
     owners: [infra, maintainers]
   - glob: tests/test_pages_api_retry.py
