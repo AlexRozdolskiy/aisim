@@ -1209,7 +1209,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 ss.model_name,
                 ss.hardware_sku_for(legacy_role),
                 backend=backend,
-                backend_version=ss.requested_backend_version(backend),
+                backend_version=_capacity_version(ss, legacy_role, ss.requested_backend_version(backend)),
                 deployment_mode="agg",
                 worker_type=legacy_role,
                 gpu_budget=ss.gpu_budget,

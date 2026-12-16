@@ -151,6 +151,14 @@ class ForwardPassEstimatorResolver:
                 )
             else:
                 legacy = "agg" if role == "aggregated" else role
+                if (
+                    requested in {"current", "previous", "next"}
+                    and space.state_snapshot_role(legacy) is not None
+                    and resolved[legacy].backend_version != UNKNOWN_IDENTITY
+                ):
+                    # SearchSpace validated the snapshot policy. Compare its
+                    # restored release with the A/F pools below.
+                    continue
                 systems.add(
                     (_role_hardware_sku(sample, legacy), resolve_systems_paths(space.systems_paths_for(legacy)))
                 )

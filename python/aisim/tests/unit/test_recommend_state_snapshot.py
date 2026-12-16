@@ -914,11 +914,17 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
         _space(raw)
 
 
-def test_snapshot_alias_sizes_host_offload_with_hardware_only_policy(tmp_path):
+@pytest.mark.parametrize(
+    ("release", "expected", "unversioned_prefill"),
+    [("0.32.0", 8192, False), ("0.26.0", 2048, False), ("0.26.0", 2048, True)],
+)
+def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
+    tmp_path, release, expected, unversioned_prefill
+):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
-    # Gemma 4 has release-dependent cache geometry. Supply a small local model
-    # and an explicit transfer size to isolate the decode worker's host cache.
+    # Gemma 4 has release-dependent cache geometry. Fixed prefill contributes
+    # no release, even when its own root would pick a different one.
     checkpoint = tmp_path / "gemma"
     checkpoint.mkdir()
     name = str(checkpoint)
@@ -941,7 +947,7 @@ def test_snapshot_alias_sizes_host_offload_with_hardware_only_policy(tmp_path):
     )
     (checkpoint / "config.json").write_text(json.dumps(config))
     model = _planner(
-        "decode", kinds=("decode",), model=name, system=_SYSTEM, backend_version="0.32.0", tp=1, pp=1, attention_dp=1
+        "decode", kinds=("decode",), model=name, system=_SYSTEM, backend_version=release, tp=1, pp=1, attention_dp=1
     )
     snapshot = _moved(model, tmp_path, "decode", include_perf_db=False)
     raw = _request(snapshot, mode="disaggregated", role="decode")
@@ -949,24 +955,39 @@ def test_snapshot_alias_sizes_host_offload_with_hardware_only_policy(tmp_path):
     hardware = tmp_path / "hardware"
     hardware.mkdir()
     shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
-    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
-    engine.update(
-        model=name,
-        backend="vllm",
-        systems_paths=[str(hardware)],
-        kv_transfer={"bandwidth_gb_per_second": 50, "bytes_per_token": 8192},
-    )
+    (hardware / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": release}}}))
+    engine.update(model=name, backend="vllm", kv_transfer={"bandwidth_gb_per_second": 5})
     workers = engine["workers"]
     workers["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
-    workers["decode"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    workers["decode"]["timing"].update(
+        estimation_mode="fpm_regression", fallback_policy="deny", systems_paths=[str(hardware)]
+    )
+    if unversioned_prefill:
+        prefill = _planner("prefill", kinds=("prefill",), model=name, system=_SYSTEM, tp=1, pp=1, attention_dp=1)
+        path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+        workers["prefill"]["timing"] = {
+            "estimation_mode": "fpm_regression",
+            "fallback_policy": "deny",
+            "estimator_config": {"state_snapshot": {"path": str(path)}},
+        }
+    if release == "0.32.0":
+        # A shared hardware-only root cannot resolve aliases by consulting operation tables.
+        engine["systems_paths"] = [str(hardware)]
     for worker in workers.values():
-        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}}
-    workers["decode"]["kv_cache"].update(host_offload={"num_host_blocks": 1024}, bytes_per_token="auto")
-    for version in ("0.32.0", "current"):
+        worker["kv_cache"] = {
+            "block_size": _BLOCK,
+            "capacity": {"type": "fixed", "blocks": 4096},
+            "host_offload": {"num_host_blocks": 1024},
+            "bytes_per_token": "auto",
+        }
+    for version in (release, "current"):
         engine["backend_version"] = version
         prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
         deployment = prediction_to_replay_spec(prediction).backend_deployment
-        assert deployment.decode_engine_args["kv_cache_bytes_per_token"] == 8192
+        assert deployment.backend_version == release
+        for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+            assert args["kv_transfer_bytes_per_token"] == expected
+            assert args["kv_cache_bytes_per_token"] == expected
 
 
 def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):
@@ -1055,6 +1076,73 @@ def test_sdk_snapshot_alias_uses_configured_hardware_policy(
     else:
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.19.0"):
             SearchSpace(**request)
+
+
+def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    model = "Qwen/Qwen3-30B-A3B"
+    require_model_config(model)
+    current = resolve_query_version(_SYSTEM, "sglang", "current")
+    prefill = _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=model,
+        system=_SYSTEM,
+        backend="sglang",
+        backend_version=current,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        kv_block_size=1,
+    )
+    snapshot = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
+    (hardware / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"sglang": {"current": current}}}))
+    raw = _request(snapshot, mode="disaggregated", role="prefill")
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 17
+    engine = raw["engine"]
+    engine.update(model=model, backend="sglang", backend_version=current)
+    workers = engine["workers"]
+    workers["prefill"]["parallelism"] = deepcopy(_DECODE_SHAPE)
+    workers["prefill"]["timing"]["systems_paths"] = [str(hardware)]
+    workers["decode"] = {"type": "afd", "afd": {"tp_a": 1, "a_batch_size": 18, "num_microbatches": 3}}
+    [literal] = _planner_run(raw).selected_candidates
+
+    prediction = deepcopy(literal.prediction_config)
+    prediction["engine"]["backend_version"] = "current"
+    timing = prediction["engine"]["workers"]["prefill"]["timing"]
+    timing["systems_paths"] = [str(hardware)]
+    engine["backend_version"] = "current"
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.prediction_config["engine"]["backend_version"] == current
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == current
+    assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == current
+    assert candidate.metrics["mean_ttft_ms"] == literal.metrics["mean_ttft_ms"]
+
+    # The prefill policy can accept an alias that the A/F pools resolve differently.
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    shutil.copy(hardware / f"{_SYSTEM}.yaml", alternate)
+    policy = {"defaults": {"sglang": {"current": "0.99.0", "previous": current}}}
+    (alternate / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    workers["prefill"]["timing"]["systems_paths"] = timing["systems_paths"] = [str(alternate)]
+    # A matching A/F policy cannot override an inconsistent companion policy.
+    with pytest.raises(ValueError, match="current.*0.99.0.*prefill"):
+        _space(raw)
+    with pytest.raises(ValueError, match="current.*0.99.0.*prefill"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    engine["backend_version"] = prediction["engine"]["backend_version"] = "previous"
+    rejected = _planner_run(raw)
+    assert rejected.counts.feasible == 0
+    assert any("inconsistent backend versions" in (record.reason or "") for record in rejected.candidates)
+    with pytest.raises(ValueError, match="AFD pools resolve.*snapshot records"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
 def test_snapshot_alias_with_op_level_prefill(snapshots):
