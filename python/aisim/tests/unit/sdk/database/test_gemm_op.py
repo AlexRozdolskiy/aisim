@@ -5,11 +5,29 @@
 
 from __future__ import annotations
 
+import pickle
+from types import SimpleNamespace
+
 import pytest
 
 from aisim_core.sdk import common
 from aisim_core.sdk.errors import MissingSystemFlopsError
 from aisim_core.sdk.operations.gemm import GEMM
+
+
+@pytest.mark.unit
+class TestQuantModeConstruction:
+    @pytest.mark.parametrize("mode", ["fp8_ootb", SimpleNamespace(name="fp8_ootb")])
+    def test_removed_mode_is_rejected_at_construction(self, mode):
+        with pytest.raises(ValueError, match='unknown GEMM quant mode: "fp8_ootb"'):
+            GEMM("g", 1.0, 64, 64, mode)
+
+    @pytest.mark.parametrize("mode", list(common.GEMMQuantMode))
+    @pytest.mark.parametrize("use_name", [False, True])
+    def test_supported_modes_round_trip(self, mode, use_name):
+        op = GEMM("g", 1.0, 64, 64, mode.name if use_name else mode)
+        assert op._quant_mode is mode
+        assert pickle.loads(pickle.dumps(op))._quant_mode is mode
 
 
 class TestGEMMCacheStructure:

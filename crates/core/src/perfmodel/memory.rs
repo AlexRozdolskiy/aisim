@@ -652,7 +652,6 @@ mod tests {
             ("int8_wo", DataType::Int8, "nvfp4", DataType::Nvfp4),
             ("int4_wo", DataType::Int4, "nvfp4", DataType::Nvfp4),
             ("sq", DataType::Int8, "nvfp4", DataType::Nvfp4),
-            ("fp8_ootb", DataType::Fp8, "nvfp4", DataType::Nvfp4),
             ("nvfp4", DataType::Nvfp4, "int4_wo", DataType::Int4),
         ] {
             let mut req = python_forwarding_request();

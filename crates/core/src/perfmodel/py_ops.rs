@@ -99,7 +99,20 @@ macro_rules! quant_extractor {
     };
 }
 
-quant_extractor!(gemm_quant, GemmQuantMode, "GEMM quant mode");
+quant_extractor!(extract_gemm_quant, GemmQuantMode, "GEMM quant mode");
+
+fn gemm_quant(obj: &Bound<'_, PyAny>) -> PyResult<GemmQuantMode> {
+    let quant = extract_gemm_quant(obj)?;
+    // Keep the serialized Rust slot, but never construct an operation whose
+    // mode cannot be read back through the public Python enum.
+    if quant == GemmQuantMode::Fp8Ootb {
+        return Err(PyValueError::new_err(
+            "unknown GEMM quant mode: \"fp8_ootb\"",
+        ));
+    }
+    Ok(quant)
+}
+
 quant_extractor!(kv_quant, KvCacheQuantMode, "KV-cache quant mode");
 quant_extractor!(fmha_quant, FmhaQuantMode, "FMHA quant mode");
 quant_extractor!(moe_quant, MoeQuantMode, "MoE quant mode");

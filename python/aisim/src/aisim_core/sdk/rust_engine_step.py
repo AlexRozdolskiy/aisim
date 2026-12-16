@@ -2089,7 +2089,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "transfer_policy": _transfer_policy_key(database),
         # Cache-identity widening. The dtype fields above collapse distinct
         # quant modes onto one wire string (`sq`/`int8_wo` -> "int8",
-        # `fp8_ootb` -> "fp8", four 4-bit modes -> "int4", the DSv4 MoE modes
+        # four 4-bit modes -> "int4", the DSv4 MoE modes
         # -> None), and several ModelConfig fields shape the compiled op list
         # without appearing in the identity at all. Two models differing only
         # in those would otherwise share one cached handle and silently return
@@ -2173,7 +2173,7 @@ def _transfer_policy_key(database: Any) -> list[str] | None:
 
 def _raw_quant_name(value: Any) -> str | None:
     """Un-collapsed quant identity for the handle-cache key: the Python enum
-    member name (e.g. ``sq``, ``fp8_ootb``, ``w4afp8``) rather than the lossy
+    member name (e.g. ``sq``, ``int8_wo``, ``w4afp8``) rather than the lossy
     wire ``DataType`` string."""
     if value is None:
         return None
@@ -2201,7 +2201,7 @@ def _quant_to_dtype(value: Any) -> str | None:
         name = value_name.lower()
     if name in {"bfloat16", "half", "float16"}:
         return "bfloat16" if name == "bfloat16" else "float16"
-    if name in {"fp8", "fp8_ootb"}:
+    if name == "fp8":
         return "fp8"
     if name == "fp8_static":
         return "fp8_static"

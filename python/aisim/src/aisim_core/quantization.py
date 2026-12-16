@@ -28,9 +28,6 @@ class GEMMQuantMode(Enum):
     )  # fp8 with static quantization (compute_scale/scale_matrix modeled)
     sq = QuantMapping(1, 2, "sq", "int8")  # w8int8
     fp8_block = QuantMapping(1, 2, "fp8_block", "fp8")  # specific for trtllm torch ds fp8
-    fp8_ootb = QuantMapping(
-        1, 2, "fp8_ootb", "fp8"
-    )  # in future, should deprecate this mode as it's specific for trtllm trt backend
     nvfp4 = QuantMapping(9 / 16, 4, "nvfp4", "fp4")  # nvfp4 on blackwell. 1 fp8 scale per 16 nvfp4 weights.
     nvfp4_wo = QuantMapping(9 / 16, 1, "nvfp4_wo", "bfloat16")  # nvfp4 sw dequant to bf16 (non-Blackwell)
     w4a16_nvfp4 = QuantMapping(

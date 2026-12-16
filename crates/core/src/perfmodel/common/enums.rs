@@ -231,6 +231,10 @@ pub enum GemmQuantMode {
     Fp8Static,
     Sq,
     Fp8Block,
+    /// Reserved wire slot. Python operation construction and canonical configuration
+    /// reject `fp8_ootb`. It keeps its place because bincode encodes a variant by position:
+    /// removing it renumbers the three variants below it, which needs an
+    /// `ENGINE_SPEC_SCHEMA_VERSION` bump. Remove it together with that bump.
     Fp8Ootb,
     Nvfp4,
     Nvfp4Wo,
@@ -720,6 +724,22 @@ mod tests {
     #[test]
     fn database_mode_default_is_silicon() {
         assert_eq!(DatabaseMode::default(), DatabaseMode::Silicon);
+    }
+
+    #[test]
+    fn retired_gemm_mode_preserves_wire_slots() {
+        // bincode's historical discriminants are part of engine spec schema 32.
+        // Retiring a public mode must not renumber the modes after it.
+        for (mode, index) in [
+            (GemmQuantMode::Fp8Ootb, 7_u32),
+            (GemmQuantMode::Nvfp4, 8),
+            (GemmQuantMode::Nvfp4Wo, 9),
+            (GemmQuantMode::W4a16Nvfp4, 10),
+        ] {
+            let bytes = index.to_le_bytes();
+            assert_eq!(bincode::serialize(&mode).unwrap(), bytes);
+            assert_eq!(bincode::deserialize::<GemmQuantMode>(&bytes).unwrap(), mode);
+        }
     }
 
     #[test]

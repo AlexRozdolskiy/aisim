@@ -77,7 +77,7 @@ _PerOpValueWithMetadata = tuple[str, float, float, str, _MoeCommFallbackMetadata
 
 # Reuse the exact quant-mode -> Rust ``DataType`` serde-string mappers the live
 # ctypes bridge uses, so the compiled ``EngineConfig`` decodes the same way.
-# The Python quant enum names (``int8_wo`` / ``int4_wo`` / ``sq`` / ``fp8_ootb``)
+# The Python quant enum names (``int8_wo`` / ``int4_wo`` / ``sq``)
 # are NOT valid ``DataType`` variants; these mappers collapse them to the
 # accepted strings (``int8`` / ``int4`` / ...).
 from aisim_core.sdk.rust_engine_step import (
