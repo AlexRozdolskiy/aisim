@@ -1623,6 +1623,10 @@ def _materialize_engine_role(
     """Materialize one single-rank or attention-DP generalized engine."""
 
     role_config = dict(raw_config)
+    # An explicit null rank is the flat shorthand, including during the
+    # topology-aware release probe and capacity preflight below.
+    if role_config.get("rank") is None:
+        role_config.pop("rank", None)
     # New generic schemes use caller-authored capacity; leave the existing
     # Ngram/NextN capacity paths unchanged.
     requested_rank = role_config.get("rank", role_config)
@@ -2383,6 +2387,10 @@ def _materialize_engine_role(
             **rank["timing_model"],
             "config": {**rank["timing_model"]["config"], "capacity_backend_version": capacity_version},
         }
+        if "policy_systems_paths" in capacity_inputs:
+            # Standalone fitted timing stays rootless. Native capacity receives
+            # the flat hardware policy separately, including a symbolic default.
+            rank["timing_model"]["config"]["capacity_systems_paths"] = capacity_inputs["policy_systems_paths"]
         # Standalone fitted capacity now resolves hardware from these same
         # authored policy roots. Replacing rootless policy with a hardware-only
         # packaged root would reinterpret an alias under the packaged catalog.

@@ -186,6 +186,12 @@ def _resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwa
                         f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}"
                     )
                 break
+        if policy is not None and (policy.get("overrides") or {}).get(system, {}).get(backend) is not None:
+            # Frozen roles never expose next. Their selected policy is enough
+            # to reject the slot, even when the default catalog is cold/offline.
+            raise NoQueryableVersionsError(
+                f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}"
+            )
         config["backend_version"] = default_backend_version(
             system,
             backend,

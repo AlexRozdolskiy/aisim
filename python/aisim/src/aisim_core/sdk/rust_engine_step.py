@@ -1140,11 +1140,7 @@ def _snapshot_systems_paths(config: Mapping[str, Any]) -> list[str]:
         roots = tuple(
             hardware if isinstance(root, str) and root.strip().lower() == "default" else root for root in roots
         )
-    resolved = _resolve_forward_pass_systems_paths(roots, require_directories=packed is None)
-    for root in resolved:
-        if os.path.exists(root) and not os.path.isdir(root):
-            raise ValueError(f"forward-pass systems path is not a directory: {root}")
-    return resolved
+    return _resolve_forward_pass_systems_paths(roots)
 
 
 def _first_snapshot_hardware_root(roots: list[str], system: str, *, fallback_root: str | None = None) -> list[str]:

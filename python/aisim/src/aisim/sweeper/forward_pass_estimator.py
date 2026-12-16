@@ -372,12 +372,30 @@ class ForwardPassEstimatorResolver:
         space = self._search_space
         backend = sample["backend"]
         requested = space.snapshot_version_alias or space.requested_backend_version(backend)
-        if space.snapshot_version_alias is not None or any(
-            space.state_snapshot_role(role) is not None for role in resolved
+        external_snapshots = {}
+        roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+        for role in roles:
+            timing = sample.get(f"{role}_timing_model") or {}
+            config = timing.get("config") or {}
+            if (
+                timing.get("type") == "external"
+                and timing.get("provider") == "aic"
+                and (config.get("estimator_config") or {}).get("state_snapshot") is not None
+            ):
+                external_snapshots[role] = config
+        if (
+            external_snapshots
+            or space.snapshot_version_alias is not None
+            or any(space.state_snapshot_role(role) is not None for role in resolved)
         ):
             from ..afd_config import afd_worker_timing
 
-            configs = {role: spec.config for role, spec in resolved.items()}
+            configs = {**{role: spec.config for role, spec in resolved.items()}, **external_snapshots}
+            if requested is None:
+                # Candidate validation includes external snapshot timing, even
+                # though custom timing roles are absent from the estimator map.
+                # Omitted versions must probe both pools at that agreed release.
+                requested = getattr(resolved, "deployment_version", None)
             if space.snapshot_version_alias is not None:
                 configs["snapshot"] = {"backend_version": space.requested_backend_version(backend)}
             for role, topology in sample["afd_roles"].items():
@@ -405,7 +423,7 @@ class ForwardPassEstimatorResolver:
                 }
             try:
                 version = require_agreed_estimator_versions(
-                    configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in resolved}
+                    configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in roles}
                 )
             except ForwardPassEstimatorResolutionError as exc:
                 raise ForwardPassEstimatorResolutionError(

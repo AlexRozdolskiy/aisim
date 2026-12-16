@@ -337,8 +337,8 @@ struct AicTimingConfig {
     /// Internal replay-wire sizing release, separate from the restored identity.
     #[serde(default, skip_serializing)]
     capacity_backend_version: Option<String>,
-    /// Requested snapshot hardware survives replacement by packed timing provenance.
-    #[serde(skip)]
+    /// Replay-wire sizing policy, separate from self-contained timing roots.
+    #[serde(default, skip_serializing)]
     capacity_systems_paths: Option<Vec<PathBuf>>,
     #[serde(
         default = "one",
@@ -496,6 +496,15 @@ impl AicTimingConfig {
             self.fpm_interpolation.map(|method| method.as_str()),
             self.fpm_parquet_path.as_deref(),
         )?;
+        ensure!(
+            self.capacity_systems_paths.is_none()
+                || estimator_config.state_snapshot.is_some()
+                || matches!(
+                    mode,
+                    EstimationMode::FpmRegression | EstimationMode::FpmLearned
+                ),
+            "capacity_systems_paths requires snapshot or fitted timing"
+        );
         Ok(ForwardPassPerfModelConfig {
             afd_routing_location: None,
             afd_pool_role: None,
@@ -8637,6 +8646,31 @@ mod tests {
             config.backend_version = Some("unknown".into());
             config.validate_capacity_backend_version().unwrap();
         }
+    }
+
+    #[test]
+    fn standalone_capacity_wire_roots_do_not_become_timing_inputs() {
+        let mut config: AicTimingConfig = serde_json::from_value(serde_json::json!({
+            "model": "test-model", "system": "test-system", "backend": "vllm",
+            "estimation_mode": "fpm_learned", "capacity_systems_paths": ["default"]
+        }))
+        .unwrap();
+        assert_eq!(
+            config.capacity_systems_paths,
+            Some(vec![PathBuf::from("default")])
+        );
+        let request = config
+            .estimator_request(ForwardPassWorkerType::Aggregated)
+            .unwrap();
+        assert!(request.systems_paths.is_empty());
+        config.estimation_mode = Some(EstimationMode::OpLevel);
+        assert!(
+            config
+                .estimator_request(ForwardPassWorkerType::Aggregated)
+                .unwrap_err()
+                .to_string()
+                .contains("capacity_systems_paths requires snapshot or fitted timing")
+        );
     }
 
     #[test]

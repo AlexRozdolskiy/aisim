@@ -145,16 +145,6 @@ def materialize_aic_num_gpu_blocks(
 
                 _require_forward_pass_profile_memory(RustForwardPassPerfModel.normalize_config(request))
             snapshot = (request.get("estimator_config") or {}).get("state_snapshot")
-            if (
-                snapshot is None
-                and request.get("estimation_mode") in {"fpm_learned", "fpm_regression"}
-                and not timing_system_roots
-                and raw.get("systems_path")
-            ):
-                # Standalone timing needs concrete roots on the native wire,
-                # including a legacy flat root normalized by its constructor.
-                roots = raw["systems_path"]
-                request["systems_paths"] = [roots] if isinstance(roots, str) else roots
             # Normalization validates the reference and compares the configuration
             # with the snapshot's saved identity.
             resolved = RustForwardPassPerfModel.normalize_config(request) if snapshot is not None else None
@@ -307,9 +297,10 @@ def materialize_aic_num_gpu_blocks(
         snapshot_hardware = bool(roots)
         if capacity_inputs is not None:
             capacity_inputs.update(backend_version=policy["backend_version"], systems_paths=roots)
+            if snapshot is None and not timing_system_roots and raw.get("systems_path"):
+                capacity_inputs["policy_systems_paths"] = policy_roots
         if snapshot is not None:
-            # Snapshot restoration still needs authored alias policy. Standalone
-            # fitted timing keeps its constructor's resolved roots on the wire.
+            # Snapshot restoration still needs authored alias policy.
             lowered["timing_model"]["config"]["systems_paths"] = policy_roots
 
     if _materialize_profile_cache_groups(

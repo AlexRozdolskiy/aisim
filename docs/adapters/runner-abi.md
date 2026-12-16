@@ -60,6 +60,21 @@ advance between compilation and execution. A runner that reconstructs Python
 performance models can use `aisim_core.data.ensure.data_download_budget(revisions=spec.data_revisions)`
 around that preparation. These pins do not replace snapshot timing inputs.
 
+The built-in engine's internal AIC timing wire separates fitted timing from
+inferred capacity:
+
+| Internal field | Behavior |
+| --- | --- |
+| `capacity_backend_version` | Concrete release agreed for sizing, independent of a saved timing alias. |
+| `capacity_systems_paths` | Hardware/policy roots for snapshot or fitted capacity; excluded from timing-model construction. |
+
+A flat rank's `systems_path` remains a sizing input for standalone fitted
+timing. When capacity is inferred, lowering carries that choice in
+`capacity_systems_paths`, preserving a symbolic `default` for policy resolution
+and hardware-only lookup. Explicit block counts need no capacity roots or
+operation-data download. These fields are internal execution metadata, not
+public estimator configuration.
+
 `runtime_hooks` flattens adapter hook tuples in adapter insertion order.
 Each `RuntimeHookSpec` declares `(provider, kind, api_version, config)`.
 Compatibility matches all three identity fields, with exact integer version

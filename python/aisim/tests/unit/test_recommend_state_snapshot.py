@@ -6277,7 +6277,11 @@ def test_direct_standalone_fitted_replay_resolves_default_roots(
         wire = _materialize_engine_execution_spec(direct, trace_block_size=_BLOCK, record_per_request=True)
         timing = wire["spec"]["engine"]["rank"]["timing_model"]["config"]
         actual = runner.run(direct)
-        assert timing["systems_paths"] == [str(learned_default_policy)]
+        if flat_root:
+            assert timing["systems_paths"] == []
+            assert timing["capacity_systems_paths"] == ["default"]
+        else:
+            assert timing["systems_paths"] == [str(learned_default_policy)]
         assert timing["capacity_backend_version"] == "1.0"
     finally:
         runner.close()
@@ -6403,14 +6407,26 @@ def test_nested_learned_replay_compares_effective_policy_roots(tmp_path, root_fi
 
 @pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
 @pytest.mark.parametrize("fixed_snapshot_capacity", [False, True])
-def test_external_snapshot_enumeration_sizes_both_orientations(tmp_path, snapshot_role, fixed_snapshot_capacity):
+def test_external_snapshot_enumeration_sizes_both_orientations(
+    tmp_path, monkeypatch, snapshot_role, fixed_snapshot_capacity
+):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.memory import KVCacheEstimator
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
     model = _synthetic_alias_model(tmp_path)
     snapshot = _synthetic_alias_snapshot(tmp_path, model, snapshot_role, "0.32.0", backend="vllm")
     policy = _policy_root(tmp_path / "policy", current="0.32.0")
+    common = _policy_root(tmp_path / "common", current="0.35.0")
+    versions = []
+    build = KVCacheEstimator.from_request
+
+    def record(cls, model, system, backend, backend_version=None, **kwargs):
+        versions.append(backend_version)
+        return build(model, system, backend, backend_version=backend_version, **kwargs)
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(record))
     companion = "decode" if snapshot_role == "prefill" else "prefill"
     config = SmartSearchConfig(
         search_space={
@@ -6420,7 +6436,7 @@ def test_external_snapshot_enumeration_sizes_both_orientations(tmp_path, snapsho
             "backend_version": "current",
             "deployment_mode": ["disagg"],
             "gpu_budget": 2,
-            "systems_paths": [str(policy)],
+            "systems_paths": [str(common)],
             **({f"{snapshot_role}_num_gpu_blocks": 1024} if fixed_snapshot_capacity else {}),
             f"{snapshot_role}_timing_model": {
                 "type": "external",
@@ -6444,6 +6460,7 @@ def test_external_snapshot_enumeration_sizes_both_orientations(tmp_path, snapsho
     [pair] = branch.parallel_configs
     assert pair.prefill.shape.tp == pair.decode.shape.tp == 1
     assert pair.prefill.replicas == pair.decode.replicas == 1
+    assert versions and set(versions) == {"0.32.0"}
 
 
 @pytest.mark.parametrize("disagree", [False, True])
@@ -6845,7 +6862,7 @@ def test_rootless_recorded_capacity_needs_no_version_slot(tmp_path, monkeypatch,
             runner.close()
 
 
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("nested", [False, True, None])
 @pytest.mark.parametrize("inferred_capacity", [False, True])
 def test_multi_root_replay_applies_rank_options_once(tmp_path, nested, inferred_capacity):
     from aisim.runner import _materialize_engine_execution_spec
@@ -6883,6 +6900,8 @@ def test_multi_root_replay_applies_rank_options_once(tmp_path, nested, inferred_
     if nested:
         identity = {key: args.pop(key) for key in ("aic_model_path", "aic_system", "aic_tp_size")}
         args = {**identity, "rank": args}
+    elif nested is None:
+        args["rank"] = None
     deployment = BackendDeploymentSpec(
         deployment_mode="agg", backend="vllm", backend_version="current", agg_engine_args=args, num_workers=1
     )
@@ -7020,3 +7039,156 @@ def test_external_snapshot_candidate_checks_requested_release(tmp_path, requeste
         with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
             resolver.resolve_candidate(sample)
     assert space.agg_timing_model["config"] == original
+
+
+@pytest.mark.parametrize("root_kind", ["missing", "file", "broken-symlink"])
+def test_packed_capacity_rejects_invalid_explicit_hardware_root(packed_capacity_request, tmp_path, root_kind):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _ = packed_capacity_request
+    path = raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["state_snapshot"]["path"]
+    root = tmp_path / "hardware"
+    if root_kind == "file":
+        root.touch()
+    elif root_kind == "broken-symlink":
+        root.symlink_to(tmp_path / "missing", target_is_directory=True)
+    config = {**_snapshot_config(path), "systems_paths": [str(root)]}
+    with pytest.raises(ValueError, match="not a directory"):
+        materialize_aic_num_gpu_blocks(
+            {
+                "timing_model": {"type": "external", "provider": "aic", "config": config},
+                "block_size": _BLOCK,
+                "max_model_len": 256,
+            }
+        )
+
+
+@pytest.mark.parametrize("explicit_capacity", [False, True])
+def test_standalone_fitted_capacity_ignores_flat_hardware_default(tmp_path, monkeypatch, explicit_capacity):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim.sweeper.replay import BackendDeploymentSpec, ReplaySpec
+
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
+    for name in ("AISIM_OP_LATENCY_LOCAL", "AISIM_OP_LATENCY_DATASET", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    config = {
+        "model": model,
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "backend_version": "0.32.0",
+        "worker_type": "aggregated",
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    raw = {
+        "timing_model": {"type": "external", "provider": "aic", "config": config},
+        "systems_path": "default",
+        "block_size": _BLOCK,
+        "max_model_len": 256,
+        **({"num_gpu_blocks": 1024} if explicit_capacity else {}),
+    }
+    lowered = materialize_aic_num_gpu_blocks(raw)
+    assert lowered["num_gpu_blocks"] == 1024 if explicit_capacity else lowered["num_gpu_blocks"] > 0
+    assert lowered["timing_model"]["config"]["systems_paths"] == []
+    spec = ReplaySpec(
+        backend_deployment=BackendDeploymentSpec(
+            deployment_mode="agg", backend="vllm", backend_version="0.32.0", agg_engine_args=raw, num_workers=1
+        ),
+        workload={"isl": 128, "osl": 16, "request_count": 8},
+        goal={"target": "throughput"},
+        concurrency=1,
+    )
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    timing = wire.get("spec", wire)["engine"]["rank"]["timing_model"]["config"]
+    assert timing["systems_paths"] == []
+    if not explicit_capacity:
+        assert timing["capacity_systems_paths"] == ["default"]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
+@pytest.mark.parametrize("requested", [None, "0.5.21", "current"])
+def test_external_snapshot_release_constrains_afd_pools(tmp_path, snapshot_role, requested):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.replay import ReplaySpec
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _ = _snapshot_with_afd_companion(tmp_path, snapshot_version="0.5.21")
+    pool_policy = Path(raw["engine"]["systems_paths"][0]) / "query_versions.yaml"
+    pool_policy.write_text("defaults: {sglang: {current: '0.5.23', previous: '0.5.21'}}\n")
+    model = raw["engine"]["model"]
+    if snapshot_role == "decode":
+        raw["engine"]["workers"] = {
+            "decode": raw["engine"]["workers"]["prefill"],
+            "prefill": raw["engine"]["workers"]["decode"],
+        }
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.5.21")
+    else:
+        snapshot = tmp_path / "prefill-snapshot"
+    policy = Path(raw["engine"]["workers"][snapshot_role]["timing"]["systems_paths"][0])
+    (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.21'}}\n")
+    external = {
+        "type": "external",
+        "provider": "aic",
+        "config": {**_snapshot_config(snapshot), "systems_paths": [str(policy)]},
+    }
+    # Lower the AFD topology with a custom timing role, then supply its legacy
+    # external AIC timing. It is intentionally outside the estimator map.
+    raw["engine"]["workers"][snapshot_role]["timing"] = {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}
+    raw["engine"].pop("backend_version")
+    afd_role = "decode" if snapshot_role == "prefill" else "prefill"
+    for name in ("n_a_nodes", "n_f_nodes"):
+        raw["engine"]["workers"][afd_role]["afd"].pop(name)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 17
+    smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    smart = smart.model_copy(
+        update={
+            "search_space": smart.search_space.model_copy(
+                update={
+                    f"{snapshot_role}_timing_model": external,
+                    "backend_version": requested,
+                    "kv_transfer_bytes_per_token": 1024,
+                }
+            )
+        }
+    )
+    smart = type(smart).model_validate(smart.model_dump(mode="json"))
+    [branch] = enumerate_branches(smart)
+    suggestion = RandomBranchSampler(branch, seed=7).suggest(1)[0]
+    sample = unroll_sample(
+        search_space=smart.search_space, selection=suggestion.selection, parallel_config=suggestion.parallel_config
+    )
+    resolver = ForwardPassEstimatorResolver(smart.search_space)
+    estimators = resolver.resolve_candidate(sample)
+    assert snapshot_role not in estimators
+    assert estimators.deployment_version == "0.5.21"
+    if requested == "current":
+        with pytest.raises(ForwardPassEstimatorResolutionError, match="AFD/snapshot"):
+            resolver.resolve_afd_version(sample, estimators)
+        return
+    version = resolver.resolve_afd_version(sample, estimators)
+    assert version == "0.5.21"
+    deployment = build_backend_deployment(sample, backend_version=version, forward_pass_estimators=estimators)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        spec = ReplaySpec(
+            backend_deployment=deployment,
+            workload={"isl": 128, "osl": 16, "request_count": 8},
+            goal={"target": "throughput"},
+            concurrency=1,
+        )
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()

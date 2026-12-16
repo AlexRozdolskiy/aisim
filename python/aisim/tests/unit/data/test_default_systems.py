@@ -1840,3 +1840,24 @@ def test_legacy_local_policy_cannot_reuse_a_different_composed_lookup(
     with pytest.raises(MissingDataError, match="legacy local query_versions differs"):
         ds.default_systems_path()
     assert (first / "query_versions.yaml").read_bytes() == original_lookup
+
+
+def test_mixed_default_frozen_next_rejects_before_reading_catalog(tmp_path, monkeypatch):
+    from aisim_core.sdk.perf_database import NoQueryableVersionsError
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (custom / "query_versions.yaml").write_text(
+        "defaults: {vllm: {current: '2.0'}}\noverrides: {a100_sxm: {vllm: {current: '1.0'}}}\n"
+    )
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    config = {
+        "system": "a100_sxm",
+        "backend": "vllm",
+        "backend_version": "next",
+        "systems_paths": [str(custom), "default"],
+    }
+    with pytest.raises(NoQueryableVersionsError, match="next"):
+        resolve_estimator_policy_alias(config, "decode")
