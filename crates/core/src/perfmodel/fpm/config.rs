@@ -795,7 +795,7 @@ impl ForwardPassPerfModelConfig {
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
         if let Some(visual) = &self.estimator_config.visual_language_steps {
-            if self.backend != BackendKind::Vllm
+            if !matches!(self.backend, BackendKind::Vllm | BackendKind::Sglang)
                 || self.worker_type != ForwardPassWorkerType::Aggregated
                 || self.attention_dp != 1
                 || self.estimation_mode != EstimationMode::FpmInterpolation
@@ -805,7 +805,7 @@ impl ForwardPassPerfModelConfig {
                     != super::FpmInterpolationMethod::Direct
             {
                 return Err(invalid_config(
-                    "visual_language_steps requires aggregated vLLM DP1, SILICON, explicit direct FPM and no fallback",
+                    "visual_language_steps requires aggregated vLLM or SGLang DP1, SILICON, explicit direct FPM and no fallback",
                 ));
             }
             if self.fpm_profile.is_some() || self.fpm_checkpoint_source.is_some() {

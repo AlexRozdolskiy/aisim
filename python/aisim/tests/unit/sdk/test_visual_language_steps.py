@@ -127,10 +127,49 @@ def test_visual_language_selection_rejects_mismatched_config(library):
     config, _, _ = library
     with pytest.raises(ValueError, match="scope does not match"):
         RustForwardPassPerfModel.best_available(config | {"tp": 2})
-    with pytest.raises(ValueError, match="requires aggregated vLLM DP1"):
+    with pytest.raises(ValueError, match="requires aggregated vLLM or SGLang DP1"):
         RustForwardPassPerfModel.best_available(config | {"estimation_mode": "auto"})
     with pytest.raises(ValueError, match="omit fpm_profile"):
         RustForwardPassPerfModel.best_available(config | {"fpm_profile": {"model": config["model"]}})
     config["estimator_config"]["visual_language_steps"]["sha256"] = "0" * 64
     with pytest.raises(PerfDataNotAvailableError, match="SHA-256"):
         RustForwardPassPerfModel.best_available(config)
+
+
+def test_sglang_visual_decode_binds_backend_and_full_singleton_route(library, tmp_path):
+    config, scope, route = library
+    scope = scope | {"clock": "sglang_visual_decode_runner_cuda_v1", "kv_cache_dtype": "bfloat16"}
+    route = route | {
+        "cohort": "c1",
+        "slots": [route["slots"][1]],
+        "padded_tokens": 1,
+        "padded_requests": 1,
+    }
+    path = tmp_path / "sglang-visual-decode.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "schema_version": [1],
+                "scope_json": [json.dumps(scope)],
+                "route_json": [json.dumps(route)],
+                "latency_ms": [3.5],
+            }
+        ),
+        path,
+    )
+    config["kvcache_quant_mode"] = "bfloat16"
+    config["estimator_config"]["visual_language_steps"] = {
+        "path": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    with pytest.raises(ValueError, match="scope does not match"):
+        RustForwardPassPerfModel.best_available(config)
+    with closing(RustForwardPassPerfModel.best_available(config | {"backend": "sglang"})) as model:
+        assert model.estimate_visual_language_step_ms({"scope": scope, "route": route}) == 3.5
+        with pytest.raises(ValueError, match="one FULL graph Decode slot"):
+            model.estimate_visual_language_step_ms({"scope": scope, "route": route | {"graph_mode": "none"}})
+        with pytest.raises(PerfDataNotAvailableError):
+            model.estimate_visual_language_step_ms({"scope": scope, "route": route | {"conditioning_sha256": "4" * 64}})
+        saved = model.diagnostics()["provenance"]["config"]
+    with closing(RustForwardPassPerfModel.best_available(saved)) as reopened:
+        assert reopened.estimate_visual_language_step_ms({"scope": scope, "route": route}) == 3.5

@@ -898,12 +898,13 @@ class RustForwardPassPerfModel:
         return json.loads(self._inner.estimate_forward_pass_detailed(_json_dumps(metrics)))
 
     def estimate_visual_language_step_ms(self, query: Mapping[str, Any]) -> float:
-        """Return the measured language-forward CUDA interval for the exact visual route.
+        """Return the measured CUDA interval for the exact visual language route.
 
         Select the library with ``estimator_config.visual_language_steps``. The
         query takes ``scope`` and ``route``, including the graph padding and the
-        ordered request slots. The interval excludes image encoding, sampling
-        and host time. A measurement miss raises ``PerfDataNotAvailableError``.
+        ordered request slots. Its clock identifies the vLLM language forward or the
+        SGLang Decode runner. The interval excludes image encoding, sampling and host
+        time. A measurement miss raises ``PerfDataNotAvailableError``.
         """
         return self._inner.estimate_visual_language_step_ms(_json_dumps(query))
 

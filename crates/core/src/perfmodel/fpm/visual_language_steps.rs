@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact vLLM visual-context language forward timing, with encoder and sampler excluded.
+//! Exact visual-context CUDA timing, with backend-specific interval boundaries.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
@@ -9,10 +9,16 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::AicError;
 use crate::perfmodel::perf_database::parquet_loader::PerfReader;
+use crate::{AicError, BackendKind};
 
-const CLOCK: &str = "vllm_visual_language_forward_cuda_v1";
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+enum VisualLanguageClock {
+    #[serde(rename = "vllm_visual_language_forward_cuda_v1")]
+    VllmLanguageForward,
+    #[serde(rename = "sglang_visual_decode_runner_cuda_v1")]
+    SglangDecodeRunner,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +27,7 @@ pub(crate) struct VisualLanguageStepScope {
     pub(crate) model: String,
     pub(crate) model_revision: String,
     pub(crate) backend_version: String,
-    clock: String,
+    clock: VisualLanguageClock,
     pub(crate) kv_cache_dtype: String,
     pub(crate) weight_quantization: String,
     graph_config_sha256: String,
@@ -106,6 +112,8 @@ impl VisualLanguageSteps {
                 return Err(invalid("unsupported Parquet schema_version; expected 1"));
             }
             let scope: VisualLanguageStepScope = parse(row.str(scope)?, "scope_json")?;
+            let route: Route = parse(row.str(route)?, "route_json")?;
+            scope.validate_route(&route)?;
             if let Some(expected) = &library_scope {
                 if expected != &scope {
                     return Err(invalid("Parquet rows have different scopes"));
@@ -114,8 +122,6 @@ impl VisualLanguageSteps {
                 scope.validate()?;
                 library_scope = Some(scope);
             }
-            let route: Route = parse(row.str(route)?, "route_json")?;
-            route.validate()?;
             let latency = row.f64(latency)?;
             if !latency.is_finite() || latency <= 0.0 {
                 return Err(invalid("latency_ms must be finite and positive"));
@@ -140,7 +146,7 @@ impl VisualLanguageSteps {
     pub(crate) fn estimate_latency_ms(&self, query_json: &str) -> Result<f64, AicError> {
         let query: Query = parse(query_json, "query")?;
         query.scope.validate()?;
-        query.route.validate()?;
+        query.scope.validate_route(&query.route)?;
         if query.scope != self.scope {
             return Err(AicError::FpmQueryUnsupported(
                 "visual language query does not match the measured scope".into(),
@@ -155,6 +161,13 @@ impl VisualLanguageSteps {
 }
 
 impl VisualLanguageStepScope {
+    pub(crate) fn backend(&self) -> BackendKind {
+        match self.clock {
+            VisualLanguageClock::VllmLanguageForward => BackendKind::Vllm,
+            VisualLanguageClock::SglangDecodeRunner => BackendKind::Sglang,
+        }
+    }
+
     fn validate(&self) -> Result<(), AicError> {
         if [
             &self.system,
@@ -168,11 +181,6 @@ impl VisualLanguageStepScope {
         .any(|value| value.trim().is_empty())
         {
             return Err(invalid("scope identity fields must be nonempty"));
-        }
-        if self.clock != CLOCK {
-            return Err(invalid(
-                "scope clock must be vllm_visual_language_forward_cuda_v1",
-            ));
         }
         if !is_sha256(&self.graph_config_sha256) {
             return Err(invalid(
@@ -194,6 +202,44 @@ impl VisualLanguageStepScope {
         .contains(&0)
         {
             return Err(invalid("scope topology counts must be positive"));
+        }
+        if self.clock == VisualLanguageClock::SglangDecodeRunner
+            && [
+                topology.tp,
+                topology.pp,
+                topology.cp,
+                topology.dcp,
+                topology.moe_tp,
+                topology.moe_ep,
+            ]
+            .iter()
+            .any(|&count| count != 1)
+        {
+            return Err(invalid(
+                "SGLang Decode runner timing requires a singleton topology",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_route(&self, route: &Route) -> Result<(), AicError> {
+        route.validate()?;
+        if self.clock == VisualLanguageClock::SglangDecodeRunner
+            && (route.cohort != "c1"
+                || route.graph_mode != GraphMode::Full
+                || route.padded_tokens != 1
+                || route.padded_requests != 1
+                || !matches!(
+                    &route.slots[..],
+                    [Slot {
+                        phase: Phase::Decode,
+                        ..
+                    }]
+                ))
+        {
+            return Err(invalid(
+                "SGLang Decode runner timing requires one FULL graph Decode slot",
+            ));
         }
         Ok(())
     }
@@ -289,7 +335,7 @@ mod tests {
     fn scope() -> Value {
         json!({
             "system": "fixture-gpu", "model": "fixture/VisualModel", "model_revision": "fixture-revision",
-            "backend_version": "fixture", "clock": CLOCK, "kv_cache_dtype": "fp8_e4m3",
+            "backend_version": "fixture", "clock": "vllm_visual_language_forward_cuda_v1", "kv_cache_dtype": "fp8_e4m3",
             "weight_quantization": "nvfp4", "graph_config_sha256": "a".repeat(64),
             "topology": {"tp": 1, "pp": 1, "dp": 1, "cp": 1, "dcp": 1, "moe_tp": 1, "moe_ep": 1}
         })

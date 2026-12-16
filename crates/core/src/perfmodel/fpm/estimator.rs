@@ -25,7 +25,7 @@ pub struct EstimatorConfig {
     /// Kept outside learned fitting controls to preserve their binary checkpoints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporary_mixed_composition: Option<TemporaryMixedCompositionConfig>,
-    /// Exact language-forward CUDA measurements for a visual vLLM workload.
+    /// Exact CUDA measurements for a visual language workload and its clock.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visual_language_steps: Option<VisualLanguageStepConfig>,
     /// Restore tuned state written by `ForwardPassPerfModel::save_state_snapshot`.

@@ -870,7 +870,8 @@ impl ForwardPassPerfModel {
                 .moe_quant_mode
                 .as_deref()
                 .or(config.gemm_quant_mode.as_deref());
-            if config.model != scope.model
+            if config.backend != scope.backend()
+                || config.model != scope.model
                 || config.system != scope.system
                 || config.backend_version.as_deref() != Some(scope.backend_version.as_str())
                 || config.kvcache_quant_mode.as_deref() != Some(scope.kv_cache_dtype.as_str())
@@ -926,8 +927,9 @@ impl ForwardPassPerfModel {
         Self::select(config, registered)
     }
 
-    /// Predict one exact image-conditioned vLLM language forward in milliseconds.
+    /// Predict one exact image-conditioned language interval in milliseconds.
     /// The query carries the measured scope and the ordered, graph-padded route.
+    /// Its clock identifies the vLLM language forward or SGLang Decode runner boundary.
     /// Image encoding, sampling and host time are outside this clock.
     pub fn estimate_visual_language_step_ms(&self, query_json: &str) -> Result<f64, AicError> {
         let ForwardPassPerfMode::VisualLanguageSteps(steps) = &self.mode else {

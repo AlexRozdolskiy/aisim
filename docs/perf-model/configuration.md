@@ -432,7 +432,8 @@ fields report their nested paths. The supported namespaces are:
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
 - `visual_language_steps`: absent by default. Pins a local Parquet library of
-  exact, image-conditioned vLLM language forwards for an aggregated DP1 model.
+  exact, image-conditioned vLLM language forwards or SGLang singleton Decode
+  runner measurements for an aggregated DP1 model.
   Use explicit direct FPM in SILICON mode, deny fallback, and disable correction.
   Query the model returned by `best_available` with
   `estimate_visual_language_step_ms`.
@@ -714,10 +715,16 @@ For direct measurement coverage see [Whole-forward FPM](methods/whole-forward.md
 
 ### Exact visual language forwards
 
-The visual language library measures the language-forward CUDA interval for an
-image-conditioned workload. Image encoding, sampling and host time are outside
-the interval. The library uses the `vllm_visual_language_forward_cuda_v1` clock.
-Its columns are `schema_version` (Int64, currently 1), `scope_json` and
+The visual language library records measured CUDA intervals for an
+image-conditioned workload. Both clocks exclude image encoding, sampling,
+and host time.
+
+| Clock | Measured scope |
+| --- | --- |
+| `vllm_visual_language_forward_cuda_v1` | vLLM language-forward CUDA work, with the recorded graph and ordered slots. |
+| `sglang_visual_decode_runner_cuda_v1` | Stock SGLang Decode runner CUDA work, including work before and around the graph replay. Requires a singleton topology and one FULL-graph Decode slot. |
+
+The columns are `schema_version` (Int64, currently 1), `scope_json` and
 `route_json` (UTF-8), and `latency_ms` (Float64). Each row shares the same
 scope and records one route.
 
