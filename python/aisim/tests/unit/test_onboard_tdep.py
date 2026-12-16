@@ -369,6 +369,43 @@ def test_validate_fpm_context_extent_is_unavailable_without_a_profile_deployment
     ]
 
 
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("missing", "the published FPM timing table is missing"),
+        ("missing_column", "the published FPM timing table has an invalid model_path column"),
+        ("invalid_type", "the published FPM timing table has an invalid total_kv_read_tokens column"),
+        ("null_coordinate", "the published FPM timing table has an invalid batch_size column"),
+    ],
+)
+def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, monkeypatch, problem, reason):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    write = _extent_rows(tmp_path, monkeypatch)
+    request = _request(tensor_parallel=4, attention_data_parallel=2, moe_expert_parallel=8)
+    if problem != "missing":
+        write("decode", 1, 0, 262144)
+        path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
+        table = pq.read_table(path)
+        if problem == "missing_column":
+            table = table.drop(["model_path"])
+        elif problem == "invalid_type":
+            index = table.schema.get_field_index("total_kv_read_tokens")
+            table = table.set_column(index, "total_kv_read_tokens", pa.array(["262144"]))
+        else:
+            index = table.schema.get_field_index("batch_size")
+            table = table.set_column(index, "batch_size", pa.array([None], type=pa.int64()))
+        pq.write_table(table, path)
+
+    extent = _context_extent(request, tmp_path)
+
+    assert extent["decode"]["max_request_context_tokens"] is None
+    assert _mark_extent(request, extent) == [f"the context extent is unavailable: {reason}"]
+
+
 def test_sweeper_enumerates_tdep_workers_of_an_onboarded_profile():
     from aisim.sweeper.model_hw import parallel_configs_for
 

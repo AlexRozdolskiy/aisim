@@ -2017,6 +2017,24 @@ def test_k31_activation_candidate_requires_exact_source_map(tmp_path, worker_typ
         runtime_probe.build_runtime_probe_plan("k31", launch, bundle)
 
 
+def test_probe_forwards_kubernetes_placement_to_the_generator():
+    from collector.fpm_forward.runtime_probe import probe_generator_overrides
+
+    overrides = probe_generator_overrides(
+        {
+            "deployment": {
+                "image": "example.invalid/runtime:latest",
+                "compute_domain_claim_template": "shared-channel",
+                "nvlink_clique_label": "example.com/clique",
+            }
+        }
+    )
+
+    k8s = overrides["K8sConfig"]
+    assert k8s["fpm_compute_domain_claim_template"] == "shared-channel"
+    assert k8s["fpm_nvlink_clique_label"] == "example.com/clique"
+
+
 def test_probe_environment_roundtrip_preserves_supplementary_unicode(tmp_path):
     import subprocess
     import sys

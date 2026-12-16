@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from aisim.config.common import PositiveFiniteFloat, PositiveStrictInt, StrictModel, load_yaml
+from aisim.fpm_contract import FPM_K8S_DNS_SUBDOMAIN, FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH, FPM_K8S_LABEL_KEY
 from aisim.fpm_profile import FpmModelProfile
 
 AGENTX_REFERENCE_CONTEXT = 256000
@@ -256,11 +257,18 @@ class FPMDeployment(StrictModel):
     image_pull_secret: str | None = Field(default=None, pattern=rf"^{_DNS_SUBDOMAIN}$", max_length=253)
     # ResourceClaimTemplate of an existing ComputeDomain for multi-node MNNVL workers; omitted keeps the
     # ComputeDomain that the generated manifest owns.
-    compute_domain_claim_template: str | None = Field(default=None, pattern=rf"^{_DNS_SUBDOMAIN}$", max_length=253)
-    # Node label key of the NVLink clique that every pod of a multi-node MNNVL worker must share.
-    nvlink_clique_label: str | None = Field(
-        default=None, pattern=rf"^(?:{_DNS_SUBDOMAIN}/)?[A-Za-z0-9](?:[-A-Za-z0-9_.]{{0,61}}[A-Za-z0-9])?$"
+    compute_domain_claim_template: str | None = Field(
+        default=None, pattern=rf"^{FPM_K8S_DNS_SUBDOMAIN}$", max_length=FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
     )
+    # Node label key of the NVLink clique that every pod of a multi-node MNNVL worker must share.
+    nvlink_clique_label: str | None = Field(default=None, pattern=rf"^{FPM_K8S_LABEL_KEY}$")
+
+    @field_validator("nvlink_clique_label")
+    @classmethod
+    def _clique_label_prefix(cls, value: str | None) -> str | None:
+        if value is not None and len(value.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH:
+            raise ValueError(f"Kubernetes label prefix must be at most {FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH} characters")
+        return value
 
     @field_validator("extra_env")
     @classmethod

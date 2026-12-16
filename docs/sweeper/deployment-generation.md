@@ -558,11 +558,13 @@ complete resolved `python3 -m dynamo.vllm ...` command.
 `Workers.agg.gpus_per_worker` is the total GPU count for the one worker replica.
 When that topology exceeds `NodeConfig.num_gpus_per_node`, the generator emits
 the selected multinode workload and divides the GPU limit across its Pods. The
-total must divide evenly across the resolved node count, and `TP * PP * DP` must
-match it. Multinode DP must divide evenly across nodes and uses the `mp`
-data-parallel backend. Select `lws` for a cluster with LeaderWorkerSet, or
-`grove` for a cluster with Grove. The Collector exposes the same choice as
-`--fpm-orchestrator`.
+total must divide evenly across the resolved node count, and `TP * PP * DP * PCP`
+must match it. PCP is prefill context parallelism. Multinode DP uses the `mp`
+data-parallel backend. If each DP rank fits on one node, the DP size must divide
+evenly across the nodes. If a DP rank spans nodes, that rank must fill a whole
+number of nodes. For example, TP8 × DP2 uses four nodes with four GPUs each.
+Select `lws` for a cluster with LeaderWorkerSet, or `grove` for a cluster with
+Grove. The Collector exposes the same choice as `--fpm-orchestrator`.
 
 For a one-node engine launch, apply the Pod, wait for it to become ready, and
 stage both scripts in the same directory before invoking the launcher by path:

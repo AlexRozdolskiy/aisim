@@ -3374,19 +3374,17 @@ def test_kv_seed_regime_is_legacy_without_kvwarm_block_and_na_for_prefill(tmp_pa
     assert {row["kv_seed_regime"] for row in prefill_rows} == {"n/a"}
 
 
+@pytest.mark.parametrize("strategy", ["pure_tp", "tdep"])
 @pytest.mark.parametrize(
     "kvwarm",
     [None, {"enabled": True, "warm_eligible": False, "skip_reason": "prefix_caching_disabled"}],
 )
-def test_native_validation_rejects_pure_tp_without_real_kv_warmup(tmp_path, kvwarm):
-    """pure_tp is a warm-required strategy; neither a legacy artifact nor a
-    warm-ineligible result may be published for that rendered protocol."""
-
+def test_native_validation_rejects_required_decode_without_real_kv_warmup(tmp_path, kvwarm, strategy):
     plan, cell, cell_dir = _synthetic_decode_cell(
         tmp_path,
         kvwarm=kvwarm,
         markers=("kvwarm_fake_fallback", "kvwarm_fake_fallback"),
-        parallel_strategy="pure_tp",
+        parallel_strategy=strategy,
     )
 
     with pytest.raises(ValueError, match=r"required KV warm-up metadata|protocol mismatch"):
@@ -3886,6 +3884,34 @@ def test_generator_overrides_reject_malformed_model_cache():
         _load_generator_overrides(args)
 
 
+@pytest.mark.parametrize("from_file", [False, True])
+def test_generator_overrides_accept_kubernetes_placement_fields(tmp_path, from_file):
+    from collector.fpm_forward.entry import _load_generator_overrides
+
+    fields = {
+        "fpm_compute_domain_claim_template": "shared-channel",
+        "fpm_nvlink_clique_label": "example.com/clique",
+    }
+    path = tmp_path / "generator.yaml"
+    if from_file:
+        path.write_text(json.dumps({"K8sConfig": fields}))
+    args = argparse.Namespace(
+        generator_config=path if from_file else None,
+        generator_set=None if from_file else [f"K8sConfig.{name}={value}" for name, value in fields.items()],
+        generator_dynamo_version=None,
+        generated_config_version=None,
+        namespace=None,
+        transport=None,
+        image_pull_secret=None,
+        model_cache=None,
+    )
+
+    assert _load_generator_overrides(args) == {"K8sConfig": fields}
+    args.generator_set = ["K8sConfig.unknown_placement_field=value"]
+    with pytest.raises(ValueError, match="unknown_placement_field"):
+        _load_generator_overrides(args)
+
+
 def test_formal_database_requires_family_measured_version_in_curated_tree(tmp_path, monkeypatch):
     """Default publication targets <system>/<backend>/<version> (the fpm
     forward-model consumer's path), but only for versions the curated tree
@@ -3957,6 +3983,8 @@ def test_curated_systems_root_resolves_to_the_sdk_default_tree():
 def _args_cell(workload_kind: str, parallel_strategy: str = "tep") -> FPMCell:
     if parallel_strategy == "pure_tp":
         topology = ParallelTopology(tp=4, pp=1, dp=1, moe_tp=4, moe_ep=1, cp=1)
+    elif parallel_strategy == "tdep":
+        topology = ParallelTopology(tp=2, pp=1, dp=2, moe_tp=1, moe_ep=4, cp=1)
     elif parallel_strategy == "tp":
         topology = ParallelTopology(tp=4, pp=1, dp=1, moe_tp=1, moe_ep=1, cp=1)
     else:
@@ -4035,7 +4063,7 @@ def _cell_cli_args(workload_kind: str, parallel_strategy: str = "tep") -> list[s
     return merged["params"]["agg"]["extra_cli_args"]
 
 
-@pytest.mark.parametrize("strategy", ["tep", "dep", "pure_tp"])
+@pytest.mark.parametrize("strategy", ["tep", "dep", "pure_tp", "tdep"])
 def test_kvwarm_decode_cells_keep_prefix_caching_and_async_overlap(strategy):
     """Warm-required MoE decode keeps engine defaults.
 
@@ -4070,6 +4098,18 @@ def test_fake_kv_decode_cells_still_disable_prefix_caching():
 
     assert "--no-enable-prefix-caching" in args
     assert "--no-async-scheduling" not in args
+
+
+def test_tdep_decode_rejects_explicit_prefix_caching_disable():
+    from dataclasses import replace
+
+    from collector.fpm_forward.runner import _cell_generator_overrides
+
+    policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+    cell = replace(_args_cell("decode", "tdep"), backend_policy=BackendPolicy("explicit", policy, {}))
+
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        _cell_generator_overrides(_args_plan(), cell, {})
 
 
 def test_prefill_cells_keep_prefix_caching_for_seeded_kv_reads():

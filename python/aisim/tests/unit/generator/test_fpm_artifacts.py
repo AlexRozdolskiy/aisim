@@ -2021,24 +2021,33 @@ def test_fpm_multinode_mnnvl_pods_share_one_compute_domain_and_clique():
         assert term["labelSelector"]["matchLabels"].items() <= labels.items()
 
 
-def test_fpm_multinode_mnnvl_claims_a_configured_compute_domain_template():
+@pytest.mark.parametrize("template", ["shared-nvl72-channel", "a" * 64])
+def test_fpm_multinode_mnnvl_claims_a_configured_compute_domain_template(template):
     params = _tdep_params(4, 4)
-    params["K8sConfig"]["fpm_compute_domain_claim_template"] = "shared-nvl72-channel"
+    params["K8sConfig"]["fpm_compute_domain_claim_template"] = template
     params["K8sConfig"]["fpm_nvlink_clique_label"] = "example.com/clique"
     artifacts = _render(params)
     assert [document["kind"] for document in _k8s_documents(artifacts)] == ["LeaderWorkerSet"]
     spec = _k8s_document(artifacts, "LeaderWorkerSet")["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
-    assert spec["resourceClaims"] == [
-        {"name": "compute-domain-channel", "resourceClaimTemplateName": "shared-nvl72-channel"}
-    ]
+    assert spec["resourceClaims"] == [{"name": "compute-domain-channel", "resourceClaimTemplateName": template}]
     (term,) = spec["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
     assert term["topologyKey"] == "example.com/clique"
 
 
-def test_fpm_rejects_invalid_compute_domain_claim_template():
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("fpm_compute_domain_claim_template", "Bad_Name"),
+        ("fpm_compute_domain_claim_template", "a..b"),
+        ("fpm_nvlink_clique_label", "bad key"),
+        ("fpm_nvlink_clique_label", "a..b/clique"),
+        ("fpm_nvlink_clique_label", f"{'abc.' * 64}com/clique"),
+    ],
+)
+def test_fpm_rejects_invalid_placement_names(field, value):
     params = _tdep_params(4, 2)
-    params["K8sConfig"]["fpm_compute_domain_claim_template"] = "Bad_Name"
-    with pytest.raises(ValueError, match="fpm_compute_domain_claim_template"):
+    params["K8sConfig"][field] = value
+    with pytest.raises(ValueError, match=field):
         _render(params)
 
 

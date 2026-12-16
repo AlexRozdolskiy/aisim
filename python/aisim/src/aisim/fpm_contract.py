@@ -53,6 +53,12 @@ import fnmatch
 from pathlib import PurePosixPath
 from typing import Any
 
+# Kubernetes limits the whole DNS subdomain and the name part of a label key.
+_KUBERNETES_DNS_COMPONENT = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+FPM_K8S_DNS_SUBDOMAIN = rf"{_KUBERNETES_DNS_COMPONENT}(?:\.{_KUBERNETES_DNS_COMPONENT})*"
+FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH = 253
+FPM_K8S_LABEL_KEY = rf"(?:{FPM_K8S_DNS_SUBDOMAIN}/)?[A-Za-z0-9](?:[-A-Za-z0-9_.]{{0,61}}[A-Za-z0-9])?"
+
 # Schema versions of the native benchmark result envelope written by Dynamo's
 # InstrumentedScheduler (PR 11509). Schema 2 is the latency-only envelope.
 # Schema 3 adds a ``power`` block to every FPM and is written only when the

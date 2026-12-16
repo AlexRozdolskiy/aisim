@@ -82,6 +82,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     reads ``total_kv_read_tokens`` and adds ``total_prefill_tokens``; decode reads ``total_kv_read_tokens``.
     """
 
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     extent: dict[str, Any] = {"context_length": request.search.context_length}
@@ -98,9 +99,23 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         "systems/data", deployment.system, deployment.backend, deployment.backend_version, "fpm_forward_perf.parquet"
     )
     if not path.is_file():
+        extent["unavailable"] = "the published FPM timing table is missing"
         return extent
+    required = {
+        "model_path": lambda dtype: dtype in (pa.string(), pa.large_string()),
+        "workload_kind": lambda dtype: dtype in (pa.string(), pa.large_string()),
+        "batch_size": pa.types.is_integer,
+        "total_kv_read_tokens": pa.types.is_integer,
+        "total_prefill_tokens": pa.types.is_integer,
+    }
     try:
-        rows = pq.read_table(path).to_pylist()
+        table = pq.read_table(path)
+        for name, check_type in required.items():
+            index = table.schema.get_field_index(name)
+            if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        rows = table.to_pylist()
     except (OSError, ValueError) as error:
         # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
         extent["unavailable"] = f"the published FPM rows could not be read: {error}"
