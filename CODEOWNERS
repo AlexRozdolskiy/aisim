@@ -38,8 +38,10 @@
 /python/aisimulate                                     @ai-dynamo/access-aisim-maintain
 /tests/conftest.py                                     @ai-dynamo/access-aisim-maintain
 /CODE_OF_CONDUCT.md                                    @ai-dynamo/access-aisim-maintain
+/crates/core/LICENSE                                   @ai-dynamo/access-aisim-maintain
 /THIRD_PARTY_NOTICES.md                                @ai-dynamo/access-aisim-maintain
 /tests/test_legacy_imports.py                          @ai-dynamo/access-aisim-maintain
+/crates/core/THIRD_PARTY_NOTICES.md                    @ai-dynamo/access-aisim-maintain
 
 # === forward-pass-engine  (@ai-dynamo/aisim-forward-pass-engine-codeowners) ===
 /python/aisim/                                         @ai-dynamo/aisim-forward-pass-engine-codeowners

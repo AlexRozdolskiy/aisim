@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -1839,7 +1840,9 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
         if command[:2] == ("cargo", "package"):
             target = Path(command[command.index("--target-dir") + 1]) / "package"
             target.mkdir(parents=True)
-            (target / f"aisim-core-{version}.crate").write_bytes(b"crate output")
+            with tarfile.open(target / f"aisim-core-{version}.crate", "w:gz") as crate:
+                for name in release_artifacts.LEGAL_FILES:
+                    crate.add(REPOSITORY_ROOT / name, arcname=f"aisim-core-{version}/{name}")
         else:
             assert "build_manylinux_wheel.py" in command[1]
             shutil.copy2(wheel, Path(command[-1]) / wheel.name)
@@ -1852,6 +1855,26 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
     assert (output / f"aisim-core-{version}.crate").is_file()
     assert len(calls) == (1 if reuse else 2)
     assert calls[-1][:2] == ("cargo", "package")
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "symlink", "stale"])
+@pytest.mark.parametrize("name", release_artifacts.LEGAL_FILES)
+def test_crate_requires_one_self_contained_copy_of_each_legal_file(tmp_path, failure, name):
+    path = tmp_path / "aisim-core-0.16.0-dev.20261215.crate"
+    replacement = tmp_path / name
+    if failure == "symlink":
+        replacement.symlink_to(REPOSITORY_ROOT / name)
+    else:
+        replacement.write_text("stale")
+    with tarfile.open(path, "w:gz") as crate:
+        for member in release_artifacts.LEGAL_FILES:
+            target = f"{path.stem}/{member}"
+            if member != name or failure == "duplicate":
+                crate.add(REPOSITORY_ROOT / member, arcname=target)
+            if member == name and failure != "missing":
+                crate.add(replacement, arcname=target)
+    with pytest.raises(ValueError, match=name):
+        release_artifacts._verify_crate_legal_files(path)
 
 
 def test_release_contract_reuses_the_same_source_architecture_wheel():
