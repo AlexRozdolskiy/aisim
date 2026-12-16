@@ -40,6 +40,7 @@ mod grouped_prefix;
 mod grouped_transfer;
 pub(crate) mod sglang_backend;
 mod state_cache_manager;
+pub(crate) mod trtllm_kvcm_v2;
 mod vllm_backend;
 #[cfg(test)]
 mod vllm_firewall_tests;

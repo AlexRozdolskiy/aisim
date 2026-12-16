@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+
 from collector.framework_manifest import (
     get_collector_runtime,
     load_manifest,
@@ -91,12 +92,17 @@ def test_stock_collectors_are_exactly_pinned_to_their_resolved_runtime(backend):
     module_versions: dict[str, set[str]] = {}
     for entry in registry:
         if entry.versions:
-            assert backend == "sglang" and entry.op.startswith("kimi_k31_dsa_")
+            if backend == "sglang":
+                assert entry.op.startswith("kimi_k31_dsa_")
+                model = "moonshotai/Kimi-K3.1-Pro"
+            else:
+                assert entry.op in {"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"}
+                model = "nvidia/nemotron4-super-nvfp4-aggressive-nvsa-20261118"
             runtime = require_collector_runtime(
                 backend,
-                platform_runtime_version(load_manifest()["frameworks"]["sglang"]["models"]["moonshotai/Kimi-K3.1-Pro"]),
+                platform_runtime_version(load_manifest()["frameworks"][backend]["models"][model]),
                 requested_ops={entry.op},
-                model_path="moonshotai/Kimi-K3.1-Pro",
+                model_path=model,
             )
             from collector.version_resolver import resolve_module
 

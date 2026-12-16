@@ -10,6 +10,8 @@
 # Mistral3 projector topology is adapted and modified for performance modeling
 # from vLLM (Apache-2.0), copyright contributors to the vLLM project:
 # https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/models/mistral3.py
+# Nemotron Shortcut projector geometry is adapted from NVIDIA TensorRT-LLM:
+# https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/vision.py
 
 import copy
 import importlib.resources as pkg_resources
@@ -452,9 +454,12 @@ def _revision_for_resolved_source(model: str, revision: str) -> str:
     if offline_requested():
         # The commit a prefetch of this alias recorded; without one, the typed missing-data error and no request.
         return ModelFiles(model, revision).sha
+    from aisim_core.data._external_materials import show_external_materials_notice
+
     url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
     try:
         request = urllib.request.Request(url, headers=_get_hf_auth_headers())
+        show_external_materials_notice()
         with urllib.request.urlopen(request, timeout=30) as response:
             metadata = json.load(response)
             commit = metadata.get("sha") if isinstance(metadata, dict) else None
@@ -1457,10 +1462,10 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         )
 
     layers = config.get("num_hidden_layers")
-    if layers is None and architecture == "Nemotron4ForConditionalGeneration":
+    if layers is None and ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
         layer_types = config.get("layer_types")
         layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
-    if layers is None:
+    elif layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):
             layers = len(layer_blocks)
@@ -1506,7 +1511,75 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
 
     # Handle NemotronH-specific configuration (only fields unique to NemotronH)
     extra_params = None
-    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
+    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
+        vision = None
+        if include_vision and vision_cfg is not None:
+            if not isinstance(vision_cfg, dict) or not vision_cfg:
+                raise ValueError("Nemotron Shortcut vision_config must be a non-empty object")
+            model_type = vision_cfg.get("model_type")
+            if model_type is not None and model_type != "pixtral":
+                raise ValueError(f"Nemotron Shortcut vision_config requires pixtral encoder, got {model_type!r}")
+            merge = 2 if top_level_spatial_merge_size is None else top_level_spatial_merge_size
+            if type(merge) is not int or merge <= 0:
+                raise ValueError("Nemotron Shortcut spatial_merge_size must be a positive integer")
+            v_ints = {}
+            for field in (
+                "hidden_size",
+                "num_hidden_layers",
+                "num_attention_heads",
+                "intermediate_size",
+                "patch_size",
+                "image_size",
+            ):
+                val = vision_cfg.get(field)
+                if type(val) is not int or val <= 0:
+                    raise ValueError(f"Nemotron Shortcut vision_config.{field} must be a positive integer, got {val!r}")
+                v_ints[field] = val
+            in_channels = vision_cfg.get("num_channels", 3)
+            if type(in_channels) is not int or in_channels <= 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.num_channels must be a positive integer, got {in_channels!r}"
+                )
+            vh = v_ints["hidden_size"]
+            v_heads = v_ints["num_attention_heads"]
+            if vh % v_heads != 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.hidden_size ({vh}) must be divisible by "
+                    f"num_attention_heads ({v_heads})"
+                )
+            v_head_dim = vision_cfg.get("head_dim")
+            if v_head_dim is not None and (type(v_head_dim) is not int or v_head_dim != vh // v_heads):
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.head_dim must equal hidden_size // num_attention_heads "
+                    f"({vh // v_heads}), got {v_head_dim!r}"
+                )
+            vision = VisionEncoderConfig(
+                depth=v_ints["num_hidden_layers"],
+                hidden_size=vh,
+                num_heads=v_heads,
+                intermediate_size=v_ints["intermediate_size"],
+                patch_size=v_ints["patch_size"],
+                temporal_patch_size=1,
+                spatial_merge_size=merge,
+                out_hidden_size=hidden_size,
+                projector_dims=((vh * merge**2, vh), (vh, hidden_size), (hidden_size, hidden_size)),
+                image_size=v_ints["image_size"],
+                in_channels=in_channels,
+                resize_mode="pixtral",
+                encoder_type="pixtral",
+                projector_replicated=True,
+                partial_rotary_factor=1.0,
+                gated_mlp=True,
+            )
+        extra_params = common.NemotronShortcutConfig.from_text_config(
+            config,
+            require_vllm_flags=False,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            vision_config=vision,
+        )
+    elif ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
         hybrid_override_pattern = _derive_nemotronh_hybrid_pattern(config)
         extra_params = common.NemotronHConfig(
             hybrid_override_pattern=hybrid_override_pattern,
@@ -1798,8 +1871,6 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         d = extra_params.qk_nope_head_dim
     elif architecture == "DeepseekV41ForCausalLM":
         extra_params = common.DeepSeekV41Config.from_text_config(config)
-    elif architecture == "Nemotron4ForConditionalGeneration":
-        extra_params = common.NemotronShortcutConfig.from_text_config(config)
     elif architecture == "DeepseekV4ForCausalLM":
         compress_ratios = tuple(config["compress_ratios"])
         if len(compress_ratios) < layers:

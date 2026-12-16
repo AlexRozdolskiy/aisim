@@ -54,6 +54,7 @@ from aisim_core.data import (
     _relative,
     configuration_id,
 )
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY
 from aisim_core.data.repos import resolve_ref
@@ -385,12 +386,14 @@ class HfTransport:
     def resolve_revision(self, repo: str, revision: str) -> str:
         from huggingface_hub import HfApi
 
+        show_external_materials_notice()
         return HfApi(token=self._token).repo_info(repo, repo_type="dataset", revision=revision).sha
 
     def file_size(self, repo: str, sha: str, path: str) -> int | None:
         """Size of ``path`` at ``sha`` from the Hub's metadata, before any bytes move; ``None`` when it is unknown."""
         from huggingface_hub import HfApi
 
+        show_external_materials_notice()
         try:
             (info,) = HfApi(token=self._token).get_paths_info(repo, [path], repo_type="dataset", revision=sha)
         except Exception:  # a failed probe only loses the early check; the transfer checks run as before
@@ -444,6 +447,7 @@ class HfTransport:
         with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch, _http_responses() as responses:
             failure_charge = 0
             try:
+                show_external_materials_notice()
                 local = hf_hub_download(
                     repo_id=repo,
                     filename=path,

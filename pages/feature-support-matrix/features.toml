@@ -128,7 +128,7 @@ name = "Engine-loop launch cost"
 doc = "replay/engine/workers.md#vllm-pass-launch"
 # SGLang's host loop leaves the scheduler thread's batch-level CPU work uncharged.
 cells = ["limited", "not_supported", "not_supported"]
-note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling in offline replay. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
+note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling on the engine stack. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
 
 [[sections.rows]]
 name = "Serial batch-selection cost"
@@ -259,7 +259,7 @@ name = "Online (wall-clock) replay"
 doc = "reference/cli.md#choose-an-execution-stack"
 # runner.py supported_execution_modes; offline-only gates in compiler.py, runner.py and sweeper/replay.py.
 cells = ["limited", "limited", "limited"]
-note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, tokenization, detokenization or extra CPU overhead costs, scheduler.launch, telemetry capture, AIPerf metric objectives, agentic G2 or a non-default agentic warmup policy; recommend is always offline."
+note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, telemetry capture, AIPerf metric objectives or agentic G2; recommend is always offline."
 
 [[sections.rows]]
 name = "Vision-language on the language worker"

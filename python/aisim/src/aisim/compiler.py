@@ -78,7 +78,7 @@ def prediction_to_replay_spec(
     it. Without the option, native Replay refuses such a model.
 
     ``cpu_overhead_endpoint`` (for example ``"chat"``) opts in to the measured serving-path CPU overhead of the
-    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
+    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
     serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
@@ -95,9 +95,6 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
-    warmup_policy = config.traffic.load.agentic_warmup_policy
-    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
-        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -110,7 +107,7 @@ def prediction_to_replay_spec(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
     deployment = _pin_estimator_version_aliases(deployment, config.engine)
-    if cpu_overhead_endpoint is not None and execution_mode == "offline" and not adapter_specs:
+    if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
         )

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: 1
+op: gdp
+description: GDP workload sweeps; geometry comes from model cases.
+common_case_values:
+  gdp:
+    context_batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+    context_sequence_lengths: [16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768]
+    generation_batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    verify_batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    verify_widths: [2, 3, 4]
+    write_intermediate_states: [true]

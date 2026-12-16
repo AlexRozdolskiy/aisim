@@ -211,6 +211,7 @@ def _stage(
     env_overrides: dict[str, object] | None = None,
     engine_grace_seconds: int | None = None,
     teardown_seconds: int | None = None,
+    fast_poll: bool = False,
     shadow_python3: bool = False,
     etcd_stub: str | None = None,
 ) -> SimpleNamespace:
@@ -235,6 +236,11 @@ def _stage(
     script = script.replace("2379", str(etcd_port))
     assert script.count("barrier_port=29511") == 1
     script = script.replace("barrier_port=29511", f"barrier_port={barrier_port}")
+    if fast_poll:
+        # Shorten only the staged gate's polling sleeps. The real TCP probes,
+        # watchdog threshold, deadlines and engine processes still run.
+        script, polls = re.subn(r"(?m)^( +)sleep [125]$", r"\1sleep 0.1", script)
+        assert polls == 5  # shutdown, readiness, watchdog, leader teardown and result checks
     if engine_grace_seconds is not None:
         assert script.count("engine_shutdown_grace_seconds=30") == 1
         script = script.replace(
@@ -361,6 +367,7 @@ def _run_with_static_result(tmp_path: Path, result: object, *, benchmark_mode: s
     staged = _stage(
         tmp_path,
         run_script="",
+        fast_poll=True,
         env_overrides={"FPM_BENCHMARK_MODE": benchmark_mode},
     )
     body = _writer_engine_body({str(staged.benchmark_output): result})
@@ -1224,6 +1231,7 @@ def test_fpm_exec_follower_watchdog_terminates_a_hung_engine(tmp_path):
     staged = _stage(
         tmp_path,
         run_script=hung_engine,
+        fast_poll=True,
         env_overrides=_FOLLOWER_ENV,
         shadow_python3=True,
     )
@@ -1525,7 +1533,7 @@ def test_engine_is_not_terminated_before_delayed_artifact_finalization(tmp_path,
 
 @pytest.mark.parametrize("missing", ["merge", "probe"])
 def test_missing_finalization_is_bounded_and_preserves_rank_timings(tmp_path, missing):
-    staged = _stage(tmp_path, run_script="", env_overrides={"FPM_WAIT_TIMEOUT_SECONDS": 12000})
+    staged = _stage(tmp_path, run_script="", fast_poll=True, env_overrides={"FPM_WAIT_TIMEOUT_SECONDS": 12000})
     rank_path = str(staged.benchmark_output)
     ranks = {rank_path: _benchmark_result()}
     artifacts = _finalized_artifacts(ranks, probe_resolution="worker_probe_partial")

@@ -72,16 +72,11 @@ python3 -m pip install aisim
 aisim --help
 ```
 
-### Operation data is downloaded, not packaged
+### Default operation data
 
-> **Breaking change in AISim 0.15.0.** The `aisim` wheel no longer contains
-> operation-latency tables (earlier releases still do). AISim now downloads them on
-> first use from the
-> [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data)
-> Hugging Face dataset at the commit pinned in the release, hash-verifies them, and
-> caches them for later runs. Code that read `aisim_core/systems/data` inside the
-> installed package must use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a
-> composed root instead.
+Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+
+If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
 
 The first prediction downloads about 235 MB and needs network access; later runs
 reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
@@ -505,17 +500,15 @@ consume AISim through optional adapters.
 
 ### External materials notice and disclaimer
 
+Before the first remote model configuration or dataset request, the CLI and Python API write this notice to standard error once per process. Local reads and AISim cache hits do not trigger it.
+
 **NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials. Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.**
 
 ### Packaged legal-file copies
 
-The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-are the canonical repository legal files. Because the Python wheel build is
-rooted at `python/aisim/`, byte-identical copies are retained there so the
-wheel can declare and distribute them. These copies do not create a separate
-licensing boundary, and CI fails if either copy differs from its root original.
-See the [artifact contract](docs/ci/release.md#packaged-license-files) for
-the complete packaging contract.
+The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) are the canonical legal files. The wheel uses byte-identical copies in `python/aisim/` because its build starts there. The Rust crate uses links in `crates/core/` that Cargo packages as regular files. These copies do not create separate licensing boundaries.
+
+See the [artifact contract](docs/ci/release.md#packaged-license-files) for the packaging requirements.
 
 ## Develop from source
 
