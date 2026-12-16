@@ -26,14 +26,18 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import TypeAdapter
+
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY as UNKNOWN
 
-from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
+from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, SystemsPath, SystemsRoot, is_active_engine_model_control
 from ..config.engine import MtpDepthSearch
 
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _VERSION_ALIASES = ("current", "previous", "next")
+_SYSTEMS_PATH = TypeAdapter(SystemsPath)
+_SYSTEMS_ROOTS = TypeAdapter(list[SystemsRoot])
 # Correction stores replay applies for each worker role; replay times each rank
 # alone, so cross-rank stores never apply.
 _REPLAY_QUERIES = {"agg": {"prefill", "decode", "mixed"}, "prefill": {"prefill"}, "decode": {"decode"}}
@@ -726,19 +730,20 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
         if isinstance(current, str):
             current = current.strip()
         if current in _VERSION_ALIASES and current != version:
-            # SearchSpace normalizes the singular SDK field after this check.
-            # Use the same configured roots here, below any role override.
+            # This runs before field validation. The singular SDK path always
+            # names a directory, whereas a plural "default" selects the dataset.
             roots = value.get("systems_paths")
             if roots is None and value.get("systems_path") is not None:
-                roots = [value["systems_path"]]
+                roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]
+                role_roots = controls.get("systems_paths", roots)
                 resolve_snapshot_version(
                     current,
                     snapshot.identity["backend_version"],
                     system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
                     backend=backend,
-                    roots=controls.get("systems_paths", roots),
+                    roots=_SYSTEMS_ROOTS.validate_python(role_roots) if role_roots is not None else None,
                     role=snapshot.role,
                 )
             # A non-snapshot estimator must resolve the alias under its own

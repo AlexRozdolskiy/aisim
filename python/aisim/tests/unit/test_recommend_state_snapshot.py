@@ -440,6 +440,28 @@ def _disaggregated_candidate(snapshot: Path | None):
     return candidate
 
 
+def test_packed_decode_capacity_uses_validated_version_without_local_policy(tmp_path):
+    current = resolve_query_version(_SYSTEM, "vllm", "current")
+    custom = tmp_path / "systems"
+    custom.mkdir()
+    for entry in Path(default_systems_path()).iterdir():
+        if entry.name != "query_versions.yaml":
+            (custom / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    model = _native("decode", systems_paths=(str(custom),), backend_version=current)
+    packed = _moved(_calibrate(model, "decode"), tmp_path, "decode", include_perf_db=True)
+    assert not (packed / "perf_db" / "systems" / "query_versions.yaml").exists()
+
+    raw = _request(packed, mode="disaggregated", role="decode")
+    raw["engine"].update(backend="vllm", backend_version=current)
+    [literal] = _planner_run(raw).selected_candidates
+    raw["engine"]["backend_version"] = "current"
+    assert _space(raw).requested_backend_version("vllm") == "current"
+    [candidate] = _planner_run(raw).selected_candidates
+    for role in ("prefill", "decode"):
+        assert candidate.config["forward_pass_estimators"][role]["config"]["backend_version"] == current
+    assert candidate.metrics["mean_tpot_ms"] == literal.metrics["mean_tpot_ms"]
+
+
 def test_exported_disaggregated_predictions_follow_a_moved_packed_snapshot(snapshots, tmp_path):
     shutil.copytree(snapshots["decode"], tmp_path / "decode")
     candidate = _disaggregated_candidate(tmp_path / "decode")
@@ -902,10 +924,10 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
-@pytest.mark.parametrize("singular", [True, False])
+@pytest.mark.parametrize("spelling", ["singular", "plural", "local-default", "composed-default"])
 @pytest.mark.parametrize("matching", [True, False])
 def test_sdk_snapshot_alias_uses_configured_hardware_policy(
-    tmp_path, planner_snapshots, monkeypatch, singular, matching
+    tmp_path, planner_snapshots, monkeypatch, spelling, matching
 ):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
@@ -916,9 +938,20 @@ def test_sdk_snapshot_alias_uses_configured_hardware_policy(
         (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": current}}}))
         return str(root)
 
-    configured = policy("configured", "0.19.0" if matching else "0.32.0")
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", policy("ambient", "0.32.0" if matching else "0.19.0"))
-    paths = {"systems_path": configured} if singular else {"systems_paths": [configured]}
+    monkeypatch.chdir(tmp_path)
+    # The singular field always names a local path. Only a plural entry can
+    # select the composed default dataset, even if a local "default" exists.
+    configured = policy("default" if spelling == "local-default" else "configured", "0.19.0" if matching else "0.32.0")
+    ambient = policy("ambient", "0.32.0" if matching else "0.19.0")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", ambient)
+    composed = configured if spelling == "composed-default" else ambient
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: composed)
+    paths = {
+        "singular": {"systems_path": configured},
+        "plural": {"systems_paths": [configured]},
+        "local-default": {"systems_path": "default"},
+        "composed-default": {"systems_paths": ["default"]},
+    }[spelling]
     request = dict(
         model_name=_MODEL,
         hardware_sku=_SYSTEM,
@@ -932,7 +965,8 @@ def test_sdk_snapshot_alias_uses_configured_hardware_policy(
         **paths,
     )
     if matching:
-        assert SearchSpace(**request).systems_paths_for("decode") == [configured]
+        expected = "default" if spelling == "composed-default" else configured
+        assert SearchSpace(**request).systems_paths_for("decode") == [expected]
     else:
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.19.0"):
             SearchSpace(**request)

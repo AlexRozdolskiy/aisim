@@ -712,6 +712,16 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
+        # A packed root may not carry the request's version policy. Its alias
+        # was validated against the saved release before sizing this role.
+        role_version = backend_version
+        if backend_version in ("current", "previous", "next"):
+            snapshot = search_space.state_snapshot_role(role)
+            if snapshot is not None and snapshot.packed_root is not None:
+                saved = snapshot.identity.get("backend_version")
+                if saved not in (None, "unknown"):
+                    role_version = saved
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -726,7 +736,7 @@ def _heterogeneous_disagg_configs(
                 ),
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
-                backend_version=backend_version,
+                backend_version=role_version,
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
