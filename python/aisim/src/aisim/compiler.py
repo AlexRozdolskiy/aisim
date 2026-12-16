@@ -104,7 +104,6 @@ def prediction_to_replay_spec(
     deployment = _deployment(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
-    deployment = _pin_estimator_version_aliases(deployment, config.engine)
     if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
@@ -380,7 +379,7 @@ def _deployment(
     estimate_missing_state_cache: bool = False,
 ) -> BackendDeploymentSpec:
     if has_afd(engine.workers):
-        return _roles_with_afd_deployment(engine, workload=workload)
+        return _pin_estimator_version_aliases(_roles_with_afd_deployment(engine, workload=workload), engine)
     estimated_roles: frozenset[str] = frozenset()
     if estimate_missing_state_cache:
         engine, estimated_roles = _with_default_state_cache(engine)
@@ -473,7 +472,7 @@ def _deployment(
         worker, state_size = _resolve_state_cache(
             engine, worker, "aggregated", default_estimate="aggregated" in estimated_roles
         )
-        return BackendDeploymentSpec(
+        deployment = BackendDeploymentSpec(
             parallel_config=parallel,
             performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
             agg_engine_args=_worker_engine_args(
@@ -482,6 +481,7 @@ def _deployment(
             num_workers=worker.parallelism.replicas,
             **common,
         )
+        return _pin_estimator_version_aliases(deployment, engine)
     assert engine.workers.prefill is not None and engine.workers.decode is not None
     prefill, vl_metadata, vision = _host_worker(engine, engine.workers.prefill, workload)
     _require_disaggregated_context_parallelism(engine.backend, prefill, engine.workers.decode)
@@ -491,41 +491,44 @@ def _deployment(
     decode, decode_state = _resolve_state_cache(
         engine, engine.workers.decode, "decode", default_estimate="decode" in estimated_roles
     )
-    transfer_bytes_per_token = None
-    prefill_deployment = fpm_profile_deployment(engine, prefill, "prefill") if engine.fpm_profile is not None else None
-    # A grouped prefill rank derives its transfer payload from its cache groups.
-    if engine.kv_transfer is not None and (
-        prefill_deployment is None or prefill_deployment.resources.cache_layout != "grouped"
-    ):
-        configured = engine.kv_transfer.bytes_per_token
-        if configured == "auto" and prefill_state is not None:
-            # The state estimate already resolved this role's token KV bytes.
-            configured = prefill.kv_cache.bytes_per_token
-        transfer_bytes_per_token = _resolve_kv_bytes_per_token(
-            engine,
-            prefill,
-            configured,
-            role="prefill",
-        )
     parallel = {
         **_parallel_mapping(prefill, prefix="prefill_"),
         **_parallel_mapping(decode, prefix="decode_"),
     }
-    return BackendDeploymentSpec(
+    deployment = BackendDeploymentSpec(
         parallel_config=parallel,
         performance_model_metadata={
             "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
             "decode": _state_metadata(engine, decode, decode_state),
         },
         prefill_engine_args=_worker_engine_args(
-            engine, prefill, "prefill", transfer_bytes_per_token=transfer_bytes_per_token, vision=vision
+            engine, prefill, "prefill", transfer_bytes_per_token=None, vision=vision
         ),
-        decode_engine_args=_worker_engine_args(
-            engine, decode, "decode", transfer_bytes_per_token=transfer_bytes_per_token
-        ),
+        decode_engine_args=_worker_engine_args(engine, decode, "decode", transfer_bytes_per_token=None),
         num_prefill_workers=prefill.parallelism.replicas,
         num_decode_workers=decode.parallelism.replicas,
         **common,
+    )
+    # An unversioned prefill snapshot can inherit the release from decode.
+    # Resolve it before computing a release-dependent transfer layout.
+    deployment = _pin_estimator_version_aliases(deployment, engine)
+    if engine.kv_transfer is None:
+        return deployment
+    prefill_deployment = fpm_profile_deployment(engine, prefill, "prefill") if engine.fpm_profile is not None else None
+    # A grouped prefill rank derives its transfer payload from its cache groups.
+    if prefill_deployment is not None and prefill_deployment.resources.cache_layout == "grouped":
+        return deployment
+    configured = engine.kv_transfer.bytes_per_token
+    if configured == "auto" and prefill_state is not None:
+        # The state estimate already resolved this role's token KV bytes.
+        configured = prefill.kv_cache.bytes_per_token
+    if engine.backend_version in {"current", "previous", "next"}:
+        engine = engine.model_copy(update={"backend_version": deployment.backend_version})
+    transfer = _resolve_kv_bytes_per_token(engine, prefill, configured, role="prefill")
+    return replace(
+        deployment,
+        prefill_engine_args={**deployment.prefill_engine_args, "kv_transfer_bytes_per_token": transfer},
+        decode_engine_args={**deployment.decode_engine_args, "kv_transfer_bytes_per_token": transfer},
     )
 
 

@@ -1295,6 +1295,65 @@ def test_predict_sizes_a_fitted_role_from_its_recorded_kv_capacity(planner_snaps
         _replay(prediction)
 
 
+def test_predict_sizes_kv_transfer_with_the_release_resolved_by_decode(tmp_path):
+    # Synthetic checkpoint. SGLang 0.5.23 uses the per-layer KV layout while
+    # 0.5.21 uses the two global heads for each full-attention layer.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    config = {
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "hidden_size": 1024,
+        "intermediate_size": 2048,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 1024,
+        "max_position_embeddings": 8192,
+        "layer_types": ["full_attention"] * 2,
+        "global_head_dim": 128,
+        "num_global_key_value_heads": 2,
+        "attention_k_eq_v": False,
+        "sliding_window": 128,
+        "per_layer_config": {str(i): {"head_dim": 128, "num_key_value_heads": 8} for i in range(2)},
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    prefill = _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=str(checkpoint),
+        backend="sglang",
+        system=_SYSTEM,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+    )
+    snapshot = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+    raw = _request(snapshot, mode="disaggregated", role="prefill")
+    engine = raw["engine"]
+    engine.update(model=str(checkpoint), backend="sglang", kv_transfer={"bandwidth_gb_per_second": 50})
+    root = Path(default_systems_path())
+    for role, version in (("prefill", "0.5.21"), ("decode", "0.5.23")):
+        policy = tmp_path / role
+        policy.mkdir()
+        shutil.copy(root / f"{_SYSTEM}.yaml", policy)
+        (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
+        (policy / "data").symlink_to(root / "data", target_is_directory=True)
+        worker = engine["workers"][role]
+        worker.setdefault("timing", {})["systems_paths"] = [str(policy)]
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}}
+    engine["workers"]["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    for version in ("current", "0.5.23"):
+        engine["backend_version"] = version
+        prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.backend_version == "0.5.23"
+        # Two layers, eight KV heads of width 128, K and V, two bytes per element.
+        for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+            assert args["kv_transfer_bytes_per_token"] == 2 * 8 * 128 * 2 * 2
+        assert _replay(prediction).metrics["completed_requests"] == 8
+
+
 def _prefill_planner_candidate(snapshot: Path):
     raw = _request(snapshot, mode="disaggregated", role="prefill")
     raw["engine"]["backend"] = "vllm"
