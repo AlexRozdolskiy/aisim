@@ -790,7 +790,9 @@ def test_prefill_batch_without_rows_brackets_measured_batches(profile, bracket_s
         model.estimate_forward_pass_time_ms(short)
 
 
-def test_replay_coverage_artifact_reports_batch_brackets(profile, bracket_systems, tmp_path):
+def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_systems, tmp_path):
+    import jsonschema
+
     from aisim.output import write_fpm_coverage
 
     raw = prediction(profile, bracket_systems)
@@ -803,11 +805,12 @@ def test_replay_coverage_artifact_reports_batch_brackets(profile, bracket_system
     try:
         report = runner.run(
             prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)),
-            output_requirements=ReplayOutputRequirements(include_raw_report=True),
+            output_requirements=ReplayOutputRequirements(capture_performance_diagnostics=True),
         )
     finally:
         runner.close()
-    coverage = report.metadata["native_report"]["fpm_query_coverage"]
+    native = report.metadata["native_report"]
+    coverage = native["fpm_query_coverage"]
     # Both requests prefill together as batch 2, between measured batches 1 and 4.
     (role,) = coverage["roles"]
     assert role["coverage"]["prefill"]["batch_bracket"] == 1
@@ -821,3 +824,17 @@ def test_replay_coverage_artifact_reports_batch_brackets(profile, bracket_system
     assert coverage["status"] == "covered"
     saved = json.loads(write_fpm_coverage(tmp_path, coverage).read_text())
     assert saved["queries"] == queries
+
+    details = build_prediction_details(native, ("source",))
+    schema = json.loads(
+        (Path(__file__).resolve().parents[1] / "docs/reference/schemas/prediction-details.schema.json").read_text()
+    )
+    jsonschema.validate(details, schema)
+    assert any(
+        query["resolution"] == "batch_bracket_interpolation"
+        for phase in details["sections"]["source"]["phases"]
+        for operation in phase["operations"]
+        for record in operation.get("fpm_estimates", [])
+        for rank in record["estimate"]["ranks"]
+        for query in rank["queries"]
+    )

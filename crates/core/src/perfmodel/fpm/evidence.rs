@@ -147,6 +147,11 @@ mod tests {
                 "kv_first_interpolation",
                 4,
             ),
+            (
+                FpmQueryResolution::BatchBracketInterpolation,
+                "batch_bracket_interpolation",
+                5,
+            ),
         ] {
             let json = serde_json::to_string(&resolution).unwrap();
             assert_eq!(json, format!("\"{name}\""));
