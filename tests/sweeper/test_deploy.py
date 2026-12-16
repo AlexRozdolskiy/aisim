@@ -937,3 +937,41 @@ def test_fixed_capacity_estimator_needs_no_unused_geometry_policy(tmp_path, unus
     )
     assert deployment.agg_engine_args["num_gpu_blocks"] == 1024
     assert deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "previous"
+
+
+@pytest.mark.parametrize("authored", [None, "unknown", "current", BACKEND_VERSION])
+def test_external_timing_defaults_only_an_absent_version(monkeypatch, authored):
+    from copy import deepcopy
+
+    from aisim.sweeper import forward_pass_estimator
+
+    config = {
+        "model": "example/model",
+        "system": "example_sku",
+        "backend": "trtllm",
+        **({"backend_version": authored} if authored is not None else {}),
+    }
+    sample = unroll_sample(
+        search_space=_space(agg_timing_model={"type": "external", "provider": "aic", "config": config}),
+        selection=_agg_selection(),
+        parallel_config=AGG_MOE,
+    )
+    original = deepcopy(sample)
+    seen = []
+
+    def resolve(policy, role):
+        seen.append(policy["backend_version"])
+        if policy["backend_version"] == "current":
+            policy["backend_version"] = BACKEND_VERSION
+
+    def capacity(payload, **kwargs):
+        assert kwargs["deployment_backend_version"] == BACKEND_VERSION
+        return {**payload, "num_gpu_blocks": 123}
+
+    monkeypatch.setattr(forward_pass_estimator, "resolve_estimator_policy_alias", resolve)
+    monkeypatch.setattr(deploy_module, "materialize_aic_num_gpu_blocks", capacity)
+    deployment = build_backend_deployment(sample, backend_version=BACKEND_VERSION)
+    assert seen[0] == (authored if authored is not None else BACKEND_VERSION)
+    assert deployment.agg_engine_args["num_gpu_blocks"] == 123
+    assert deployment.agg_engine_args["timing_model"]["config"] == config
+    assert sample == original

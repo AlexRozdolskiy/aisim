@@ -95,7 +95,7 @@ from .result import (
     make_run_provenance,
     retain_candidate_records,
 )
-from .sample import unroll_sample
+from .sample import sample_has_snapshot, unroll_sample
 from .sampler import BranchSampler, InvalidSuggestionError, Suggestion, make_branch_sampler
 from .score import aggregate_sla_violations, analyze_candidates, is_feasible, make_candidate, minimum_goodput_violations
 from .search_space import BranchSpace, ConditionalDimensionSpace, enumerate_branches
@@ -653,9 +653,8 @@ def _materialize_one(
                 ),
                 None,
             )
-            snapshot_constrained = config.search_space.snapshot_version_alias is not None or any(
-                spec.config.get("estimator_config", {}).get("state_snapshot")
-                for spec in forward_pass_estimators.values()
+            snapshot_constrained = config.search_space.snapshot_version_alias is not None or sample_has_snapshot(
+                sample, estimator_configs=(spec.config for spec in forward_pass_estimators.values())
             )
             requested_version = config.search_space.requested_backend_version(selection["backend"])
             if snapshot_constrained and requested_version not in {None, "unknown", "current", "previous", "next"}:
@@ -671,7 +670,7 @@ def _materialize_one(
                     if snapshot_constrained and agreed_version is not None
                     else artifact_alias or agreed_version
                 )
-                if forward_pass_estimators
+                if forward_pass_estimators or agreed_version is not None
                 else config.search_space.requested_backend_version(selection["backend"])
             )
             if backend_version is None and forward_pass_estimators:

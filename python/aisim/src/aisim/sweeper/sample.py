@@ -16,13 +16,15 @@ from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelC
 
 def sample_has_snapshot(sample: dict[str, Any], *, estimator_configs=()) -> bool:
     """Whether any canonical or external AIC timing role restores a snapshot."""
+    mode = sample.get("deployment_mode")
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode") if mode == "disagg" else ("agg", "prefill", "decode")
     configs = [
         *estimator_configs,
         *(spec.get("config", {}) for spec in sample.get("forward_pass_estimators", {}).values()),
     ]
     configs.extend(
         timing.get("config", {})
-        for role in ("agg", "prefill", "decode")
+        for role in roles
         if isinstance(timing := sample.get(f"{role}_timing_model"), dict)
         and timing.get("type") == "external"
         and timing.get("provider") == "aic"

@@ -128,6 +128,8 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     # request cannot replace either the release or the root we return.
     cached = _resolved.get(key)
     if cached is not None and cached[0] == pin.revision:
+        if pin.local_root is not None:
+            _check_local_lookup_binding(pin.local_root, Path(cached[1]), pin.revision)
         return cached[1]
     out = EnsuredData(config={})
     _, _, transport = _resolve_source(pin.repo, pin.revision, transport, "op-latency")
@@ -249,7 +251,11 @@ def resolved_default_systems_path() -> str | None:
         )
         if pinned is None and _download_budgets.get() is not None:
             return None  # this request has not resolved the symbolic ref yet
-        return cached[1] if pinned is None or cached[0] == pinned else None
+        if pinned is not None and cached[0] != pinned:
+            return None
+        if settings[2] is not None:
+            _check_local_lookup_binding(Path(settings[2]), Path(cached[1]), pinned)
+        return cached[1]
     except (ValueError, OSError):
         return None
 
@@ -275,6 +281,22 @@ def _specs_fingerprint() -> str:
             stat = path.stat()
             digest.update(f"{path.relative_to(PACKAGED_SYSTEMS_DIR)}\0{stat.st_size}\0{stat.st_mtime_ns}\0".encode())
     return digest.hexdigest()[:12]
+
+
+def _check_local_lookup_binding(tree: Path, systems: Path, revision: str) -> None:
+    """Legacy catalogs do not pin their lookup tables; compare them before reusing a root."""
+    from aisim_core.data.op_tree import _op_latency_index, lookup_yaml
+
+    try:
+        index = _op_latency_index(tree, catalog_revision=revision)
+        if "support" in index.model_fields_set:
+            return
+        for name in (QUERY_VERSIONS_NAME, REUSE_MANIFEST_NAME):
+            expected = lookup_yaml(tree / DATA_PREFIX / f"{name}.parquet")
+            if (systems / f"{name}.yaml").read_bytes() != expected:
+                raise ValueError(f"legacy local {name} differs from the composed root; clear the data cache and retry")
+    except (OSError, ValueError) as exc:
+        raise MissingDataError(f"op-latency data at {tree} failed verification: {exc}") from exc
 
 
 def _compose(
@@ -304,6 +326,8 @@ def _compose(
         source = {"source": "hf", "repo": repo, "revision": sha}
     destination = cache.root / "systems" / f"{name}-{_specs_fingerprint()}"
     if (destination / MARKER).is_file():
+        if local is not None:
+            _check_local_lookup_binding(tree, destination, revision)
         return destination
     if tree is None:  # a full commit SHA names its root, so the dataset is fetched and verified only to build it
         tree, _ = _ensure_tree(repo, revision, cache, offline, max_bytes, transport)
@@ -317,6 +341,8 @@ def _compose(
         except OSError:
             if not (destination / MARKER).is_file():
                 raise
+            if local is not None:
+                _check_local_lookup_binding(tree, destination, revision)
     except DataFetchError:
         raise
     except Exception as exc:

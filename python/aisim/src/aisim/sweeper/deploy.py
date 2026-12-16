@@ -486,6 +486,7 @@ def build_backend_deployment(
         configs = {}
         for role in sorted(geometry_roles):
             policy = dict(timing_configs[role])
+            policy.setdefault("backend_version", backend_version)
             if policy.get("system") == "unknown":
                 policy["system"] = _role_hardware_sku(sample, role)
             authored = policy["backend_version"]

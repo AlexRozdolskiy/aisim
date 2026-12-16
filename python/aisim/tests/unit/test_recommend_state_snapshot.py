@@ -5713,7 +5713,9 @@ def test_snapshot_kv_fraction_uses_deployment_release_with_later_hardware(
     assert sizing_releases and set(sizing_releases) == {"0.32.0"}
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
-    assert candidate.config["backend_version"] == requested
+    # Record the agreed deployment release before KV-load sizing; the timing
+    # identity below retains the snapshot's authored alias.
+    assert candidate.config["backend_version"] == "0.32.0"
     assert candidate.config["agg_timing_model"]["config"]["backend_version"] == "current"
     assert candidate.metrics["completed_requests"] == 8
     assert releases and set(releases) == {"0.32.0"}
@@ -6501,7 +6503,7 @@ def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, 
     spec["gpu"]["mem_capacity"] //= 2
     hardware_path.write_text(yaml.safe_dump(spec))
     metadata = default_systems_path()
-    roots = [str(policy), metadata]
+    roots = [str(policy)]
     saved = {**_snapshot_config(snapshot), "systems_paths": roots}
     expected = memory.estimate_num_gpu_blocks(
         model,
@@ -6529,6 +6531,11 @@ def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, 
         return estimate(*args, **kwargs)
 
     monkeypatch.setattr(memory, "estimate_num_gpu_blocks", estimate_capacity)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr(
+        "aisim_core.data.default_systems.default_systems_path",
+        lambda: pytest.fail("external snapshot companion composed operation data"),
+    )
     config = SmartSearchConfig(
         search_space={
             "model_name": model,
@@ -6537,7 +6544,7 @@ def test_external_snapshot_companion_uses_first_hardware(tmp_path, monkeypatch, 
             "backend_version": requested,
             "deployment_mode": ["disagg"],
             "gpu_budget": 2,
-            "systems_paths": [str(prefill), metadata],
+            "systems_paths": [str(prefill)],
             "prefill_block_size": _BLOCK,
             "decode_block_size": _BLOCK,
             "prefill_timing_model": timing,
@@ -6705,3 +6712,180 @@ def test_rootless_recorded_capacity_needs_no_version_slot(tmp_path, monkeypatch,
             assert result.metrics["completed_requests"] == 8
         finally:
             runner.close()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("inferred_capacity", [False, True])
+def test_multi_root_replay_applies_rank_options_once(tmp_path, nested, inferred_capacity):
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim.sweeper.replay import BackendDeploymentSpec, ReplaySpec
+
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    incomplete = _policy_root(tmp_path / "incomplete", current="0.35.0")
+    complete = default_systems_path()
+    args = {
+        "aic_model_path": model,
+        "aic_system": _SYSTEM,
+        "aic_tp_size": 1,
+        "max_model_len": 256,
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 256,
+        "block_size": _BLOCK,
+        "aic_database_mode": "SILICON",
+        "gpu_memory_utilization": 0.8,
+        **({} if inferred_capacity else {"num_gpu_blocks": 1024}),
+        "timing_model": {
+            "type": "external",
+            "provider": "aic",
+            "config": {
+                "model": model,
+                "system": _SYSTEM,
+                "backend": "vllm",
+                "tp": 1,
+                "attention_dp": 1,
+                "worker_type": "aggregated",
+                "kv_block_size": _BLOCK,
+                "systems_paths": [str(incomplete), complete],
+            },
+        },
+    }
+    if nested:
+        identity = {key: args.pop(key) for key in ("aic_model_path", "aic_system", "aic_tp_size")}
+        args = {**identity, "rank": args}
+    deployment = BackendDeploymentSpec(
+        deployment_mode="agg", backend="vllm", backend_version="current", agg_engine_args=args, num_workers=1
+    )
+    spec = ReplaySpec(
+        backend_deployment=deployment,
+        workload={"isl": 128, "osl": 16, "request_count": 8},
+        goal={"target": "throughput"},
+        concurrency=1,
+    )
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    timing = wire.get("spec", wire)["engine"]["rank"]["timing_model"]["config"]
+    assert timing["database_mode"] == "SILICON"
+    assert timing["backend_version"] == "0.32.0"
+    assert timing["systems_paths"] == [complete]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        actual = runner.run(spec)
+        control = runner.run(replace(spec, backend_deployment=replace(deployment, backend_version="0.32.0")))
+        assert actual.metrics["completed_requests"] == control.metrics["completed_requests"] == 8
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert actual.metrics[metric] == control.metrics[metric]
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("root_field", ["systems_path", "systems_paths"])
+def test_external_snapshot_policy_accepts_singular_root_at_preflight(tmp_path, root_field):
+    from aisim.sweeper.search_space import _estimator_preflight_kwargs
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "policy", current="0.32.0")
+    saved = {**_snapshot_config(snapshot), root_field: str(policy) if root_field == "systems_path" else [str(policy)]}
+    original = deepcopy(saved)
+    space = SearchSpace(
+        model_name=model,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version="current",
+        deployment_mode=["disagg"],
+        systems_paths=[str(policy)],
+        prefill_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        decode_timing_model={"type": "external", "provider": "aic", "config": saved},
+    )
+    assert _estimator_preflight_kwargs(space, "prefill", "vllm")["backend_version"] == "0.32.0"
+    assert space.decode_timing_model["config"] == original
+
+
+@pytest.mark.parametrize("explicit_version", [False, True])
+def test_external_aic_deployment_version_reaches_native_capacity_and_replay(tmp_path, explicit_version):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.replay import ReplaySpec
+    from aisim.sweeper.sample import unroll_sample
+
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    config = {
+        "model": model,
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "systems_paths": [default_systems_path()],
+        **({"backend_version": "0.32.0"} if explicit_version else {}),
+    }
+    original = deepcopy(config)
+    space = SearchSpace(
+        model_name=model,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        deployment_mode=["agg"],
+        agg_block_size=_BLOCK,
+        agg_timing_model={"type": "external", "provider": "aic", "config": config},
+    )
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "vllm",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 256,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+    )
+    deployment = build_backend_deployment(sample, backend_version="0.32.0")
+    assert deployment.agg_engine_args["num_gpu_blocks"] > 0
+    assert deployment.agg_engine_args["timing_model"]["config"] == original
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(
+            ReplaySpec(
+                backend_deployment=deployment,
+                workload={"isl": 128, "osl": 16, "request_count": 8},
+                goal={"target": "throughput"},
+                concurrency=1,
+            )
+        )
+        assert report.metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("requested", ["0.32.0", "current", "0.34.0"])
+def test_external_snapshot_candidate_checks_requested_release(tmp_path, requested):
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sample import unroll_sample
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "policy", current="0.34.0")
+    saved = {**_snapshot_config(snapshot), "systems_paths": [str(policy)]}
+    original = deepcopy(saved)
+    space = SearchSpace(
+        model_name=model,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version=requested,
+        deployment_mode=["agg"],
+        agg_timing_model={"type": "external", "provider": "aic", "config": saved},
+    )
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "vllm",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 256,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+    )
+    resolver = ForwardPassEstimatorResolver(space)
+    if requested == "0.32.0":
+        assert resolver.resolve_candidate(sample).deployment_version == "0.32.0"
+    else:
+        with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
+            resolver.resolve_candidate(sample)
+    assert space.agg_timing_model["config"] == original

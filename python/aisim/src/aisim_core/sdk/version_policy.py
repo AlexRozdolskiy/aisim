@@ -77,10 +77,16 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
     from aisim_core.data.ensure import MissingVersionSlotError
     from aisim_core.sdk.perf_database import NoQueryableVersionsError
 
+    policy = config
+    if not config.get("systems_paths") and config.get("systems_path"):
+        roots = config["systems_path"]
+        policy = {**config, "systems_paths": [roots] if isinstance(roots, str) else roots}
     try:
-        _resolve_estimator_policy_alias(config, role, hardware_paths=hardware_paths)
+        _resolve_estimator_policy_alias(policy, role, hardware_paths=hardware_paths)
     except MissingVersionSlotError as exc:
         raise NoQueryableVersionsError(str(exc)) from exc
+    if policy is not config and "backend_version" in policy:
+        config["backend_version"] = policy["backend_version"]
 
 
 def _resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardware_paths: tuple[str, ...]) -> None:

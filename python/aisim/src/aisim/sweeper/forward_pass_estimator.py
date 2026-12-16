@@ -661,6 +661,29 @@ class ForwardPassEstimatorResolver:
         }
         # A regression or learned role may not know its version; the others agree.
         configs = {role: spec.config for role, spec in resolved.items()}
+        for role in roles:
+            timing = sample.get(f"{role}_timing_model") or {}
+            config = timing.get("config") or {}
+            if (
+                timing.get("type") == "external"
+                and timing.get("provider") == "aic"
+                and (config.get("estimator_config") or {}).get("state_snapshot") is not None
+            ):
+                requested = self._search_space.requested_backend_version(str(sample["backend"]))
+                configs[role] = {
+                    "backend_version": requested,
+                    **config,
+                }
+                if requested is not None and configs[role]["backend_version"] not in {requested, UNKNOWN_IDENTITY}:
+                    # Resolve the request under this timing role's policy before
+                    # replacing the deployment alias with its agreed release.
+                    configs[f"{role} request"] = {
+                        **configs[role],
+                        "backend_version": requested,
+                        "system": _role_hardware_sku(sample, role)
+                        if config.get("system") == UNKNOWN_IDENTITY
+                        else config.get("system"),
+                    }
         if self._search_space.snapshot_version_alias is not None:
             # A snapshot in another searched deployment mode still pins the
             # shared engine identity used by enumeration and memory sizing.
@@ -668,6 +691,6 @@ class ForwardPassEstimatorResolver:
                 "backend_version": self._search_space.requested_backend_version(str(sample["backend"]))
             }
         deployment_version = require_agreed_estimator_versions(
-            configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in resolved}
+            configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in roles}
         )
         return _ResolvedEstimators(resolved, deployment_version)

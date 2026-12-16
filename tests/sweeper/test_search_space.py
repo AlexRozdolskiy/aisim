@@ -2941,3 +2941,50 @@ def test_canonical_capacity_defers_large_block_ranges_without_expanding_them(tmp
     assert search_space_module._heterogeneous_disagg_configs(space, backend="trtllm", max_seq_len=1024) == [
         _DISAGG_DP1_CFG
     ]
+
+
+@pytest.mark.parametrize("active_role", ["agg", "prefill", "decode"])
+def test_inactive_external_snapshot_does_not_constrain_custom_timing(tmp_path, monkeypatch, active_role):
+    inactive_role = "decode" if active_role == "agg" else "agg"
+    config = _config(
+        deployment_mode=["agg", "disagg"],
+        backend_version="1.3.0rc10",
+        systems_paths=[str(tmp_path)],
+        **{
+            f"{active_role}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            f"{inactive_role}_timing_model": {
+                "type": "external",
+                "provider": "aic",
+                "config": {
+                    "model": "example/model",
+                    "system": "gb200",
+                    "backend": "trtllm",
+                    "backend_version": "0.30.0",
+                    "estimator_config": {"state_snapshot": {"path": "unused"}},
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        "aisim.sweeper.forward_pass_estimator.resolve_estimator_preflight",
+        lambda paths, **kwargs: {**kwargs["dataset_config"], "systems_paths": paths},
+    )
+    assert search_space_module._estimator_preflight_kwargs(config.search_space, active_role, "trtllm") == {
+        "systems_paths": [str(tmp_path)],
+        "backend_version": "1.3.0rc10",
+    }
+    assert not search_space_module._snapshot_custom_companion(config.search_space, active_role)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_sample_snapshot_detection_ignores_inactive_external_roles(mode):
+    from aisim.sweeper.sample import sample_has_snapshot
+
+    timing = {
+        "type": "external",
+        "provider": "aic",
+        "config": {"estimator_config": {"state_snapshot": {"path": "saved"}}},
+    }
+    active, inactive = ("agg", "decode") if mode == "agg" else ("decode", "agg")
+    assert not sample_has_snapshot({"deployment_mode": mode, f"{inactive}_timing_model": timing})
+    assert sample_has_snapshot({"deployment_mode": mode, f"{active}_timing_model": timing})

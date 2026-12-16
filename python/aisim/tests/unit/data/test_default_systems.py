@@ -1759,3 +1759,47 @@ def test_default_policy_read_is_bound_to_captured_local_catalog(
             ds.default_backend_version("h200_sxm", "vllm", "current", **kwargs)
     else:
         assert ds.default_backend_version("h200_sxm", "vllm", "current", **kwargs) == "2.0"
+
+
+@pytest.mark.parametrize("same_source", [False, True])
+@pytest.mark.parametrize("clear_memory_cache", [False, True])
+def test_legacy_local_policy_cannot_reuse_a_different_composed_lookup(
+    tree, published, tmp_path, monkeypatch, same_source, clear_memory_cache
+):
+    import hashlib
+
+    # Model a supported legacy publication: manifests remain pinned, lookups
+    # carry their embedded checksums but are absent from the category index.
+    catalog_path = published / "catalog/dataset.json"
+    catalog = json.loads(catalog_path.read_bytes())
+    reference = catalog["categories"]["op-latency"]["index"]
+    index_path = published / reference["path"]
+    index = json.loads(index_path.read_bytes())
+    index.pop("support")
+    index_path.write_text(json.dumps(index))
+    reference.update(sha256=hashlib.sha256(index_path.read_bytes()).hexdigest(), bytes=index_path.stat().st_size)
+    catalog_path.write_text(json.dumps(catalog))
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    first = Path(ds.default_systems_path())
+    original_lookup = (first / "query_versions.yaml").read_bytes()
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "2.0"
+
+    second = published if same_source else tmp_path / "second"
+    if not same_source:
+        shutil.copytree(published, second)
+    policy = tree / "query_versions.yaml"
+    policy.write_text(policy.read_text().replace("2.0", "1.0"))
+    replacement = tmp_path / "replacement"
+    _build(tree, replacement)
+    shutil.copyfile(
+        replacement / "data/op-latency/query_versions.parquet",
+        second / "data/op-latency/query_versions.parquet",
+    )
+    assert (second / "catalog/dataset.json").read_bytes() == catalog_path.read_bytes()
+    monkeypatch.setenv(ds.LOCAL_ENV, str(second))
+    if clear_memory_cache:
+        ds.clear_default_systems_cache()
+    assert ds.default_backend_version("h200_sxm", "vllm", "current") == "1.0"
+    with pytest.raises(MissingDataError, match="legacy local query_versions differs"):
+        ds.default_systems_path()
+    assert (first / "query_versions.yaml").read_bytes() == original_lookup

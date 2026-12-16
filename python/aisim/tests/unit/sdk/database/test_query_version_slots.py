@@ -349,3 +349,30 @@ def test_standalone_version_cache_refreshes_when_sdk_roots_reset(systems_root, m
     monkeypatch.setattr(pdb, "_SYSTEMS_PATHS", pdb._SYSTEMS_PATHS)
     pdb.set_systems_paths(systems_root)
     assert pdb.resolve_query_version("h200_sxm", "trtllm", "next") == "1.5.0"
+
+
+@pytest.mark.parametrize("plural", [False, True])
+@pytest.mark.parametrize("singular_list", [False, True])
+def test_estimator_alias_uses_singular_root_without_overriding_plural(
+    systems_root, tmp_path, monkeypatch, plural, singular_list
+):
+    from copy import deepcopy
+
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    (ambient / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    (ambient / "query_versions.yaml").write_text("defaults: {trtllm: {current: '9.0'}}")
+    _touch_data(ambient, "h200_sxm", "gemm", "trtllm", "9.0")
+    monkeypatch.setattr(pdb, "_SYSTEMS_PATHS", [str(ambient)])
+    config = {
+        "system": "h200_sxm",
+        "backend": "trtllm",
+        "backend_version": "current",
+        "systems_path": [systems_root] if singular_list else systems_root,
+        **({"systems_paths": [str(ambient)]} if plural else {}),
+    }
+    original = deepcopy(config)
+    resolve_estimator_policy_alias(config, "decode")
+    assert config == {**original, "backend_version": "9.0" if plural else "1.3.0rc20"}

@@ -468,9 +468,13 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": _estimator_preflight_kwargs(search_space, role, backend)["systems_paths"]}
 
 
-def _known_external_snapshots(search_space):
+def _active_timing_roles(role):
+    return ("agg",) if role == "agg" else ("prefill", "decode")
+
+
+def _known_external_snapshots(search_space, active_role):
     configs = {}
-    for role in ("agg", "prefill", "decode"):
+    for role in _active_timing_roles(active_role):
         timing = getattr(search_space, f"{role}_timing_model") or {}
         config = timing.get("config") or {}
         if (
@@ -489,10 +493,10 @@ def _snapshot_custom_companion(search_space, role):
         isinstance(timing, dict)
         and timing.get("type") in {"fixed", "polynomial"}
         and (
-            bool(_known_external_snapshots(search_space))
+            bool(_known_external_snapshots(search_space, role))
             or any(
                 snapshot is not None and snapshot.identity["backend_version"] != "unknown"
-                for other in ("agg", "prefill", "decode")
+                for other in _active_timing_roles(role)
                 for snapshot in (search_space.state_snapshot_role(other),)
             )
         )
@@ -546,7 +550,7 @@ def _estimator_preflight_kwargs(search_space, role, backend, *, require_director
         from .forward_pass_estimator import require_agreed_estimator_versions, resolve_estimator_policy_alias
 
         configs = {}
-        for other, config in _known_external_snapshots(search_space).items():
+        for other, config in _known_external_snapshots(search_space, role).items():
             saved = dict(config)
             if saved.get("system") == "unknown":
                 saved["system"] = search_space.hardware_sku_for(other)

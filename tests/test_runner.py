@@ -4573,3 +4573,81 @@ def test_native_summary_supplies_every_aiperf_selector():
     for metric in AIPerfMetric:
         assert metric_value(report.metrics, metric) == expected[metric.value.rsplit(".", 1)[0]], metric
     assert "native_report" not in report.metadata
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("rank_version", [None, "0.5.14", "0.5.15"])
+@pytest.mark.parametrize("timing_version", [None, "current"])
+def test_multi_root_prefill_preselection_preserves_pipeline_and_validates_authored_duplicates(
+    tmp_path, monkeypatch, duplicate, rank_version, timing_version
+):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    requests = []
+
+    def select(config):
+        requests.append(config)
+        selected = {**config, "backend_version": "0.5.14", "systems_paths": roots[1:]}
+        return SimpleNamespace(
+            diagnostics=lambda: {"readiness": "ready", "provenance": {"config": selected}}, close=lambda: None
+        )
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", select)
+    args = _engine_args(role="prefill", backend="sglang")
+    args["timing_model"] = {
+        "type": "external",
+        "provider": "aic",
+        "config": {
+            "systems_paths": roots,
+            **({"pp": 2} if duplicate else {}),
+            **({"backend_version": timing_version} if timing_version is not None else {}),
+        },
+    }
+    outer = ("worker_type", "engine_type", "aic_backend", "aic_model_path", "aic_system")
+    nested = {key: args[key] for key in outer}
+    nested["rank"] = {key: value for key, value in args.items() if key not in outer}
+    if rank_version is not None:
+        nested["rank"]["aic_backend_version"] = rank_version
+    if duplicate:
+        nested["rank"]["aic_pp_size"] = 2
+        with pytest.raises(ValueError, match="configured both on the rank.*pp"):
+            _materialize_engine_role("sglang", "current", {"prefill_pp": 2}, nested, "prefill")
+        assert requests == []
+    elif rank_version == "0.5.15":
+        with pytest.raises(ValueError, match="backend version.*conflicts"):
+            _materialize_engine_role("sglang", "current", {"prefill_pp": 2}, nested, "prefill")
+    else:
+        role = _materialize_engine_role("sglang", "current", {"prefill_pp": 2}, nested, "prefill")
+        assert requests[0]["pp"] == 2
+        timing = role["rank"]["timing_model"]["config"]
+        assert timing["pp"] == 2
+        assert timing["systems_paths"] == roots[1:]
+        assert "aic_pp_size" not in role["rank"]
+
+
+@pytest.mark.parametrize(
+    "role,backend,field,parallel_field",
+    [("prefill", "sglang", "cp_size", "prefill_cp"), ("aggregated", "vllm", "dcp", "dcp")],
+)
+def test_multi_root_preselection_rejects_rank_context_conflicts_before_core(
+    tmp_path, monkeypatch, role, backend, field, parallel_field
+):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    monkeypatch.setattr(
+        RustForwardPassPerfModel, "best_available", lambda _: pytest.fail("conflicting topology reached Core")
+    )
+    args = _engine_args(
+        role=role,
+        backend=backend,
+        timing={"type": "external", "provider": "aic", "config": {"systems_paths": roots}},
+    )
+    args["aic_cp_size" if field == "cp_size" else "aic_dcp_size"] = 2
+    with pytest.raises(ValueError, match=f"parallel_config.{parallel_field}=1 conflicts"):
+        _materialize_engine_role(backend, "current", {parallel_field: 1}, args, role)

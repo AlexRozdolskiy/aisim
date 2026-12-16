@@ -1715,7 +1715,26 @@ def _materialize_engine_role(
         if len(roots) > 1:
             # Resolve ordinary multi-root timing before capacity. A catalog at
             # an incomplete first root cannot pin either replay or KV sizing.
-            overrides = _pop_aic_timing_overrides(dict(requested_rank), role)
+            remaining_rank = dict(requested_rank)
+            overrides = _pop_aic_timing_overrides(remaining_rank, role)
+            duplicates = overrides.keys() & identity.keys()
+            # Equivalent aliases and literals are compared after Core has
+            # selected complete timing roots. Keep the authored rank version
+            # for the existing deployment-version agreement check below.
+            duplicates.discard("backend_version")
+            if "backend_version" in overrides:
+                remaining_rank["backend_version"] = overrides["backend_version"]
+            if duplicates:
+                duplicate = ", ".join(sorted(duplicates))
+                raise ValueError(
+                    f"engine AIC option is configured both on the rank and inside timing_model.config: {duplicate}"
+                )
+            prefix = "" if role == "aggregated" else f"{role}_"
+            for target, field in (("cp_size", "cp"), ("dcp", "dcp")):
+                if target in overrides:
+                    _require_parallel_match(
+                        parallel_config, f"{prefix}{field}", overrides[target], f"engine provider {role} {target}"
+                    )
             request = {
                 "model": role_config.get("aic_model_path"),
                 "system": role_config.get("aic_system"),
@@ -1758,9 +1777,15 @@ def _materialize_engine_role(
                 perf.close()
             materialized_version_aliases[alias] = selected["backend_version"]
             deployment_backend_version = selected["backend_version"]
+            # The selected config now owns these validated controls. Consume
+            # their rank spellings before capacity canonicalizes timing again.
             rank = {
-                **requested_rank,
-                "timing_model": {"type": "external", "provider": "aic", "config": {**selected, **memory_fields}},
+                **remaining_rank,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "aic",
+                    "config": {**selected, **{key: value for key, value in memory_fields.items() if key in identity}},
+                },
             }
             if "rank" in role_config:
                 role_config["rank"] = rank
