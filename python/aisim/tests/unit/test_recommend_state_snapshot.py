@@ -1047,6 +1047,53 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
     assert blocks[1] == blocks[0]
 
 
+def _hardware_policy(tmp_path, version):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    root = tmp_path / "policy"
+    root.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", root)
+    (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": version}}}))
+    return str(root)
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing):
+    release = "0.32.0"
+    model = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version=release, tp=1, pp=1, attention_dp=1)
+    raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
+    engine = raw["engine"]
+    raw["optimizer"]["max_trials"] = 2
+    engine.update(
+        mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[_hardware_policy(tmp_path, release)]
+    )
+    workers = engine["workers"]
+    workers["aggregated"] = {"parallelism": deepcopy(_DECODE_SHAPE), "timing": {"systems_paths": ["default"]}}
+    workers["prefill"]["parallelism"] = deepcopy(_DECODE_SHAPE)
+    workers["prefill"]["timing"] = {"type": timing}
+    if timing == "fixed":
+        workers["prefill"]["timing"].update(prefill_ms=1.0, decode_ms=1.0)
+    for version in (release, "current"):
+        engine["backend_version"] = version
+        space = _space(raw)
+        assert space.requested_backend_version("vllm") == version
+        assert space.systems_paths_for("prefill") == space.systems_paths_for("decode")
+        assert _planner_run(raw).counts.feasible == 2
+
+
+def test_unknown_snapshot_hardware_requires_sdk_hardware_sku(tmp_path):
+    fitted = _planner("decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1)
+    path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
+    with pytest.raises(ValidationError, match="hardware_sku"):
+        SearchSpace(
+            model_name=_MODEL,
+            deployment_mode=["disagg"],
+            backend=["vllm"],
+            backend_version="current",
+            role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(path)}}}},
+        )
+
+
 def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk.perf_database import get_version_slots

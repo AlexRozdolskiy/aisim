@@ -736,12 +736,16 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             if roots is None and value.get("systems_path") is not None:
                 roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
             for snapshot in snapshots:
+                system = value.get(f"{snapshot.role}_hardware_sku") or value.get("hardware_sku")
+                if system is None:
+                    # Let SearchSpace report the missing required field.
+                    continue
                 controls = value["role_estimator_controls"][snapshot.role]
                 role_roots = controls.get("systems_paths", roots)
                 resolve_snapshot_version(
                     current,
                     snapshot.identity["backend_version"],
-                    system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                    system=system,
                     backend=backend,
                     roots=_SYSTEMS_ROOTS.validate_python(role_roots) if role_roots is not None else None,
                     role=snapshot.role,

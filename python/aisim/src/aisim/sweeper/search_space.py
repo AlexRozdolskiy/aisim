@@ -1045,6 +1045,13 @@ def _legal_parallel_configs(
     version = search_space.requested_backend_version(backend)
     if deployment_mode == "agg":
         version = _capacity_version(search_space, role, version)
+    else:
+        # Shared P/D roots size both workers in one call. Either worker can
+        # have fixed or polynomial timing and inherit its peer's release.
+        for worker in ("prefill", "decode"):
+            if getattr(search_space, f"{worker}_timing_model") is not None:
+                version = _capacity_version(search_space, worker, version)
+                break
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
