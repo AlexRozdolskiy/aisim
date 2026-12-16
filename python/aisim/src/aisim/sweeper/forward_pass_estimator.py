@@ -263,6 +263,16 @@ class ForwardPassEstimatorResolver:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            provenance = diagnostics.get("provenance")
+            hardware_facts = None
+            if (
+                diagnostics.get("readiness") == "ready"
+                and isinstance(provenance, dict)
+                and provenance.get("selected_systems_root")
+            ):
+                # Read the selected engine's owned hardware before closing it.
+                # Python's hardware cache can predate native model construction.
+                hardware_facts = {"sm_version": model.gpu_sm_version()}
             if (
                 warm_decode
                 and request_payload.get("fpm_profile") is not None
@@ -283,7 +293,6 @@ class ForwardPassEstimatorResolver:
             if model is not None:
                 model.close()
 
-        provenance = diagnostics.get("provenance")
         if not isinstance(provenance, dict) or not isinstance(provenance.get("config"), dict):
             raise ForwardPassEstimatorResolutionError(
                 f"Core returned no resolved provenance for {request.system}/{request.backend}/{role}"
@@ -329,6 +338,7 @@ class ForwardPassEstimatorResolver:
             config=resolved_config,
             options=None,
             diagnostics=diagnostics,
+            hardware_facts=hardware_facts,
         )
         self._resolved[cache_key] = deepcopy(spec)
         return spec

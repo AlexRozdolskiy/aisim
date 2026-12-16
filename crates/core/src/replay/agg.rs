@@ -1358,25 +1358,16 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
-            match kind {
-                ReplayTelemetrySampleKind::Baseline => (
-                    self.engine.telemetry_gauges_snapshot(),
-                    ReplaySchedulerIntervalMetrics::default(),
-                    Vec::new(),
-                    ReplayTrafficMetricsSnapshot::default(),
-                ),
-                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                    let (gauges, interval, rank_intervals) =
-                        self.engine.take_telemetry_snapshot()?;
-                    (
-                        gauges,
-                        interval,
-                        rank_intervals,
-                        self.traffic.drain_telemetry(self.now_ms),
-                    )
-                }
-            };
+        let (decode, traffic) = match kind {
+            ReplayTelemetrySampleKind::Baseline => (
+                self.engine.telemetry_baseline_snapshot(),
+                ReplayTrafficMetricsSnapshot::default(),
+            ),
+            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => (
+                self.engine.take_telemetry_snapshot()?,
+                self.traffic.drain_telemetry(self.now_ms),
+            ),
+        };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1405,11 +1396,13 @@ where
             sampled_at_ms: self.now_ms,
             traffic,
             prefill_scheduler_metrics: Vec::new(),
-            decode_scheduler_metrics,
+            decode_scheduler_metrics: decode.gauges,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
-            decode_interval_metrics,
+            decode_interval_metrics: decode.interval,
             prefill_rank_intervals: Vec::new(),
-            decode_rank_intervals,
+            decode_rank_intervals: decode.rank_intervals,
+            prefill_forward_batches: None,
+            decode_forward_batches: decode.forward_batches,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),
@@ -3163,6 +3156,22 @@ mod agentic_warmup_tests {
                                 .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
                     }));
                 }
+                let profile_passes: Vec<_> = capture
+                    .samples
+                    .iter()
+                    .filter(|row| row.phase == "profile")
+                    .filter_map(|row| row.sample.decode_forward_batches)
+                    .collect();
+                let prompt_passes: u64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.pass_count)
+                    .sum();
+                let prompt_ms: f64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.duration_ms)
+                    .sum();
+                assert_eq!(prompt_passes, 1);
+                assert!((prompt_ms - 10.0).abs() < 1e-8, "{backend:?}: {prompt_ms}");
                 assert!(
                     capture
                         .samples

@@ -97,22 +97,27 @@ Analytical EPD does not provide raw native
 or per-request EPD reports. Large capture can require substantial memory.
 
 Dynamo owns the downstream `ReplayTelemetrySnapshot` TypedDict in `_core.pyi`.
-It is intentionally unsynchronized with the Rust observer's new
-`completion_feedback` field until Dynamo bumps its simulator pin to a release
-that includes the field. The stub update is deferred to that pin bump and
-tracked in [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885).
-See the [Rust observer contract](rust.md#reports-and-capture) for the
-completion feedback fields; telemetry capture does not export this block.
+Dynamo updates the stub when it changes its AISim dependency to a release with
+additional telemetry fields. [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885)
+tracks the update for `completion_feedback`. Observer samples include
+`completion_feedback`, including samples that Dynamo passes to Python observer
+callbacks. Telemetry capture exports omit this field.
 
-In simulator releases with per-rank telemetry, capture samples include
-`prefill_rank_intervals` and `decode_rank_intervals` when their roles have rank
-rows. Dynamo's `ReplayTelemetrySnapshot` TypedDict in `_core.pyi` omits both keys.
+AISim telemetry capture reports forward batches in interval samples.
+Aggregated replay uses `decode_forward_batches` and omits
+`prefill_forward_batches`. Disaggregated replay can include both fields.
+Samples also include `prefill_rank_intervals` and `decode_rank_intervals`
+when their roles have rank rows. Dynamo's `ReplayTelemetrySnapshot` TypedDict omits all four fields as of
+[Dynamo commit `820ef4da`](https://github.com/ai-dynamo/dynamo/blob/820ef4da20182b0242d9f8add46b472fa4e9cfec/lib/bindings/python/src/dynamo/_core.pyi#L2651-L2669).
 
 Offline telemetry capture includes `running_sessions` in the native report
 samples. Observer snapshots omit the key when capture is off. Dynamo's
 `ReplayTelemetrySnapshot` TypedDict also omits the key.
 
 ## HTML dashboard
+
+Forward batch metrics are available in the captured samples. The HTML dashboard
+omits them.
 
 The CLI `--export-html` flag enables telemetry and writes a standalone
 simulation dashboard. Python callers can render an already captured report:

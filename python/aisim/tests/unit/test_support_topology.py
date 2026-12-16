@@ -442,15 +442,19 @@ def test_gpu_memory_fraction_changes_topology_admission(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("extra_token", [0, 1])
 def test_full_context_boundary_matches_existing_plan_admission(tmp_path, monkeypatch, extra_token):
+    from aisim.support import plan as support_plan
     from aisim.support.plan import create_plan
-    from aisim_core.sdk import perf_database
 
     # Hand-counted TP1 tensors plus the existing 70 MiB minimum activation estimate.
     total = 13472 + 70 * 1024**2 + 64 * (4096 + extra_token)
     capacity = (total * 10 + 8) // 9
-    spec, _ = _hardware(tmp_path, monkeypatch, gpu={"mem_capacity": capacity})
-    monkeypatch.setattr(perf_database, "load_system_spec", lambda *args, **kwargs: spec)
+    _, path = _hardware(tmp_path, monkeypatch, gpu={"mem_capacity": capacity})
     config, request = _config(tmp_path), _request(concurrency=1)
+    # The plan prices memory against the packaged definition that it saves, so that file must be this hardware too.
+    packaged = tmp_path / "packaged" / "systems"
+    packaged.mkdir(parents=True)
+    (packaged / f"{request.identity.gpu}.yaml").write_bytes(path.read_bytes())
+    monkeypatch.setattr(support_plan, "files", lambda _package: packaged.parent)
     report = suggest_topologies(config, request, _runtime())
     payload = request.model_dump()
     payload["fpm_profile"] = derive_profile(

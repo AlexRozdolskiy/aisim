@@ -352,6 +352,18 @@ class FpmLoader(Loader):
         # resources and selector out of reach of this sidecar, so they stay pending unless the user supplies them.
         foreign = explicit is not None and Path(explicit).expanduser().resolve() != library_file.resolve()
         base = dict(config or {})
+        # Resource selection needs canonical deployment defaults, not timing data.
+        # In particular a programmatic offline pin is invisible to environment
+        # pin discovery. Carry its already resolved roots into preflight too.
+        if systems_paths is not None:
+            from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+            # Keep explicitly configured roots for canonical validation before
+            # installation. Only additional, optional staging fallbacks may be
+            # absent (for example an unmounted timing-data root).
+            base["systems_paths"] = list(
+                dict.fromkeys([*(base.get("systems_paths") or ()), *(p for p in user_paths or () if Path(p).is_dir())])
+            ) or [str(PACKAGED_SYSTEMS_DIR)]
         with_estimator_path(base, library_file)
         # Validate model coverage even for temporary staging and before replacing a previous output_dir.
         from aisim_core.data.fpm_library import check_library_model

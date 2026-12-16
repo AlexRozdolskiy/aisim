@@ -236,6 +236,68 @@ impl<'a> RunningSessions<'a> {
     }
 }
 
+/// Count and modeled duration for one batch type in a sample interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct ReplayForwardBatchStats {
+    pub pass_count: u64,
+    /// Summed modeled forward time in milliseconds, once per logical worker pass.
+    pub duration_ms: f64,
+}
+
+/// Completed forwards by batch type for one worker role.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct ReplayForwardBatchMetrics {
+    pub prefill_only: ReplayForwardBatchStats,
+    pub decode_only: ReplayForwardBatchStats,
+    pub mixed: ReplayForwardBatchStats,
+}
+
+pub(crate) enum ForwardBatch {
+    Prefill(f64),
+    Decode(f64),
+    Mixed(f64),
+}
+
+impl ForwardBatch {
+    pub(crate) fn from_ranks(
+        ranks: impl IntoIterator<Item = crate::engine::RankForwardBatch>,
+    ) -> Option<Self> {
+        let mut prefill = false;
+        let mut decode = false;
+        let mut duration_ms: f64 = 0.0;
+        for rank in ranks {
+            prefill |= rank.prefill;
+            decode |= rank.decode;
+            duration_ms = duration_ms.max(rank.duration_ms);
+        }
+
+        match (prefill, decode) {
+            (true, false) => Some(Self::Prefill(duration_ms)),
+            (false, true) => Some(Self::Decode(duration_ms)),
+            (true, true) => Some(Self::Mixed(duration_ms)),
+            (false, false) => None,
+        }
+    }
+}
+
+impl ReplayForwardBatchMetrics {
+    pub(crate) fn record(&mut self, batch: ForwardBatch) {
+        let (entry, duration_ms) = match batch {
+            ForwardBatch::Prefill(ms) => (&mut self.prefill_only, ms),
+            ForwardBatch::Decode(ms) => (&mut self.decode_only, ms),
+            ForwardBatch::Mixed(ms) => (&mut self.mixed, ms),
+        };
+        entry.pass_count += 1;
+        entry.duration_ms += duration_ms;
+    }
+
+    pub(crate) fn has_observations(&self) -> bool {
+        self.prefill_only.pass_count != 0
+            || self.decode_only.pass_count != 0
+            || self.mixed.pass_count != 0
+    }
+}
+
 /// Policy-neutral replay state sampled after a virtual timestamp has settled.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReplayTelemetrySnapshot {
@@ -265,6 +327,12 @@ pub struct ReplayTelemetrySnapshot {
     pub prefill_rank_intervals: Vec<ReplayRankSchedulerInterval>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decode_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    /// Completed forwards on prefill workers in the sampling interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_forward_batches: Option<ReplayForwardBatchMetrics>,
+    /// Completed forwards on decode or aggregated workers in the sampling interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_forward_batches: Option<ReplayForwardBatchMetrics>,
     /// Requests admitted by Replay but still awaiting worker placement.
     pub router_pending_prefill_requests: usize,
     pub router_pending_decode_requests: usize,
@@ -921,6 +989,8 @@ mod tests {
             decode_rank_intervals: Vec::new(),
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
+            prefill_forward_batches: None,
+            decode_forward_batches: None,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: 0,
             active_prefill_ids: Vec::new(),
@@ -930,6 +1000,48 @@ mod tests {
             draining_prefill_ids: Vec::new(),
             draining_decode_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn forward_time_counts_one_dp_group_and_ignores_empty_work() {
+        use crate::engine::RankForwardBatch;
+
+        let prompt = RankForwardBatch {
+            prefill: true,
+            decode: false,
+            duration_ms: 3.0,
+        };
+        let decode = RankForwardBatch {
+            prefill: false,
+            decode: true,
+            duration_ms: 5.0,
+        };
+        let mut stats = ReplayForwardBatchMetrics::default();
+        assert!(ForwardBatch::from_ranks([]).is_none());
+        stats.record(ForwardBatch::from_ranks([prompt, decode]).unwrap());
+        stats.record(ForwardBatch::from_ranks([prompt]).unwrap());
+        stats.record(ForwardBatch::from_ranks([decode]).unwrap());
+        assert_eq!(
+            stats.mixed,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 5.0
+            }
+        );
+        assert_eq!(
+            stats.prefill_only,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 3.0
+            }
+        );
+        assert_eq!(
+            stats.decode_only,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 5.0
+            }
+        );
     }
 
     #[test]

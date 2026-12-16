@@ -9,6 +9,7 @@ import hashlib
 import json
 import shutil
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,7 @@ def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, 
     runtime = {}
     if instrumented:
         from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
+        from collector.fpm_forward.runtime_probe import LAUNCH_SCHEMA, normalize_probe_launch
 
         deployment = request.profile_deployment()
         runtime = {
@@ -153,6 +155,14 @@ def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, 
                 },
                 "deployment": {"executor": "kubernetes", "image": overrides["K8sConfig"]["k8s_image"]},
             },
+        }
+        # Formal collection takes the context of the accepted probe, with the node layout that the probe ran on:
+        # the two TP ranks of this deployment on one H200 node.
+        runtime["runtime_probe_context"] = {
+            "schema_version": LAUNCH_SCHEMA,
+            "launch": normalize_probe_launch(runtime["runtime_launch"]),
+            "bundle_sha256": runtime["runtime_instrumentation"].sha256,
+            "node_layout": {"nodes": 1, "gpus_per_node": 2},
         }
     monkeypatch.setattr(planner, "_git_revision", lambda: "synthetic-workflow-revision")
     plan = planner.build_collection_plan(
@@ -836,12 +846,10 @@ def test_missing_serving_evidence_retains_incomplete_diagnostic(quality_case, tm
     assert gate["failures"] == []
 
 
-@pytest.mark.parametrize("action", ["prepare", "assess"])
-@pytest.mark.parametrize("relation", ["ancestor", "same", "descendant"])
 @pytest.mark.parametrize(
     "source_kind", ["original_raw", "reused_repeat", "collection_report", "replay_report", "recipe", "tokenizer"]
 )
-def test_serving_rejects_nested_outputs_before_writing(quality_case, tmp_path, action, source_kind, relation):
+def test_serving_rejects_nested_outputs_before_writing(quality_case, tmp_path, source_kind, subtests):
     case = quality_case
     args, recipe_path, recipe, tokenizer = _prepare_matched(case, tmp_path)
     observed = _synthetic_serving(recipe_path, recipe, tokenizer)
@@ -860,37 +868,39 @@ def test_serving_rejects_nested_outputs_before_writing(quality_case, tmp_path, a
         "recipe": recipe_path.parent,
         "tokenizer": tokenizer,
     }[source_kind]
-    output = {"ancestor": source.parent, "same": source, "descendant": source / "must-not-exist"}[relation]
+    # Rejected commands must preserve the same evidence for every subsequent check.
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(
-            [
-                *args,
-                "--action",
-                action,
-                "--recipe",
-                str(recipe_path),
-                "--execution-evidence",
-                str(observed),
-                "--validation-output-dir",
-                str(output),
-                "--endpoint",
-                "http://localhost:8000",
-                "--tokenizer",
-                str(tokenizer),
-                "--aiperf-python",
-                "/not/executed",
-            ]
-        )
-    if relation == "descendant":
-        assert not output.exists()
-    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-    checked, original, plan, _ = workflow.check_collection_report(report_path, workflow.ValidationPolicy())
-    assert checked["status"] == "passed"
-    assert (
-        workflow._check_replay(case["replay_output"] / "validation.json", original, checked, plan)["status"] == "passed"
-    )
-    assert serving._checked_recipe(recipe_path)["status"] == "ready"
+    outputs = {"ancestor": source.parent, "same": source, "descendant": source / "must-not-exist"}
+    for (relation, output), action in product(outputs.items(), ("prepare", "assess")):
+        with subtests.test(relation=relation, action=action):
+            with pytest.raises(SystemExit, match="2"):
+                cli.main(
+                    [
+                        *args,
+                        "--action",
+                        action,
+                        "--recipe",
+                        str(recipe_path),
+                        "--execution-evidence",
+                        str(observed),
+                        "--validation-output-dir",
+                        str(output),
+                        "--endpoint",
+                        "http://localhost:8000",
+                        "--tokenizer",
+                        str(tokenizer),
+                        "--aiperf-python",
+                        "/not/executed",
+                    ]
+                )
+            if relation == "descendant":
+                assert not output.exists()
+            assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+            checked, original, plan, _ = workflow.check_collection_report(report_path, workflow.ValidationPolicy())
+            assert checked["status"] == "passed"
+            replay = workflow._check_replay(case["replay_output"] / "validation.json", original, checked, plan)
+            assert replay["status"] == "passed"
+            assert serving._checked_recipe(recipe_path)["status"] == "ready"
 
 
 @pytest.mark.parametrize(

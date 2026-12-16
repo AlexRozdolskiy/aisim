@@ -219,6 +219,12 @@ Adding these fields is source-breaking for downstream
 and `decode_rank_intervals: Vec::new()` when there are no rank rows. Preserve the
 fields when rebuilding an observer sample.
 
+The `replay` module exports `ReplayForwardBatchMetrics` and `ReplayForwardBatchStats`.
+The observer reports these metrics in `prefill_forward_batches` and
+`decode_forward_batches`. If you construct a `ReplayTelemetrySnapshot` literal,
+set either field to `None` when its data is absent.
+If you rebuild a sample, preserve both fields.
+
 `with_telemetry_capture(interval_ms)` retains native telemetry in
 `ReplayReport.telemetry`, including preparation and profiling requests, periodic
 samples, and agentic lifecycle events. It enables internal request capture while

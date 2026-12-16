@@ -487,6 +487,9 @@ def test_resolver_uses_exact_topology_version_pins_and_isolates_cached_configs(m
         def close(self):
             pass
 
+        def gpu_sm_version(self):
+            return 90
+
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", Model)
     space = SearchSpace(
         model_name="Qwen/Qwen3-32B",
@@ -542,6 +545,9 @@ def test_resolver_carries_context_parallel_columns_into_the_estimator_identity(m
 
         def close(self):
             pass
+
+        def gpu_sm_version(self):
+            return 90
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", Model)
     space = SearchSpace(model_name="deepseek-ai/DeepSeek-V3", hardware_sku="h200_sxm", backend=["vllm"])
@@ -793,6 +799,7 @@ def test_explicit_regression_does_not_require_discovered_systems_roots(monkeypat
         config = ForwardPassPerfModelConfig(**config)
     model = RustForwardPassPerfModel.best_available(config)
     assert model.diagnostics()["provenance"]["config"]["estimation_mode"] == "fpm_regression"
+    assert model.gpu_sm_version() is None
 
 
 @pytest.mark.parametrize(

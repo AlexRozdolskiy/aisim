@@ -51,13 +51,26 @@ at the checkpoint's single physical draft layer.
 
 ## Backends and precision
 
-The analytical graph is built for SGLang and vLLM. TensorRT-LLM leaves the
-model out of every plan in
-[`collector/skips.py`](../../../python/aisim/collector/skips.py): neither the
-pinned TRT-LLM nor the checkpoint has a QSA attention path, so there is no
-silicon-true row to collect. NVFP4 exists upstream as a ModelOpt derivative but
-requires Blackwell; no SM100+ system is qualified for this model, so the
-checkpoint is not registered.
+The analytical op-level graph is built in `Qwen4ExpModel` (`QWEN4EXP`) for vLLM,
+SGLang and TensorRT-LLM (`modeling_v2`), with backend-specific execution
+differences selected via `if self._backend_name == "trtllm"` branches rather
+than a standalone model class:
+
+- **TensorRT-LLM (`modeling_v2`).** Models replicated token embeddings, the
+  final hyper-connection mixer, vocab-split `lm_head` / `mtp_head` all-gather,
+  replicated shared experts overlapped with routed MoE and collectives on trunk
+  layers (serial on MTP draft), MTP pass 0 at verify width with passes
+  `1..nextn` narrowed to one token per request (`TokenScaleOp`), and
+  checkpoint-resolved MTP expert precision (e.g. `fp8_block` on the NVFP4
+  ModelOpt `MIXED_PRECISION` checkpoint). The PLE n-gram table defaults to
+  pinned host memory (`HostEmbeddingOp`, zero GPU resident weight bytes, priced
+  over host interconnect bandwidth `node.pcie_bw`). Optional decode CUDA-graph
+  batch padding is configured across TensorRT-LLM models via
+  `estimator_config.op_level.cuda_graph_batch_sizes`. Collector plans in
+  [`collector/skips.py`](../../../python/aisim/collector/skips.py) still omit
+  TRT-LLM QSA rows until a TRT-LLM QSA collector lands; SOL works end-to-end.
+- **vLLM and SGLang.** Keep TP-sharded embeddings and HBM-resident PLE by
+  default.
 
 The FP8 release quantizes **routed experts and the n-gram table**. Its
 `modules_to_not_convert` covers `self_attn.*`, `indexer`, `linear_attn.*`,
@@ -116,19 +129,26 @@ command only resolves the case plan.
 
 ## Memory and residency
 
-The n-gram table is priced as **HBM residency sharded over TP**
-(`num_embeddings / tp` rows per rank), which is the only residency model
-AISim implements for n-gram tables. Both runtimes default differently, so a
-collection or serving run must pin the flag:
+PLE n-gram table residency defaults by backend (`ple_placement` / checkpoint
+`ple_offload_embedding` + `ple_offload_backend` select placement explicitly):
+
+- **TensorRT-LLM** defaults to **pinned host memory** (`HostEmbeddingOp`, zero
+  GPU resident weight bytes, priced over `node.pcie_bw`), matching
+  `modeling_v2`'s default host table.
+- **vLLM and SGLang** default to **HBM residency sharded over TP**
+  (`num_embeddings / tp` rows per rank). Because vLLM and SGLang default to
+  host offload differently at runtime, a collection or serving run targeting
+  resident PLE must pin the flag:
 
 | Runtime | Flag |
 | --- | --- |
 | vLLM | `--engram-config '{"cpu_offload": false}'` |
 | SGLang | `--no-ple-offload-embedding` |
 
-Leaving the defaults keeps the whole table in pinned host memory — 102.4 GB in
-BF16, 51.2 GB in the FP8 release — and breaks the memory identity between model
-and process.
+Leaving those runtime defaults on vLLM/SGLang without setting
+`ple_offload_embedding: true` keeps the whole table in pinned host memory —
+102.4 GB in BF16, 51.2 GB in the FP8 release — and breaks the memory identity
+between model and process.
 
 Sharding is deliberately uneven and was read off the pinned runtime source. The
 n-gram table is a `VocabParallelEmbedding`, but the gated-residual projections,

@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class GDPKernel(_core.GDPKernel, OpShellKit):
+    pass
+
+
 class Mamba2Kernel(_core.Mamba2Kernel, OpShellKit):
     """
     Single Mamba2 kernel op (Conv1D or SSM) using collected mamba2_perf data.

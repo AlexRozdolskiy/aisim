@@ -68,6 +68,7 @@ use crate::engine::host_offload::{
     HostOffloadObservationData, HostStoreBlockMapping, HostTierHandle, LoadOutcome, Lookup,
     ReversedTouch, StoreOutcome, TransferId,
 };
+use crate::engine::kv_manager::trtllm_kvcm_v2::TrtllmKvcmV2;
 use crate::engine::kv_manager::{
     BlockRequestLease, DestinationReservation, G1Acquire, G1Manager, SourceReleaseOrder,
     SourceReuseDependency, StateHandoff,
@@ -327,12 +328,19 @@ impl VllmHostRequestState {
         }
         // Passes retain boundaries in rising order, and a readmission starts
         // the list again.
-        debug_assert!(
-            self.unstored_states
-                .last()
-                .is_none_or(|&last| last < boundary_blocks)
-        );
+        if self
+            .unstored_states
+            .last()
+            .is_some_and(|&last| last >= boundary_blocks)
+        {
+            return;
+        }
         self.unstored_states.push(boundary_blocks);
+    }
+
+    pub(super) fn retain_kvcm_snapshots(&mut self, kvcm: &TrtllmKvcmV2) {
+        self.unstored_states
+            .retain(|&blocks| kvcm.has_snapshot(self.block_keys[blocks - 1].sequence_hash()));
     }
 
     /// A completed G2 load is activated and awaits admission.
@@ -373,6 +381,7 @@ pub(super) struct HostLookupHit {
     /// after the G1 prefix. SimpleCPU loads and frees the Mamba groups first.
     keys: Vec<HostBlockKey>,
     state_slots: usize,
+    independent_state: bool,
     base_g1_blocks: usize,
     original_g1_tokens: usize,
     request_footprint_blocks: usize,
@@ -381,6 +390,11 @@ pub(super) struct HostLookupHit {
 impl HostLookupHit {
     pub(super) fn destination_blocks(&self) -> usize {
         self.base_g1_blocks + self.keys.len()
+            - if self.independent_state {
+                self.state_slots
+            } else {
+                0
+            }
     }
 
     /// The load also brings a state, which lands as the request's own.
@@ -423,6 +437,7 @@ pub(super) struct CompletedLoad {
 pub(super) struct HostTransferProgress {
     pub(super) completed_loads: Vec<CompletedLoad>,
     pub(super) completed_any: bool,
+    pub(super) completed_kvcm_snapshots: Vec<u64>,
 }
 
 /// How G2 keeps the states of a hybrid model's G1 state cache.
@@ -431,6 +446,8 @@ pub(super) enum StateKind {
     /// One G2 entry per state block (one per Mamba KV cache group), offered
     /// as a pass publishes the state.
     Recurrent,
+    /// Recurrent states held outside the token block pool.
+    IndependentRecurrent,
     /// One G2 entry of the state's rows per retained boundary, stored with
     /// the prompt blocks of its pass.
     SlidingWindow {
@@ -452,8 +469,16 @@ impl HybridStates {
         matches!(self.kind, StateKind::SlidingWindow { .. })
     }
 
+    fn is_independent(self) -> bool {
+        self.kind == StateKind::IndependentRecurrent
+    }
+
+    fn is_cohort(self) -> bool {
+        self.is_window() || self.is_independent()
+    }
+
     fn key_iter(self, prefix: HostBlockKey) -> impl Iterator<Item = HostBlockKey> {
-        let slots = if self.is_window() {
+        let slots = if self.is_cohort() {
             self.slots..self.slots + 1
         } else {
             0..self.slots
@@ -467,7 +492,7 @@ impl HybridStates {
 
     /// Pool blocks one state key occupies.
     fn weight(self) -> usize {
-        if self.is_window() { self.slots } else { 1 }
+        if self.is_cohort() { self.slots } else { 1 }
     }
 }
 
@@ -480,6 +505,8 @@ pub(super) struct VllmHostOffloadAdapter {
     /// Stores in flight that copy sliding-window checkpoints only: with no
     /// token block they carry no G1 source dependency.
     checkpoint_stores: FxHashSet<TransferId>,
+    kvcm_stores: FxHashMap<TransferId, Vec<u64>>,
+    started_kvcm_stores: Vec<(TransferId, Vec<u64>)>,
     /// The rank publishes G2 residency as `HostPinned` KV events.
     publishes_residency: bool,
     g3: Option<super::g3_offload::VllmG3OffloadAdapter>,
@@ -515,6 +542,10 @@ pub(super) struct VllmHostOffloadAdapter {
 }
 
 impl VllmHostOffloadAdapter {
+    pub(super) fn take_started_kvcm_stores(&mut self) -> Vec<(TransferId, Vec<u64>)> {
+        std::mem::take(&mut self.started_kvcm_stores)
+    }
+
     /// Shared pools are sampled by the deployment registry, not once per rank.
     pub(super) fn per_rank_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         (!self.shared).then(|| {
@@ -593,6 +624,8 @@ impl VllmHostOffloadAdapter {
             rules: config.connector.rules(),
             hybrid: None,
             checkpoint_stores: FxHashSet::default(),
+            kvcm_stores: FxHashMap::default(),
+            started_kvcm_stores: Vec::new(),
             publishes_residency: subscribe,
             g3: None,
             kvcr: None,
@@ -829,12 +862,15 @@ impl VllmHostOffloadAdapter {
                 HostLookup::Hit(HostLookupHit {
                     keys,
                     state_slots,
+                    independent_state: hybrid.is_some_and(HybridStates::is_independent),
                     base_g1_blocks,
                     original_g1_tokens: g1_cost.cached_tokens,
                     // The state the first pass after a restore writes: a new
                     // working state, or a window's landed checkpoint.
                     request_footprint_blocks: sequence.current_known_blocks()
-                        + hybrid.map_or(0, |hybrid| hybrid.slots),
+                        + hybrid
+                            .filter(|hybrid| !hybrid.is_independent())
+                            .map_or(0, |hybrid| hybrid.slots),
                 })
             }
         };
@@ -892,7 +928,7 @@ impl VllmHostOffloadAdapter {
             lease,
             hit.base_g1_blocks,
             &hashes,
-            hit.state_slots > 0,
+            hit.state_slots > 0 && !hit.independent_state,
         ) {
             G1Acquire::Ready(reservation) => reservation,
             G1Acquire::CapacityExhausted => return StartLoad::CapacityBlocked,
@@ -982,6 +1018,7 @@ impl VllmHostOffloadAdapter {
         let client = self.host.id();
         let (completed, mut completed_any) = tier.tick(client, now_ms);
         self.load_epoch += completed.len() as u64;
+        let mut completed_kvcm_snapshots = Vec::new();
         for transfer in &completed {
             let CompletedTransfer::Store {
                 at_ms,
@@ -994,6 +1031,9 @@ impl VllmHostOffloadAdapter {
             };
             if self.hold_load_keys {
                 self.completed_stores.insert(*transfer_id, *at_ms);
+            }
+            if let Some(hashes) = self.kvcm_stores.remove(transfer_id) {
+                completed_kvcm_snapshots.extend(hashes);
             }
             if self.checkpoint_stores.remove(transfer_id) {
                 continue;
@@ -1067,6 +1107,7 @@ impl VllmHostOffloadAdapter {
         HostTransferProgress {
             completed_loads: loads,
             completed_any,
+            completed_kvcm_snapshots,
         }
     }
 
@@ -1091,6 +1132,9 @@ impl VllmHostOffloadAdapter {
         let settled = self.advance(kv_manager, now_ms);
         progress.completed_loads.extend(settled.completed_loads);
         progress.completed_any |= settled.completed_any;
+        progress
+            .completed_kvcm_snapshots
+            .extend(settled.completed_kvcm_snapshots);
         progress
     }
     pub(super) fn activate_completed_load(
@@ -1270,7 +1314,7 @@ impl VllmHostOffloadAdapter {
             request.cohort_wait = None;
             parked = true;
         }
-        let window = self.hybrid.filter(|hybrid| hybrid.is_window());
+        let window = self.hybrid.filter(|hybrid| hybrid.is_cohort());
         let checkpoints = window.map_or_else(Vec::new, |window| {
             (request.unstored_states.iter())
                 .flat_map(|&blocks| window.key_iter(request.block_keys[blocks - 1]))
@@ -1408,6 +1452,17 @@ impl VllmHostOffloadAdapter {
                 transfer_id,
                 stored_blocks,
             } => {
+                if window.is_some_and(HybridStates::is_independent) {
+                    let hashes = request
+                        .unstored_states
+                        .iter()
+                        .map(|&blocks| request.block_keys[blocks - 1].sequence_hash())
+                        .collect::<Vec<_>>();
+                    if !hashes.is_empty() {
+                        self.kvcm_stores.insert(transfer_id, hashes.clone());
+                        self.started_kvcm_stores.push((transfer_id, hashes));
+                    }
+                }
                 request.unstored_states.clear();
                 if let Some(snapshot) = snapshot {
                     assert_eq!(stored_blocks, snapshot.len());
@@ -4289,7 +4344,7 @@ mod tests {
         // before it launches the pass, so the sync covers only the first two:
         // the pass polls the connector no earlier than 2 ms. Its own transfer
         // is submitted after launch and must not delay that poll to 3 ms.
-        let mut submit = |adapter: &mut VllmHostOffloadAdapter, tokens: [u32; 4]| {
+        let submit = |adapter: &mut VllmHostOffloadAdapter, tokens: [u32; 4]| {
             let (_, _, host) = request(Uuid::nil(), tokens.to_vec());
             let StoreOutcome::Prepared { transfer_id, .. } =
                 adapter
@@ -4541,6 +4596,7 @@ mod tests {
             .kv_cache_bytes_per_token(Some(16))
             .state_cache(Some(crate::engine::StateCacheConfig {
                 bytes_per_request: 128,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: None,
                 prefill_checkpoint: true,

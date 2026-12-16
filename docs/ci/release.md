@@ -53,13 +53,11 @@ continues using its original distribution in a separate environment.
 
 ## Packaged license files
 
-The root `LICENSE` and `THIRD_PARTY_NOTICES.md` are the canonical repository
-legal files. The wheel build is rooted at `python/aisim/`, so exact copies
-are retained there and declared as wheel license files by `pyproject.toml`.
-Both are installed under the wheel's distribution metadata; the nested copies
-do not create a separate licensing boundary. `scripts/ci/check_packaged_legal_files.py`
-fails CI if either packaging copy differs byte-for-byte from its root original,
-and the release-artifact validator checks the bytes installed in the wheel.
+The root `LICENSE` and `THIRD_PARTY_NOTICES.md` are canonical. The wheel build starts in `python/aisim/` and includes byte-identical copies in its distribution metadata. Cargo follows the links in `crates/core/` and writes regular files at the crate root. The copies do not create separate licensing boundaries.
+
+After Rust dependency changes, run `python3 scripts/ci/update_rust_notices.py` with Python 3.11 or later and Cargo. The script reads the wheel dependency tree for Linux and macOS. It compares the downloaded crates with the hashes in `Cargo.lock` and refreshes the native notices in both Markdown files. Review any new third-party terms and nested licenses before committing.
+
+Run `python3 scripts/ci/check_packaged_legal_files.py` to compare the packaging files with the originals. The release build also compares the contents of the wheel and crate archives with the originals. Releases before 0.16.0 retain their historical wheel-only validation.
 
 ### Bundled model configuration provenance
 

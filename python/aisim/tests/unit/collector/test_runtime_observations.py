@@ -833,6 +833,9 @@ def observation_fixture(
         "configurations": {"tp2": {"launch": launch, "active_attempt_id": "attempt-001", "attempts": [attempt]}},
     }
     first_workers: dict = {}
+    # Synthetic placement follows the packaged four-GPU GB300 node.
+    total_gpus = launch["topology"]["tp"] * launch["topology"]["dp"]
+    nodes = (total_gpus + 3) // 4
     for phase in ("prefill", "decode"):
         expected = {
             "workers": [
@@ -850,6 +853,7 @@ def observation_fixture(
             "bundle_sha256": bundle.sha256,
             "launch": launch,
             "expected_ranks": expected,
+            "node_layout": {"nodes": nodes, "gpus_per_node": total_gpus // nodes},
         }
         ref = _write(root / phase / "launch.json", context)
         ref["path"] = str(Path(ref["path"]).relative_to(root))

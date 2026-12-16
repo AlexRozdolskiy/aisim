@@ -105,6 +105,7 @@ _WRAPPER_KEYS = {
     "MiniMaxM3SparseForConditionalGeneration": "text_config",
     "Mistral3ForConditionalGeneration": "text_config",
     "MuseGlimmerForConditionalGeneration": "text_config",
+    "Nemotron4ForConditionalGeneration": "text_config",
     "NemotronH_Omni_Reasoning_V3": "llm_config",
     "Qwen3VLForConditionalGeneration": "text_config",
     "Qwen3VLMoeForConditionalGeneration": "text_config",
@@ -182,7 +183,7 @@ def test_wrapper_key_problem(document, problem):
 
 
 def test_every_registered_wrapper_refuses_the_other_decoder_key():
-    assert len(_WRAPPER_KEYS) == 18
+    assert len(_WRAPPER_KEYS) == 19
     for wrapper, own in _WRAPPER_KEYS.items():
         other = "llm_config" if own == "text_config" else "text_config"
         assert wrapper_key_problem({"architectures": [wrapper], other: _DECODER}) == (

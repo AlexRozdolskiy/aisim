@@ -112,6 +112,12 @@ Mixed MoE tensor/expert parallelism is allowed where the backend topology rules
 permit it (TensorRT-LLM/SGLang); vLLM still rejects mixed MoE TP/EP. Admission
 checks topology and memory, not complete timing-data coverage. Candidate evaluation
 still rejects a pin if the selected estimator lacks the required timing data.
+In a mixed preset/automatic P/D search, an analytical KV estimate skips and logs
+a preset whose TP width has no backend activation-memory coefficient; a viable
+sibling preset can still be searched. Automatic allocations are sized only when
+they can pair with a KV-feasible preset within both candidate GPU bounds.
+Complete pin lists, including aggregated presets, still require every pinned
+configuration to have a supporting backend.
 
 Explicit parallelism presets are validated strictly. If a candidate exceeds
 `optimization.constraints.max_candidate_gpus`, recommendation stops before search

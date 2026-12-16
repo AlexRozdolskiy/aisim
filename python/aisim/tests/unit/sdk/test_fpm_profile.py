@@ -1928,8 +1928,12 @@ def test_json_schema_states_the_checkpoint_bounds_that_the_validator_checks():
     assert integer("prefill_checkpoint_alignment") == {"type": "integer", "exclusiveMinimum": 0, "maximum": 2**32 - 1}
 
 
-def test_grouped_budget_canonical_identity_and_bounds(grouped_profile):
-    config = _request(grouped_profile)
+@pytest.mark.parametrize("roots", [[], ["default"], ["~/hardware"], ["/missing/timing-root"]])
+def test_grouped_budget_canonical_identity_and_bounds(grouped_profile, monkeypatch, roots):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("capacity fetched timing data"))
+    config = {**_request(grouped_profile), "systems_paths": roots}
     budget = {
         "total_gpu_capacity_bytes": 1000,
         "memory_fraction_kind": "of_total",
@@ -3171,6 +3175,18 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
     for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
         with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
             entry_point(request)
+
+
+def test_nemotron_shortcut_profile_has_no_sol_roofline(profile_dict, checkpoint_configs):
+    # The shortcut family is registered for fitted estimators only; it has no
+    # op graph, so auto must keep the profile on direct interpolation.
+    profile_dict["architecture"] = "Nemotron4ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    request = _request(profile_dict)
+    facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
+    assert facts["registered"] is True
+    assert facts["supports_sol"] is False
+    assert "method='direct'" in facts["unsupported_sol_reason"]
 
 
 @pytest.mark.parametrize(

@@ -260,6 +260,17 @@ mappings:
   - {framework: trtllm, kernel_source: DeepseekV4TrtllmAttention, backend: trtllm_internal, source: "collector/trtllm/collect_dsv4_attn.py (framework-selected backend class name)"}
 
   # Mamba/GDN kernels.
+  - {framework: trtllm, kernel_source: causal_conv1d_fwd, match: {op_file: gdp_perf}, backend: causal_conv1d, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/ops/ssm/causal_conv.py:CausalConvPrefill"}
+  - {framework: trtllm, kernel_source: causal_conv1d_update, match: {op_file: gdp_perf}, backend: causal_conv1d, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/ops/ssm/causal_conv.py:CausalConvUpdate"}
+  - {framework: trtllm, kernel_source: gdp_recurrent, backend: fla_triton, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/ops/ssm/gdp.py:GdpRecurrent"}
+  - {framework: trtllm, kernel_source: gdp_decode, backend: triton, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/kernels/ssm/gdp_decode.py:decode_update"}
+  # TODO(trtllm-tolist-fix): register the new fused variable-M NVFP4 MoE kernel_source here (keep these two masked
+  # lanes for pre-fix 1.4.0rc7 tables).
+  - {framework: trtllm, kernel_source: flashinfer_masked_nvfp4_eager, backend: flashinfer, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/moe.py:grouped_quantized_experts and ops/gemm/nvfp4.py"}
+  - {framework: trtllm, kernel_source: flashinfer_masked_nvfp4_graph, backend: flashinfer, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/moe.py:grouped_quantized_experts and ops/gemm/nvfp4.py"}
+  - {framework: trtllm, kernel_source: torch_grouped_mm_bf16, backend: torch, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/moe.py:grouped_experts"}
+  - {framework: trtllm, kernel_source: nemotron_shortcut_nvfp4, backend: trtllm_internal, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/indexer.py:IndexPlan.attend_nvfp4"}
+  - {framework: trtllm, kernel_source: nemotron_shortcut_bf16, backend: trtllm_internal, source: "TensorRT-LLM@4b604a2 nemotron_shortcut/decoder.py:_attention_bf16"}
   - {framework: trtllm, kernel_source: causal_conv1d_fn, backend: causal_conv1d, source: "trtllm _torch mamba modules"}
   - {framework: trtllm, kernel_source: causal_conv1d_fn_token_major, backend: causal_conv1d, source: "collector/trtllm/collect_mamba2.py _run_prefill_conv_token_major: channel-last view + token-major out, the 1.3.0rc29 Mamba2Mixer default (mamba2_mixer.py:319,541-569; causal_conv1d_channellast_fwd_kernel)"}
   - {framework: trtllm, kernel_source: causal_conv1d_update, backend: causal_conv1d, source: "trtllm _torch mamba modules"}

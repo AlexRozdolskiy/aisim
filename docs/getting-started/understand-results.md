@@ -214,6 +214,20 @@ receives them. Executed prefill counters include recomputation but exclude
 unfinished passes at cutoff.
 Both counters work with fixed timing and without FPM artifact capture.
 
+`prefill_forward_batches` and `decode_forward_batches` report completed
+logical worker passes as prefill-only, decode-only, or mixed. Each entry
+includes a pass count and summed modeled forward milliseconds. For attention
+DP, the sample counts one pass and the longest modeled forward among working
+ranks. Different workers can overlap, so this sum is worker time.
+Replay counts the full duration when it observes a forward. With the SGLang
+host loop, replay observes the forward when a later host iteration waits for
+it and completes. Samples before that observation omit the forward.
+Empty passes are excluded. Aggregated replay uses the decode field.
+
+`SchedulerRank::resolve_pass` records the modeled forward duration for each
+SGLang batch. This duration includes any modeled vision encoder time.
+See [how AISim adds encoder time to prefill](https://github.com/ai-dynamo/aisim/blob/5843b958bcb732a2b8e697a0079e0fd18c6b7f0f/crates/core/src/engine/scheduler/sglang/core.rs#L1345-L1351).
+
 Capture adds memory proportional to requests, lifecycle events, and samples
 times live ranks, plus output tokens awaiting detokenization receipt. The CLI
 retains host-memory supervision; low-level API callers

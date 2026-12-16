@@ -9,6 +9,7 @@ import pytest
 from aisim_core.sdk import common
 from aisim_core.sdk.backends.base_backend import BaseBackend
 from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+from aisim_core.sdk.errors import UnsupportedTensorParallelMemoryError
 from aisim_core.sdk.performance_result import MoECommFallback
 from aisim_core.sdk.step_estimate import MixedStepInput, StepEstimate
 
@@ -177,6 +178,24 @@ class TestMTPActivationMemoryScaling:
         base = self._activations(nextn=0, num_tokens=65_536, mtp_scaled_tokens=0)
         spec = self._activations(nextn=3, num_tokens=65_536, mtp_scaled_tokens=0)
         assert spec == pytest.approx(base, rel=1e-9)
+
+    @pytest.mark.parametrize("tp,expected_gib", [(1, 5.0), (2, 3.0), (4, 2.5), (8, 2.5), (12, 2.5)])
+    def test_supported_tp_coefficients_are_unchanged(self, tp, expected_gib):
+        model = self._model()
+        model.config.tp_size = tp
+        database = self._database()
+        database.system_spec["misc"]["nccl_mem"] = dict.fromkeys((1, 2, 4, 8), 0)
+        memory = BaseBackend()._get_memory_usage(model, database, batch_size=1, beam_width=1, isl=65_536, osl=1)
+        # 65,536 BF16 tokens * 4,096 hidden units = 0.5 GiB before
+        # the existing default coefficients 10, 6, 5, 5 (clamped at TP8).
+        assert memory["activations"] == expected_gib
+
+    @pytest.mark.parametrize("tp", [3, 6])
+    def test_missing_tp_coefficient_is_an_explicit_memory_refusal(self, tp):
+        model = self._model()
+        model.config.tp_size = tp
+        with pytest.raises(UnsupportedTensorParallelMemoryError, match=f"does not support tp_size={tp}"):
+            BaseBackend()._get_memory_usage(model, self._database(), batch_size=1, beam_width=1, isl=65_536, osl=1)
 
 
 class TestAFDPartitionActivationScaling:
