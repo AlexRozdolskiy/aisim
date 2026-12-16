@@ -208,7 +208,13 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
 
 ## License
 
-This project is licensed under Apache 2.0. All contributions must include SPDX license headers and DCO sign-off.
+AISim uses Apache 2.0. All contributions require DCO sign-off.
+
+Use the standard `SPDX-FileCopyrightText: Copyright (c)` prefix for NVIDIA source headers. Keep upstream attribution intact and describe modifications in a separate comment.
+
+In HTML and CSS, put both SPDX tags in leading comments. If the page declares a doctype, put the header immediately after it. Use `#` comments for `requirements.in` and `*_requirements.in` files.
+
+Run `python3 scripts/ci/check_copyright.py` from the repository root to check tracked sources.
 
 ## Slack review digest and weekly PIC
 

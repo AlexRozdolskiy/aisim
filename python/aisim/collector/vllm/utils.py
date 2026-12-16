@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Modifications Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Modified from https://github.com/vllm-project/vllm/blob/v0.11.0/tests/v1/attention/utils.py
+# Modified by NVIDIA from https://github.com/vllm-project/vllm/blob/v0.11.0/tests/v1/attention/utils.py
 
 """Shared vLLM 0.24.0 collector test-harness utilities."""
 
