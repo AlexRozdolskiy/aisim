@@ -263,9 +263,10 @@ default root. A literal `default` (the default operation data) and explicit cust
 precedence over the environment variable.
 
 `AISIM_SYSTEMS_PATH` replaces `AICONFIGURATOR_SYSTEMS_PATH`. AISim 0.16 is the last release that reads the old
-name. These compatibility rules apply only when a lookup uses the environment. The old name alone supplies the
-root and triggers one `FutureWarning` per process. Setting both names to the same value produces no warning.
-If the values differ, the lookup fails with an error naming both variables. Unset the old one to resolve it.
+name. These compatibility rules apply only when a lookup uses the environment. If only the old name is set,
+AISim uses its root and warns once per process. The Python helper issues a `FutureWarning`. Native readers
+without access to that helper write the warning to stderr. Setting both names to the same value produces no
+warning. If the values differ, the lookup fails with an error naming both variables. Unset the old one to resolve it.
 
 When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
 selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
