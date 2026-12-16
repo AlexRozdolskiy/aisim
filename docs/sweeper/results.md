@@ -62,6 +62,7 @@ Every materialized or capability-gated candidate attempt has one record when ret
 | `candidate_id` | Stable within the result, formatted `candidate-NNNNNN`. |
 | `status` | `feasible`, `infeasible`, `unsupported`, `timed_out`, `failed`, or `resource_limited`. |
 | `config` | Concrete backend, topology, engine knobs, load, and adapter configuration available at the terminal status. |
+| `config.forward_pass_estimators.<role>.hardware_facts` | Hardware facts captured from the resolved estimator's systems root, including `sm_version`, for later deployment rendering. Older ledgers may omit this field. |
 | `prediction_config` | Concrete public `aisim predict` configuration when produced by the unified CLI. |
 | `used_gpus` | Provisioned GPU count, or `null` if materialization failed before it was known. Unit: GPUs. |
 | `score` | Scalar score normalized so larger is better; for a Pareto row it is the first objective's raw value. |
@@ -70,6 +71,12 @@ Every materialized or capability-gated candidate attempt has one record when ret
 | `reason_category` | Stable category for a non-feasible candidate. |
 | `reason` | Human-readable detail; consumers branch on `reason_category`, not this text. |
 | `provenance` | Model, hardware, backend/version, topology, workload, objective/SLA, data, power, and per-operation evidence. |
+
+MiniMax-M3 deployment rendering uses the saved SM fact to preserve the evaluated sparse-attention
+implementation after a scoring cache is edited or removed. Ledgers without hardware facts retain
+the earlier root-based resolution path; keep their selected hardware YAML available for rendering,
+or pass an explicit `ModelConfig.msa_sparse_implementation` generator override if those files are
+missing. Retained hardware facts still participate in consistency checks across roles.
 
 Metric names and units are explicit: throughput is `*_tok_s`, latency is `*_ms`, energy is `*_j`,
 power is `*_w`, duration is `duration_ms`, and `gpu_hours` is GPU-hours. `score` is not assumed to

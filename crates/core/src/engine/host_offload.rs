@@ -18,7 +18,7 @@ pub(crate) use observation::{
 };
 pub(crate) use registry::HostTierHandle;
 pub use registry::SharedG2Pool;
-pub(crate) use registry::{G2Binding, G2Registry, HostClient};
+pub(crate) use registry::{G2Binding, G2Registry, HostClient, Pool};
 #[cfg(test)]
 pub(crate) use tier::tests::{C, per_rank};
 pub(crate) use tier::{

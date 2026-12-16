@@ -25,15 +25,15 @@ struct Contract {
     shared_h2d_bandwidth_gbps: f64,
 }
 
-/// A G2 tier and an epoch that moves each time the tier is locked for change,
+/// A G2 or G3 tier and an epoch that moves each time the tier is locked for change,
 /// which tells a rank whether the deadline it last read can have moved.
-struct Pool {
-    tier: Mutex<HostTier>,
+pub(crate) struct Pool<T = HostTier> {
+    tier: Mutex<T>,
     epoch: AtomicU64,
 }
 
-impl Pool {
-    fn new(tier: HostTier) -> Arc<Self> {
+impl<T> Pool<T> {
+    pub(crate) fn new(tier: T) -> Arc<Self> {
         Arc::new(Self {
             tier: Mutex::new(tier),
             epoch: AtomicU64::new(0),
@@ -42,7 +42,7 @@ impl Pool {
 
     /// The tier, for change. Its holders take turns, so the epoch needs no
     /// atomic add.
-    fn lock(&self) -> LockResult<MutexGuard<'_, HostTier>> {
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         let tier = self.tier.lock();
         let epoch = self.epoch.load(Ordering::Relaxed);
         self.epoch.store(epoch + 1, Ordering::Relaxed);
@@ -50,8 +50,13 @@ impl Pool {
     }
 
     /// The tier, for queries only, which leave the epoch alone.
-    fn read(&self) -> impl Deref<Target = HostTier> {
+    pub(crate) fn read(&self) -> impl Deref<Target = T> {
         self.tier.lock().unwrap()
+    }
+
+    /// The count of locks for change so far.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
     }
 }
 

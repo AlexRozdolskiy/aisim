@@ -8,9 +8,43 @@ TRT-LLM collectors target the current manifest runtime. Each module file still
 declares its precise ``__compat__`` constraint, which is validated at runtime.
 """
 
-from collector.registry_types import OpEntry, PerfFile
+from collector.registry_types import OpEntry, PerfFile, VersionRoute
 
 REGISTRY: list[OpEntry] = [
+    OpEntry(
+        op="gdp",
+        versions=(VersionRoute("1.4.0rc7.dev202612120007", "collector.trtllm.collect_gdp"),),
+        get_func="get_gdp_test_cases",
+        run_func="run_gdp_torch",
+        perf_filename=PerfFile.GDP,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nvsa_context_module",
+        versions=(VersionRoute("1.4.0rc7.dev202612120007", "collector.trtllm.collect_nvsa_module"),),
+        get_func="get_nvsa_context_module_test_cases",
+        run_func="run_nvsa_module_worker",
+        perf_filename=PerfFile.NVSA_CONTEXT_MODULE,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nvsa_generation_module",
+        versions=(VersionRoute("1.4.0rc7.dev202612120007", "collector.trtllm.collect_nvsa_module"),),
+        get_func="get_nvsa_generation_module_test_cases",
+        run_func="run_nvsa_module_worker",
+        perf_filename=PerfFile.NVSA_GENERATION_MODULE,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nemotron_shortcut_moe",
+        # TODO(trtllm-tolist-fix): add a new VersionRoute for the TRT-LLM release containing fused variable-M NVFP4
+        # MoE (keeping this 1.4.0rc7 route for legacy masked-MoE tables).
+        versions=(VersionRoute("1.4.0rc7.dev202612120007", "collector.trtllm.collect_nemotron_shortcut_moe"),),
+        get_func="get_nemotron_shortcut_moe_test_cases",
+        run_func="run_nemotron_shortcut_moe",
+        perf_filename=PerfFile.MOE,
+        unverified_sms=(100,),
+    ),
     OpEntry(
         op="gemm",
         module="collector.trtllm.collect_gemm",

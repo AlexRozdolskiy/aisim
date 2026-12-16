@@ -5,7 +5,7 @@
 //! No global namespace, wall clock, payload allocation, or hardware connection.
 
 use crate::engine::config::{G3OffloadConfig, G3Scope};
-use crate::engine::host_offload::HostBlockKey;
+use crate::engine::host_offload::{self, HostBlockKey};
 use crate::engine::offload_lru::Lru;
 pub(crate) use crate::engine::offload_transfer::Direction;
 use crate::engine::offload_transfer::{self, FairTransfers, Link};
@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct G3IoStats {
@@ -71,6 +71,8 @@ struct Pool {
     /// Resident blocks, least recently probed or transferred first. A
     /// completed job's blocks become newest together, in key order.
     lru: Lru,
+    /// See [`G3Tier::probe_epoch`].
+    probe_epoch: u64,
 }
 
 struct Job {
@@ -98,7 +100,7 @@ struct Worker {
     uncollected: usize,
 }
 
-pub(crate) type SharedG3Tier = Arc<Mutex<G3Tier>>;
+pub(crate) type SharedG3Tier = Arc<host_offload::Pool<G3Tier>>;
 
 pub(crate) struct G3Tier {
     config: G3OffloadConfig,
@@ -162,7 +164,7 @@ impl G3Tier {
         for worker in 0..workers {
             tier.register_worker(worker)?;
         }
-        Ok(Arc::new(Mutex::new(tier)))
+        Ok(host_offload::Pool::new(tier))
     }
 
     pub(crate) fn current_time_ms(&self) -> f64 {
@@ -226,15 +228,32 @@ impl G3Tier {
 
     /// Read-only availability for a capacity check; does not touch LRU or stats.
     pub(crate) fn contains(&self, worker: usize, key: HostBlockKey) -> bool {
+        self.peek(worker, key) != Probe::Miss
+    }
+
+    /// What [`Self::probe`] would answer; does not touch LRU or stats.
+    pub(crate) fn peek(&self, worker: usize, key: HostBlockKey) -> Probe {
+        let pool = self.pools.get(&self.pool(worker));
+        match pool.and_then(|pool| pool.entries.get(&key)) {
+            None => Probe::Miss,
+            Some(entry) if entry.pending => Probe::Pending,
+            Some(_) => Probe::Resident,
+        }
+    }
+
+    /// Moves whenever a block of the worker's pool appears, disappears or
+    /// becomes resident, the only changes to a [`Self::probe`] answer, so
+    /// answers read at one epoch hold until it moves.
+    pub(crate) fn probe_epoch(&self, worker: usize) -> u64 {
         self.pools
             .get(&self.pool(worker))
-            .is_some_and(|pool| pool.entries.contains_key(&key))
+            .map_or(0, |pool| pool.probe_epoch)
     }
 
     pub(crate) fn probe(&mut self, worker: usize, key: HostBlockKey) -> Probe {
         let pool = self.pool(worker);
         self.stats.lookup_probes += 1;
-        let Some(Pool { entries, lru }) = self.pools.get_mut(&pool) else {
+        let Some(Pool { entries, lru, .. }) = self.pools.get_mut(&pool) else {
             return Probe::Miss;
         };
         match entries.get_mut(&key) {
@@ -274,7 +293,11 @@ impl G3Tier {
         self.advance(now);
         let pool = self.pool(worker);
         let protected: FxHashSet<_> = keys.iter().copied().collect();
-        let Pool { entries, lru } = match direction {
+        let Pool {
+            entries,
+            lru,
+            probe_epoch,
+        } = match direction {
             Direction::Write => self.pools.entry(pool).or_default(),
             Direction::Read => self.pools.get_mut(&pool)?,
         };
@@ -319,6 +342,7 @@ impl G3Tier {
                 };
                 entries.insert(*key, entry);
             }
+            *probe_epoch += 1;
         } else {
             if keys
                 .iter()
@@ -414,7 +438,12 @@ impl G3Tier {
     fn finish(&mut self, id: u64, job: Job, now: f64) {
         self.completion_epoch += 1;
         let pool = self.pool(job.worker);
-        let Pool { entries, lru } = self.pools.get_mut(&pool).expect("G3 pool");
+        let Pool {
+            entries,
+            lru,
+            probe_epoch,
+        } = self.pools.get_mut(&pool).expect("G3 pool");
+        *probe_epoch += u64::from(job.direction == Direction::Write);
         let mut cohort = job.keys.clone();
         cohort.sort_unstable();
         for key in cohort {
@@ -476,7 +505,12 @@ impl G3Tier {
         if self.transfers.cancel(id) {
             let job = self.jobs.remove(&id).unwrap();
             let pool = self.pool(job.worker);
-            let entries = &mut self.pools.get_mut(&pool).unwrap().entries;
+            let Pool {
+                entries,
+                probe_epoch,
+                ..
+            } = self.pools.get_mut(&pool).unwrap();
+            *probe_epoch += u64::from(job.direction == Direction::Write);
             for key in &job.keys {
                 if job.direction == Direction::Write {
                     entries.remove(key);

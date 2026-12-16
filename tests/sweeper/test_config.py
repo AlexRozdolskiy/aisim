@@ -34,6 +34,33 @@ def _workload(**overrides):
     }
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"backend": ["vllm"]}, "prefill_decode_interval requires backend=sglang"),
+        ({"backend": ["trtllm"]}, "prefill_decode_interval requires backend=sglang"),
+        ({"backend": ["sglang"], "deployment_mode": ["disagg"]}, "deployment_mode to include agg"),
+    ],
+)
+def test_prefill_interval_rejects_unconsumed_settings(overrides, message):
+    with pytest.raises(ValidationError, match=message):
+        SearchSpace(**_search_space(agg_prefill_intervals={"prefill_decode_interval": 2}, **overrides))
+
+
+def test_prefill_interval_rejects_wrong_vllm_backend():
+    with pytest.raises(ValidationError, match="prefill_schedule_interval requires backend=vllm"):
+        SearchSpace(**_search_space(backend=["sglang"], agg_prefill_intervals={"prefill_schedule_interval": 2}))
+
+
+@pytest.mark.parametrize("backend", [["sglang"], ["vllm", "sglang", "trtllm"]])
+def test_prefill_interval_accepts_matching_and_mixed_backends(backend):
+    raw = _search_space(
+        backend=backend, deployment_mode=["agg", "disagg"], agg_prefill_intervals={"prefill_decode_interval": 2}
+    )
+    space = SearchSpace(**raw)
+    assert SearchSpace.model_validate_json(space.model_dump_json()).agg_prefill_intervals.prefill_decode_interval == 2
+
+
 def test_search_json_keeps_scientific_notation_numeric(tmp_path):
     raw = {
         "search_space": _search_space(),

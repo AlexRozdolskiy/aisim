@@ -19,6 +19,7 @@ use crate::engine::common::hashing::SequenceHash;
 use crate::engine::kv_manager::grouped::{GroupLease, GroupedBlockPool, GroupedKvPool};
 use crate::engine::kv_manager::vllm_backend::BlockRequestLease;
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 impl GroupedPrefixCoordinator {
@@ -930,14 +931,14 @@ fn grouped_destination_looks_up_each_spec_once_when_full_attention_hits_furthest
         pool,
         grouped_key(1, request.prefix_hash_at(end - 16)).unwrap(),
     );
-    pool.key_probes.set(0);
+    pool.key_probes.store(0, Ordering::Relaxed);
     let hit = coordinator.find_destination_hit(pool, &request, end + 1, end + 1);
     assert_eq!(hit.tokens, end);
     assert!(
         matches!(hit.per_group[1], GroupHitBlocks::DroppedState { tokens, .. } if tokens == end - 16)
     );
     // One full-attention probe per block, then the state's miss and hit.
-    assert_eq!(pool.key_probes.get(), end / 16 + 2);
+    assert_eq!(pool.key_probes.load(Ordering::Relaxed), end / 16 + 2);
 }
 
 #[test]
@@ -949,12 +950,12 @@ fn grouped_destination_reuses_the_full_attention_lookup_when_state_hits_deeper()
     for (group, tokens) in [(0, 16), (0, 32), (1, 32), (1, 48)] {
         seed(pool, key(group, 16, tokens));
     }
-    pool.key_probes.set(0);
+    pool.key_probes.store(0, Ordering::Relaxed);
     let hit = coordinator.find_destination_hit(pool, &lease(49, 16), 49, 49);
     assert_eq!(hit.tokens, 32);
     // Three full-attention probes. State hits 48 alone and 32 on both
     // passes that establish the common hit.
-    assert_eq!(pool.key_probes.get(), 6);
+    assert_eq!(pool.key_probes.load(Ordering::Relaxed), 6);
 }
 
 #[test]
@@ -968,7 +969,7 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
     let last = grouped_key(0, request.prefix_hash_at(end)).unwrap();
     seed(pool, last);
 
-    pool.key_probes.set(0);
+    pool.key_probes.store(0, Ordering::Relaxed);
     let destination = coordinator.find_destination_hit(pool, &request, end + 1, end);
     assert_eq!((destination.tokens, destination.junction_tokens), (end, 0));
     assert_eq!(
@@ -979,7 +980,7 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
         }]
     );
     // Retain the lone live page without materializing the skipped prefix.
-    assert_eq!(pool.key_probes.get(), 1);
+    assert_eq!(pool.key_probes.load(Ordering::Relaxed), 1);
 
     let source = coordinator.find_longest_hit(pool, &request, end + 1);
     assert_eq!((source.tokens, source.junction_tokens), (end, 0));

@@ -44,8 +44,9 @@ to canonical MTP with prefix caching (see the
 [combined scope](../engine/speculation.md#registered-schemes)), and to MTP on a
 [hybrid G2](../engine/kv-cache.md#hybrid-g2) with
 `engine.speculation.disable_eagle_block_drop`.
-Weka, Agentic Mooncake, and agentic Dynamo traces share this path. Online execution,
-other backends, and Dynamo-owned routing need their own qualified integration.
+Weka, Agentic Mooncake, and agentic Dynamo traces share this path. An online run on the
+engine stack is the same replay paced by the wall clock. Other backends and
+Dynamo-owned routing need their own qualified integration.
 
 ## Lanes and virtual time
 

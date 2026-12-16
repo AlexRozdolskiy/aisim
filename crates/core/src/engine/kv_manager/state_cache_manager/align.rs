@@ -178,6 +178,16 @@ impl StateAlignRules {
         self.checkpoint_valid(start, end, pos).then_some(pos)
     }
 
+    pub(crate) fn state_cache_admission_checkpoint(
+        block: usize,
+        cached: usize,
+        known: usize,
+        drop_eagle_block: bool,
+    ) -> Option<usize> {
+        Self::state_cache(block, block, true, drop_eagle_block)
+            .checkpoint(cached, known, known, known)
+    }
+
     pub(crate) fn split(
         self,
         start: usize,

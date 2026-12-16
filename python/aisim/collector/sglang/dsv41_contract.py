@@ -95,10 +95,16 @@ def validate_attention_manifest(layers, manifest: dict) -> None:
 
 
 def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
+    from collector.helper import missing_model_configs
+
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.deepseek_v41 import MODEL_PATH
     from aisim_core.sdk.models import get_model
-    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+    from aisim_core.sdk.utils import _get_model_config_path, _load_available_hf_config
+
+    raw_config = _load_available_hf_config(MODEL_PATH)
+    if raw_config is None:
+        raise missing_model_configs([MODEL_PATH], _get_model_config_path())
 
     model = get_model(
         MODEL_PATH,
@@ -145,7 +151,7 @@ def build_manifest(tp_size: int, decoder_replay: bool) -> dict:
             visit(stage["children"])
         phases[phase] = rows
     return {
-        "config_sha256": sha256_json(_load_pre_downloaded_hf_config(MODEL_PATH)),
+        "config_sha256": sha256_json(raw_config),
         "tp_size": tp_size,
         "execution_profile": model.execution_profile,
         "phases": phases,

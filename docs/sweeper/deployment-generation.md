@@ -134,6 +134,12 @@ those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their
 own analytical artifacts; see [AFD topology](../replay/engine/analytical.md#afd).
 
+The generator cannot currently render searched prefill intervals. Candidates
+with `prefill_schedule_interval` other than 1 (vLLM) or
+`prefill_decode_interval` other than 0 (SGLang) are rejected before artifact
+generation. Replay these candidates with their saved prediction YAML; generated
+serving artifacts would otherwise lose the schedule used to rank them.
+
 Deployment token budgets must be multiples of 64. Ordinary generator requests
 round them upward, but an already evaluated candidate with an unaligned budget
 is rejected: changing the budget would invalidate its prediction and ranking.
@@ -202,9 +208,49 @@ Pin the generated configuration version to the serving runtime. With vLLM
 0.11.0 and newer templates (including unversioned/`current`), an explicit `kv_cache_dtype: bfloat16` renders
 `--kv-cache-dtype bfloat16`, so checkpoint FP8 KV metadata cannot replace that
 selection through `auto`. Explicit `fp8` and `auto` remain unchanged.
-The 0.10.2 template retains the BF16-to-`auto` compatibility mapping because
-that runtime does not accept literal `bfloat16`. Verify the runtime's observed
-cache precision before collecting timings.
+CLI acceptance alone does not establish attention-backend support: dense CUDA
+FlashAttention supports literal BF16 starting with vLLM 0.15.0. When lowering
+Sweeper candidates for older releases, the generator uses `auto` only if the
+checkpoint declares BF16 and has no quantized KV metadata; otherwise it rejects
+the candidate because it cannot preserve the evaluated precision. Dtype resolution
+checks the root declaration before component configs. Inline
+`quantization_config` takes precedence over `hf_quant_config.json`; a KV
+prescription in the selected config, including a nested ModelOpt `quantization`
+block, prevents the BF16-to-`auto` fallback. DeepSeek-V3.2
+(`DeepseekV32ForCausalLM`) keeps the literal `bfloat16` flag on vLLM 0.11.0 and
+newer under the same checkpoint conditions: vLLM 0.11.0 turns `auto` into its
+`fp8_ds_mla` cache for that architecture, while its config hook maps literal
+BF16 to the BF16 cache before attention backend selection. The 0.10.2
+template also retains its BF16-to-`auto` compatibility mapping for direct calls.
+For newer releases, a float16 checkpoint with explicit BF16 KV cache is
+rejected: the generated command leaves model dtype selection to vLLM, and
+FlashInfer requires matching model and non-quantized cache dtypes. The generator
+does not silently change the checkpoint's model dtype to make it compatible.
+Verify the runtime's observed cache precision before collecting timings.
+
+NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
+(B200/GB200 or B300/GB300) using FlashInfer MHA attention; MLA is unsupported.
+The checkpoint's attention head size must be 64, 128, or 256, as required
+by FlashInfer MHA.
+Each role must also use decode context-parallel size 1. Sweeper candidates
+with `dcp`, `prefill_dcp`, or `decode_dcp` greater than 1 are rejected because
+the FlashInfer DCP prefill path does not pass the block scales required by NVFP4.
+An explicit role block size must be a multiple of 16. FlashInfer uses kernel
+blocks of 16, 32, or 64 tokens; vLLM can split larger cache blocks (including
+128) into those kernel blocks. An unset block size delegates selection to vLLM.
+vLLM 0.20.x accepts the
+dtype flag but lacks the serving attention implementation, so these candidates
+are rejected. An explicitly evaluated incompatible attention backend or GPU
+is also rejected. With no attention backend prescribed, vLLM's CUDA selector
+chooses FlashInfer for NVFP4. This serving requirement is stricter than the SDK's
+NVFP4 memory-geometry version threshold.
+
+Resolved estimator precision takes precedence over the candidate's top-level
+selection. A fitted estimator's `unknown` precision leaves that selection or
+the runtime default in place. Disaggregated vLLM candidates must lower to
+matching prefill and decode cache dtype strings, including `auto`, because
+NIXL checks those strings during its compatibility handshake. Re-evaluate a
+candidate with matching dtypes if deployment generation rejects a mismatch.
 See the [FPM precision contract](../perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute).
 
 ### SGLang CUDA graph versions
@@ -429,7 +475,7 @@ Workers:
   agg:
     extra_cli_args:
       - --scheduler-cls
-      - InstrumentedScheduler
+      - dynamo.vllm.instrumented_scheduler.InstrumentedScheduler
       - --benchmark-mode
       - prefill
       - --dump-config-to

@@ -30,14 +30,19 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Any, ParamSpec
 
+from aisim_core.sdk.errors import ModelBuildRefusal, UnsupportedTensorParallelMemoryError
 from aisim_core.sdk.memory import estimate_kv_cache
 from aisim_core.sdk.perf_database import get_latest_database_version
 
 from .forward_pass_estimator import resolve_systems_paths
 from .parallel_enum import ParallelShape
+
+# One immutable role's raw sizing outcomes, shared only across its budget probes.
+# Feasibility and authored/automatic refusal policy are reapplied on every call.
+ShapeTokenEstimates = dict[ParallelShape, int | None | ValueError]
 
 # Runtime knobs the estimate needs; defaults mirror AIC's memory-estimation tests.
 DEFAULT_MAX_NUM_TOKENS = 8192
@@ -63,12 +68,23 @@ class NoGroupedKVCapacity(ValueError):
 
 
 class IllegalParallelShape(ValueError):
-    """The model cannot be split into this parallel shape (e.g. heads % tp != 0)."""
+    """The model cannot be split or memory-sized at this parallel shape."""
+
+
+class QuantizedShardRejection(IllegalParallelShape):
+    """A quantized MoE shard is illegal; single-shape load sizing has no capacity."""
 
 
 def _shape_label(shape: ParallelShape) -> str:
     label = f"tp={shape.tp} dp={shape.dp} moe_tp={shape.moe_tp} moe_ep={shape.moe_ep}"
     return label if shape.pp == 1 else f"{label} pp={shape.pp}"
+
+
+def _model_build_failure(exc: ValueError) -> str | None:
+    """The builder's explicit refusal, excluding other native construction failures."""
+    if not isinstance(exc, ModelBuildRefusal) or exc.__cause__ is None:
+        return None
+    return str(exc.__cause__).strip()
 
 
 def memory_fraction_kind(backend: str) -> str:
@@ -197,8 +213,9 @@ def estimate_kv_tokens(
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
     shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
 
-    Raises :class:`IllegalParallelShape` when the model cannot be split into
-    ``shape``. Genuine estimation errors (bad inputs, unsupported model) propagate.
+    Raises :class:`IllegalParallelShape` when the model cannot be split or the
+    backend cannot size activation memory at ``shape``. Other estimation errors
+    (bad inputs, unsupported model) propagate.
     """
     try:
         est = estimate_kv_cache(
@@ -224,14 +241,14 @@ def estimate_kv_tokens(
         )
     except ValueError as exc:
         msg = str(exc)
-        # Shape-specific infeasibility -> skip this shape (don't abort the whole enumeration):
-        #  - "no KV budget": weights + activations already fill VRAM (the shape OOMs).
-        #  - "Invalid quantized MoE configuration": the shape's moe_tp/moe_ep doesn't evenly
-        #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
-        #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
-        #    property of *this shape*, not the model, so the enumerator should just drop it.
-        if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
+        if isinstance(exc.__cause__, UnsupportedTensorParallelMemoryError):
+            raise IllegalParallelShape(str(exc.__cause__)) from exc
+        # Only a successful build with no remaining KV space counts as an
+        # estimate. A rejected quantized shard never reached memory sizing.
+        if "no KV budget" in msg:
             return None
+        if "Invalid quantized MoE configuration" in msg:
+            raise QuantizedShardRejection(str(exc.__cause__ or exc).strip()) from exc
         if _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
         raise
@@ -241,6 +258,7 @@ def estimate_kv_tokens(
 def feasible_shape_tokens(
     shapes: Iterable[ParallelShape],
     *,
+    pinned_shapes: Collection[ParallelShape] = (),
     model_name: str,
     hardware_sku: str,
     backend: str,
@@ -254,6 +272,7 @@ def feasible_shape_tokens(
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
     nextn: int = 0,
+    shape_estimates: ShapeTokenEstimates | None = None,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
 
@@ -261,43 +280,98 @@ def feasible_shape_tokens(
     that OOM (no KV budget), fall short, or that the model cannot be split into
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
+
+    ``shape_estimates`` may share raw results across probe groups for one fixed
+    role configuration. The caller must keep model, hardware, backend/version,
+    data roots, runtime, context, profile and model controls unchanged throughout
+    its lifetime. Refusals are cached too, but each group applies its own policy.
+
+    A model builder can also refuse a shape outright, for example a model with no
+    data-parallel attention contract. That is a property of the shape only when the
+    model can be estimated in another shape of the same enumeration: the refused
+    shapes are then skipped and logged like the ones above. Explicitly pinned
+    shapes in ``pinned_shapes`` propagate their builder refusal. When no shape
+    can be estimated, the first refusal is raised unchanged, because it may
+    equally be a property of the request (an unsupported backend or option).
+
+    TP-divisibility failures (:class:`IllegalParallelShape`) and quantized MoE
+    shards that the serving release cannot split (:class:`QuantizedShardRejection`)
+    are skipped and logged even for pinned shapes, as they were before builder
+    refusals were skipped. The latter is a property of the backend and its
+    release: another configured backend can serve the same pin. A sibling
+    preset or another backend can still yield candidates.
+    Widths without a backend activation-memory coefficient are likewise skipped
+    and logged as :class:`IllegalParallelShape`, without inventing a coefficient.
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
     feasible: dict[ParallelShape, int] = {}
     illegal: dict[ParallelShape, str] = {}
     short: list[ParallelShape] = []
+    build_failures: list[ValueError] = []
+    estimated = False
     for shape in dict.fromkeys(shapes):  # dedup, preserve first-seen order
         try:
-            tokens = estimate_kv_tokens(
-                shape,
-                model_name=model_name,
-                hardware_sku=hardware_sku,
-                backend=backend,
-                backend_version=backend_version,
-                systems_paths=systems_paths,
-                max_num_tokens=max_num_tokens,
-                max_batch_size=max_batch_size,
-                memory_fraction=memory_fraction,
-                **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
-                **({"context_length": max_seq_len} if fpm_profile is not None else {}),
-                **({"model_controls": model_controls} if model_controls else {}),
-                **({"nextn": nextn} if nextn else {}),
-            )
+            if shape_estimates is not None and shape in shape_estimates:
+                tokens = shape_estimates[shape]
+                if isinstance(tokens, ValueError):
+                    # Reusing an exception must not accumulate one traceback
+                    # per replica group. Preserve its identity and cause.
+                    raise tokens.with_traceback(None)
+            else:
+                tokens = estimate_kv_tokens(
+                    shape,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    max_num_tokens=max_num_tokens,
+                    max_batch_size=max_batch_size,
+                    memory_fraction=memory_fraction,
+                    **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
+                    **({"context_length": max_seq_len} if fpm_profile is not None else {}),
+                    **({"model_controls": model_controls} if model_controls else {}),
+                    **({"nextn": nextn} if nextn else {}),
+                )
+                if shape_estimates is not None:
+                    shape_estimates[shape] = tokens
         except IllegalParallelShape as exc:
+            if shape_estimates is not None:
+                shape_estimates[shape] = exc
+            # Includes pinned TP-divisibility failures and quantized MoE shards:
+            # one backend's release cannot split a shard, another can.
+            # Raising here would abort a search that another backend or a
+            # sibling preset completes.
             illegal[shape] = str(exc)
             continue
+        except ValueError as exc:
+            reason = _model_build_failure(exc)
+            if reason is not None and shape_estimates is not None:
+                shape_estimates[shape] = exc
+            if reason is None or shape in pinned_shapes:
+                raise
+            illegal[shape] = reason
+            build_failures.append(exc)
+            continue
+        estimated = True
         if tokens is not None and tokens > max_seq_len:
             feasible[shape] = tokens
         elif tokens is not None:
             short.append(shape)
+    if build_failures and not estimated:
+        raise build_failures[0]
     if illegal:
+        # One refusal usually covers many shapes, so list the shapes once per reason.
+        shapes_by_reason: dict[str, list[str]] = {}
+        for shape, reason in illegal.items():
+            shapes_by_reason.setdefault(reason, []).append(_shape_label(shape))
         logger.warning(
             "Skipped %d parallel shape(s) that %s cannot be split into (backend=%s): %s",
             len(illegal),
             model_name,
             backend,
-            "; ".join(f"{_shape_label(shape)}: {reason}" for shape, reason in illegal.items()),
+            "; ".join(f"{', '.join(labels)}: {reason}" for reason, labels in shapes_by_reason.items()),
         )
     if short:
         logger.warning(

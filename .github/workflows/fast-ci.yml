@@ -54,7 +54,7 @@ jobs:
           ref: ${{ env.PR_MERGE_SHA || env.TARGET_SHA }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Verify exact target
@@ -112,11 +112,52 @@ jobs:
       - name: Check CODEOWNERS policy and generated artifacts
         run: bash scripts/ci/check_codeowners.sh
       - name: Check active workflow contracts
+        # Read this list from the checked-out workflow. The running step can come
+        # from a newer proposed merge with test files missing from the PR head.
+        env:
+          WORKFLOW_CONTRACT_TESTS: >-
+            tests/test_ci_workflow_contracts.py
+            tests/test_full_ci_fail_fast.py
+            tests/test_pr_wheel_report.py
+            tests/test_pr_wheel_manifest.py
+            tests/test_artifactory_wheel_handoff.py
+            tests/test_ci_qualification.py
+            tests/test_release_fpe.py
+            tests/test_fast_ci_policy.py
+            scripts/ci/test_op_latency_handoff.py
+            scripts/ci/test_check_locked_versions.py
+            scripts/ci/test_private_test_configs.py
         run: |
-          python -m pytest -c /dev/null tests/test_ci_workflow_contracts.py tests/test_full_ci_fail_fast.py tests/test_pr_wheel_report.py tests/test_pr_wheel_manifest.py tests/test_artifactory_wheel_handoff.py tests/test_ci_qualification.py tests/test_release_fpe.py tests/test_fast_ci_policy.py scripts/ci/test_op_latency_handoff.py scripts/ci/test_check_locked_versions.py -q \
-            -p no:cacheprovider \
-            --override-ini="addopts=" \
-            --override-ini="filterwarnings=error"
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          import yaml
+
+          workflow = yaml.safe_load(subprocess.check_output(
+              ["git", "show", "HEAD:.github/workflows/fast-ci.yml"], text=True,
+          ))
+          steps = workflow["jobs"]["policy"]["steps"]
+          step = next((item for item in steps if item.get("name") == "Check active workflow contracts"), None)
+          if step is None:
+              sys.exit("The checked-out Fast CI workflow has no contract test step.")
+          tests = step.get("env", {}).get("WORKFLOW_CONTRACT_TESTS")
+          if tests is None:
+              # Older heads list the paths in a pytest command. Read only its paths.
+              prefix = "python -m pytest -c /dev/null "
+              command, separator, _ = step.get("run", "").partition(" -q ")
+              if not separator or not command.startswith(prefix):
+                  sys.exit("Cannot read contract test paths from the checked-out Fast CI workflow.")
+              tests = command.removeprefix(prefix)
+          paths = tests.split()
+          if not paths:
+              sys.exit("The checked-out Fast CI workflow lists no contract tests.")
+          os.execv(sys.executable, [
+              sys.executable, "-m", "pytest", "-c", "/dev/null", "-q", "-p", "no:cacheprovider",
+              "--override-ini=addopts=", "--override-ini=filterwarnings=error", "--", *paths,
+          ])
+          PY
       - name: Check proposed merge CODEOWNERS
         if: github.event_name == 'pull_request'
         run: |
@@ -143,7 +184,7 @@ jobs:
           ref: ${{ env.TARGET_SHA }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Verify exact target

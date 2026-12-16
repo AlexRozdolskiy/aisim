@@ -46,6 +46,11 @@ explicit aliases such as `previous`. Literal releases can size a checkpoint
 offline. FPM profile estimates still
 require the profile's literal backend version.
 
+When a fully windowed native cache stops growing with sequence length, a byte
+budget that holds the entire window gives capacity up to the checkpoint's
+declared context. This uses the same decoder-first context aliases as the
+`context_length: max` resolver, including when `max_position_embeddings` is null.
+
 Kimi K3 and K3.1 keep token-linear attention KV and fixed per-request KDA
 state separately. The reported `kv_size_per_token_bytes` contains only the
 token-linear bytes on one rank. Capacity reserves the model's KDA state for
@@ -238,7 +243,9 @@ different counts is refused. A layer list that mixes `linear_attention` with any
 other kind except `full_attention`, such as GLM-5.3-Flash's sparse MLA, has no
 such split and is refused. A token capacity from the config alone is refused for
 these layouts, because it would also need the per-request state; only the
-marginal rate is available.
+marginal rate is available. The config-only estimate refuses Nemotron shortcut
+checkpoints outright: their gated delta product state is per request, and their
+sparse-attention indexer keys follow the runtime indexer format.
 Gemma 4 normalizes its final decoder layer to full attention even when an
 explicit list declares it sliding. Each resident vLLM KV head count must shard
 or replicate evenly across the tensor-parallel ranks. Sliding layers default

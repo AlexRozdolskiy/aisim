@@ -112,6 +112,12 @@ Mixed MoE tensor/expert parallelism is allowed where the backend topology rules
 permit it (TensorRT-LLM/SGLang); vLLM still rejects mixed MoE TP/EP. Admission
 checks topology and memory, not complete timing-data coverage. Candidate evaluation
 still rejects a pin if the selected estimator lacks the required timing data.
+In a mixed preset/automatic P/D search, an analytical KV estimate skips and logs
+a preset whose TP width has no backend activation-memory coefficient; a viable
+sibling preset can still be searched. Automatic allocations are sized only when
+they can pair with a KV-feasible preset within both candidate GPU bounds.
+Complete pin lists, including aggregated presets, still require every pinned
+configuration to have a supporting backend.
 
 Explicit parallelism presets are validated strictly. If a candidate exceeds
 `optimization.constraints.max_candidate_gpus`, recommendation stops before search
@@ -233,7 +239,7 @@ optimizer:
 
 | Knob | Default | Default Range | Preset | Rules |
 |---|---:|---|---|---|
-| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`. |
+| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`; finite branches whose size bound fits in the initial batch allocation use sampling without replacement. |
 | `optimizer.max_trials` | `320` | `x` | `-` | Positive total trial budget. |
 | `optimizer.parallelism` | `16` | `x` | `-` | Positive. |
 | `optimizer.candidate_timeout_seconds` | `600` | `x` | `-` | Positive wall-clock limit per candidate. |
@@ -245,13 +251,28 @@ failures and timeouts. The summary separately reports actual evaluations and cac
 `suggesting` means time is being spent in the optimizer, while `evaluating` means candidates
 are being materialized or replayed. Suggestion time is reported at the end.
 
+`bayesian` normally selects the seeded Bayesian sampler. If a conservative bound
+on a finite branch's size fits in its initial batch allocation and trial budget, it
+instead uses the random sampler to visit every legal point without replacement
+and then signals exhaustion. This fallback allows at most one retry per complete
+configuration after a timeout or host-resource refusal, within the trial budget.
+The bound includes supported backend/topology pairs, integer and adapter choices,
+and expanded conditional arms. The CLI first batch is bounded by
+`optimizer.parallelism` and the branch's initial share of `optimizer.max_trials`.
+Sampler selection happens before any branch runs; trials inherited from an exhausted
+branch do not change that selection, even if they make the later branch's first
+ask large enough to cover its finite space. Larger or continuous spaces keep
+adaptive Bayesian search.
+
 `random` visits shuffled legal backend/topology pairs before returning to their scheduler
 and workload domains. Finite complete configurations are sampled without replacement,
 without materializing the Cartesian product. Exhausting a finite space ends the search
 before `max_trials`; the summary says so.
 
 For `min_gpus`, both algorithms use this coverage order with the smallest legal GPU counts
-first; the Bayesian samplers do not otherwise favor small shapes. Once a candidate qualifies with
+first, including across prefill-interval and other conditional arms; a larger topology in one
+arm cannot hide a smaller legal preset in another. The Bayesian samplers do not otherwise
+favor small shapes. Once a candidate qualifies with
 `n` provisioned GPUs (including any encoder pool), backend/topology pairs whose topology alone
 needs more than `n` GPUs are not suggested or retried again, across every conditional arm of the
 branch, and the remaining budget revisits scheduler/workload knobs within that bound. Pairs
@@ -360,6 +381,23 @@ A disaggregated entry contains `prefill` and `decode` shapes. Every pinned shape
 KV-feasible, supported by at least one selected backend, and accepted by the configured Replay
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
+
+## SDK: Prefill Intervals
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.agg_prefill_intervals` | Unset | Backend-specific interval domains for aggregated attention DP > 1. Requires `agg` in `deployment_mode` and a matching selected backend for every populated field. |
+
+`prefill_schedule_interval` requires vLLM in `search_space.backend`;
+`prefill_decode_interval` requires SGLang. Mixed-backend searches may specify
+either or both fields. Other backends and attention DP1 candidates keep their
+defaults. A setting that no selected backend or mode consumes is rejected.
+
+## SDK: Request Tokenization
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.tokenization` | Unset (off) | Uses fixed `workers`, `base_ms`, and `per_input_token_us` for every candidate with the offline Engine runner. See [request tokenization](../replay/engine/README.md#tokenization) for units and supported deployments. |
 
 <a id="sampler-algorithm-override"></a>
 
@@ -489,6 +527,28 @@ An encoder pool may be searched over
 on the worker is exclusive with an encoder pool, so comparing the two takes
 separate runs.
 
+## MTP draft depth
+
+On the offline engine stack, `engine.speculation.depth.choices` searches MTP depth alongside parallelism and scheduler limits.
+Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
+For example, rates of 0.8 and 0.5 give 0.8 + 0.8 × 0.5 = 1.2 expected accepted drafts, or 2.2 emitted tokens including the bonus.
+
+```yaml
+engine:
+  speculation:
+    kind: mtp
+    depth: {choices: [0, 1, 2, 3]}
+    acceptance_rates: [0.8, 0.5, 0.25]
+    seed: 42
+```
+
+Each worker uses default timing and an explicit fixed KV pool. The saved prediction includes the selected depth, its acceptance probabilities, and the expected accepted drafts.
+For a vLLM hybrid state cache, the prediction compiler sizes state at each selected depth and parallel shape. Explicit recurrent state sizes reserve the selected number of speculative copies.
+With prefix caching and `prefill_checkpoint: true`, the candidate must fit the longest cold prompt, its first output token, and any checkpoint it requires.
+Use the saved prediction YAML for recommendations with a hybrid state cache, including those with depth zero. Deployment generation cannot express their hybrid cache settings.
+Host offload uses the usual vLLM connector rules. Set `disable_eagle_block_drop: true` for recurrent state with CPU offload.
+The GPU and host block counts are fixed inputs. Choose pool sizes that fit each deployment.
+
 <a id="removed-kvbm-fields"></a>
 
 ## Host Offload and Removed KVBM Fields
@@ -499,7 +559,7 @@ search fields. Those legacy fields have no adapter migration.
 The public `predict` and `recommend` commands support a separate native host-offload descriptor
 at `engine.workers.<role>.kv_cache.host_offload`. It sets the G2 `scope`, `num_host_blocks` and
 bandwidths as fixed values, not search dimensions. It requires vLLM and prefix caching; `predict`
-takes it with canonical MTP and no other speculation, `recommend` without speculation. For `recommend`, mode (`aggregated` or `disaggregated`)
+takes it with canonical MTP and no other speculation, `recommend` without speculation or with an MTP depth search. For `recommend`, mode (`aggregated` or `disaggregated`)
 and backend must be concrete; parallelism knobs, including `attention_data`, may be searched. When
 both prefill and decode use `scope: cluster_shared`, both roles must set `tensor` and `pipeline` to
 the same explicit integer (an omitted value is searched), their KV block geometry and pool fields

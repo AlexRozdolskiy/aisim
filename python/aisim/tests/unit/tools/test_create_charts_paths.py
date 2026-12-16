@@ -31,6 +31,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_configs import require_model_config
+
 pytestmark = pytest.mark.unit
 
 CREATE_CHARTS_PATH = Path(__file__).resolve().parents[3] / "tools" / "sanity_check" / "create_charts.py"
@@ -358,6 +360,7 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
     create_charts_module, monkeypatch, tmp_path, pin_variable, symlink_data
 ):
     """The child must see both the chart's specs and tables, even with data on another mount."""
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     chart_root = tmp_path / "chart-systems"

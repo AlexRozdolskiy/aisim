@@ -24,6 +24,11 @@ before changing collector code, cases, or the data contract. The executable
 commands; `framework_manifest.yaml` pins runtimes and `op_backend_catalog.yaml`
 maps registry operations to storage families.
 
+AISim distributes no model configuration. Before planning or collecting, run
+`aisim data fetch --category model-config` once while online; the collector
+reads the downloaded files and stops when one is missing. See
+[model configurations are not distributed](../../ci/release.md#model-configurations-are-not-distributed).
+
 Run collector commands from `python/aisim/` unless a command explicitly uses
 a repository-root path. Keep campaign checkpoints and raw logs in a run-specific
 output directory, separate from published data. The wheel and the repository no longer carry operation tables: runtime reads them from the pinned

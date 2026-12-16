@@ -36,6 +36,8 @@ class TRTLLMBackend(BaseBackend):
     the cache key, the memory sizing, and the OOM probe.
     """
 
+    MOE_WORKSPACE_FAMILIES = BaseBackend.MOE_WORKSPACE_FAMILIES + ("NEMOTRONSHORTCUT",)
+
     # Per-family activation scaling coefficients tuned for TRT-LLM's
     # measurement workflow. FIXME: based on TRT-LLM measurement with
     # traditional MoE; fine-grained MoE may need re-study.
@@ -44,6 +46,7 @@ class TRTLLMBackend(BaseBackend):
         "LLAMA": {1: 11, 2: 6.5, 4: 5, 8: 5},
         "MUSEGLIMMER": {1: 11, 2: 6.5, 4: 5, 8: 5},
         "MOE": {1: 22, 2: 13, 4: 10, 8: 10},
+        "NEMOTRONSHORTCUT": {1: 22, 2: 13, 4: 10, 8: 10},
         "GEMMA4MIX": {1: 22, 2: 13, 4: 10, 8: 10},
         "STEP3P7": {1: 22, 2: 13, 4: 10, 8: 10},
         "DEEPSEEK": {1: 22, 2: 13, 4: 10, 8: 10},
@@ -67,7 +70,7 @@ class TRTLLMBackend(BaseBackend):
         # DeepSeek-V4/V4.1 expand attention to num_heads * head_dim, but their
         # routed-token workspace still carries residual hidden_size features.
         # VLLMBackend aliases this hook, so the correction applies there too.
-        if model_family in {"GEMMA4MIX", "STEP3P7", "DEEPSEEKV4", "DEEPSEEKV41"}:
+        if model_family in {"GEMMA4MIX", "STEP3P7", "DEEPSEEKV4", "DEEPSEEKV41", "NEMOTRONSHORTCUT"}:
             return getattr(model, "_hidden_size", h)
         return h
 

@@ -471,14 +471,19 @@ fn extra_cpu_overhead_composes_with_a_queued_tokenizer() {
 
 #[test]
 fn invalid_extra_cpu_overhead_is_rejected() {
-    for (base_ms, per_input_token_ms) in [(-1.0, 0.0), (0.0, f64::NAN), (f64::INFINITY, 0.0)] {
+    for (base_ms, per_input_token_ms, jitter_ms) in [
+        (-1.0, 0.0, 0.0),
+        (0.0, f64::NAN, 0.0),
+        (f64::INFINITY, 0.0, 0.0),
+        (0.0, 0.0, -1.0),
+    ] {
         assert!(
             Replayer::new(
                 spec(Backend::Vllm, false, 1, None),
                 ReplayEngineFactory::new()
             )
             .unwrap()
-            .with_extra_cpu_overhead(base_ms, per_input_token_ms)
+            .with_extra_cpu_overhead_jitter(base_ms, per_input_token_ms, jitter_ms)
             .is_err()
         );
     }

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.fpm_profile import FpmModelProfile
 from aisim_core.sdk.memory import KVCacheEstimator, kv_cache_budget_bytes
-from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
 
 from .capabilities import ModelCapabilityProfile
 from .types import ParallelTopology
@@ -99,6 +99,7 @@ def _estimate_dtype(
     max_batch_size: int | None = None,
     gpu_memory_utilization: float | None = None,
     worker_type: str | None = None,
+    system_spec: dict | None = None,
 ) -> DTypeMemoryEstimate:
     # Planner-owned capability data fails closed: resolve_model_capability
     # guarantees an fmha mapping for every resolved KV dtype, so a missing
@@ -129,7 +130,11 @@ def _estimate_dtype(
             max_num_tokens=max_new_tokens,
             max_batch_size=max_batch_size or resources.max_batch_size,
         )
-        capacity = math.floor(float(load_system_spec(system)["gpu"]["mem_capacity"]))
+        paths = hardware_systems_paths() if system_spec is None else []
+        spec = load_system_spec(system, paths) if system_spec is None else system_spec
+        if not isinstance(spec, dict) or not isinstance(spec.get("gpu"), dict) or "mem_capacity" not in spec["gpu"]:
+            raise ValueError(f"missing gpu.mem_capacity for system {system!r} in hardware roots: {paths}")
+        capacity = math.floor(float(spec["gpu"]["mem_capacity"]))
         if capacity <= 0:
             raise ValueError(f"invalid GPU memory capacity for {system!r}: {capacity}")
         budget = math.floor(
@@ -265,6 +270,7 @@ def filter_memory_infeasible_topologies(
     max_batch_size: int | None = None,
     gpu_memory_utilization: float | None = None,
     worker_type: str | None = None,
+    system_spec: dict | None = None,
 ) -> tuple[tuple[ParallelTopology, ...], tuple[TopologyMemoryDecision, ...]]:
     """Drop topologies that cannot fit the configured max-new-token envelope.
 
@@ -313,6 +319,7 @@ def filter_memory_infeasible_topologies(
                 max_batch_size=max_batch_size,
                 gpu_memory_utilization=gpu_memory_utilization,
                 worker_type=worker_type,
+                system_spec=system_spec,
             )
             for kv_cache_dtype in capability.dtype.kv_cache_dtypes
         )

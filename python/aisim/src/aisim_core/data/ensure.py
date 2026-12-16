@@ -30,6 +30,12 @@ With no pin the whole step is a no-op and behavior is unchanged. Credentials are
 the standard Hugging Face ones (``HF_TOKEN`` / ``hf auth login``); this
 module accepts, stores and prints no token.
 
+An FPM-only pin does not compose or fetch the default operation dataset, even online. Staging overlays operation
+tables and lookup policies only from explicit configuration roots, SDK overrides or the environment root, with
+packaged hardware and policies last. To retain op-level selection/fallback, include an op-latency pin or explicitly
+name an operation-data root (``systems_paths: [default]`` opts into the default dataset). Without those inputs,
+``auto`` can select FPM instead of op-level; explicit FPM with fallback denied needs no operation tables.
+
 Environment (read by :func:`pin_from_environment`): ``AISIM_DATASET=<repo>@<revision>``
 (use a full commit SHA for offline reuse), ``AISIM_DATA_LOCAL``, ``AISIM_DATA_CATEGORIES``
 (default ``op-latency``), ``AISIM_DATA_CONFIGURATION``, ``AISIM_DATA_MAX_BYTES``,
@@ -949,10 +955,26 @@ def _load(
             # the same inputs, not a different user root, so it must not key this materialization or shadow it.
             # With an op-latency pin the pinned root is the only source: no active root may fill a missing family.
             config = _drop_generated_roots(_drop_generated_library_path(config))
+            sources = list(config.get("systems_paths") or ())
+            if not isolate_roots:
+                from aisim_core.sdk.perf_database import explicit_systems_paths
+
+                # FPM-only pins must work on a cold offline cache. Overlay only intentionally configured op-data
+                # sources; an earlier default-dataset lookup must not silently add operation tables or policies.
+                active = explicit_systems_paths()
+                env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+                if active is None and env_root is not None and not env_root.strip():
+                    raise ValueError("systems_paths entries must be nonempty strings")
+                # Environment roots are literal paths, unlike the SDK's
+                # opt-in `default` token. Normalize before staging expands it.
+                sources.extend(
+                    active
+                    if active is not None
+                    else ([os.path.abspath(os.path.expanduser(env_root))] if env_root is not None else [])
+                )
+                sources.append(os.fspath(PACKAGED_SYSTEMS_DIR))
             roots = tuple(
-                str(p)
-                for p in _stageable_roots(config.get("systems_paths"), output_dir, include_active=not isolate_roots)
-                if not _is_generated_root(p)
+                str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in
             # place, or a table that now resolves to another root, gets its own directory rather than replacing the

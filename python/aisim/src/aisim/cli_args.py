@@ -81,13 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers.choices["predict"].epilog = (
         "AgentX replay: use weka, agentic_mooncake, or agentic Dynamo traces with "
-        "trace_timestamps and positive agentic_lanes. The offline engine stack supports "
+        "trace_timestamps and positive agentic_lanes. The engine stack supports "
         "aggregated and P/D vLLM/SGLang with HBM-only KV cache, plus vLLM G2 on static workers "
         "of any count and attention DP. G2 supports canonical MTP with prefix caching; "
         "other G2 speculation is unsupported. "
         "HBM-only AgentX supports speculative decoding with explicit acceptance assumptions. "
         "agentic_snapshot selects seeded starts; agentic_warmup primes saved prefixes; "
-        "agentic_profile enables duration controls on the offline engine stack; "
+        "agentic_profile enables duration controls on the engine stack; "
         "legacy --stack dynamo does not support profiles. Results are functional_only; "
         "hardware accuracy and complete AgentX recipe parity are not qualified."
     )

@@ -37,7 +37,6 @@ import collections
 import contextlib
 import io
 import json
-from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -57,6 +56,7 @@ from test_engine_step_parity import (
 from aisim_core.sdk import config, engine, perf_database
 from aisim_core.sdk.backends.factory import get_backend
 from aisim_core.sdk.models import get_model
+from aisim_core.sdk.utils import _get_model_config_path
 
 pytestmark = pytest.mark.integration
 
@@ -326,7 +326,7 @@ _KIMI_K31_GB300_OPS = {
 def _kimi_k31_gb300_references() -> dict[str, float]:
     # Extend the bundled K3 geometry with the supported DSA indexer, as in the K3.1 model tests.
     model = "moonshotai/Kimi-K3.1-Pro"
-    config_file = files("aisim_core").joinpath("model_configs/moonshotai--Kimi-K3_config.json")
+    config_file = _get_model_config_path() / "moonshotai--Kimi-K3_config.json"
     raw = json.loads(config_file.read_bytes())
     raw["architectures"] = ["KimiK31ForConditionalGeneration"]
     raw["model_type"] = "kimi_k31"

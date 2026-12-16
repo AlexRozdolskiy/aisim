@@ -27,6 +27,7 @@ from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
+    TRTLLM_RUNTIME_VERSION,
     NativeCollection,
     _rank_artifacts,
     plan_is_moe,
@@ -35,6 +36,7 @@ from .native_artifact import (
     validate_native_collection,
 )
 from .planner import FPMCell, FPMCollectionPlan, backend_identity_columns
+from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
     from aisim_core.sdk.fpm_profile import FpmDeploymentProfile
@@ -90,6 +92,11 @@ _MEDIAN_PROTOCOLS = {
         sglang_native_fpm.STATE_PROTOCOL,
         sglang_native_fpm.TIMING_BOUNDARY,
     ),
+}
+TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+_POWER_POLICIES = {
+    "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
+    "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
 }
 
 
@@ -177,7 +184,8 @@ def _dense_synthetic_kv_eligible(
     """Corroborate the producer's deliberate dense skip with initialized cache evidence."""
     meta = collection.kvwarm_meta or {}
     if (
-        meta.get("enabled") is not True
+        plan.backend != "vllm"
+        or meta.get("enabled") is not True
         or meta.get("warm_eligible") is not False
         or meta.get("skip_reason") != "dense_model_content_insensitive"
         or plan.capability.is_moe is not False
@@ -361,15 +369,26 @@ def aggregate_cell(
         raise ValueError(f"cannot aggregate {cell.cell_id} without an expected Collector attempt identity")
     _validate_backend_markers(cell, cell_dir)
     plan_deployment = plan.deployment_profile(cell) if getattr(plan, "fpm_profile", None) is not None else None
+    attempt_pins: dict[str, str | None] = {}
+    if plan.backend == "trtllm":
+        # The observer bundle must be the plan's TRT-LLM bundle, not just a bundle with a matching digest.
+        attempt_pins = {
+            "expected_bundle_sha256": bind_backend_instrumentation(
+                plan.runtime_instrumentation, "trtllm", TRTLLM_RUNTIME_VERSION
+            ),
+            "expected_container_sha256": plan.container_sha256,
+            "expected_grid_digest": plan.options.benchmark_points_sha256,
+        }
     collection = validate_native_collection(
         cell,
         cell_dir / "raw",
+        expected_backend=plan.backend,
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=expected_attempt_id,
-        expected_backend=plan.backend,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
         deployment=deployment or plan_deployment,
+        **attempt_pins,
     )
     require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
@@ -410,7 +429,7 @@ def aggregate_cell(
     )
     # Only a validated schema-3 collection selects the power policy (P4).
     powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if powered and not getattr(plan.options, "measure_power", False):
+    if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
     if powered and collection.execution_mode == "native_graph_policy":
@@ -440,7 +459,7 @@ def aggregate_cell(
         policy_columns = {
             "warmup_repeats": 0,
             "measurement_repeats": 1,
-            "measurement_policy": POWER_WINDOW_MEASUREMENT_POLICY if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
@@ -650,18 +669,17 @@ def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
         return
     import pyarrow as pa
 
-    if metadata.get("measurement_policy") != POWER_WINDOW_MEASUREMENT_POLICY:
+    policy = _POWER_POLICIES.get(metadata.get("backend"))
+    if policy is None or metadata.get("measurement_policy") != policy:
         raise ValueError("schema-8 FPM sidecar measurement_policy must be the power-window policy")
     if not pa.types.is_float64(schema.field("power_w").type):
         raise ValueError("schema-8 FPM power_w must be a nullable Parquet DOUBLE column")
 
 
-def _validate_power_rows(rows: list[dict[str, Any]]) -> None:
+def _validate_power_rows(rows: list[dict[str, Any]], policy: str) -> None:
     for row in rows:
-        if row.get("measurement_policy") != POWER_WINDOW_MEASUREMENT_POLICY:
-            raise ValueError(
-                f"schema-8 FPM database has rows without measurement_policy={POWER_WINDOW_MEASUREMENT_POLICY!r}"
-            )
+        if row.get("measurement_policy") != policy:
+            raise ValueError(f"schema-8 FPM database has rows without measurement_policy={policy!r}")
         power = row.get("power_w")
         if power is not None and (
             isinstance(power, bool) or not isinstance(power, int | float) or not math.isfinite(power) or power <= 0
@@ -737,7 +755,7 @@ def validate_formal_database_commit(
     rows = parquet.read().to_pylist()
     _validate_median_publication(payload, rows, plan.backend)
     if payload["schema_version"] == 8:
-        _validate_power_rows(rows)
+        _validate_power_rows(rows, payload["measurement_policy"])
     _validate_kv_seed_classification(payload, rows)
     identities = _run_identities_by_cell(rows, source="committed")
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1022,7 +1040,7 @@ def write_formal_database(
             existing_rows = table.to_pylist()
             _validate_median_publication(committed, existing_rows, plan.backend)
             if committed.get("schema_version") == 8:
-                _validate_power_rows(existing_rows)
+                _validate_power_rows(existing_rows, committed["measurement_policy"])
             _validate_kv_seed_classification(committed, existing_rows)
             if committed.get("schema_version") == 6:
                 for row in existing_rows:
@@ -1058,11 +1076,12 @@ def write_formal_database(
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
-        powered = POWER_WINDOW_MEASUREMENT_POLICY in policies
-        if powered and policies != {POWER_WINDOW_MEASUREMENT_POLICY}:
+        policy = _POWER_POLICIES.get(plan.backend)
+        powered = bool(policies.intersection(_POWER_POLICIES.values()))
+        if powered and (policy is None or policies != {policy}):
             raise ValueError(
                 "cannot mix power-window and latency-only FPM rows in one database: schema 8 requires every "
-                f"row to carry measurement_policy={POWER_WINDOW_MEASUREMENT_POLICY!r}. Publish to a clean "
+                f"row to carry measurement_policy={policy!r}. Publish to a clean "
                 f"destination, or collect every cell with the same --fpm-measure-power setting: {parquet_path}"
             )
         # The loader reads the measurement policy of the sidecar, and the median policy binds every row to it.
@@ -1081,7 +1100,7 @@ def write_formal_database(
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)
-            _validate_power_rows(rows)
+            _validate_power_rows(rows, _POWER_POLICIES[plan.backend])
         index = {tuple(row[key] for key in _ROW_KEY): row for row in merged}
         if len(index) != len(merged):
             raise ValueError(f"existing FPM database contains duplicate physical keys: {parquet_path}")
@@ -1130,7 +1149,7 @@ def write_formal_database(
                 "schema_version": 8 if powered else 7,
                 "coordinate_system": "iteration_totals_balanced_v1",
                 "measurement_policy": (
-                    median or (POWER_WINDOW_MEASUREMENT_POLICY if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
+                    median or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
                 ),
                 "warmup_repeats": GLM_PRODUCER_PROTOCOL["warmup_repeats"] if median else 0,
                 "measurement_repeats": GLM_PRODUCER_PROTOCOL["measurement_repeats"] if median else 1,

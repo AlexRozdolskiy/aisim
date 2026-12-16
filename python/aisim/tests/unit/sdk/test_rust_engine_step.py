@@ -2422,8 +2422,8 @@ def test_rust_perf_db_misses_translate_to_perf_data_not_available():
 @pytest.mark.unit
 def test_engine_handle_cache_key_distinguishes_raw_quant_identity():
     """FPM cell identity keys on the five RAW quant enum names, including
-    comm_quant_mode; the collapsed DataType strings under-key it (fp8 vs
-    fp8_ootb -> "fp8", no comm axis at all)."""
+    comm_quant_mode; the collapsed DataType strings under-key it (sq vs
+    int8_wo -> "int8", no comm axis at all)."""
     from types import SimpleNamespace
 
     from aisim_core.sdk.rust_engine_step import _engine_config_json
@@ -2454,7 +2454,7 @@ def test_engine_handle_cache_key_distinguishes_raw_quant_identity():
         return _engine_config_json(model, database)
 
     assert make("half", "fp8") != make("int8", "fp8")
-    assert make("half", "fp8") != make("half", "fp8_ootb")
+    assert make("half", "sq") != make("half", "int8_wo")
     assert make("half", "fp8") == make("half", "fp8")
 
 

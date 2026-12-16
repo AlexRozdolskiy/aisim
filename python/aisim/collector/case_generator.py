@@ -614,7 +614,10 @@ def _model_case_matches_path(value: dict, model_path: str) -> bool:
 
 def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list[dict]:
     values = []
-    skipped = _SKIPPED_MODELS.get() if apply_model_filter else frozenset()
+    # A skipped model is skipped for the plan, not just for the targeted-run
+    # filter: without_models() must reach every model-row read, including the
+    # ones that pass apply_model_filter=False to bypass COLLECTOR_MODEL_PATH.
+    skipped = _SKIPPED_MODELS.get()
     for data in _load_model_cases_data():
         if data.get("architecture") in skipped:
             continue
@@ -647,7 +650,9 @@ def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list
 
 def _framework_specific_model_case_values(op_name: str, backend: str, *, apply_model_filter: bool = True) -> list[dict]:
     values = []
-    skipped = _SKIPPED_MODELS.get() if apply_model_filter else frozenset()
+    # Skipped models stay out of every model-row read; only the targeted-run
+    # filter follows apply_model_filter (see _model_case_values).
+    skipped = _SKIPPED_MODELS.get()
     for data in _load_model_cases_data():
         if data.get("architecture") in skipped:
             continue
@@ -695,8 +700,12 @@ class MLAModuleModelSpec:
     wideep_mla: bool
     # Declared real tensor-parallel shards of this model (case_authoring's
     # model-correlated narrowing). When set, the module plans time only the
-    # per-rank heads these shards run (native_num_heads // tp) from the shared
-    # head grid.
+    # per-rank heads these shards run (native_num_heads // tp) instead of
+    # sweeping the shared inner_sweep_head_counts grid. MSA rows declare the
+    # shards they are actually served at (owner decision 2026-09-29: MSA is one
+    # fixed geometry, MiniMax-M3 64q/4kv/4idx; TP 16 is the ceiling), and a QSA
+    # row declares its serving shards because its per-rank head counts
+    # (Qwen4-Exp QSA: 24/12/6/3 at TP 1/2/4/8) are outside that grid.
     tensor_parallel_sizes: tuple[int, ...] | None = None
 
 
@@ -744,7 +753,12 @@ class MLAModulePrecisionSpec:
     attention_types: tuple[str, ...] = ("mla", "dsa")
 
 
-_MLA_MODULE_ATTENTION_TYPES = ("mla", "dsa", "msa")
+_MLA_MODULE_ATTENTION_TYPES = ("mla", "dsa", "msa", "qsa")
+# Combos that omit ``attention_types`` expand to exactly this set. It is
+# deliberately separate from the validation tuple above: adding a new
+# attention type must not retroactively attach it to every combo that was
+# written before it existed (that would silently grow existing plans).
+_MLA_MODULE_DEFAULT_ATTENTION_TYPES = ("mla", "dsa", "msa")
 
 
 def get_mla_module_model_specs(
@@ -826,7 +840,7 @@ def get_mla_module_model_specs(
             if backend == "vllm" and value.get("attention_type") == "dsa"
         }
         for spec in specs:
-            key = (spec.attention_type, spec.architecture if spec.attention_type in ("dsa", "msa") else None)
+            key = (spec.attention_type, spec.architecture if spec.attention_type in ("dsa", "msa", "qsa") else None)
             if key in canonical_specs:
                 if spec.attention_type == "dsa" and spec.model_path in preferred_dsa_paths:
                     collapsed.setdefault(key, []).append(canonical_specs[key].model_path)
@@ -912,7 +926,7 @@ def get_mla_module_precision_specs(
         elif not isinstance(phases, tuple):
             raise TypeError("mla_module.module_precision_combos phases must be a string or list")
 
-        attention_types = combo.get("attention_types", _MLA_MODULE_ATTENTION_TYPES)
+        attention_types = combo.get("attention_types", _MLA_MODULE_DEFAULT_ATTENTION_TYPES)
         if isinstance(attention_types, str):
             attention_types = (attention_types,)
         elif isinstance(attention_types, list):

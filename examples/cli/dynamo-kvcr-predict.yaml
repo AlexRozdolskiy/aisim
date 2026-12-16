@@ -39,5 +39,6 @@ engine:
       timing: {type: default}
 router:
   policy: kv_router
+  policy_config: examples/cli/dynamo-kvcr-router.yaml
   overlap_score_credit: 1.0
   prefill_load_model: {type: none}

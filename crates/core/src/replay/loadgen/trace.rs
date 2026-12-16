@@ -579,19 +579,19 @@ impl MooncakeTraceBuilder {
         let strict_priority = raw.strict_priority.unwrap_or(0);
         let policy_class = raw.policy_class.clone();
 
-        let session_index = *self
-            .session_indices
-            .entry(session_id.clone())
-            .or_insert_with(|| {
-                let idx = self.sessions.len();
-                self.sessions.push(SessionTrace {
-                    session_id: session_id.clone(),
-                    first_arrival_timestamp_ms: timestamp_ms,
-                    turns: Vec::new(),
-                });
-                self.last_timestamps.push(timestamp_ms);
-                idx
+        let next_index = self.sessions.len();
+        let session_index = match raw_session_id.as_ref() {
+            Some(id) => *self.session_indices.entry(id.clone()).or_insert(next_index),
+            None => next_index,
+        };
+        if session_index == next_index {
+            self.sessions.push(SessionTrace {
+                session_id,
+                first_arrival_timestamp_ms: timestamp_ms,
+                turns: Vec::new(),
             });
+            self.last_timestamps.push(timestamp_ms);
+        }
 
         let session = self
             .sessions
@@ -669,7 +669,16 @@ impl MooncakeTraceBuilder {
         Ok(())
     }
 
-    fn finish(self) -> Trace {
+    fn finish(mut self) -> Trace {
+        // An authored session may appear after the anonymous row whose display name
+        // it matches. Keep authored names verbatim and generated labels unambiguous.
+        for session in &mut self.sessions {
+            if session.turns[0].synthetic_session_id {
+                while self.session_indices.contains_key(&session.session_id) {
+                    session.session_id.push('_');
+                }
+            }
+        }
         Trace {
             block_size: self.trace_block_size,
             sessions: self.sessions,

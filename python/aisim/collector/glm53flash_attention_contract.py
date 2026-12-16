@@ -37,8 +37,8 @@ CHECKPOINTS = {
     "fp8": ("zai-org/GLM-5.3-Flash", "eb9eb208eb0d988989d07a6a12d0fdeb5f52574a"),
     "nvfp4": ("nvidia/GLM-5.3-Flash-NVFP4", "09b04e5e74bca08ca8549fc736d4cdd8624bfde3"),
 }
-# sha256_json(config.json) at each pinned revision above (the bundled
-# model_configs copies are unmodified; see GLM53FLASH_PROVENANCE.md). A row
+# sha256_json(config.json) at each pinned revision above (see
+# src/aisim_core/sdk/models/GLM53FLASH_PROVENANCE.md). A row
 # measured on any other checkpoint config cannot claim the pinned revision.
 CHECKPOINT_CONFIG_SHA256 = {
     "fp8": "971457b1bd1079cdeecd67a27194357f87e598045282e4dffee5a981de95688f",

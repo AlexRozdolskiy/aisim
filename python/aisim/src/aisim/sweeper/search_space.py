@@ -20,12 +20,15 @@ from __future__ import annotations
 import math
 import warnings
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
 from heapq import merge
 from typing import Any
 
+from aisim.config.engine import PREFILL_INTERVAL_FIELDS
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.sdk.errors import ModelBuildRefusal
 
 from .afd_parallel import (
     AFDInfeasible,
@@ -36,8 +39,9 @@ from .afd_parallel import (
     validate_afd_model,
 )
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
-from .kv_estimate import NoPerfDatabase, resolve_backend_version
+from .kv_estimate import NoPerfDatabase, ShapeTokenEstimates, resolve_backend_version
 from .model_hw import (
+    FixedCapacityResolver,
     NoViableParallelConfig,
     _profile_parallel_configs,
     parallel_configs_for,
@@ -147,6 +151,7 @@ class BranchSpace:
     scheduler_domains: tuple[tuple[tuple[_ParallelConfig, ...], dict[str, range | tuple]], ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
+    prefill_interval_choices: dict[str, list[int]] = field(default_factory=dict)
 
     @property
     def parallel_pinned(self) -> bool:
@@ -174,6 +179,39 @@ def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
         **role_values("prefill_", config.prefill),
         **role_values("decode_", config.decode),
     }
+
+
+def prefill_interval_arms(branch: BranchSpace) -> Iterator[tuple[tuple[str, int | None], BranchSpace]]:
+    """Visit each requested interval on its eligible topologies and keep DP1 in its own study."""
+    for backend in branch.knob_choices["backend"]:
+        interval = PREFILL_INTERVAL_FIELDS.get(backend)
+        groups = {}
+        for config in branch.parallel_configs:
+            if backend in branch.supported_backends[config]:
+                active = interval if config.shape.dp > 1 and interval in branch.prefill_interval_choices else None
+                groups.setdefault(active, []).append(config)
+        for active, configs in groups.items():
+            choices = {**branch.knob_choices, "backend": [backend]}
+            # Independent parallelism samples these leaves before matching a topology.
+            leaves = [_parallel_leaf_values(cfg) for cfg in configs] if branch.parallel_independent_choices else []
+            domains = {
+                name: tuple(sorted({leaf[name] for leaf in leaves})) for name in branch.parallel_independent_choices
+            }
+            bounds = {name: (min(domains[name]), max(domains[name])) for name in branch.parallel_independent_log_ranges}
+            arm = replace(
+                branch,
+                parallel_configs=tuple(configs),
+                supported_backends={config: frozenset({backend}) for config in configs},
+                knob_choices=choices,
+                parallel_independent_choices=domains,
+                parallel_independent_log_ranges=bounds,
+                prefill_interval_choices={},
+            )
+            if active is None:
+                yield (backend, None), arm
+            else:
+                for value in branch.prefill_interval_choices[active]:
+                    yield (backend, value), replace(arm, knob_choices={**choices, active: [value]})
 
 
 def matches_parallel_domains(config: _ParallelConfig, choices, log_ranges) -> bool:
@@ -210,12 +248,19 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role = {}
     for role in ("prefill", "decode"):
+        # Resolve every role, in order, so an unknown model or hardware keeps
+        # its own error instead of the generic no-viable-configuration one.
         mh = resolve_model_hardware(
             search_space.model_name,
             search_space.hardware_sku_for(role),
             backend=backend,
             **_estimator_root_kwargs(search_space, role, backend),
         )
+        if role in custom_by_role:
+            # Authored shapes may lie outside the automatic menu. The sizing
+            # probe applies the explicit topology rules before reporting a budget.
+            per_role[role] = custom_by_role[role]
+            continue
         shapes = [
             shape
             for width in _DEFAULT_GPUS_PER_WORKER
@@ -226,12 +271,9 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
                 enable_wideep=mh.enable_wideep,
             )
         ]
-        if role in custom_by_role:
-            per_role[role] = [candidate for candidate in custom_by_role[role] if candidate.shape in shapes]
-        else:
-            replica_key = f"{role}_replicas"
-            replicas = bounds[replica_key][0] if replica_key in bounds else min(choices.get(replica_key) or (1,))
-            per_role[role] = [ReplicaParallelConfig(shape, replicas) for shape in shapes]
+        replica_key = f"{role}_replicas"
+        replicas = bounds[replica_key][0] if replica_key in bounds else min(choices.get(replica_key) or (1,))
+        per_role[role] = [ReplicaParallelConfig(shape, replicas) for shape in shapes]
     candidates = [
         DisaggParallelConfig(prefill, decode) for prefill in per_role["prefill"] for decode in per_role["decode"]
     ]
@@ -371,6 +413,8 @@ def branch_knob_choices(search_space, deployment_mode: str) -> dict[str, list[An
         if ("aggregated" if name.startswith("agg_") else name.split("_", 1)[0]) not in search_space.afd_roles
     )
     choices = {name: list(getattr(search_space, name)) for name in names}
+    if search_space.speculation is not None and search_space.speculation.kind == "mtp":
+        choices["mtp_depth"] = list(search_space.speculation.depth.choices)
     if deployment_mode == "agg":
         roles = ("agg",)
     elif deployment_mode == "disagg":
@@ -487,11 +531,24 @@ def _heterogeneous_disagg_configs(
     backend: str,
     max_seq_len: int | None,
     candidate_configs: list[DisaggParallelConfig] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
+    automatic_refusals: list[ModelBuildRefusal] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ) -> list[DisaggParallelConfig]:
-    """Enumerate each P/D role against its own hardware, then apply the shared budget."""
+    """Size each role's presets or automatic menu, then apply the shared budget.
+
+    Budget probes keep empty automatic roles while validating authored presets
+    and may collect automatic refusals to try another preset group. Authored
+    refusals always propagate.
+    """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
-    if backend_version is None:
+    # Shared roots resolve the version lazily in KV sizing, which fixed pools
+    # can bypass entirely. Distinct roots still require a common version.
+    if backend_version is None and (
+        role_hardware["prefill"] != role_hardware["decode"]
+        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+    ):
         role_versions = {
             role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))
             for role, hardware in role_hardware.items()
@@ -504,27 +561,192 @@ def _heterogeneous_disagg_configs(
             )
         backend_version = role_versions["prefill"]
 
+    pinned_roles = search_space.parallel_custom_configs_by_mode.get("disagg", {})
+    complete_pins = search_space.parallel_configs_by_mode.get("disagg", search_space.parallel_configs)
+    choices = search_space.parallel_independent_by_mode.get("disagg", {})
+    bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
-    for role, hardware in role_hardware.items():
+
+    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.systems_paths_for(
+        "prefill"
+    ) == search_space.systems_paths_for("decode")
+
+    @cache
+    def resolved_roots(role):
+        return _estimator_root_kwargs(search_space, role, backend)
+
+    def role_roots(role):
+        # Data roots resolve exactly as they do without role presets, whatever
+        # the capacity or timing source: once, from the prefill role, when both
+        # roles share hardware and roots (the single-call search), and per role
+        # otherwise. Do not defer, skip or re-derive this per role: a selected
+        # dataset, a saved source and the release default must keep one precedence.
+        return resolved_roots("prefill" if shared_roots else role)
+
+    @cache
+    def role_allocation_domains(role):
+        """Topology-legal GPU widths and allowed replicas, without sizing memory."""
+        role_choices = {
+            name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
+        }
+        role_bounds = {
+            name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
+        }
+        if not pinned_roles.get(role) and not role_choices and not role_bounds:
+            # Every default menu includes a one-GPU worker with any replica count.
+            return ((1, range(1, search_space.gpu_budget + 1)),)
+        mh = resolve_model_hardware(search_space.model_name, role_hardware[role], backend=backend, **role_roots(role))
+        if entries := pinned_roles.get(role):
+            candidates = [_replica_from_dict(entry) for entry in entries]
+            candidates = [
+                config
+                for config in candidates
+                if config.shape
+                in enumerate_worker_shapes(
+                    is_moe=mh.is_moe,
+                    backend=backend,
+                    gpus_per_worker=config.shape.gpus_per_worker,
+                    enable_wideep=mh.enable_wideep,
+                    allow_hybrid=True,
+                )
+            ]
+            return tuple(
+                (config.shape.gpus_per_worker, (config.replicas,))
+                for config in candidates
+                if matches_parallel_domains(config, role_choices, role_bounds)
+            )
+        replica_choices = role_choices.pop("replicas", None)
+        replica_bounds = role_bounds.pop("replicas", None)
+        replicas = (
+            range(replica_bounds[0], min(replica_bounds[1], search_space.gpu_budget) + 1)
+            if replica_bounds is not None
+            else tuple(sorted(replica_choices))
+            if replica_choices
+            else range(1, search_space.gpu_budget + 1)
+        )
+        candidates = [
+            ReplicaParallelConfig(shape, 1)
+            for width in _DEFAULT_GPUS_PER_WORKER
+            for shape in enumerate_worker_shapes(
+                is_moe=mh.is_moe, backend=backend, gpus_per_worker=width, enable_wideep=mh.enable_wideep
+            )
+        ]
+        return tuple(
+            (width, replicas)
+            for width in sorted(
+                {
+                    config.total_gpus
+                    for config in candidates
+                    if matches_parallel_domains(config, role_choices, role_bounds)
+                }
+            )
+        )
+
+    def has_budget_peer(role, allocated_gpus):
+        lower = max(1, (search_space.min_gpu_budget or 0) - allocated_gpus)
+        upper = search_space.gpu_budget - allocated_gpus
+        if lower > upper:
+            return False
+        for width, replicas in role_allocation_domains(role):
+            index = bisect_left(replicas, (lower + width - 1) // width)
+            if index < len(replicas) and replicas[index] <= upper // width:
+                return True
+        return False
+
+    # Validate authored presets first so automatic sizing reserves a feasible
+    # peer, rather than one that topology or capacity checks will discard.
+    roles = (
+        sorted(role_hardware, key=lambda role: not pinned_roles.get(role))
+        if candidate_configs is None
+        else role_hardware
+    )
+    for role in roles:
+        hardware = role_hardware[role]
+        pinned_entries = pinned_roles.get(role, ())
+        role_candidates = (
+            list(dict.fromkeys(getattr(config, role) for config in candidate_configs))
+            if candidate_configs is not None
+            else [_replica_from_dict(entry) for entry in pinned_entries]
+            if pinned_entries
+            else None
+        )
+        role_budget = search_space.gpu_budget
+        peer_totals = None
+        peer = "decode" if role == "prefill" else "prefill"
+        role_choices = {
+            name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
+        }
+        role_bounds = {
+            name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
+        }
+        if candidate_configs is None and role_candidates is not None:
+            # Size only presets with a topology-legal peer inside both joint
+            # GPU bounds. Replica domains can have gaps; their minimum is not
+            # enough to establish that any complete pair is reachable.
+            role_candidates = [config for config in role_candidates if has_budget_peer(peer, config.total_gpus)]
+            if not role_candidates:
+                per_role[role] = []
+                continue
+        if role_candidates is None:
+            # Never build an automatic worker that cannot share the budget
+            # with even the smallest peer preset (including its replicas).
+            if pinned_roles.get(peer):
+                if not per_role[peer]:
+                    per_role[role] = []
+                    continue
+                peer_totals = sorted({config.total_gpus for config in per_role[peer]})
+                role_budget -= peer_totals[0]
+            if role_budget <= 0:
+                per_role[role] = []
+                continue
+
+        def eligible_allocation(config):
+            if not matches_parallel_domains(config, role_choices, role_bounds):
+                return False
+            if peer_totals is None:
+                return candidate_configs is not None or has_budget_peer(peer, config.total_gpus)
+            # Only a pair with an already sized preset can reach the search.
+            # Exclude automatic allocations outside either bound before their
+            # estimates can conceal a refusal of every reachable shape.
+            lower = (search_space.min_gpu_budget or 0) - config.total_gpus
+            index = bisect_left(peer_totals, lower)
+            return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
                 hardware,
-                gpu_budget=search_space.gpu_budget,
+                gpu_budget=role_budget,
                 deployment_mode="agg",
                 worker_type=role,
+                **(
+                    {"shape_estimates_by_role": {"agg": shape_estimates_by_role.setdefault(role, {})}}
+                    if shape_estimates_by_role is not None
+                    else {}
+                ),
+                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
+                **(
+                    {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
+                    if pinned_roles and not complete_pins
+                    else {}
+                ),
                 role_max_seq_len=(
                     {"agg": getattr(search_space, f"{role}_context_length") or max_seq_len}
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
                     else None
                 ),
                 **_engine_memory_kwargs(search_space),
-                **_estimator_root_kwargs(search_space, role, backend),
+                **role_roots(role),
+                **(
+                    {"config_filter": eligible_allocation}
+                    if candidate_configs is None or role_choices or role_bounds or peer_totals is not None
+                    else {}
+                ),
                 **(
                     {
                         "fpm_profile": search_space.fpm_profile,
@@ -534,14 +756,40 @@ def _heterogeneous_disagg_configs(
                     if search_space.fpm_profile is not None
                     else {}
                 ),
-                **(
-                    {"candidate_configs": list(dict.fromkeys(getattr(config, role) for config in candidate_configs))}
-                    if candidate_configs is not None
-                    else {}
-                ),
+                **({"candidate_configs": role_candidates} if role_candidates is not None else {}),
             )
-        except (NoPerfDatabase, NoViableParallelConfig) as exc:
+        except ModelBuildRefusal as exc:
+            if automatic_refusals is None or pinned_entries or complete_pins:
+                raise
+            # A budget probe can try another preset's automatic menu. Keep
+            # the original error if none yields a feasible budget witness,
+            # while still validating the authored role in this group.
+            if not automatic_refusals:
+                automatic_refusals.append(exc)
+            configs = []
+        except NoViableParallelConfig as exc:
+            if automatic_refusals is None or pinned_entries or complete_pins:
+                raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
+            # No fitting automatic shape still leaves the authored peer to
+            # validate. An empty role cannot supply an over-budget witness.
+            configs = []
+        except NoPerfDatabase as exc:
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
+        if candidate_configs is None and pinned_entries and search_space.fpm_profile is None:
+            # Mixed presets used to filter the automatic menu. Retain its
+            # width/shape/replica order so seeded trials stay stable, while
+            # still admitting presets outside that menu. Sort after sizing
+            # to preserve authored validation and budget-probe diagnostics.
+            configs.sort(
+                key=lambda config: (
+                    config.shape.gpus_per_worker,
+                    config.shape.tp,
+                    config.shape.dp,
+                    config.shape.moe_tp,
+                    config.shape.moe_ep,
+                    config.replicas,
+                )
+            )
         per_role[role] = configs
 
     minimum = search_space.min_gpu_budget or 0
@@ -747,18 +995,36 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
     return result
 
 
-def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
+def _legal_parallel_configs(
+    search_space,
+    deployment_mode,
+    backend,
+    max_seq_len,
+    candidate_configs,
+    fixed_capacity_resolver=None,
+    *,
+    automatic_refusals: list[ModelBuildRefusal] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
+):
+    pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
+    complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(
             search_space,
             backend=backend,
             max_seq_len=max_seq_len,
             candidate_configs=candidate_configs,
+            fixed_capacity_resolver=fixed_capacity_resolver,
+            automatic_refusals=automatic_refusals,
+            shape_estimates_by_role=shape_estimates_by_role,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
+    choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
+    bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -769,7 +1035,22 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
+        **(
+            {
+                "pinned_shapes_by_role": {
+                    role: {_shape_from_dict(entry) for entry in entries} for role, entries in pinned_roles.items()
+                }
+            }
+            if pinned_roles and not complete_pins
+            else {}
+        ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        **(
+            {"config_filter": lambda config: matches_parallel_domains(config, choices, bounds)}
+            if choices or bounds
+            else {}
+        ),
+        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role, backend),
         **(
@@ -1019,6 +1300,7 @@ def enumerate_branches(
     *,
     max_seq_len: int | None = None,
     runner_capabilities: RunnerCapabilities | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[BranchSpace]:
     """One :class:`BranchSpace` per ``deployment_mode``. Within each, ``backend`` is a
     searched knob: the parallel-config domain is the **union** of every configured
@@ -1083,13 +1365,39 @@ def enumerate_branches(
         # each backend contributes its full enumerated menu.
         raw_pinned = ss.parallel_configs_by_mode.get(deployment_mode, ss.parallel_configs)
         pinned = [_parse_parallel_entry(e, deployment_mode) for e in raw_pinned] if raw_pinned else None
-        for candidate in pinned or ():
-            if candidate.total_gpus > ss.gpu_budget:
+        if pinned is not None and deployment_mode == "disagg" and deployment_mode in ss.flat_parallel_modes:
+            # Disaggregated recommend presets are authored per role and lowered as
+            # their Cartesian product; filter out cross-role pairs outside the GPU
+            # budget and fail only when no pair fits.
+            in_max_budget = [c for c in pinned if c.total_gpus <= ss.gpu_budget]
+            if not in_max_budget:
+                candidate = min(pinned, key=lambda c: c.total_gpus)
                 raise NoViableParallelConfig(
                     f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
                     f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
                     "remove this preset or increase the GPU budget"
                 )
+            if ss.min_gpu_budget is not None:
+                in_budget = [c for c in in_max_budget if c.total_gpus >= ss.min_gpu_budget]
+                if not in_budget:
+                    candidate = max(in_max_budget, key=lambda c: c.total_gpus)
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} is below "
+                        f"min_gpu_budget={ss.min_gpu_budget} "
+                        "(optimization.constraints.min_candidate_gpus in recommend); "
+                        "adjust this preset or lower min_candidate_gpus"
+                    )
+                pinned = in_budget
+            else:
+                pinned = in_max_budget
+        else:
+            for candidate in pinned or ():
+                if candidate.total_gpus > ss.gpu_budget:
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
+                        f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
+                        "remove this preset or increase the GPU budget"
+                    )
         raw_custom = ss.parallel_custom_configs_by_mode.get(deployment_mode, {})
         custom_by_role = {
             role: tuple(_replica_from_dict(entry) for entry in entries) for role, entries in raw_custom.items()
@@ -1126,7 +1434,11 @@ def enumerate_branches(
             legal = []
             for domain, topologies, _ in scheduler_domains:
                 try:
-                    legal.extend(_legal_parallel_configs(domain, deployment_mode, backend, shared_context, topologies))
+                    legal.extend(
+                        _legal_parallel_configs(
+                            domain, deployment_mode, backend, shared_context, topologies, fixed_capacity_resolver
+                        )
+                    )
                 except (NoPerfDatabase, NoViableParallelConfig):
                     continue
             legal = [
@@ -1150,9 +1462,10 @@ def enumerate_branches(
 
         if not support:
             if custom_by_role and pinned is None and deployment_mode == "disagg" and ss.fpm_profile is None:
-                # Preserve the automatic menu used by mixed presets. A declared
+                # Preserve each mixed role's authored or automatic domain. A declared
                 # FPM profile has a separate topology domain and is not probed here.
                 over_budget = []
+                automatic_refusals = []
                 for backend in unique_backends:
                     if backend in runner_incompatible:
                         continue
@@ -1160,10 +1473,48 @@ def enumerate_branches(
                         candidates = _mixed_budget_candidates(ss, backend, custom_by_role)
                         if not candidates:
                             continue
-                        probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(
-                            probe_space, deployment_mode, backend, shared_context, candidates
-                        )
+                        # Keep each preset's automatic menu together, preserving
+                        # shape-refusal diagnostics and sharing its KV sizing.
+                        # Groups enter in minimum-GPU order so a wider preset
+                        # cannot hide a smaller feasible budget witness.
+                        by_preset = {}
+                        for candidate in sorted(candidates, key=lambda c: c.total_gpus):
+                            key = tuple(getattr(candidate, role) for role in custom_by_role)
+                            by_preset.setdefault(key, []).append(candidate)
+                        best = None
+                        # Only the GPU budget/replica count changes between
+                        # groups. Keep raw outcomes per role for this backend;
+                        # every group still evaluates its own refusal policy.
+                        shape_estimates_by_role = {}
+                        for group in by_preset.values():
+                            # Validate ties so authored refusals do not depend on preset order.
+                            if best is not None and group[0].total_gpus > best.total_gpus:
+                                break
+                            probe_space = ss.model_copy(update={"gpu_budget": group[-1].total_gpus})
+                            try:
+                                legal = _legal_parallel_configs(
+                                    probe_space,
+                                    deployment_mode,
+                                    backend,
+                                    shared_context,
+                                    group,
+                                    fixed_capacity_resolver,
+                                    automatic_refusals=automatic_refusals,
+                                    shape_estimates_by_role=shape_estimates_by_role,
+                                )
+                            except NoViableParallelConfig:
+                                continue
+                            legal = [
+                                cfg
+                                for cfg in legal
+                                if _runner_supports_parallel_config(runner_capabilities, deployment_mode, cfg)
+                            ]
+                            # On a tie the earlier witness stays, so the error names
+                            # the pair it named before ties were validated.
+                            best = min(
+                                ([best] if best is not None else []) + legal, key=lambda c: c.total_gpus, default=None
+                            )
+                        legal = [best] if best is not None else []
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(
@@ -1186,6 +1537,8 @@ def enumerate_branches(
                         "(optimization.constraints.max_candidate_gpus in recommend); "
                         "remove this preset or increase the GPU budget"
                     )
+                if automatic_refusals:
+                    raise automatic_refusals[0]
             if (pinned is not None or custom_by_role) and all_runner_incompatible:
                 raise RunnerIncompatibleError(
                     "no configured backend/topology is supported by the Replay runner; "
@@ -1279,6 +1632,12 @@ def enumerate_branches(
             )
             if config.workload.load_log_scale:
                 log_float_ranges.add("traffic_load")
+        interval_choices = {}
+        if deployment_mode == "agg" and ss.agg_prefill_intervals is not None:
+            for backend, field_name in PREFILL_INTERVAL_FIELDS.items():
+                domain = getattr(ss.agg_prefill_intervals, field_name)
+                if domain is not None and any(cfg.shape.dp > 1 and backend in bs for cfg, bs in support.items()):
+                    interval_choices[field_name] = [domain] if isinstance(domain, int) else domain.choices
         branches.append(
             # Omitted ranges are derived from the legal pool; requested leaf
             # domains have already been intersected with joint feasibility.
@@ -1310,6 +1669,7 @@ def enumerate_branches(
                     for name, bounds in ss.parallel_independent_log_ranges_by_mode.get(deployment_mode, {}).items()
                 },
                 parallel_custom_choices=custom_by_role,
+                prefill_interval_choices=interval_choices,
             )
         )
 

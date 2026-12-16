@@ -315,6 +315,30 @@ class FPMDeployment(StrictModel):
         return value
 
 
+def normalize_system_spec(system_spec: str, identity: SupportIdentity) -> dict[str, Any]:
+    """Share hardware defaults and identity checks between probes and accepted requests."""
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    try:
+        spec = parse_system_spec_yaml(system_spec)
+        json.dumps(spec, allow_nan=False, sort_keys=True)
+    except (yaml.YAMLError, TypeError, ValueError) as exc:
+        raise ValueError("system_spec must contain a finite system YAML mapping") from exc
+    if not isinstance(spec, dict) or any(not isinstance(spec.get(key), dict) for key in ("gpu", "node")):
+        raise ValueError("system_spec requires gpu and node mappings")
+    data_dir = f"data/{identity.gpu}"
+    if spec.setdefault("data_dir", data_dir) != data_dir:
+        raise ValueError(f"system_spec.data_dir must be {data_dir}")
+    for section, key in (("gpu", "sm_version"), ("gpu", "mem_capacity"), ("node", "num_gpus_per_node")):
+        value = spec[section].get(key)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"system_spec.{section}.{key} must be a positive integer")
+    sm = spec["gpu"]["sm_version"]
+    if identity.sm is not None and identity.sm != sm:
+        raise ValueError("--sm differs from system_spec.gpu.sm_version")
+    return spec
+
+
 class SupportRequest(StrictModel):
     # Keep serialized requests and their acceptance/context hashes stable.
     schema_version: Literal["aisimulate-support-request/v2"] = "aisimulate-support-request/v2"
@@ -344,25 +368,9 @@ class SupportRequest(StrictModel):
             return self
         if self.identity.framework_version is None:
             raise ValueError("--system-spec requires --framework-version for the existing FPM data")
-        try:
-            spec = yaml.safe_load(self.system_spec)
-            json.dumps(spec, allow_nan=False, sort_keys=True)
-        except (yaml.YAMLError, TypeError, ValueError) as exc:
-            raise ValueError("system_spec must contain a finite system YAML mapping") from exc
-        if not isinstance(spec, dict) or any(not isinstance(spec.get(key), dict) for key in ("gpu", "node")):
-            raise ValueError("system_spec requires gpu and node mappings")
-        data_dir = f"data/{self.identity.gpu}"
-        if spec.setdefault("data_dir", data_dir) != data_dir:
-            raise ValueError(f"system_spec.data_dir must be {data_dir}")
-        for section, key in (("gpu", "sm_version"), ("gpu", "mem_capacity"), ("node", "num_gpus_per_node")):
-            value = spec[section].get(key)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"system_spec.{section}.{key} must be a positive integer")
-        sm = spec["gpu"]["sm_version"]
-        if self.identity.sm is not None and self.identity.sm != sm:
-            raise ValueError("--sm differs from system_spec.gpu.sm_version")
+        spec = normalize_system_spec(self.system_spec, self.identity)
         self.system_spec = yaml.safe_dump(spec, sort_keys=True)
-        self.identity = self.identity.model_copy(update={"sm": sm})
+        self.identity = self.identity.model_copy(update={"sm": spec["gpu"]["sm_version"]})
         return self
 
     @property

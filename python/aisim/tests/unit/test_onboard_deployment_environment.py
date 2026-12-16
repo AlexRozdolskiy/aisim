@@ -488,7 +488,7 @@ def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, mo
         },
     )
     monkeypatch.setattr(runtime, "verify_runtime_acceptance", lambda _: None)
-    monkeypatch.setattr(plan, "check_plan", lambda *a: None)
+    monkeypatch.setattr(plan, "check_plan", lambda *a, **kw: None)
     monkeypatch.setattr(plan, "plan_lock", lambda *a: nullcontext())
     monkeypatch.setattr(collection_readiness, "assess_readiness", lambda *a, **kw: {"ready_for_full_collection": True})
     commands = []
