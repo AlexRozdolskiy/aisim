@@ -97,8 +97,9 @@ the recorded value as `KDAKernel._recurrent_state_dtype`. When upgrading
 from schema 31 or rolling back to it, regenerate saved binary engine specs
 from their model configuration using the destination version. Kimi K3.1
 appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
-`HostEmbedding` appends at tag 53 while preserving existing v33 encodings
-(pre-tag-53 readers reject tag 53 on decode).
+`HostEmbedding` appends at tag 53 and TRT-LLM Nemotron Shortcut appends `Gdp`
+(tag 54), `NvsaContext` (tag 55), and `NvsaGeneration` (tag 56) while preserving
+existing v33 encodings (older v33 readers reject unknown tail tags on decode).
 
 ## Hybrid FPM/OP deprecation and migration
 

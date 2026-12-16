@@ -785,6 +785,9 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if self.gemm_quant_mode.as_deref() == Some("fp8_ootb") {
+            return Err(invalid_config("unknown gemm_quant_mode: 'fp8_ootb'"));
+        }
         if self.fpm_checkpoint_source.is_some() && self.fpm_profile.is_none() {
             return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
         }
@@ -794,6 +797,31 @@ impl ForwardPassPerfModelConfig {
             &self.backend,
             self.nextn,
         )?;
+        let op = &self.estimator_config.op_level;
+        crate::perfmodel::config::validate_trtllm_op_controls(
+            op.sparse_kv_offload.as_ref(),
+            op.spec_state_mode,
+            &self.backend,
+            self.nextn,
+        )?;
+        if op.sparse_kv_offload.is_some() || op.spec_state_mode.is_some() {
+            if !matches!(
+                self.estimation_mode,
+                EstimationMode::Auto | EstimationMode::OpLevel
+            ) || self.fpm_profile.is_some()
+            {
+                return Err(invalid_config(
+                    "op_level sparse_kv_offload and spec_state_mode require op_level estimation",
+                ));
+            }
+        }
+        if op.sparse_kv_offload.is_some()
+            && self.speculation.as_ref().is_some_and(|s| s.kind != "none")
+        {
+            return Err(invalid_config(
+                "sparse_kv_offload does not support speculative decoding",
+            ));
+        }
         if !self
             .estimator_config
             .op_level
@@ -1215,6 +1243,21 @@ mod tests {
             .unwrap()
             .extend(value.as_object().unwrap().clone());
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn retired_gemm_mode_is_rejected_without_a_profile() {
+        for mode in ["auto", "op_level", "fpm_interpolation", "fpm_regression"] {
+            let cfg = config(serde_json::json!({
+                "estimation_mode": mode, "gemm_quant_mode": "fp8_ootb"
+            }));
+            assert!(
+                cfg.resolve()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown gemm_quant_mode: 'fp8_ootb'")
+            );
+        }
     }
 
     fn mixed_config(scenario: &str, mode: &str) -> ForwardPassPerfModelConfig {
@@ -2454,5 +2497,49 @@ mod tests {
         ] {
             assert!(config(bad).validate().is_err());
         }
+    }
+
+    #[test]
+    fn trtllm_sparse_and_spec_state_controls_round_trip_and_validate() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm", "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.25},
+                "spec_state_mode": "state_replay"
+            }}
+        }));
+        cfg.validate().unwrap();
+        let restored: ForwardPassPerfModelConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+
+        config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "speculation": {"kind": "none"},
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.25, "fetch_overlap": 0.5}
+            }}
+        }))
+        .validate()
+        .unwrap();
+
+        for bad in [
+            serde_json::json!({"backend": "vllm", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "nextn": 2, "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": -0.1, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 1.1}}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
+        let mut nan = cfg.clone();
+        nan.estimator_config
+            .op_level
+            .sparse_kv_offload
+            .as_mut()
+            .unwrap()
+            .miss_rate = f64::NAN;
+        assert!(nan.validate().is_err());
     }
 }

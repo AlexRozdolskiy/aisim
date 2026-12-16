@@ -33,6 +33,7 @@ class PerfFile(str, Enum):
     GENERATION_MLA = "generation_mla_perf.txt"
     MLA_BMM = "mla_bmm_perf.txt"
     GDN = "gdn_perf.txt"
+    GDP = "gdp_perf.txt"
     KDA = "kda_perf.txt"
     MAMBA2 = "mamba2_perf.txt"
     COMPUTESCALE = "computescale_perf.txt"
@@ -56,6 +57,8 @@ class PerfFile(str, Enum):
     MLA_GENERATION_MODULE = "mla_generation_module_perf.txt"
     DSA_CONTEXT_MODULE = "dsa_context_module_perf.txt"
     DSA_GENERATION_MODULE = "dsa_generation_module_perf.txt"
+    NVSA_CONTEXT_MODULE = "nvsa_context_module_perf.txt"
+    NVSA_GENERATION_MODULE = "nvsa_generation_module_perf.txt"
     # GLM-5.2 shares one topk index across `index_topk_freq` layers: only 1
     # layer per group computes the indexer (mqa+topk+index-K store), the rest
     # reuse it (skip_indexer). The skip-layer rows live in the SAME two DSA

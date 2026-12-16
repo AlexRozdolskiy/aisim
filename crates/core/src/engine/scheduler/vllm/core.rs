@@ -41,6 +41,10 @@ use crate::engine::external_kv_connector::{AdmittedStep, KvConnector, RunningSte
 use crate::engine::host_offload::{G2Binding, HostTierHandle, TransferId};
 use crate::engine::kv_manager::AllocationRequirement;
 use crate::engine::kv_manager::StateAlignRules;
+use crate::engine::kv_manager::trtllm_kvcm_v2::{
+    Admission as KvcmAdmission, TrtllmKvcmV2, force_chunk, intermediate_scratch_slots,
+    rewind_position,
+};
 use crate::engine::kv_manager::{
     AdmissionLimits, G1Manager, GroupedKvPool, GroupedPoolState, GroupedPrefixRules,
     GroupedTransferRules, PrefixHashMemo, VllmRuleVersion,
@@ -816,6 +820,7 @@ pub(crate) struct VllmCore {
     dp_rank: u32,
     pub(super) state: SchedulerState,
     pub(super) kv_manager: G1Manager,
+    kvcm_v2: Option<TrtllmKvcmV2>,
     speculative_sampler: Option<AcceptanceSampler>,
     forward_in_pass: bool,
     /// Native MTP lookahead depth, fixed by the worker configuration.
@@ -1005,6 +1010,7 @@ struct ForwardWork {
     prefill: Option<PrefillTotals>,
     decode_count: usize,
     total_length: usize,
+    has_large_prefill: bool,
 }
 
 /// The decode batch a pass computes, after speculative reservation.
@@ -1284,6 +1290,7 @@ impl VllmCore {
                 )
             })
             .transpose()?;
+        let state_slots = args.state_cache.and_then(|state| state.max_state_slots);
         let mut kv_manager = G1Manager::new_with_caching(
             args.num_gpu_blocks,
             args.block_size,
@@ -1292,7 +1299,7 @@ impl VllmCore {
             args.enable_prefix_caching,
         )
         .with_state_cache(
-            args.state_cache,
+            args.state_cache.filter(|_| state_slots.is_none()),
             args.kv_cache_bytes_per_token,
             eagle_block_drop,
         );
@@ -1344,15 +1351,30 @@ impl VllmCore {
                 );
             }
         }
-        let mut kv_manager = kv_manager.with_prefix_match_unit(args.prefix_match_unit);
-        let blocks_per_state = kv_manager.state_blocks_per_request();
+        let mut kv_manager = kv_manager
+            .with_prefix_match_unit(args.prefix_match_unit.filter(|_| state_slots.is_none()));
+        let blocks_per_state = if state_slots.is_some() && native_host_offload.is_some() {
+            args.state_cache.map_or(0, |state| {
+                state
+                    .state_blocks(
+                        args.block_size,
+                        args.kv_cache_bytes_per_token
+                            .expect("host state needs KV geometry"),
+                    )
+                    .expect("validated state geometry")
+            })
+        } else {
+            kv_manager.state_blocks_per_request()
+        };
         if let Some(adapter) = native_host_offload.as_mut()
             && blocks_per_state > 0
         {
             let window = args
                 .state_cache
                 .is_some_and(|cache| cache.sliding_window.is_some());
-            let kind = if window {
+            let kind = if state_slots.is_some() {
+                StateKind::IndependentRecurrent
+            } else if window {
                 StateKind::SlidingWindow {
                     drops_drafter_block: eagle_block_drop,
                 }
@@ -1380,8 +1402,27 @@ impl VllmCore {
         let mtp_restore_keeps_loaded_prefix = native_mtp_depth.is_some()
             || (native_host_offload.is_some() && uniform_mtp_depth.is_some());
         let grouped_retry_epoch = kv_manager.grouped().map(GroupedKvPool::retry_epoch);
+        let kvcm_v2 = (args.scheduling_policy()
+            == crate::engine::common::protocols::SchedulingPolicy::TrtllmGuaranteedNoEvict
+            && (state_slots.is_some()
+                || args.trtllm_sparse_kv_offload.is_some()
+                || args.trtllm_hybrid_snapshots.is_some()))
+        .then(|| {
+            let mode = args.trtllm_hybrid_snapshots.as_ref().map_or(
+                crate::engine::SpecStateMode::IntermediatePromotion,
+                |snapshots| snapshots.spec_state_mode,
+            );
+            let scratch = intermediate_scratch_slots(mode, args.aic_nextn).unwrap_or(usize::MAX);
+            TrtllmKvcmV2::new(
+                args.num_gpu_blocks,
+                state_slots,
+                scratch,
+                args.trtllm_sparse_kv_offload.clone(),
+            )
+        });
         Ok(Self {
             kv_manager,
+            kvcm_v2,
             belady_oracle: None,
             args,
             dp_rank,
@@ -1801,10 +1842,7 @@ impl VllmCore {
                 ) {
                     anyhow::bail!("destination prompt must be shorter than max_model_len");
                 }
-                if !self
-                    .kv_manager
-                    .accepts_sequence_length(request.sequence.len())
-                {
+                if !self.accepts_sequence_length(request.sequence.len()) {
                     anyhow::bail!("state_cache destination prompt must not be empty");
                 }
                 if let Some(message) = policy::destination_capacity_error(
@@ -1817,6 +1855,12 @@ impl VllmCore {
                     self.kv_manager.grouped().map(GroupedKvPool::capacity_bytes),
                 ) {
                     anyhow::bail!(message);
+                }
+                if self.kvcm_v2.as_ref().is_some_and(|kvcm| {
+                    kvcm.admission(uuid, request.sequence.to_completion_blocks(), 0)
+                        == KvcmAdmission::Reject
+                }) {
+                    anyhow::bail!("destination exceeds sparse KV offload capacity");
                 }
                 // A new request on an idle decode rank starts the next scheduler step.
                 // Its destination lookup precedes replay's next forward, but it already
@@ -1878,6 +1922,7 @@ impl VllmCore {
                 if let Some((request_id, reservation)) = self.destination_holds.remove(handoff_id) {
                     self.state.forget_queued_length(request_id);
                     reservation.cancel(&mut self.kv_manager);
+                    self.release_kvcm(request_id);
                     self.bump_capacity_generation();
                     return Ok(self
                         .effects_after_capacity_change(
@@ -2022,9 +2067,20 @@ impl VllmCore {
             return None;
         }
 
-        let reservation_mode = {
-            let (_, _, request) = self.pending_destinations.front_due(generation)?;
+        let (reservation_mode, completion_blocks, committed_blocks) = {
+            let (_, request_id, request) = self.pending_destinations.front_due(generation)?;
             let to_completion_blocks = request.sequence.to_completion_blocks();
+            let committed_blocks = self
+                .kvcm_v2
+                .as_ref()
+                .map_or(0, |_| self.kvcm_committed_token_blocks(None, 0));
+            if self.kvcm_v2.as_ref().is_some_and(|kvcm| {
+                kvcm.admission(request_id, to_completion_blocks, committed_blocks)
+                    != KvcmAdmission::Admit
+            }) {
+                self.pending_destinations.mark_front_attempted(generation);
+                return None;
+            }
             let running = self
                 .state
                 .running
@@ -2042,7 +2098,9 @@ impl VllmCore {
                 &self.kv_manager,
                 || self.destination_handoff_completion_headroom(None),
             ) {
-                policy::DestinationAdmissionDecision::Reserve { mode } => mode,
+                policy::DestinationAdmissionDecision::Reserve { mode } => {
+                    (mode, to_completion_blocks, committed_blocks)
+                }
                 policy::DestinationAdmissionDecision::Wait => {
                     self.pending_destinations.mark_front_attempted(generation);
                     return None;
@@ -2083,6 +2141,7 @@ impl VllmCore {
                 return None;
             }
         };
+        self.reserve_kvcm(request_id, completion_blocks, committed_blocks);
         self.pending_destinations.mark_front_attempted(generation);
         let transferable_prompt_tokens = kv.transferable_prompt_tokens(self.args.block_size);
         let (handoff_id, request_id, request) = self
@@ -2116,6 +2175,77 @@ impl VllmCore {
         held.saturating_add(activated_waiting)
     }
 
+    fn kvcm_committed_token_blocks(&self, exclude_request: Option<Uuid>, reusable: usize) -> usize {
+        let running = self
+            .state
+            .running
+            .iter()
+            .filter_map(|uuid| self.state.requests.get(uuid))
+            .map(|request| &request.sequence);
+        self.args
+            .num_gpu_blocks
+            .saturating_sub(policy::available_blocks(
+                running,
+                self.args.num_gpu_blocks,
+                self.args.block_size,
+                &self.kv_manager,
+            ))
+            .saturating_add(self.destination_handoff_completion_headroom(exclude_request))
+            .saturating_sub(reusable)
+            .saturating_sub(
+                self.kvcm_v2
+                    .as_ref()
+                    .map_or(0, TrtllmKvcmV2::active_arena_blocks),
+            )
+    }
+
+    fn accepts_sequence_length(&self, tokens: usize) -> bool {
+        self.kv_manager.accepts_sequence_length(tokens)
+            && !(tokens == 0
+                && self
+                    .kvcm_v2
+                    .as_ref()
+                    .is_some_and(TrtllmKvcmV2::has_state_pool))
+    }
+
+    fn try_reserve_kvcm(
+        &mut self,
+        id: Uuid,
+        completion_blocks: usize,
+        committed_blocks: usize,
+    ) -> bool {
+        let Some(kvcm) = &mut self.kvcm_v2 else {
+            return true;
+        };
+        if kvcm.reserve(id, completion_blocks, committed_blocks) != KvcmAdmission::Admit {
+            return false;
+        }
+        let arena = kvcm.missing_arena_blocks(id);
+        if arena > 0 {
+            match self.kv_manager.reserve_decode_blocks(arena) {
+                G1Acquire::Ready(reservation) => kvcm.attach_arena(id, reservation),
+                G1Acquire::CapacityExhausted => {
+                    let _ = kvcm.release(id);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn reserve_kvcm(&mut self, id: Uuid, completion_blocks: usize, committed_blocks: usize) {
+        assert!(
+            self.try_reserve_kvcm(id, completion_blocks, committed_blocks),
+            "KVCM reservation exceeded admitted capacity"
+        );
+    }
+
+    fn release_kvcm(&mut self, id: Uuid) {
+        if let Some(arena) = self.kvcm_v2.as_mut().and_then(|kvcm| kvcm.release(id)) {
+            self.kv_manager.release_decode_reservation(arena);
+        }
+    }
+
     /// What `SchedulerState::waiting_handoff_tail_blocks` maintains, summed
     /// from the waiting queues.
     #[cfg(debug_assertions)]
@@ -2144,6 +2274,10 @@ impl VllmCore {
             || self.pending_destinations.contains_request(uuid)
             || self.destination_holds.contains_request(uuid)
             || self.active_destination_handoffs.contains_request(uuid)
+            || self
+                .kvcm_v2
+                .as_ref()
+                .is_some_and(|kvcm| kvcm.has_lease(uuid))
         {
             anyhow::bail!("request {uuid} is already active");
         }
@@ -2438,6 +2572,26 @@ impl VllmCore {
             request_id,
             mut request,
         } = payload;
+        let prompt = request.sequence.num_input_tokens();
+        let final_hash = (self.args.enable_prefix_caching
+            && prompt > 0
+            && prompt.is_multiple_of(self.args.block_size)
+            && request.num_computed_tokens == prompt)
+            .then(|| {
+                request
+                    .sequence
+                    .lease
+                    .sequence_hash(prompt / self.args.block_size - 1)
+            })
+            .flatten();
+        self.release_kvcm(request_id);
+        if let (Some(hash), Some(kvcm)) = (final_hash, self.kvcm_v2.as_mut())
+            && kvcm.has_state_pool()
+            && kvcm.cache_snapshot(hash)
+            && let Some(host) = request.host_offload.as_deref_mut()
+        {
+            host.note_retained_boundary(prompt / self.args.block_size);
+        }
         self.finish_host_request(request_id, &mut request);
         self.kv_manager
             .finish_native(request_id, request.sequence.lease);
@@ -2524,6 +2678,9 @@ impl VllmCore {
             request.host_offload.as_deref_mut(),
         ) {
             let now_ms = adapter.current_time_ms();
+            if let Some(kvcm) = self.kvcm_v2.as_ref().filter(|kvcm| kvcm.has_state_pool()) {
+                host.retain_kvcm_snapshots(kvcm);
+            }
             // vLLM takes a pass's state hand-offs before a request can finish
             // in it, so one finishing in its publishing pass still offers them.
             for handoff in self.kv_manager.take_state_handoffs_of(uuid) {
@@ -2547,6 +2704,7 @@ impl VllmCore {
                 now_ms,
             );
         }
+        self.pin_started_kvcm_stores();
     }
 
     /// Offer this pass's state hand-offs, then its computed blocks, to G2:
@@ -2583,6 +2741,9 @@ impl VllmCore {
             let Some(host) = request.host_offload.as_deref_mut() else {
                 continue;
             };
+            if let Some(kvcm) = self.kvcm_v2.as_ref().filter(|kvcm| kvcm.has_state_pool()) {
+                host.retain_kvcm_snapshots(kvcm);
+            }
             adapter.observe_completed_blocks(
                 uuid,
                 host,
@@ -2593,6 +2754,59 @@ impl VllmCore {
                 &mut self.kv_manager,
                 now_ms,
             );
+        }
+        self.pin_started_kvcm_stores();
+    }
+
+    fn cache_kvcm_snapshots(&mut self, scheduled: &FxHashMap<Uuid, ScheduledWork>) {
+        let Some(kvcm) = self.kvcm_v2.as_mut().filter(|kvcm| kvcm.has_state_pool()) else {
+            return;
+        };
+        if !self.args.enable_prefix_caching {
+            return;
+        }
+        for uuid in &self.state.running {
+            let Some(work) = scheduled.get(uuid).filter(|work| work.prompt_tokens > 0) else {
+                continue;
+            };
+            let Some(request) = self.state.requests.get(uuid) else {
+                continue;
+            };
+            let end = request.num_computed_tokens;
+            if end == 0 || end > work.prompt_len || !end.is_multiple_of(self.args.block_size) {
+                continue;
+            }
+            let snapshots = self.args.trtllm_hybrid_snapshots.as_ref();
+            let periodic = snapshots
+                .and_then(|s| s.periodic_snapshot_interval)
+                .is_some_and(|interval| end.is_multiple_of(interval));
+            let branch = snapshots.is_none_or(|s| s.enable_branch_snapshot)
+                && request.sequence.lease.junction() == Some(end);
+            let prompt_end = end == work.prompt_len / self.args.block_size * self.args.block_size;
+            if (periodic || branch || prompt_end)
+                && let Some(hash) = request
+                    .sequence
+                    .lease
+                    .sequence_hash(end / self.args.block_size - 1)
+                && kvcm.cache_snapshot(hash)
+                && let Some(host) = self
+                    .state
+                    .requests
+                    .get_mut(uuid)
+                    .and_then(|request| request.host_offload.as_deref_mut())
+            {
+                host.note_retained_boundary(end / self.args.block_size);
+            }
+        }
+    }
+
+    fn pin_started_kvcm_stores(&mut self) {
+        if let (Some(adapter), Some(kvcm)) = (&mut self.native_host_offload, &mut self.kvcm_v2) {
+            for (_, hashes) in adapter.take_started_kvcm_stores() {
+                for hash in hashes {
+                    assert!(kvcm.pin_snapshot(hash));
+                }
+            }
         }
     }
 
@@ -2722,6 +2936,11 @@ impl VllmCore {
     }
 
     fn apply_host_progress(&mut self, progress: HostTransferProgress) {
+        if let Some(kvcm) = &mut self.kvcm_v2 {
+            for hash in progress.completed_kvcm_snapshots {
+                kvcm.unpin_snapshot(hash);
+            }
+        }
         self.activate_completed_loads(progress.completed_loads);
         if progress.completed_any {
             self.state.wake_connector_deadline_waiters();
@@ -2765,6 +2984,14 @@ impl VllmCore {
                     &mut request.sequence.lease,
                     &mut self.kv_manager,
                 );
+            if let Some(kvcm) = self.kvcm_v2.as_mut().filter(|kvcm| kvcm.has_state_pool())
+                && let Some(hash) = host
+                    .reserved_blocks()
+                    .checked_sub(1)
+                    .and_then(|index| request.sequence.lease.sequence_hash(index))
+            {
+                kvcm.mark_restored(uuid, hash);
+            }
             debug_assert!(self.state.connector_waiting_members.contains(&uuid));
             self.state.mark_materialized_waiting(uuid);
         }
@@ -3392,7 +3619,7 @@ impl VllmCore {
             .unpriced
             .take()
             .ok_or_else(|| anyhow::anyhow!("vLLM scheduler has no scheduled pass to resolve"))?;
-        let forward_time = match iteration {
+        let mut forward_time = match iteration {
             Some(iteration) => ForwardTime::from_iteration(
                 iteration,
                 self.args.speedup_ratio,
@@ -3400,6 +3627,12 @@ impl VllmCore {
             )?,
             None => self.forward_time(pass.forward)?,
         };
+        let sync_ms = policy::prefill_eager_sync_overhead_ms(
+            self.args.scheduling_policy(),
+            self.args.trtllm_hybrid_snapshots.as_ref(),
+            pass.forward.has_large_prefill,
+        );
+        forward_time.prefill += modeled_duration(sync_ms, 1.0)?;
         let end_ms = forward_time.end_ms(pass.compute_start_ms);
         let mut result = pass.result;
         result.forward_time = forward_time;
@@ -3764,9 +3997,7 @@ impl VllmCore {
                     policy::should_reject_for_model_len(
                         request.sequence.num_input_tokens(),
                         self.args.max_model_len,
-                    ) || !self
-                        .kv_manager
-                        .accepts_sequence_length(request.sequence.len()),
+                    ) || !self.accepts_sequence_length(request.sequence.len()),
                     match admission.stage_for(request.owns_destination_capacity()) {
                         AdmissionStage::Materialized if request.awaits_handoff_prefix_lookup() => {
                             AdmissionStage::FreshKv
@@ -3825,6 +4056,62 @@ impl VllmCore {
                 {
                     counts.record(request.sequence.len(), cost.cached_tokens)?;
                 }
+                if let Some(kvcm) = self.kvcm_v2.as_mut().filter(|kvcm| kvcm.has_state_pool())
+                    && request.sequence.sequence.enable_prefix_caching()
+                {
+                    let attention = cost
+                        .cached_tokens
+                        .min(request.sequence.len().saturating_sub(usize::from(
+                            !policy::generation_complete(
+                                &request.sequence,
+                                self.args.max_model_len,
+                            ),
+                        )))
+                        / self.args.block_size
+                        * self.args.block_size;
+                    let candidates = (1..=attention / self.args.block_size)
+                        .filter_map(|blocks| {
+                            request
+                                .sequence
+                                .lease
+                                .sequence_hash(blocks - 1)
+                                .map(|hash| (blocks * self.args.block_size, hash))
+                        })
+                        .collect::<Vec<_>>();
+                    let cached = kvcm.deepest_snapshot(&candidates, attention).max(
+                        kvcm.restored_snapshot(uuid)
+                            .and_then(|restored| {
+                                candidates.iter().find_map(|&(tokens, hash)| {
+                                    (hash == restored).then_some(tokens)
+                                })
+                            })
+                            .unwrap_or(0),
+                    );
+                    let mode = self.args.trtllm_hybrid_snapshots.as_ref().map_or(
+                        crate::engine::SpecStateMode::IntermediatePromotion,
+                        |snapshots| snapshots.spec_state_mode,
+                    );
+                    let cached = rewind_position(
+                        cached,
+                        request.status == RequestStatus::Preempted,
+                        self.args.aic_nextn.is_some(),
+                        mode,
+                    );
+                    let removed = cost.cached_tokens.saturating_sub(cached);
+                    cost.cached_tokens = cached;
+                    cost.active_cached_tokens = self.kv_manager.active_cached_prefix_blocks(
+                        &request.sequence.lease,
+                        cached / self.args.block_size,
+                    ) * self.args.block_size;
+                    cost.new_tokens = cost.new_tokens.saturating_add(removed);
+                    cost.new_blocks = cost
+                        .new_blocks
+                        .saturating_add(removed / self.args.block_size);
+                    request
+                        .sequence
+                        .lease
+                        .set_junction((attention > cached).then_some(attention));
+                }
                 if keeps_loaded_prefix {
                     let requires_logits =
                         !policy::generation_complete(&request.sequence, self.args.max_model_len);
@@ -3850,10 +4137,14 @@ impl VllmCore {
                 // vLLM records shared_prefix_boundary at every lookup from waiting
                 // and keeps it across a connector load, whose post-load path skips
                 // the lookup.
-                if !request
-                    .host_offload
-                    .as_deref()
-                    .is_some_and(VllmHostRequestState::has_activated_load)
+                if !self
+                    .kvcm_v2
+                    .as_ref()
+                    .is_some_and(TrtllmKvcmV2::has_state_pool)
+                    && !request
+                        .host_offload
+                        .as_deref()
+                        .is_some_and(VllmHostRequestState::has_activated_load)
                 {
                     let junction = self.kv_manager.prefix_junction(
                         &request.sequence.sequence,
@@ -4181,27 +4472,81 @@ impl VllmCore {
                 }
             };
 
+            let (completion_blocks, committed_blocks) =
+                self.kvcm_v2.as_ref().map_or((0, 0), |_| {
+                    (
+                        self.state.requests[&uuid].sequence.to_completion_blocks(),
+                        self.kvcm_committed_token_blocks(
+                            Some(uuid),
+                            prefill_cost.active_cached_tokens / self.args.block_size,
+                        ),
+                    )
+                });
+            if let Some(kvcm) = &self.kvcm_v2 {
+                match kvcm.admission(uuid, completion_blocks, committed_blocks) {
+                    KvcmAdmission::Wait => break,
+                    KvcmAdmission::Reject => {
+                        rejected_uuids.push(uuid);
+                        self.drop_request_at(uuid, Some(now_ms), Some(now_ms));
+                        self.update_pass_prefill_reservation(
+                            &mut pass_prefill_reserved_blocks,
+                            uuid,
+                            request_reservation_before,
+                        );
+                        continue;
+                    }
+                    KvcmAdmission::Admit => {}
+                }
+            }
             if let Some(hit) = host_hit {
-                let adapter = self
-                    .native_host_offload
-                    .as_mut()
-                    .expect("host hit lost its adapter");
-                let request = self
-                    .state
-                    .requests
-                    .get_mut(&uuid)
-                    .expect("host load owner disappeared");
-                let outcome = adapter.start_load(
-                    uuid,
-                    request
-                        .host_offload
-                        .as_deref_mut()
-                        .expect("host load owner lost request state"),
-                    &request.sequence.lease,
-                    hit,
-                    &mut self.kv_manager,
-                    now_ms,
-                );
+                // Pin the G1 prefix and destination blocks before reserving a
+                // sparse KV arena so arena allocation cannot evict the prefix
+                // that `start_load` is about to pin.
+                let outcome = {
+                    let adapter = self
+                        .native_host_offload
+                        .as_mut()
+                        .expect("host hit lost its adapter");
+                    let request = self
+                        .state
+                        .requests
+                        .get_mut(&uuid)
+                        .expect("host load owner disappeared");
+                    adapter.start_load(
+                        uuid,
+                        request
+                            .host_offload
+                            .as_deref_mut()
+                            .expect("host load owner lost request state"),
+                        &request.sequence.lease,
+                        hit,
+                        &mut self.kv_manager,
+                        now_ms,
+                    )
+                };
+                if matches!(outcome, StartLoad::Queued)
+                    && !self.try_reserve_kvcm(uuid, completion_blocks, committed_blocks)
+                {
+                    let adapter = self
+                        .native_host_offload
+                        .as_mut()
+                        .expect("host hit lost its adapter");
+                    let request = self
+                        .state
+                        .requests
+                        .get_mut(&uuid)
+                        .expect("host load owner disappeared");
+                    adapter.cancel_request(
+                        request
+                            .host_offload
+                            .as_deref_mut()
+                            .expect("host load owner lost request state"),
+                        &mut self.kv_manager,
+                        now_ms,
+                        now_ms,
+                    );
+                    break;
+                }
                 match outcome {
                     StartLoad::Queued => {
                         self.note_load_issued(uuid, poll_index);
@@ -4261,6 +4606,7 @@ impl VllmCore {
                     admission,
                     tokens_used,
                 } => {
+                    self.reserve_kvcm(uuid, completion_blocks, committed_blocks);
                     if let Some(admission) = admission {
                         if let Some(collector) = collector.as_deref_mut() {
                             collector.on_admit(
@@ -4322,6 +4668,7 @@ impl VllmCore {
             .native_host_offload
             .as_ref()
             .is_some_and(VllmHostOffloadAdapter::keeps_recurrent_states);
+        self.cache_kvcm_snapshots(&scheduled);
         if !store_after_emission {
             self.store_pass_blocks(&scheduled, now_ms);
         }
@@ -4465,6 +4812,7 @@ impl VllmCore {
             prefill,
             decode_count: decode.count(),
             total_length: decode.total_length(),
+            has_large_prefill: scheduled.values().any(|work| work.prompt_tokens > 128),
         };
         let work = RankWork {
             dp_rank: self.dp_rank,
@@ -4687,6 +5035,7 @@ impl VllmCore {
         }
         self.finish_host_request(uuid, &mut request);
         self.kv_manager.finish_native(uuid, request.sequence.lease);
+        self.release_kvcm(uuid);
         if capacity_improved {
             self.bump_capacity_generation();
         }
@@ -4912,6 +5261,30 @@ impl VllmCore {
         desired: usize,
         junction: Option<usize>,
     ) -> (usize, Option<usize>) {
+        if self
+            .kvcm_v2
+            .as_ref()
+            .is_some_and(TrtllmKvcmV2::has_state_pool)
+            || self.kvcm_v2.is_some() && self.args.trtllm_hybrid_snapshots.is_some()
+        {
+            if !self.args.enable_prefix_caching {
+                return (desired, None);
+            }
+            let default_snapshots = crate::engine::TrtllmHybridSnapshotConfig::default();
+            let snapshots = self
+                .args
+                .trtllm_hybrid_snapshots
+                .as_ref()
+                .unwrap_or(&default_snapshots);
+            let mut limited = force_chunk(snapshots, start, desired, junction);
+            if snapshots.force_chunk_at_snapshots && start < prompt {
+                let tail = prompt / self.args.block_size * self.args.block_size;
+                if start < tail && tail < start.saturating_add(limited) {
+                    limited = tail - start;
+                }
+            }
+            return (limited, None);
+        }
         let Some(unit) = self.args.prefix_match_unit else {
             return (desired, None);
         };
@@ -5474,6 +5847,7 @@ impl VllmCore {
             prefill,
             decode_count,
             total_length,
+            has_large_prefill: _,
         } = work;
         if decode_count == 0 {
             return Ok(ForwardTime {
@@ -6777,6 +7151,7 @@ mod state_cache_tests {
             .kv_cache_bytes_per_token(Some(16))
             .state_cache(Some(StateCacheConfig {
                 bytes_per_request: 64,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: None,
                 prefill_checkpoint: false,
@@ -7124,6 +7499,7 @@ mod state_cache_tests {
         config.block_size = 64;
         config.state_cache = Some(StateCacheConfig {
             bytes_per_request: 1500,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: None,
             prefill_checkpoint: false,

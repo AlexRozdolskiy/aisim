@@ -63,9 +63,15 @@ pub(crate) struct Job {
 /// Above this many links, progressive filling keeps a heap of shares.
 const SCAN_BUDGETS: usize = 32;
 
+/// Minimum class count before compacting retired classes out of `Classes`.
+const COMPACT_MIN_CLASSES: usize = 64;
+
 struct Budget {
     remaining: f64,
+    /// Jobs not fixed yet.
     active: usize,
+    /// Classes naming it.
+    classes: usize,
 }
 
 impl Budget {
@@ -99,107 +105,282 @@ impl PartialOrd for Bottleneck {
     }
 }
 
-/// Buffers `fair_rates_into` reuses across events; no state survives a call.
+/// The jobs at one rate. They drain alike, so the one with the fewest bytes
+/// left stays first and is the first of them to finish.
+struct RateGroup {
+    rate: f64,
+    /// Fewest bytes left among the group's jobs.
+    least: f64,
+}
+
+// A group must take its first job's arithmetic to match it bit for bit, so
+// jobs and groups both use these two.
+
+/// When `bytes` moving at `rate` from `now` are done.
+fn finish(now: f64, bytes: f64, rate: f64) -> f64 {
+    now + bytes / rate
+}
+
+/// Bytes left after `elapsed` at `rate`.
+fn drain(bytes: f64, elapsed: f64, rate: f64) -> f64 {
+    (bytes - elapsed * rate).max(0.0)
+}
+
+/// Jobs that name the same finite links in the same direction. They hold the
+/// same budgets, so a refill gives them one rate.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Class {
+    direction: Direction,
+    /// Each finite link's ID and rate bits; an unlimited link has no ID.
+    links: [(u64, u64); 2],
+}
+
+impl Class {
+    fn of(job: &Job) -> Self {
+        Self {
+            direction: job.direction,
+            links: job.links.map(|link| {
+                if link.rate.is_infinite() {
+                    (0, f64::INFINITY.to_bits())
+                } else {
+                    (link.id, link.rate.to_bits())
+                }
+            }),
+        }
+    }
+}
+
+/// The class of each moving job.
+#[derive(Default)]
+struct Classes {
+    /// Number of each class seen since the last reset or compaction.
+    numbers: FxHashMap<Class, usize>,
+    /// Classes by number.
+    numbered: Vec<Class>,
+    /// Class number of each moving job, in the jobs' order.
+    of_job: Vec<usize>,
+}
+
+impl Classes {
+    fn should_compact(&self, live: usize) -> bool {
+        self.numbered.len() > live.max(COMPACT_MIN_CLASSES).saturating_mul(2)
+    }
+
+    /// Drop classes no moving job belongs to and renumber the rest densely,
+    /// preserving the order of each class's first job.
+    fn compact(&mut self, remap: &mut Vec<usize>) {
+        remap.clear();
+        remap.resize(self.numbered.len(), usize::MAX);
+        let mut live = 0;
+        for class in &mut self.of_job {
+            let old = *class;
+            let new = &mut remap[old];
+            if *new == usize::MAX {
+                *new = live;
+                live += 1;
+            }
+            *class = *new;
+        }
+        self.numbers.clear();
+        for (old, &new) in remap.iter().enumerate() {
+            if new != usize::MAX {
+                self.numbers.insert(self.numbered[old], new);
+            }
+        }
+        debug_assert_eq!(self.numbers.len(), live);
+        self.numbered.truncate(live);
+        for (&class, &new) in &self.numbers {
+            self.numbered[new] = class;
+        }
+    }
+
+    /// Record the class of a job that starts moving as the `index`th of them.
+    fn start(&mut self, index: usize, job: &Job, remap: &mut Vec<usize>) {
+        if self.of_job.is_empty() {
+            // No number is in use, so the classes seen so far can go.
+            self.numbers.clear();
+            self.numbered.clear();
+        } else if self.should_compact(self.of_job.len()) {
+            self.compact(remap);
+        }
+        let class = Class::of(job);
+        let number = *self.numbers.entry(class).or_insert_with(|| {
+            self.numbered.push(class);
+            self.numbered.len() - 1
+        });
+        self.of_job.insert(index, number);
+    }
+}
+
+/// One class in one refill.
+#[derive(Clone, Copy, Default)]
+struct ClassState {
+    /// Its moving jobs; zero unless the refill has seen one.
+    jobs: usize,
+    budgets: [Option<usize>; 2],
+    fixed: bool,
+    rate: f64,
+    /// Rate group of its jobs, once the first of them has joined one.
+    group: Option<usize>,
+}
+
+/// Buffers the rate refresh reuses across events. Apart from `classes`, and
+/// `present` tracking the `states` entries whose `jobs` need zeroing on the
+/// next fill, no state survives a call.
 #[derive(Default)]
 struct RateScratch {
+    /// Kept in step with the moving jobs by their owner.
+    classes: Classes,
     index: FxHashMap<(usize, u64, Direction), usize>,
     budgets: Vec<Budget>,
-    job_budgets: Vec<[Option<usize>; 2]>,
-    /// Jobs of each budget, contiguous from `member_starts[budget]`.
+    /// By class number; a refill sets the states of the `present` classes.
+    /// Never shrinks so `present` stays in bounds after `classes` resets or
+    /// compacts.
+    states: Vec<ClassState>,
+    /// Classes with a moving job, in the order of their first jobs.
+    present: Vec<usize>,
+    /// Classes of each budget, contiguous from `member_starts[budget]`.
     member_starts: Vec<usize>,
     members: Vec<usize>,
     cursor: Vec<usize>,
-    fixed: Vec<bool>,
     bottlenecks: BinaryHeap<Bottleneck>,
+    /// Group of each positive rate, by its bits.
+    group_of_rate: FxHashMap<u64, usize>,
+}
+
+impl RateScratch {
+    fn start_job(&mut self, index: usize, job: &Job) {
+        self.classes.start(index, job, &mut self.cursor);
+    }
 }
 
 /// Max-min fair rate of every job at `now`, in job order; waiters get zero.
 #[cfg(test)]
 fn fair_rates(jobs: &[Job], now: f64) -> Vec<f64> {
-    let mut rates = Vec::new();
-    fair_rates_into(jobs, now, &mut RateScratch::default(), &mut rates);
-    rates
+    let mut scratch = RateScratch::default();
+    for job in jobs.iter().filter(|job| job.ready <= now) {
+        let index = scratch.classes.of_job.len();
+        scratch.start_job(index, job);
+    }
+    fill_rates(&mut scratch);
+    let mut moving = scratch.classes.of_job.iter();
+    jobs.iter()
+        .map(|job| {
+            if job.ready <= now {
+                scratch.states[*moving.next().expect("every moving job has a class")].rate
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
-/// Write the max-min fair rate of every job at `now` into `rates` and return
-/// the earliest first byte still to come, or infinity.
+/// Set the max-min fair rate of every class with a moving job.
 ///
 /// Progressive filling: repeatedly fix the jobs of the link with the smallest
 /// equal share, then charge their rate to their other link. Rates depend only
-/// on the jobs and which are past their first byte, so they stay exact until
-/// the job set changes or the clock reaches the returned first byte.
-fn fair_rates_into(jobs: &[Job], now: f64, scratch: &mut RateScratch, rates: &mut Vec<f64>) -> f64 {
+/// on the moving jobs, so they stay exact until that set changes. A class is
+/// filled as its jobs would be one by one: links are numbered in the order the
+/// jobs first name them, and each job charges its own share.
+fn fill_rates(scratch: &mut RateScratch) {
     let RateScratch {
+        classes,
         index,
         budgets,
-        job_budgets,
+        states,
+        present,
         member_starts,
         members,
         cursor,
-        fixed,
         bottlenecks,
+        ..
     } = scratch;
+    for class in present.drain(..) {
+        states[class].jobs = 0;
+    }
+    if states.len() < classes.numbered.len() {
+        states.resize(classes.numbered.len(), ClassState::default());
+    }
+    for &class in &classes.of_job {
+        let state = &mut states[class];
+        if state.jobs == 0 {
+            present.push(class);
+        }
+        state.jobs += 1;
+    }
+    if classes.should_compact(present.len()) {
+        for class in present.drain(..) {
+            states[class].jobs = 0;
+        }
+        classes.compact(cursor);
+        for &class in &classes.of_job {
+            let state = &mut states[class];
+            if state.jobs == 0 {
+                present.push(class);
+            }
+            state.jobs += 1;
+        }
+    }
     index.clear();
     budgets.clear();
-    job_budgets.clear();
-    rates.clear();
-    rates.resize(jobs.len(), 0.0);
     let mut coupled = false;
-    let mut first_byte = f64::INFINITY;
-    for (job_index, job) in jobs.iter().enumerate() {
+    for &class in present.iter() {
+        let Class { direction, links } = classes.numbered[class];
+        let state = &mut states[class];
         let mut own = [None; 2];
-        if job.ready <= now {
-            rates[job_index] = f64::INFINITY;
-            for (slot, link) in job.links.iter().enumerate() {
-                if link.rate.is_infinite() {
-                    continue;
-                }
-                let budget = *index
-                    .entry((slot, link.id, job.direction))
-                    .or_insert_with(|| {
-                        budgets.push(Budget {
-                            remaining: link.rate,
-                            active: 0,
-                        });
-                        budgets.len() - 1
-                    });
-                debug_assert_eq!(budgets[budget].remaining, link.rate);
-                budgets[budget].active += 1;
-                own[slot] = Some(budget);
+        for (slot, (id, rate)) in links.into_iter().enumerate() {
+            let rate = f64::from_bits(rate);
+            if rate.is_infinite() {
+                continue;
             }
-            coupled |= own.iter().all(Option::is_some);
-        } else {
-            first_byte = first_byte.min(job.ready);
+            let budget = *index.entry((slot, id, direction)).or_insert_with(|| {
+                budgets.push(Budget {
+                    remaining: rate,
+                    active: 0,
+                    classes: 0,
+                });
+                budgets.len() - 1
+            });
+            debug_assert_eq!(budgets[budget].remaining, rate);
+            budgets[budget].active += state.jobs;
+            budgets[budget].classes += 1;
+            own[slot] = Some(budget);
         }
-        job_budgets.push(own);
+        coupled |= own.iter().all(Option::is_some);
+        *state = ClassState {
+            jobs: state.jobs,
+            budgets: own,
+            fixed: false,
+            rate: f64::INFINITY,
+            group: None,
+        };
     }
     if !coupled {
         // No job spans two finite links, so every link is its own bottleneck.
-        for (rate, own) in rates.iter_mut().zip(job_budgets.iter()) {
-            if let Some(budget) = own.iter().flatten().next() {
+        for &class in present.iter() {
+            let state = &mut states[class];
+            if let Some(budget) = state.budgets.iter().flatten().next() {
                 let budget = &budgets[*budget];
-                *rate = budget.remaining / budget.active as f64;
+                state.rate = budget.remaining / budget.active as f64;
             }
         }
-        return first_byte;
+        return;
     }
     member_starts.clear();
     let mut start = 0;
     for budget in budgets.iter() {
         member_starts.push(start);
-        start += budget.active;
+        start += budget.classes;
     }
     members.clear();
     members.resize(start, 0);
     cursor.clone_from(member_starts);
-    for (job_index, own) in job_budgets.iter().enumerate() {
-        for &budget in own.iter().flatten() {
-            members[cursor[budget]] = job_index;
+    for &class in present.iter() {
+        for &budget in states[class].budgets.iter().flatten() {
+            members[cursor[budget]] = class;
             cursor[budget] += 1;
         }
     }
-    fixed.clear();
-    fixed.resize(jobs.len(), false);
     if budgets.len() <= SCAN_BUDGETS {
         // Few links: a full scan per round is cheaper than heap upkeep.
         // Ties keep first-seen order, so equal shares resolve deterministically.
@@ -215,18 +396,17 @@ fn fair_rates_into(jobs: &[Job], now: f64, scratch: &mut RateScratch, rates: &mu
                 share,
                 member_starts,
                 members,
-                fixed,
-                job_budgets,
+                states,
                 budgets,
-                rates,
                 |_, _| {},
             );
         }
-        return first_byte;
+        return;
     }
-    // A change to a budget queues its new share, and a popped share that no
-    // longer matches its budget is stale. Each round thus fixes the jobs of
-    // the smallest current share, first-seen budget on ties, as the scan does.
+    // A round queues the new share of each budget it charged, and a popped
+    // share that no longer matches its budget is stale. Each round thus fixes
+    // the jobs of the smallest current share, first-seen budget on ties, as
+    // the scan does.
     bottlenecks.clear();
     bottlenecks.extend(
         budgets
@@ -251,51 +431,50 @@ fn fair_rates_into(jobs: &[Job], now: f64, scratch: &mut RateScratch, rates: &mu
             share,
             member_starts,
             members,
-            fixed,
-            job_budgets,
+            states,
             budgets,
-            rates,
-            |budget, state| {
+            |budget, link| {
                 bottlenecks.push(Bottleneck {
-                    share: state.share(),
+                    share: link.share(),
                     budget,
-                })
+                });
             },
         );
     }
-    first_byte
 }
 
-/// Fix the unfixed jobs of `bottleneck` at `share` and charge their other
-/// link, reporting each charged budget that still has jobs.
-#[allow(clippy::too_many_arguments)]
+/// Fix the unfixed classes of `bottleneck` at `share` and charge their other
+/// link, reporting each charged budget that still has a job to fix.
 fn fix_bottleneck(
     bottleneck: usize,
     share: f64,
     member_starts: &[usize],
     members: &[usize],
-    fixed: &mut [bool],
-    job_budgets: &[[Option<usize>; 2]],
+    states: &mut [ClassState],
     budgets: &mut [Budget],
-    rates: &mut [f64],
     mut charged: impl FnMut(usize, &Budget),
 ) {
     let end = member_starts
         .get(bottleneck + 1)
         .copied()
         .unwrap_or(members.len());
-    for &job_index in &members[member_starts[bottleneck]..end] {
-        if std::mem::replace(&mut fixed[job_index], true) {
+    for &class in &members[member_starts[bottleneck]..end] {
+        let class = &mut states[class];
+        if std::mem::replace(&mut class.fixed, true) {
             continue;
         }
-        rates[job_index] = share;
-        for budget in job_budgets[job_index].into_iter().flatten() {
-            budgets[budget].active -= 1;
-            if budget != bottleneck {
-                budgets[budget].remaining -= share;
-                if budgets[budget].active > 0 {
-                    charged(budget, &budgets[budget]);
+        class.rate = share;
+        for budget in class.budgets.into_iter().flatten() {
+            let link = &mut budgets[budget];
+            link.active -= class.jobs;
+            // A link with no job left to fix is not read again.
+            if budget != bottleneck && link.active > 0 {
+                // One subtraction per job: their product would round
+                // differently.
+                for _ in 0..class.jobs {
+                    link.remaining -= share;
                 }
+                charged(budget, link);
             }
         }
     }
@@ -352,13 +531,14 @@ pub(crate) struct FairTransfers {
     /// Boxed so an idle tier stays small.
     scratch: Box<RefCell<RateScratch>>,
     rates: RefCell<Vec<f64>>,
-    /// `rates` hold the current jobs' rates while the clock is before this
-    /// time. `jobs` has no waiter, so that is until the job set changes.
-    rates_valid_until: Cell<f64>,
+    /// `jobs` by rate, rebuilt with `rates` and stepped with the bytes; a
+    /// step reads its next completion here instead of pricing every job.
+    groups: RefCell<Vec<RateGroup>>,
+    /// Whether `rates` and `groups` match the current moving jobs.
+    rates_valid: Cell<bool>,
     /// `next_event`, kept until the clock or the job set changes; every client
     /// of a shared pool asks between changes.
     cached_event: Cell<Option<Option<f64>>>,
-    events: Vec<f64>,
     #[cfg(test)]
     pub(crate) rate_refreshes: Cell<usize>,
     /// Iterations of the `advance` loop.
@@ -395,6 +575,7 @@ impl FairTransfers {
             self.waiters.push(Waiter { order, job });
         } else {
             self.invalidate();
+            self.scratch.get_mut().start_job(self.jobs.len(), &job);
             self.jobs.push(job);
             self.order.push(order);
         }
@@ -404,6 +585,7 @@ impl FairTransfers {
         let canceled = if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             self.jobs.remove(index);
             self.order.remove(index);
+            self.scratch.get_mut().classes.of_job.remove(index);
             true
         } else {
             let before = self.waiters.len();
@@ -418,7 +600,7 @@ impl FairTransfers {
 
     /// Forget the rates and the next event after a job set change.
     fn invalidate(&mut self) {
-        *self.rates_valid_until.get_mut() = f64::NEG_INFINITY;
+        *self.rates_valid.get_mut() = false;
         *self.cached_event.get_mut() = None;
     }
 
@@ -428,40 +610,79 @@ impl FairTransfers {
     }
 
     /// Move the waiters whose first byte is due into `jobs`, each at its
-    /// place in submission order.
-    fn start_waiters(&mut self) {
+    /// place in submission order. Returns whether one of them has no bytes
+    /// to move and so is done already.
+    fn start_waiters(&mut self) -> bool {
+        let mut done = false;
         while self.first_byte().is_some_and(|ready| ready <= self.now) {
             let Waiter { order, job } = self.waiters.pop().expect("a waiter is due");
+            done |= job.bytes == 0.0;
             let index = self.order.partition_point(|&earlier| earlier < order);
+            self.scratch.get_mut().start_job(index, &job);
             self.order.insert(index, order);
             self.jobs.insert(index, job);
             self.invalidate();
         }
+        done
     }
 
-    /// Completion times of `jobs` at their current `rates`.
-    fn event_times<'a>(&'a self, rates: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
-        self.jobs
+    /// Earliest completion of `jobs` at the current `rates`: completion time
+    /// grows with the bytes left at one rate, so each group's first job to
+    /// finish has its fewest bytes left.
+    fn next_completion(&self) -> Option<f64> {
+        self.groups
+            .borrow()
             .iter()
-            .zip(rates)
-            .map(|(job, &rate)| self.now + job.bytes / rate)
+            .map(|group| finish(self.now, group.least, group.rate))
+            .min_by(f64::total_cmp)
     }
 
-    /// Recompute `rates` unless they still hold at the current instant.
+    /// Recompute `rates` and their groups unless they still hold.
     fn refresh_rates(&self) {
-        if self.now < self.rates_valid_until.get() {
+        if self.rates_valid.get() {
             debug_assert_eq!(self.rates.borrow().len(), self.jobs.len());
             return;
         }
         #[cfg(test)]
         self.rate_refreshes.set(self.rate_refreshes.get() + 1);
-        let first_byte = fair_rates_into(
-            &self.jobs,
-            self.now,
-            &mut self.scratch.borrow_mut(),
-            &mut self.rates.borrow_mut(),
-        );
-        self.rates_valid_until.set(first_byte);
+        let scratch = &mut *self.scratch.borrow_mut();
+        fill_rates(scratch);
+        self.rates_valid.set(true);
+        let RateScratch {
+            classes,
+            states,
+            group_of_rate,
+            ..
+        } = scratch;
+        debug_assert_eq!(classes.of_job.len(), self.jobs.len());
+        let rates = &mut *self.rates.borrow_mut();
+        rates.clear();
+        let groups = &mut *self.groups.borrow_mut();
+        groups.clear();
+        group_of_rate.clear();
+        rates.extend(self.jobs.iter().zip(&classes.of_job).map(|(job, &class)| {
+            debug_assert!(classes.numbered[class] == Class::of(job));
+            let state = &mut states[class];
+            let rate = state.rate;
+            // Bytes left order completions only at a positive rate; a job at
+            // any other rate is a group of its own. A class's jobs share one
+            // rate, so the first of them finds the group of the rest.
+            let group = if rate > 0.0 {
+                *state.group.get_or_insert_with(|| {
+                    *group_of_rate.entry(rate.to_bits()).or_insert(groups.len())
+                })
+            } else {
+                groups.len()
+            };
+            match groups.get_mut(group) {
+                Some(group) => group.least = group.least.min(job.bytes),
+                None => groups.push(RateGroup {
+                    rate,
+                    least: job.bytes,
+                }),
+            }
+            rate
+        }));
     }
 
     /// Earliest first-byte or completion event under the current job set.
@@ -471,7 +692,8 @@ impl FairTransfers {
         }
         self.refresh_rates();
         let event = self
-            .event_times(&self.rates.borrow())
+            .next_completion()
+            .into_iter()
             .chain(self.first_byte())
             .min_by(f64::total_cmp);
         self.cached_event.set(Some(event));
@@ -535,18 +757,15 @@ impl FairTransfers {
             // A known event after the current instant leaves nothing to do.
             return completed;
         }
-        let mut events = std::mem::take(&mut self.events);
         loop {
             #[cfg(test)]
             {
                 self.steps += 1;
             }
             self.refresh_rates();
-            events.clear();
-            events.extend(self.event_times(&self.rates.borrow()));
-            let event = events
-                .iter()
-                .copied()
+            let completion = self.next_completion();
+            let event = completion
+                .into_iter()
                 .chain(self.first_byte())
                 .min_by(f64::total_cmp);
             if self.now == target && event.is_none_or(|time| time > target) {
@@ -557,41 +776,66 @@ impl FairTransfers {
             }
             let next = event.unwrap_or(target).min(target);
             let elapsed = next - self.now;
+            // The earliest completion is after `next`, so no job's is due.
+            let quiet = completion.is_none_or(|time| time > next);
             let rates = self.rates.get_mut();
-            for ((job, &rate), &event) in self.jobs.iter_mut().zip(rates.iter()).zip(&events) {
-                // The selected completion boundary is authoritative. Repeated
-                // byte subtraction at a large timestamp can leave a residual
-                // whose duration is below one clock ULP and would never drain.
-                job.bytes = if event <= next {
-                    0.0
-                } else {
-                    (job.bytes - elapsed * rate).max(0.0)
-                };
+            let mut finished = !quiet;
+            if quiet {
+                for (job, &rate) in self.jobs.iter_mut().zip(rates.iter()) {
+                    job.bytes = drain(job.bytes, elapsed, rate);
+                }
+                // Each group's fewest bytes take the same step, so they show
+                // whether the step drained a job that was not due.
+                for group in self.groups.get_mut() {
+                    group.least = drain(group.least, elapsed, group.rate);
+                    finished |= group.least == 0.0;
+                }
+            } else {
+                for (job, &rate) in self.jobs.iter_mut().zip(rates.iter()) {
+                    // The selected completion boundary is authoritative.
+                    // Repeated byte subtraction at a large timestamp can leave
+                    // a residual whose duration is below one clock ULP and
+                    // would never drain.
+                    job.bytes = if finish(self.now, job.bytes, rate) <= next {
+                        0.0
+                    } else {
+                        drain(job.bytes, elapsed, rate)
+                    };
+                }
             }
             self.now = next;
             // A waiter starts after the step that reaches its first byte, so
             // it moves no bytes in that step.
-            self.start_waiters();
-            let before = completed.len();
-            let now = self.now;
-            let done = |job: &Job| job.bytes == 0.0;
-            let mut jobs = self.jobs.iter();
-            self.order
-                .retain(|_| !done(jobs.next().expect("every job has a submission number")));
-            self.jobs.retain(|job| {
-                if done(job) {
-                    completed.push((job.id, now));
+            finished |= self.start_waiters();
+            if finished {
+                let before = completed.len();
+                let now = self.now;
+                let done = |job: &Job| job.bytes == 0.0;
+                let mut jobs = self.jobs.iter();
+                self.order
+                    .retain(|_| !done(jobs.next().expect("every job has a submission number")));
+                let mut jobs = self.jobs.iter();
+                let classes = &mut self.scratch.get_mut().classes;
+                classes
+                    .of_job
+                    .retain(|_| !done(jobs.next().expect("every job has a class")));
+                self.jobs.retain(|job| {
+                    if done(job) {
+                        completed.push((job.id, now));
+                    }
+                    !done(job)
+                });
+                // A step with a due job completes it, so the groups that step
+                // left alone are rebuilt before they are read.
+                debug_assert!(quiet || completed.len() != before);
+                if completed.len() != before {
+                    self.invalidate();
                 }
-                !done(job)
-            });
-            if completed.len() != before {
-                self.invalidate();
             }
             if event.is_none_or(|time| time > target) {
                 break;
             }
         }
-        self.events = events;
         completed
     }
 }
@@ -702,6 +946,7 @@ mod tests {
         }
         assert_eq!(transfers.next_event(), Some(2.0));
         assert!(transfers.advance(1.0).is_empty());
+        assert_eq!(transfers.next_event(), Some(2.0));
         assert!(transfers.cancel(0) && !transfers.cancel(0));
         assert!(!transfers.has_link_jobs(1) && transfers.has_link_jobs(0));
         assert_eq!(transfers.next_event(), Some(1.5));
@@ -863,7 +1108,7 @@ mod tests {
     /// Progressive filling with a full scan per round, the definition the
     /// heap must reproduce exactly.
     fn reference_rates(jobs: &[Job]) -> Vec<f64> {
-        let mut keys = Vec::<(usize, u64)>::new();
+        let mut keys = Vec::<(usize, u64, Direction)>::new();
         let mut remaining = Vec::<f64>::new();
         let mut active = Vec::<usize>::new();
         let own = jobs
@@ -871,7 +1116,7 @@ mod tests {
             .map(|job| {
                 std::array::from_fn::<_, 2, _>(|slot| {
                     let link = job.links[slot];
-                    let key = (slot, link.id);
+                    let key = (slot, link.id, job.direction);
                     let budget = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
                         keys.push(key);
                         remaining.push(link.rate);
@@ -903,6 +1148,22 @@ mod tests {
             }
         }
         rates
+    }
+
+    /// The rates of `transfers` are those of `reference_rates` bit for bit,
+    /// and its groups give the earliest completion of its jobs.
+    fn assert_reference_rates(transfers: &FairTransfers) {
+        transfers.refresh_rates();
+        let rates = transfers.rates.borrow();
+        let bits = |rates: &[f64]| rates.iter().map(|rate| rate.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&rates), bits(&reference_rates(&transfers.jobs)));
+        let completion = transfers
+            .jobs
+            .iter()
+            .zip(rates.iter())
+            .map(|(job, &rate)| finish(transfers.now, job.bytes, rate))
+            .min_by(f64::total_cmp);
+        assert_eq!(transfers.next_completion(), completion);
     }
 
     #[test]
@@ -937,19 +1198,217 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut scratch = RateScratch::default();
-            let mut rates = Vec::new();
-            fair_rates_into(&jobs, 0.0, &mut scratch, &mut rates);
-            heap_cases += usize::from(scratch.budgets.len() > SCAN_BUDGETS);
-            let expected = reference_rates(&jobs);
-            assert_eq!(
-                rates.iter().map(|rate| rate.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .iter()
-                    .map(|rate| rate.to_bits())
-                    .collect::<Vec<_>>()
-            );
+            let mut transfers = FairTransfers::default();
+            jobs.into_iter().for_each(|job| transfers.submit(job));
+            assert_reference_rates(&transfers);
+            heap_cases += usize::from(transfers.scratch.borrow().budgets.len() > SCAN_BUDGETS);
         }
         assert!(heap_cases > 50, "only {heap_cases} instances used the heap");
+    }
+
+    #[test]
+    fn classes_follow_the_moving_jobs_through_every_change() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let mut transfers = FairTransfers::default();
+        let (mut shared, mut idle, mut resets, mut canceled) = (0, 0, 0, 0);
+        for id in 0..2_000 {
+            // Four sources and three destinations, so most jobs share their
+            // class with another. One job in three waits for its first byte
+            // and then starts between earlier and later submissions.
+            let link = |id: u64| Link {
+                id,
+                rate: bytes_per_ms(1.0 + id as f64),
+            };
+            let was_empty = transfers.jobs.is_empty();
+            transfers.submit(Job {
+                id,
+                direction: Direction::Write,
+                ready: transfers.now() + [0.0, 0.0, 0.5][next(3) as usize],
+                bytes: MB * (1 + next(4)) as f64,
+                links: [link(next(4)), link(next(3))],
+            });
+            if was_empty && !transfers.jobs.is_empty() {
+                let classes = &transfers.scratch.borrow().classes;
+                assert_eq!(classes.numbered.len(), 1);
+                assert_eq!(classes.numbers.len(), 1);
+                resets += 1;
+            }
+            match next(40) {
+                // Run dry: the next job starts the class numbers again.
+                0 => drop(transfers.advance(transfers.now() + 100.0)),
+                1..=4 if !transfers.jobs.is_empty() => {
+                    let victim = transfers.jobs[next(transfers.jobs.len() as u64) as usize].id;
+                    assert!(transfers.cancel(victim));
+                    canceled += 1;
+                }
+                5..=19 => drop(transfers.advance(transfers.now() + 0.25 * next(4) as f64)),
+                _ => {}
+            }
+            assert_reference_rates(&transfers);
+            let classes = &transfers.scratch.borrow().classes;
+            shared += usize::from(classes.numbered.len() < transfers.jobs.len());
+            idle += usize::from(transfers.jobs.is_empty());
+        }
+        assert!(shared > 1_000, "only {shared} job sets shared a class");
+        assert!(idle > 10, "only {idle} job sets were empty");
+        assert!(resets > 10, "only {resets} idle class resets");
+        assert!(canceled > 50, "only {canceled} moving jobs were canceled");
+    }
+
+    #[test]
+    fn classes_reset_before_refresh_and_ignore_unlimited_link_ids() {
+        // Cancel every moving job without an intermediate empty refresh so
+        // `present` still holds indices beyond `classes.numbered` on the next
+        // fill.
+        let mut transfers = FairTransfers::default();
+        transfers.submit(pd_job(0, 0, 10));
+        transfers.submit(pd_job(1, 1, 11));
+        assert_reference_rates(&transfers);
+        assert!(transfers.cancel(0) && transfers.cancel(1));
+        transfers.submit(pd_job(2, 2, 12));
+        assert_reference_rates(&transfers);
+        assert_eq!(transfers.scratch.borrow().classes.numbered.len(), 1);
+
+        // Distinct IDs on an unlimited link collapse into one class in either
+        // slot.
+        for unlimited_slot in [0, 1] {
+            let mut transfers = FairTransfers::default();
+            for id in 0..3 {
+                let mut links = [
+                    Link { id: 0, rate: MB },
+                    Link {
+                        id,
+                        rate: f64::INFINITY,
+                    },
+                ];
+                if unlimited_slot == 0 {
+                    links.swap(0, 1);
+                }
+                transfers.submit(Job {
+                    id,
+                    direction: Direction::Write,
+                    ready: 0.0,
+                    bytes: MB,
+                    links,
+                });
+            }
+            transfers.refresh_rates();
+            assert_eq!(transfers.scratch.borrow().classes.numbered.len(), 1);
+            assert_eq!(*transfers.rates.borrow(), [MB / 3.0; 3]);
+        }
+    }
+
+    #[test]
+    fn classes_stay_bounded_under_overlapping_client_churn() {
+        let limit = COMPACT_MIN_CLASSES * 2 + 1;
+
+        // Overlapping client joins and retirements while a background transfer
+        // keeps `jobs` non-empty, including non-ascending class numbers across
+        // compaction (class 1 ahead of re-submitted class 0).
+        let mut transfers = FairTransfers::default();
+        let mut background = job(0, 0, Direction::Write, 0.0, (2.0, 4.0));
+        background.bytes = 10_000.0 * MB;
+        transfers.submit(background);
+        let mut background_two = job(1, 1, Direction::Write, 0.0, (2.0, 4.0));
+        background_two.bytes = 10_000.0 * MB;
+        transfers.submit(background_two);
+        assert!(transfers.cancel(0));
+        let mut background_rejoined = job(2, 0, Direction::Write, 0.0, (2.0, 4.0));
+        background_rejoined.bytes = 10_000.0 * MB;
+        transfers.submit(background_rejoined);
+        let mut next_id = 3_u64;
+        for client in 2..=1_000_u64 {
+            let now = transfers.now();
+            let write_id = next_id;
+            let read_id = next_id + 1;
+            next_id += 2;
+            transfers.submit(job(write_id, client, Direction::Write, now, (2.0, 4.0)));
+            transfers.submit(job(read_id, client, Direction::Read, now, (2.0, 4.0)));
+            assert_reference_rates(&transfers);
+            let done = transfers.advance(now + 2.0);
+            assert!(done.iter().any(|&(id, _)| id == write_id));
+            assert!(done.iter().any(|&(id, _)| id == read_id));
+            assert_eq!(
+                transfers.jobs.len(),
+                2,
+                "both background jobs must stay active"
+            );
+            let scratch = transfers.scratch.borrow();
+            assert!(scratch.classes.numbered.len() <= limit);
+            assert!(scratch.classes.numbers.len() <= limit);
+            assert!(scratch.states.len() <= limit);
+        }
+        assert_eq!(transfers.advance(f64::MAX).len(), 2);
+
+        // Repeated submit+cancel churn without an intermediate refresh still
+        // bounds `Classes` and leaves `present`/`states` consistent.
+        let mut transfers = FairTransfers::default();
+        transfers.submit(job(0, 0, Direction::Write, 0.0, (2.0, 4.0)));
+        assert_reference_rates(&transfers);
+        for client in 1..=500_u64 {
+            transfers.submit(job(client, client, Direction::Write, 0.0, (2.0, 4.0)));
+            assert!(transfers.cancel(client));
+            let classes = &transfers.scratch.borrow().classes;
+            assert!(classes.numbered.len() <= limit);
+            assert!(classes.numbers.len() <= limit);
+        }
+        assert_reference_rates(&transfers);
+
+        // Many jobs in one class alongside churning clients trigger compaction
+        // from `fill_rates` based on live class count rather than job count.
+        let mut transfers = FairTransfers::default();
+        for id in 0..200_u64 {
+            let mut long = job(id, 0, Direction::Write, 0.0, (2.0, 4.0));
+            long.bytes = 10_000.0 * MB;
+            transfers.submit(long);
+        }
+        for client in 1..=300_u64 {
+            let now = transfers.now();
+            let id = 200 + client;
+            let mut short = job(id, client, Direction::Read, now, (2.0, 4.0));
+            short.bytes = MB;
+            transfers.submit(short);
+            assert_reference_rates(&transfers);
+            let done = transfers.advance(now + 1.0);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, id);
+            let scratch = transfers.scratch.borrow();
+            assert!(scratch.classes.numbered.len() <= limit);
+            assert!(scratch.classes.numbers.len() <= limit);
+            assert!(scratch.states.len() <= limit);
+        }
+        assert_eq!(transfers.jobs.len(), 200);
+        assert_reference_rates(&transfers);
+    }
+
+    #[test]
+    fn an_empty_waiter_completes_in_the_step_that_starts_it() {
+        // Both first bytes come at 1 ms. Job 1 has nothing to move and is done
+        // in the step that reaches them; job 0 moves its bytes in the next.
+        let mut empty = job(1, 1, Direction::Write, 1.0, (0.0, 0.0));
+        empty.bytes = 0.0;
+        assert_eq!(
+            run(vec![job(0, 0, Direction::Write, 1.0, (0.0, 0.0)), empty]),
+            [(1, 1.0), (0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn a_step_short_of_a_completion_can_drain_the_job() {
+        // 35 kB at 1 GB/s end at 0.035 ms. One ULP earlier the job is not
+        // due, but the bytes the step moves round to all of them.
+        let mut short = job(0, 0, Direction::Write, 0.0, (1.0, 0.0));
+        short.bytes = 35_000.0;
+        let mut transfers = FairTransfers::default();
+        transfers.submit(short);
+        let target = 0.035_f64.next_down();
+        assert!(transfers.next_event().is_some_and(|event| event > target));
+        assert_eq!(transfers.advance(target), [(0, target)]);
     }
 }

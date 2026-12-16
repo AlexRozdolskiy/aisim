@@ -71,16 +71,14 @@ The development environment includes:
 - All runtime dependencies
 - Development tools: `ruff`, `pre-commit`, `pytest` and related plugins
 
-## AIConfigurator mirror boundaries
+## Source imported from AIConfigurator
 
-Keep upstream AIC Python code/data in
-`python/aisim/src/aisim/` and
-`python/aisim/src/aisim_core/`. AISim-specific compatibility
-glue belongs in `python/aisim/src/aisim_core/`, not in those mirrors.
-The corresponding Rust mirror is `crates/core/src/perfmodel/`. See the
-repository's [AIC synchronization guide](docs/ci/aic-sync.md) before applying an
-upstream AIC commit; packaging and CI changes are adapted manually rather than
-mirrored.
+AISim no longer synchronizes with upstream AIConfigurator (AIC). The Python
+code and data under `python/aisim/src/aisim/` and
+`python/aisim/src/aisim_core/`, and the Rust estimator under
+`crates/core/src/perfmodel/`, are maintained as AISim code. See the
+[AIC import record](docs/ci/aic-sync.md) for their source commits and for how
+to port an upstream change by hand.
 
 ### Optional: Install Ruff Extension
 
@@ -208,7 +206,13 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
 
 ## License
 
-This project is licensed under Apache 2.0. All contributions must include SPDX license headers and DCO sign-off.
+AISim uses Apache 2.0. All contributions require DCO sign-off.
+
+Use the standard `SPDX-FileCopyrightText: Copyright (c)` prefix for NVIDIA source headers. Keep upstream attribution intact and describe modifications in a separate comment.
+
+In HTML and CSS, put both SPDX tags in leading comments. If the page declares a doctype, put the header immediately after it. Use `#` comments for `requirements.in` and `*_requirements.in` files.
+
+Run `python3 scripts/ci/check_copyright.py` from the repository root to check tracked sources.
 
 ## Slack review digest and weekly PIC
 

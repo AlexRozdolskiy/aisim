@@ -188,6 +188,17 @@ fn aggregate_telemetry_exports_only_observed_rank_intervals() {
     assert_eq!(next["sampled_at_ms"], 20.0);
     assert!(next.get("decode_rank_intervals").is_none());
 
+    let scaled_up = samples
+        .iter()
+        .find(|sample| sample.sample.sampled_at_ms == 40.0)
+        .expect("first interval after worker 1 receives its request");
+    let encoded = serde_json::to_value(scaled_up).unwrap();
+    assert!(encoded.get("prefill_forward_batches").is_none());
+    assert_eq!(
+        encoded["decode_forward_batches"]["prefill_only"],
+        json!({"pass_count": 1, "duration_ms": 1.0}),
+    );
+
     let decode_only = samples
         .iter()
         .find(|sample| {

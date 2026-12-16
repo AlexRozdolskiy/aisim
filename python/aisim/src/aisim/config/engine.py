@@ -1127,6 +1127,15 @@ class TokenizationConfig(StrictModel):
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
 
+    def replay_payload(self) -> dict[str, int | float] | None:
+        if self.base_ms == 0 and self.per_input_token_us == 0:
+            return None
+        return {
+            "workers": self.workers,
+            "base_ms": self.base_ms,
+            "per_input_token_ms": self.per_input_token_us / 1000.0,
+        }
+
 
 class ExtraCpuOverheadConfig(StrictModel):
     """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
@@ -1735,6 +1744,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
+    tokenization: TokenizationConfig | None = None
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None

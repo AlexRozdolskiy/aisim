@@ -294,6 +294,27 @@ def modelopt_mixed_precision_targets(raw_config: dict) -> dict[str, str | None] 
     return targets or None
 
 
+def merged_mixed_precision_targets(raw_config: dict) -> tuple[dict[str, str | None], bool]:
+    """Return merged ModelOpt and ``config_groups`` targets plus whether ModelOpt targets existed."""
+    modelopt = modelopt_mixed_precision_targets(raw_config)
+    targets: dict[str, str | None] = dict(modelopt) if modelopt is not None else {}
+    quant_cfg = _get_language_quantization_config(raw_config) or {}
+    group_targets: dict[str, str | None] = {}
+    for group in (quant_cfg.get("config_groups") or {}).values():
+        if isinstance(group, dict):
+            algo = _infer_mixed_precision_group_algo(group)
+            for target in group.get("targets") or ():
+                key = str(target)
+                if key in group_targets and group_targets[key] != algo:
+                    raise ValueError(
+                        f"config_groups declare conflicting algorithms for {key!r}: {group_targets[key]!r} and {algo!r}"
+                    )
+                group_targets[key] = algo
+    for key, algo in group_targets.items():
+        targets.setdefault(key, algo)
+    return targets, modelopt is not None
+
+
 def _modelopt_key_excluded(key: str, patterns: list[str]) -> bool:
     """Whether an exclusion pattern covers the module a ``quantized_layers`` key names."""
     for pattern in patterns:
@@ -984,6 +1005,15 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["moe_quant_mode"] = common.MoEQuantMode.nvfp4
     elif quant_algo == "mixed_precision":
         overrides.update(_infer_mixed_precision_quant_modes(raw_config, quant_dynamic))
+        if architecture in {"Nemotron4ForConditionalGeneration", "NemotronShortcutForCausalLM"}:
+            targets, _ = merged_mixed_precision_targets(raw_config)
+            trunk_gdp = {
+                algo
+                for name, algo in targets.items()
+                if ".mixer.in_proj" in name and ".mtp." not in name and not name.startswith("mtp.")
+            }
+            if trunk_gdp == {"nvfp4"}:
+                overrides["gemm_quant_mode"] = common.GEMMQuantMode.nvfp4
     elif quant_algo == "mxfp4":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_mxfp4

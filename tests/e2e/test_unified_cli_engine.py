@@ -579,6 +579,9 @@ def test_min_gpus_real_engine_ranks_and_round_trips(load_type: str, tmp_path: Pa
     data["optimization"] = {"target": "min_gpus", "constraints": {"max_candidate_gpus": 2}}
     if load_type != "concurrency":
         data["optimization"]["constraints"]["min_goodput_rps"] = 5
+        # Concurrency exercises the full scheduler grid. For each other load,
+        # vary only the replica count so both GPU budgets are still searched.
+        data["engine"]["workers"]["aggregated"]["scheduler"] = {"max_batched_tokens": 4096, "max_sequences": 128}
     data["optimizer"]["max_trials"] = 8
     config = tmp_path / "minimum.yaml"
     config.write_text(yaml.safe_dump(data))
@@ -631,6 +634,7 @@ def test_min_gpus_real_engine_ranks_and_round_trips(load_type: str, tmp_path: Pa
     assert empty.counts.infeasible > 0
     infeasible = [c for c in empty.candidates if c.status is CandidateStatus.INFEASIBLE]
     assert len(infeasible) == empty.counts.infeasible
+    assert {c.used_gpus for c in infeasible} == {1, 2}
     assert all(c.metrics["mean_e2e_latency_ms"] > 0.001 for c in infeasible)
     assert not list((no_result / "recommendations").glob("*.yaml"))
 

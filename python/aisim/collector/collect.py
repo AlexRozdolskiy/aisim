@@ -6680,7 +6680,9 @@ def main():
                 # The native preview runs only with its model-scoped pin, as
                 # declared in framework_manifest.yaml. A stock full run must
                 # not turn these into explicit native runtime requests.
-                ops = [op for op in ops if not op.startswith("kimi_k31_dsa_")]
+                from collector.version_resolver import _NEMOTRON_SHORTCUT_OPS
+
+                ops = [op for op in ops if not op.startswith("kimi_k31_dsa_") and op not in _NEMOTRON_SHORTCUT_OPS]
         else:
             requested_ops = set(args.ops) - {FPM_FORWARD_OP}
             ops = [op for op in planned_ops if op in requested_ops]

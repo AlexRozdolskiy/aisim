@@ -89,6 +89,38 @@ a vLLM regression was fitted at; see
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
 These roles are latency-only, so their replay reports no power.
 
+The lower-level Rust `EngineConfig` also accepts
+`trtllm.hybrid_snapshots.prefill_eager_sync_overhead_ms` (default `0.0`).
+For TRT-LLM, this adds that many milliseconds once per step containing an
+individual prefill chunk larger than 128 tokens. It is not a replay YAML
+field. The other lower-level `trtllm.hybrid_snapshots` fields are:
+
+| Field | Default | Rules |
+|---|---|---|
+| `periodic_snapshot_interval` | Unset | Positive multiple of `block_size`. |
+| `enable_branch_snapshot` | `true` | Retain a state at shared-prefix junctions when a state slot is available. |
+| `force_chunk_at_snapshots` | `true` | End prefill chunks at configured snapshot boundaries. |
+| `spec_state_mode` | `intermediate_promotion` | `intermediate_promotion` reserves a state slot for each speculative intermediate; `state_replay` does not. |
+
+TRT-LLM recurrent `state_cache` requires a positive `max_state_slots` for its
+independent state pool. Snapshot slots share that pool and old unpinned
+snapshots are evicted when needed. Disaggregated workers with a state cache
+must disable prefix caching. With native host offload, use the
+`trtllm_kvcm_v2` connector and `prefix_match_unit` equal to `block_size`.
+
+The lower-level Rust `EngineConfig` also accepts `trtllm.sparse_kv_offload`;
+these are not replay YAML fields:
+
+| Field | Default | Rules |
+|---|---|---|
+| `host_history_blocks` | Required | Positive host-history capacity across active and destination-reserved requests. |
+| `arena_blocks_per_request` | Required | Positive GPU working-set blocks per request, at most `num_gpu_blocks`. |
+
+History admission reserves each request through completion and waits FIFO for
+capacity. Sparse offload requires TRT-LLM and cannot be combined with
+speculative decoding. Configure the matching op-level timing settings separately
+when pricing sparse host fetches.
+
 Field tables on these pages use the following columns:
 
 - **Default** is the value used when the field is omitted in `predict`.
@@ -110,9 +142,9 @@ Field tables on these pages use the following columns:
 | `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. For ordinary workers, `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. For fixed synthetic AFD traffic, omission reserves the workload length while retaining the model ceiling and default prefill budget; explicit `max` applies the finite model window to both scheduling and reservation. See [AFD memory and capacity](analytical.md#memory-and-capacity). |
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
-| `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
+| `engine.tokenization` | Unset (off) | fixed | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A prediction caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Supports aggregated and disaggregated token replay on `--stack engine`. Prediction supports offline and online replay. Recommendation runs offline. Worker scaling, AFD, encoder pools and SGLang frontend stages are unsupported. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms`, `per_input_token_us` and `jitter_ms` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens`, plus a uniform per-request draw in `[0, jitter_ms)`, without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
-| `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
+| `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only, offline and online; worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
 | `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution (`predict --online`); offline execution, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
@@ -136,6 +168,10 @@ Each worker has its own tokenizer with `workers` servers. After placement, a
 request waits for a free server on its worker, takes
 `base_ms + per_input_token_us × input tokens` on it, and then reaches that
 worker's engine. Servers are taken first come, first served.
+
+When you set this block for `recommend`, AISim uses the same values for
+every candidate. Tokenization time counts toward ranking and SLA checks.
+The saved prediction file includes the block so replay uses the same settings.
 
 - With `workers: 1`, requests on a worker are tokenized one at a time in
   arrival order. A long prompt delays every request behind it, and requests
@@ -178,6 +214,9 @@ are only an illustration.
 - When an agentic profile cancels a request that is still being tokenized,
   the request never reaches the engine. Its tokenizer time stays reserved,
   so requests behind it on that worker are not released earlier.
+- `aisim predict --online` runs the stage at the same virtual times. With an
+  [external KV manager](#kv-connector), a request reaches its engine when its
+  tokenization ends, also while a worker is loading or saving.
 - Setting both costs to `0` is the same as omitting the block.
 
 <a id="extra-cpu-overhead"></a>
@@ -256,8 +295,8 @@ version, endpoint, host CPU and tokenizer:
   1.230 µs/token without hashing). Set `engine.tokenization` by hand for that
   case.
 - A deployment with no tokenizer measurement gets nothing: there is no
-  default. Online replay, adapters, AFD, encoder pools and SGLang frontend
-  stages are left unchanged.
+  default. Adapters, AFD, encoder pools and SGLang frontend stages are left
+  unchanged. Offline and online replay are filled alike.
 - `AISIM_HOST_COST_LOCAL=<dir>` reads a local dataset copy and
   `AISIM_HOST_COST_DATASET=<repo>@<revision>` another revision.
 
@@ -330,6 +369,9 @@ frontend and the host CPU. The values above are only an illustration.
 - A request finishes when the client receives the end of its response. A
   request that waits on it, such as the next request of a concurrency slot or
   a session's next turn, is released at that time.
+- `aisim predict --online` runs the stage at the same virtual times. With an
+  [external KV manager](#kv-connector), outputs that a worker holds until its
+  next pass has been issued start detokenizing when the worker releases them.
 - A rejected request carries no output, so it skips detokenization: the client
   learns of the rejection when the engine rejects the request, in both
   aggregated and disaggregated deployments, and the rejection does not delay

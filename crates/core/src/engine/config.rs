@@ -31,6 +31,7 @@ use crate::engine::common::speculative::{
 };
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
+use crate::engine::kv_manager::trtllm_kvcm_v2::intermediate_scratch_slots;
 use crate::engine::kv_manager::{
     GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
 };
@@ -677,12 +678,55 @@ pub enum TrtllmCapacityPolicy {
     GuaranteedNoEvict,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecStateMode {
+    #[default]
+    IntermediatePromotion,
+    StateReplay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrtllmHybridSnapshotConfig {
+    pub periodic_snapshot_interval: Option<usize>,
+    pub enable_branch_snapshot: bool,
+    pub force_chunk_at_snapshots: bool,
+    pub spec_state_mode: SpecStateMode,
+    // TODO(trtllm-tolist-fix): models eager >128-token counts.tolist() D2H sync in 1.4.0rc7 masked MoE;
+    // keep 0.0 (or deprecate) once TRT-LLM switches Nemotron Shortcut to fused variable-M NVFP4 MoE.
+    pub prefill_eager_sync_overhead_ms: f64,
+}
+
+impl Default for TrtllmHybridSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            periodic_snapshot_interval: None,
+            enable_branch_snapshot: true,
+            force_chunk_at_snapshots: true,
+            spec_state_mode: SpecStateMode::default(),
+            prefill_eager_sync_overhead_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SparseKvOffloadConfig {
+    pub host_history_blocks: usize,
+    pub arena_blocks_per_request: usize,
+}
+
 /// Serializable TensorRT-LLM scheduler controls.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrtllmConfig {
     /// Capacity scheduler policy.
     pub capacity_scheduler_policy: TrtllmCapacityPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_snapshots: Option<TrtllmHybridSnapshotConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_kv_offload: Option<SparseKvOffloadConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,6 +1005,9 @@ pub enum G2Connector {
     /// computed block stored, evicted in the CPU block pool's free-queue order.
     #[serde(rename = "simple_cpu_v0_32")]
     SimpleCpuV032,
+    /// Coupled attention and recurrent-state cache in TensorRT-LLM KVCM V2.
+    #[serde(rename = "trtllm_kvcm_v2")]
+    TrtllmKvcmV2,
 }
 
 impl G2Connector {
@@ -1019,6 +1066,10 @@ impl G2Connector {
                 preemption_waits_for_all: true,
                 admits_kv_holders_first: true,
                 polled_load_start: Some(LoadCopyStart::LaunchEnd),
+            },
+            Self::TrtllmKvcmV2 => ConnectorRules {
+                polled_load_start: None,
+                ..Self::OffloadingV032.rules()
             },
         }
     }
@@ -1270,6 +1321,8 @@ impl PassLaunchConfig {
 pub struct StateCacheConfig {
     /// Bytes occupied by one physical working state or snapshot.
     pub bytes_per_request: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_state_slots: Option<usize>,
     /// Present when the state is a sliding window (DeepSeek V4) rather than a
     /// recurrent state: vLLM can then resume at any retained aligned boundary
     /// the request passed, not only where a step ended.
@@ -1614,10 +1667,16 @@ impl<'de> Deserialize<'de> for EngineConfig {
         D: Deserializer<'de>,
     {
         let wire = EngineConfigWire::deserialize(deserializer)?;
+        let fixed_trtllm_state_pool = wire.backend == Backend::Trtllm
+            && wire
+                .state_cache
+                .as_ref()
+                .is_some_and(|s| s.max_state_slots.is_some())
+            && wire.native_host_offload.is_none();
         if wire.state_cache.is_some()
             && (wire.num_gpu_blocks.is_none()
                 || wire.block_size.is_none()
-                || wire.kv_cache_bytes_per_token.is_none())
+                || (!fixed_trtllm_state_pool && wire.kv_cache_bytes_per_token.is_none()))
         {
             return Err(serde::de::Error::custom(
                 "state_cache requires explicit num_gpu_blocks, block_size and kv_cache_bytes_per_token",
@@ -1812,6 +1871,9 @@ impl EngineConfig {
     }
 
     pub(crate) fn validate_host_offload_speculation(&self) -> anyhow::Result<()> {
+        if self.backend == Backend::Trtllm {
+            return Ok(());
+        }
         let timing_speculative = match &self.timing_model {
             TimingModelConfig::External { config, .. } => {
                 config.get("nextn").is_some_and(|v| v.as_u64() != Some(0))
@@ -2065,9 +2127,72 @@ impl EngineConfig {
             );
         }
         if let Some(state_cache) = &self.state_cache {
+            if self.backend == Backend::Trtllm {
+                let mode = self
+                    .trtllm
+                    .hybrid_snapshots
+                    .as_ref()
+                    .map_or(SpecStateMode::IntermediatePromotion, |config| {
+                        config.spec_state_mode
+                    });
+                let scratch = intermediate_scratch_slots(mode, self.aic_nextn)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                let required = scratch
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                ensure!(
+                    state_cache
+                        .max_state_slots
+                        .is_some_and(|capacity| capacity >= required),
+                    "trtllm state_cache.max_state_slots must fit one working state and its speculative scratch"
+                );
+                ensure!(
+                    state_cache.bytes_per_request > 0,
+                    "state_cache.bytes_per_request must be positive"
+                );
+                ensure!(
+                    state_cache.sliding_window.is_none(),
+                    "trtllm state_cache does not support sliding windows"
+                );
+                ensure!(
+                    self.worker_type == WorkerType::Aggregated || !self.enable_prefix_caching,
+                    "trtllm state_cache does not support prefix caching in disaggregated workers"
+                );
+                ensure!(
+                    self.prefix_match_unit.is_none()
+                        || self.prefix_match_unit == Some(self.block_size),
+                    "trtllm state_cache requires block-aligned prefix_match_unit"
+                );
+                ensure!(
+                    self.g3_offload.is_none(),
+                    "state_cache does not support g3_offload"
+                );
+                if let Some(host) = &self.native_host_offload {
+                    ensure!(
+                        host.connector == G2Connector::TrtllmKvcmV2
+                            && self.prefix_match_unit == Some(self.block_size),
+                        "trtllm state_cache with host offload requires trtllm_kvcm_v2 and prefix_match_unit equal to block_size"
+                    );
+                    let bytes = self.kv_cache_bytes_per_token.ok_or_else(|| {
+                        anyhow::anyhow!("native_host_offload requires kv_cache_bytes_per_token")
+                    })?;
+                    state_cache.state_blocks(self.block_size, bytes)?;
+                }
+                if let Some(depth) = state_cache.num_speculative_states {
+                    ensure!(
+                        depth > 0 && self.aic_nextn == Some(depth),
+                        "state_cache.num_speculative_states must match positive aic_nextn"
+                    );
+                }
+                return Ok(());
+            }
             ensure!(
                 self.backend == Backend::Vllm,
                 "state_cache is supported only for backend=vllm"
+            );
+            ensure!(
+                state_cache.max_state_slots.is_none(),
+                "state_cache.max_state_slots is not supported for backend=vllm"
             );
             if let Some(host) = &self.native_host_offload {
                 if state_cache.sliding_window.is_some() {
@@ -2170,6 +2295,44 @@ impl EngineConfig {
 
     /// Validate rank configuration without constructing a scheduler or timing provider.
     pub fn validate(&self) -> Result<()> {
+        if let Some(snapshots) = &self.trtllm.hybrid_snapshots {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.hybrid_snapshots requires backend=trtllm"
+            );
+            ensure!(
+                snapshots.prefill_eager_sync_overhead_ms.is_finite()
+                    && snapshots.prefill_eager_sync_overhead_ms >= 0.0,
+                "trtllm.hybrid_snapshots.prefill_eager_sync_overhead_ms must be finite and non-negative"
+            );
+            ensure!(
+                snapshots
+                    .periodic_snapshot_interval
+                    .is_none_or(|interval| interval > 0
+                        && self.block_size > 0
+                        && interval.is_multiple_of(self.block_size)),
+                "trtllm.hybrid_snapshots.periodic_snapshot_interval must be a positive multiple of block_size"
+            );
+        }
+        if let Some(sparse) = &self.trtllm.sparse_kv_offload {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.sparse_kv_offload requires backend=trtllm"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "trtllm.sparse_kv_offload does not support aic_nextn"
+            );
+            ensure!(
+                sparse.host_history_blocks > 0,
+                "trtllm.sparse_kv_offload.host_history_blocks must be positive"
+            );
+            ensure!(
+                sparse.arena_blocks_per_request > 0
+                    && sparse.arena_blocks_per_request <= self.num_gpu_blocks,
+                "trtllm.sparse_kv_offload.arena_blocks_per_request must be positive and no greater than num_gpu_blocks"
+            );
+        }
         self.validate_state_cache()?;
         if let Some(mamba) = &self.sglang.mamba_cache {
             mamba.validate(self)?;
@@ -2515,8 +2678,11 @@ impl EngineConfig {
         if let Some(host_offload) = &self.native_host_offload {
             host_offload.validate()?;
             ensure!(
-                self.backend == Backend::Vllm,
-                "native_host_offload is supported only for backend=vllm"
+                (self.backend == Backend::Trtllm
+                    && host_offload.connector == G2Connector::TrtllmKvcmV2)
+                    || (self.backend == Backend::Vllm
+                        && host_offload.connector != G2Connector::TrtllmKvcmV2),
+                "native_host_offload requires backend=vllm with a vLLM connector or backend=trtllm with trtllm_kvcm_v2"
             );
             // A held P/D source reaches the connector's finish hook only after
             // its transfer, while vLLM finishes it before. A sliding window
@@ -2534,7 +2700,10 @@ impl EngineConfig {
                 self.enable_prefix_caching,
                 "native_host_offload requires enable_prefix_caching=true"
             );
-            if self.aic_nextn.is_some() && self.has_recurrent_state() {
+            if self.backend != Backend::Trtllm
+                && self.aic_nextn.is_some()
+                && self.has_recurrent_state()
+            {
                 // Replay does not model the EAGLE block drop hiding the last
                 // block, and the recurrent state, that a host load restored.
                 // A sliding window resumes one block lower instead.
@@ -2542,7 +2711,7 @@ impl EngineConfig {
                     self.disable_eagle_block_drop,
                     "native_host_offload with aic_nextn and state_cache requires disable_eagle_block_drop"
                 );
-            } else if self.aic_nextn.is_some() {
+            } else if self.backend != Backend::Trtllm && self.aic_nextn.is_some() {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
@@ -3168,6 +3337,7 @@ mod tests {
         assert_eq!(
             StateCacheConfig {
                 bytes_per_request: usize::MAX,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: None,
                 prefill_checkpoint: false,
@@ -3183,7 +3353,7 @@ mod tests {
     fn state_cache_rejects_non_vllm_and_offload_configs() {
         for (field, value, message) in [
             ("backend", serde_json::json!("sglang"), "backend=vllm"),
-            ("backend", serde_json::json!("trtllm"), "backend=vllm"),
+            ("backend", serde_json::json!("trtllm"), "max_state_slots"),
             (
                 "native_host_offload",
                 serde_json::json!({"num_host_blocks": 8}),
@@ -3302,6 +3472,176 @@ mod tests {
         invalid = config;
         invalid.num_gpu_blocks = 2;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_hybrid_controls_validate() {
+        let mut config = EngineConfig::default();
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig::default());
+        assert!(config.validate().is_err());
+        config.backend = Backend::Trtllm;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = f64::NAN;
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = 1.0;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(64);
+        assert!(config.validate().is_ok());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(63);
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = None;
+        config.validate().unwrap();
+        config.trtllm.sparse_kv_offload = Some(SparseKvOffloadConfig {
+            host_history_blocks: 16,
+            arena_blocks_per_request: 2,
+        });
+        assert!(config.validate().is_ok());
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_fixed_state_pool_and_coupled_connector_validate() {
+        let mut config = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            prefix_match_unit: Some(4),
+            state_cache: Some(StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(3),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+        config.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        config.validate().unwrap();
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            encoded["native_host_offload"]["connector"],
+            "trtllm_kvcm_v2"
+        );
+        serde_json::from_value::<EngineConfig>(encoded)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut no_kv_bytes = config.clone();
+        no_kv_bytes.native_host_offload = None;
+        no_kv_bytes.kv_cache_bytes_per_token = None;
+        no_kv_bytes.validate().unwrap();
+        let encoded_no_kv = serde_json::to_value(&no_kv_bytes).unwrap();
+        serde_json::from_value::<EngineConfig>(encoded_no_kv)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut invalid = config.clone();
+        invalid.backend = Backend::Vllm;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.state_cache.as_mut().unwrap().max_state_slots = None;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.native_host_offload = None;
+        invalid.worker_type = WorkerType::Prefill;
+        assert!(invalid.validate().is_err());
+        invalid.enable_prefix_caching = false;
+        invalid.validate().unwrap();
+        invalid = config.clone();
+        invalid.aic_nextn = Some(1);
+        invalid.validate().unwrap();
+        invalid.aic_nextn = Some(2);
+        assert!(invalid.validate().is_err());
+        invalid
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .spec_state_mode = SpecStateMode::StateReplay;
+        invalid.state_cache.as_mut().unwrap().max_state_slots = Some(1);
+        invalid.validate().unwrap();
+
+        let mut vllm = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            state_cache: config.state_cache,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        assert!(vllm.validate().is_err());
+        vllm.state_cache = None;
+        vllm.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        assert!(vllm.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_sparse_offload_validates_geometry_and_ranges() {
+        let mut config = EngineConfig::for_backend(Backend::Trtllm);
+        config.num_gpu_blocks = 8;
+        let valid = SparseKvOffloadConfig {
+            host_history_blocks: 12,
+            arena_blocks_per_request: 2,
+        };
+        config.trtllm.sparse_kv_offload = Some(valid.clone());
+        config.validate().unwrap();
+        let invalid = [
+            SparseKvOffloadConfig {
+                host_history_blocks: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 9,
+                ..valid.clone()
+            },
+        ];
+        for sparse in invalid {
+            config.trtllm.sparse_kv_offload = Some(sparse);
+            assert!(config.validate().is_err());
+        }
+        config.trtllm.sparse_kv_offload = Some(valid);
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+        config.aic_nextn = None;
+        config.backend = Backend::Vllm;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -4534,6 +4874,7 @@ mod tests {
         config.native_host_offload.as_mut().unwrap().connector = G2Connector::SimpleCpuV032;
         config.state_cache = Some(StateCacheConfig {
             bytes_per_request: 1500,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: None,
             prefill_checkpoint: false,
@@ -4740,6 +5081,7 @@ mod tests {
                     config.kv_cache_bytes_per_token = Some(1024);
                     config.state_cache = Some(StateCacheConfig {
                         bytes_per_request: 1024,
+                        max_state_slots: None,
                         sliding_window: None,
                         num_speculative_states: None,
                         prefill_checkpoint: false,

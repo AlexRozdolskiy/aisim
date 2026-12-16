@@ -83,9 +83,22 @@ def test_getter_is_the_one_line_plan_call(backend, entry):
 
 @pytest.mark.parametrize("op", sorted(OP_PLANS))
 @pytest.mark.parametrize("sm", SMS)
-def test_backends_differ_only_by_entries_that_name_them(op, sm):
+def test_backends_differ_only_by_entries_that_name_them(op, sm, subtests):
     spec = OP_PLANS[op]
     plans = {backend: plan(op, backend, sm) for backend in BACKENDS}
+    # Keep the read-only checks on the same worker as the plans they inspect.
+    # Other tests change the model inputs or observe the planner's file reads.
+    expanded_count = len(spec.expand())
+    entries = {repr(entry) for entry in skips.SKIPS}
+    for backend, op_plan in plans.items():
+        with subtests.test(check="skip accounting", backend=backend):
+            assert len(op_plan.cases) + sum(region.cases for region in op_plan.removed) == expanded_count
+            for region in [*op_plan.removed, *op_plan.removed_runs]:
+                assert region.reason in entries, region
+    if sm == 100:
+        with subtests.test(check="module build order", backend="vllm"):
+            _assert_module_builds_are_contiguous(spec, plans["vllm"].cases)
+
     union = set().union(*(set(op_plan.cases) for op_plan in plans.values()))
     for backend, op_plan in plans.items():
         missing = union - set(op_plan.cases)
@@ -114,18 +127,6 @@ def test_backends_differ_only_by_entries_that_name_them(op, sm):
 
 
 @pytest.mark.parametrize("op", sorted(OP_PLANS))
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_every_left_out_case_is_counted_under_its_entry(op, backend):
-    expanded = OP_PLANS[op].expand()
-    entries = {repr(entry) for entry in skips.SKIPS}
-    for sm in SMS:
-        op_plan = plan(op, backend, sm)
-        assert len(op_plan.cases) + sum(region.cases for region in op_plan.removed) == len(expanded)
-        for region in [*op_plan.removed, *op_plan.removed_runs]:
-            assert region.reason in entries, region
-
-
-@pytest.mark.parametrize("op", sorted(OP_PLANS))
 def test_case_string_keeps_the_list_form_of_case_ids(op):
     case = OP_PLANS[op].expand()[0]
     listed = ast.literal_eval(str(case))
@@ -135,10 +136,7 @@ def test_case_string_keeps_the_list_form_of_case_ids(op):
     assert [tuple(value) if isinstance(value, list) else value for value in listed] == list(case)
 
 
-@pytest.mark.parametrize("op", sorted(OP_PLANS))
-def test_cases_sharing_a_module_build_are_contiguous(op):
-    spec = OP_PLANS[op]
-    cases = plan(op, "vllm", 100).cases
+def _assert_module_builds_are_contiguous(spec, cases):
     assert len(cases) == len(set(cases))
     seen, previous = set(), None
     for case in cases:
@@ -341,12 +339,13 @@ def test_dsa_skips_keep_each_backends_precisions(op):
     assert combos("trtllm", 120) == set()
     # SGLang times each checkpoint on its own projection GEMM, with no NVFP4 projections.
     for sm in (90, 100):
-        assert {(case.model_path, case.gemm_type) for case in plan(op, "sglang", sm).cases} == {
+        cases = plan(op, "sglang", sm).cases
+        assert {(case.model_path, case.gemm_type) for case in cases} == {
             ("deepseek-ai/DeepSeek-V3.2", "fp8_block"),
             ("zai-org/GLM-5.2", "bfloat16"),
             ("zai-org/GLM-5.2-FP8", "fp8_block"),
         }
-        assert {case.kv_cache_dtype for case in plan(op, "sglang", sm).cases} == {"bfloat16", "fp8"}
+        assert {case.kv_cache_dtype for case in cases} == {"bfloat16", "fp8"}
 
 
 @pytest.mark.parametrize("op", ["msa_context_module", "msa_generation_module"])
@@ -515,7 +514,12 @@ def test_summary_counts_per_dtype_and_hashes_the_planned_ids():
     assert summary["by_dtype"] == {"bfloat16": shapes, "fp8": shapes, "fp8_block": shapes}
     assert summary["groups"] == len({(case.gemm_type, case.n, case.k) for case in op_plan.cases})
     assert summary["removed"] == [
-        {"region": "dtype=nvfp4", "cases": shapes, "reason": repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))}
+        {"region": "dtype=nvfp4", "cases": shapes, "reason": repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))},
+        {
+            "region": "model=Nemotron4ForConditionalGeneration",
+            "cases": 31 * 74 * 4,
+            "reason": repr(_entry(model="Nemotron4ForConditionalGeneration")),
+        },
     ]
     assert summary["plan_hash"] == case_plan_hash([f"sglang.gemm:run_gemm:{case}" for case in op_plan.cases])
     assert "rows" not in summary
@@ -545,7 +549,14 @@ def test_plan_only_reports_op_plans_and_writes_the_table(tmp_path, monkeypatch):
     shapes = gemm["by_dtype"]["bfloat16"]
     assert gemm["by_dtype"] == {"bfloat16": shapes, "fp8": shapes, "fp8_block": shapes}
     nvfp4 = repr(_entry(dtype=["nvfp4", "w4a8_mxfp4_mxfp8"]))
-    assert gemm["removed"] == [{"region": "dtype=nvfp4", "cases": shapes, "reason": nvfp4}]
+    assert gemm["removed"] == [
+        {"region": "dtype=nvfp4", "cases": shapes, "reason": nvfp4},
+        {
+            "region": "model=Nemotron4ForConditionalGeneration",
+            "cases": 31 * 74 * 4,
+            "reason": repr(_entry(model="Nemotron4ForConditionalGeneration")),
+        },
+    ]
     rows = (tmp_path / "vllm_sm89_gemm.csv").read_text().splitlines()
     assert rows[0] == "gemm_type,m,n,k"
     assert len(rows) == 1 + gemm["cases"]
@@ -574,6 +585,9 @@ for op in OP_PLANS:
         if op in {"kimi_k31_dsa_context_module", "kimi_k31_dsa_generation_module"}:
             assert bool(plan(op, backend, 103).cases) == (backend == "sglang"), (op, backend)
             continue
+        if op in {"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"}:
+            assert bool(plan(op, backend, 100).cases) == (backend == "trtllm"), (op, backend)
+            continue
         assert plan(op, backend, 100).cases, (op, backend)
 """
     env = dict(os.environ)
@@ -598,8 +612,7 @@ def test_moe_plan_runs_gpt_oss_w4a16_on_the_runner_sglang_picks_by_ep():
     # it serves flashinfer_mxfp4 with MXFP8 activations at every EP (:64-75), so
     # SM100/103/120 plan no GPT-OSS W4A16 case (collector/skips.py) and the W4A8
     # cases run flashinfer_mxfp4.
-    def gpt_oss_runners(sm):
-        sglang = plan("moe", "sglang", sm)
+    def gpt_oss_runners(sglang):
         return {
             (case.ep == 1, runners)
             for case, runners in zip(sglang.cases, sglang.dispatches, strict=True)
@@ -607,17 +620,18 @@ def test_moe_plan_runs_gpt_oss_w4a16_on_the_runner_sglang_picks_by_ep():
         }
 
     for sm in (89, 90):
-        assert gpt_oss_runners(sm) == {(True, ("triton_kernel",)), (False, ("triton",))}
         sglang = plan("moe", "sglang", sm)
+        assert gpt_oss_runners(sglang) == {(True, ("triton_kernel",)), (False, ("triton",))}
         kernel_cases = [
             case for case, runners in zip(sglang.cases, sglang.dispatches, strict=True) if "triton_kernel" in runners
         ]
         assert kernel_cases and all(case.ep == 1 and "gpt-oss" in case.model_name for case in kernel_cases)
     for sm in (100, 103, 120):
-        assert gpt_oss_runners(sm) == set()
-        assert "triton_kernel" not in plan("moe", "sglang", sm).by_dispatch
-    for sm in (100, 103):
         sglang = plan("moe", "sglang", sm)
+        assert gpt_oss_runners(sglang) == set()
+        assert "triton_kernel" not in sglang.by_dispatch
+        if sm == 120:
+            continue
         w4a8 = {
             runners
             for case, runners in zip(sglang.cases, sglang.dispatches, strict=True)

@@ -2049,7 +2049,6 @@ def native_profile_config(profile_dict, monkeypatch):
         ("int8_wo", "nvfp4"),
         ("int4_wo", "nvfp4"),
         ("sq", "nvfp4"),
-        ("fp8_ootb", "nvfp4"),
         ("nvfp4", "int4_wo"),
     ],
 )
@@ -2063,6 +2062,27 @@ def test_legacy_migration_preserves_profile_precision(profile_dict, native_profi
     assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     assert resolved["fpm_profile"] == load_fpm_profile(profile_dict).model_dump(mode="json")
     assert "extra" not in resolved
+
+
+def test_profile_rejects_removed_fp8_ootb_mode(profile_dict):
+    """``fp8_ootb`` is no longer a GEMM mode, so a profile that names it fails like any unknown mode."""
+    from aisim_core.quantization import GEMMQuantMode
+
+    assert "fp8_ootb" not in GEMMQuantMode.__members__
+    profile_dict["deployments"][0]["gemm_quant_mode"] = "fp8_ootb"
+    with pytest.raises(ValidationError, match="unknown FPM gemm_quant_mode: 'fp8_ootb'"):
+        load_fpm_profile(profile_dict)
+
+
+@pytest.mark.parametrize(
+    "entry_point", [RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available]
+)
+@pytest.mark.parametrize("mode", ["auto", "op_level", "fpm_interpolation", "fpm_regression"])
+@pytest.mark.parametrize("fallback", ["deny", "allow"])
+def test_profile_free_config_rejects_removed_fp8_ootb_mode(entry_point, mode, fallback):
+    config = _request(None, estimation_mode=mode, fallback_policy=fallback, gemm_quant_mode="fp8_ootb")
+    with pytest.raises(ValueError, match="unknown gemm_quant_mode: 'fp8_ootb'"):
+        entry_point(config)
 
 
 @pytest.mark.parametrize("field", ["weight_dtype", "moe_dtype", "activation_dtype", "kv_cache_dtype"])

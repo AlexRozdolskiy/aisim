@@ -76,7 +76,7 @@ def prediction_to_replay_spec(
     it. Without the option, native Replay refuses such a model.
 
     ``cpu_overhead_endpoint`` (for example ``"chat"``) opts in to the measured serving-path CPU overhead of the
-    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
+    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
     serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
@@ -93,9 +93,6 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
-    warmup_policy = config.traffic.load.agentic_warmup_policy
-    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
-        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -108,7 +105,7 @@ def prediction_to_replay_spec(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
     deployment = _pin_estimator_version_aliases(deployment, config.engine)
-    if cpu_overhead_endpoint is not None and execution_mode == "offline" and not adapter_specs:
+    if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
         )
@@ -284,17 +281,6 @@ def _prediction_encoder(config: CorePredictionConfig, workload):
     if len(pools) != 1:
         raise ValueError("prediction requires exactly one feasible encoder pool")
     return next(iter(pools.values()))
-
-
-def _tokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
-    tokenization = getattr(engine, "tokenization", None)
-    if tokenization is None or (tokenization.base_ms == 0 and tokenization.per_input_token_us == 0):
-        return None
-    return {
-        "workers": tokenization.workers,
-        "base_ms": tokenization.base_ms,
-        "per_input_token_ms": tokenization.per_input_token_us / 1000.0,
-    }
 
 
 def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
@@ -475,7 +461,7 @@ def _deployment(
         "deployment_mode": mode,
         "backend": engine.backend,
         "backend_version": engine.backend_version or "",
-        "tokenization": _tokenization(engine),
+        "tokenization": engine.tokenization.replay_payload() if engine.tokenization is not None else None,
         "extra_cpu_overhead": _extra_cpu_overhead(engine),
         "detokenization": _detokenization(engine),
     }

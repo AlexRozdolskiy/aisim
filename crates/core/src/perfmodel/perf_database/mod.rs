@@ -259,6 +259,7 @@ pub mod moe_a2a;
 pub mod moe_expert_compute;
 mod moe_index;
 pub mod msa;
+pub mod nvsa;
 pub mod parquet_loader;
 pub mod perf_interp;
 pub mod source_resolution;
@@ -283,6 +284,7 @@ pub use moe::MoeTable;
 pub use moe_a2a::MoeA2aTable;
 pub use moe_expert_compute::MoeExpertComputeTable;
 pub use msa::MsaTable;
+pub use nvsa::NvsaTable;
 #[allow(unused_imports)]
 pub use source_resolution::{ResolveCtx, SourceResolver, resolve_one};
 pub use state_space::StateSpaceTable;
@@ -308,6 +310,7 @@ pub struct PerfTables {
     pub communication: CommunicationTable,
     pub dsa: DsaTable,
     pub msa: MsaTable,
+    pub nvsa: NvsaTable,
     pub dsv4: Dsv4Table,
     pub dsv41: Dsv41Table,
     /// GLM-5.3-Flash sparse-MLA attention module (exact runtime only).
@@ -619,6 +622,7 @@ impl PerfDatabase {
                     .unwrap_or_else(|| data_root.join("dsv4_megamoe_module_perf.parquet")),
             ),
             msa: MsaTable::with_sources(data_root.clone(), &resolver)?,
+            nvsa: NvsaTable::with_sources(data_root.clone(), &resolver)?,
             mhc: MhcTable::with_sources(data_root.clone(), &resolver)?,
             trtllm_alltoall: TrtllmAlltoallTable::with_sources(data_root.clone(), &resolver)?,
             wideep_mla: WideEpMlaTable::with_sources(data_root.clone(), spec.clone(), &resolver)?,

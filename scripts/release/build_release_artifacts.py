@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -184,6 +185,19 @@ def build(output: Path, py_version: str, crate_version: str, prebuilt_wheel: Pat
     verify_output(output, py_version, crate_version)
 
 
+def _verify_crate_legal_files(archive: Path) -> None:
+    """Require regular files so crate consumers need no repository checkout."""
+    with tarfile.open(archive, "r:gz") as crate:
+        for name in LEGAL_FILES:
+            path = f"{archive.stem}/{name}"
+            matches = [entry for entry in crate if entry.name == path]
+            if len(matches) != 1 or not matches[0].isfile():
+                raise ValueError(f"expected one regular file at {path}")
+            with crate.extractfile(matches[0]) as stream:
+                if stream.read() != (ROOT / name).read_bytes():
+                    raise ValueError(f"{path} differs from the root original")
+
+
 def verify_output(output: Path, py_version: str, crate_version: str) -> None:
     names = sorted(path.name for path in output.iterdir() if path.is_file())
     expected_crate = f"{CRATE_PACKAGE}-{crate_version}.crate"
@@ -218,6 +232,9 @@ def verify_output(output: Path, py_version: str, crate_version: str) -> None:
             assert wheel.read(matches[0]) == (ROOT / legal_file).read_bytes(), (
                 f"packaged {legal_file} differs from the root original"
             )
+    # The same tooling also qualifies historical releases that predate crate-local notices.
+    if tuple(map(int, crate_version.partition("-")[0].split("."))) >= (0, 16, 0):
+        _verify_crate_legal_files(output / expected_crate)
     print("verified release artifacts:")
     for name in names:
         print(f"- {name}")

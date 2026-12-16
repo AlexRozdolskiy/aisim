@@ -7122,8 +7122,10 @@ mod vision_batches {
         core.receive(request(100, vec![image(1, 0), image(3, 8)]));
         let hit = core.execute_hidden_pass(second_chunk.end_ms);
         assert_eq!(hit.end_ms, 40.0, "cached image adds no encoder time");
+        assert_eq!(hit.forward_time.end_ms(0.0), 10.0);
         let miss = core.execute_hidden_pass(hit.end_ms);
         assert_eq!(miss.end_ms, 55.0);
+        assert_eq!(miss.forward_time.end_ms(0.0), 15.0);
 
         let shape = |count| VisionShape {
             encoder: EncoderShape {

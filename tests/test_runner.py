@@ -3961,17 +3961,14 @@ def test_prediction_extra_cpu_overhead_exclusions_require_active_cost(mode, feat
         {"latency_ms": 1},
     ],
 )
-def test_prediction_rejects_invalid_tokenization(tokenization) -> None:
-    with pytest.raises(ValidationError):
-        _tokenization_prediction(tokenization)
-
-
-def test_recommendation_rejects_tokenization() -> None:
+def test_prediction_and_recommendation_reject_invalid_tokenization(tokenization) -> None:
     from aisim.config.engine import EngineRecommendationConfig
 
+    with pytest.raises(ValidationError):
+        _tokenization_prediction(tokenization)
     with pytest.raises(ValidationError, match="tokenization"):
         EngineRecommendationConfig.model_validate(
-            {"model": "example/model", "hardware": "h200_sxm", "tokenization": {"base_ms": 1}}
+            {"model": "example/model", "hardware": "h200_sxm", "tokenization": tokenization}
         )
 
 
@@ -4005,19 +4002,20 @@ def test_engine_runner_omits_tokenization_when_unset() -> None:
     assert "spec" not in runtime.execution_spec
 
 
-def test_tokenization_requires_capability_and_offline_replay() -> None:
+def test_tokenization_requires_capability_and_runs_online() -> None:
     from aisim.sweeper import RunnerCapabilities
 
-    deployment = _tokenization_deployment({"workers": 1, "base_ms": 1.0, "per_input_token_ms": 0.0}, 1)
-    spec = _spec(deployment=deployment)
+    tokenization = {"workers": 1, "base_ms": 1.0, "per_input_token_ms": 0.0}
+    extra = {"base_ms": 2.0, "per_input_token_ms": 0.0}
+    spec = _spec(deployment=replace(_tokenization_deployment(tokenization, 1), extra_cpu_overhead=extra))
     with pytest.raises(ValueError, match="does not support engine.tokenization"):
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
-    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
-    engine.require_compatible(spec)
-    with pytest.raises(ValueError, match="offline"):
-        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
-            replace(spec, execution_mode="online")
-        )
+    # An online run paces the same replay, with the same stages before the engine.
+    runtime = RecordingRuntime()
+    EngineReplayRunnerFactory(runtime=runtime).create(0).run(replace(spec, execution_mode="online"))
+    assert runtime.execution_spec["wall_clock"] is True
+    assert runtime.execution_spec["tokenization"] == tokenization
+    assert runtime.execution_spec["extra_cpu_overhead"] == extra
 
 
 def _kv_connector_prediction(connector: dict | None = None, **engine) -> CorePredictionConfig:
@@ -4289,7 +4287,7 @@ def test_engine_runner_sends_extra_cpu_overhead_in_the_execution_envelope() -> N
     assert "tokenization" not in runtime.execution_spec
 
 
-def test_extra_cpu_overhead_requires_capability_and_offline_replay() -> None:
+def test_extra_cpu_overhead_requires_capability() -> None:
     from aisim.sweeper import RunnerCapabilities
 
     spec = _spec(deployment=_extra_overhead_deployment({"base_ms": 1.0, "per_input_token_ms": 0.0}))
@@ -4297,10 +4295,7 @@ def test_extra_cpu_overhead_requires_capability_and_offline_replay() -> None:
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
     engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
     engine.require_compatible(spec)
-    with pytest.raises(ValueError, match="offline"):
-        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
-            replace(spec, execution_mode="online")
-        )
+    engine.require_compatible(replace(spec, execution_mode="online"))
 
 
 @pytest.mark.parametrize("jitter_ms", [0.0, 2.0])
@@ -4421,7 +4416,7 @@ def test_engine_runner_sends_detokenization_in_the_execution_envelope() -> None:
     assert "tokenization" not in runtime.execution_spec
 
 
-def test_detokenization_requires_capability_and_offline_replay() -> None:
+def test_detokenization_requires_capability() -> None:
     from aisim.sweeper import RunnerCapabilities
 
     detokenization = {"workers": 1, "base_ms": 1.0, "per_output_ms": 0.0}
@@ -4430,13 +4425,10 @@ def test_detokenization_requires_capability_and_offline_replay() -> None:
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
     engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
     engine.require_compatible(spec)
-    with pytest.raises(ValueError, match="offline"):
-        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
-            replace(spec, execution_mode="online")
-        )
+    engine.require_compatible(replace(spec, execution_mode="online"))
 
 
-def test_scheduler_launch_requires_capability_and_offline_replay() -> None:
+def test_scheduler_launch_requires_capability() -> None:
     from aisimulate.sweeper import RunnerCapabilities
 
     launch = {
@@ -4452,10 +4444,7 @@ def test_scheduler_launch_requires_capability_and_offline_replay() -> None:
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
     engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
     engine.require_compatible(spec)
-    with pytest.raises(ValueError, match="offline"):
-        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
-            replace(spec, execution_mode="online")
-        )
+    engine.require_compatible(replace(spec, execution_mode="online"))
 
 
 def test_detokenization_rejects_afd() -> None:

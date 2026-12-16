@@ -22,6 +22,10 @@ ungated:
   dsv41_module: the native runner times TP ranks in spawned processes; probe.trace_case refuses it
   kimi_k31_dsa_context_module: native gated DSA runs in spawned TP workers outside the in-process probe.trace_case capture
   kimi_k31_dsa_generation_module: native gated DSA runs in spawned TP workers outside the in-process probe.trace_case capture
+  gdp: probe.trace_case cannot import a version-routed collector and gates resolve the stock family pin, not the rc7 model pin
+  nvsa_context_module: probe.trace_case cannot import a version-routed collector and gates resolve the stock family pin, not the rc7 model pin
+  nvsa_generation_module: probe.trace_case cannot import a version-routed collector and gates resolve the stock family pin, not the rc7 model pin
+  nemotron_shortcut_moe: probe.trace_case cannot import a version-routed collector and gates resolve the stock family pin, not the rc7 model pin
   kda:verify: the serving probe runs no speculative decoding
 gates:
 - gate: gemm_fp8block_DeepSeek-V3.2
