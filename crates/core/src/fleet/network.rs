@@ -101,8 +101,8 @@ impl LinkState {
             .unwrap_or(self.base_loss_rate)
     }
 
-    fn transmit(&mut self, now_ms: f64, bytes: u64, rng: &mut Rng) -> Transmission {
-        if self.effective_loss() > 0.0 && rng.next_f64() < self.effective_loss() {
+    fn transmit(&mut self, now_ms: f64, bytes: u64, lossy: bool, rng: &mut Rng) -> Transmission {
+        if lossy && self.effective_loss() > 0.0 && rng.next_f64() < self.effective_loss() {
             return Transmission {
                 delay_ms: self.effective_rtt_ms() * 0.5,
                 dropped: true,
@@ -216,6 +216,30 @@ impl Network {
         bytes: u64,
         rng: &mut Rng,
     ) -> Transmission {
+        self.send(from, to, now_ms, bytes, true, rng)
+    }
+
+    /// Send the leading part of a stream whose loss the final part decides.
+    pub(crate) fn transmit_stream_head(
+        &mut self,
+        from: &str,
+        to: &str,
+        now_ms: f64,
+        bytes: u64,
+        rng: &mut Rng,
+    ) -> Transmission {
+        self.send(from, to, now_ms, bytes, false, rng)
+    }
+
+    fn send(
+        &mut self,
+        from: &str,
+        to: &str,
+        now_ms: f64,
+        bytes: u64,
+        lossy: bool,
+        rng: &mut Rng,
+    ) -> Transmission {
         if from == to {
             return Transmission {
                 delay_ms: LOCAL_ONE_WAY_MS,
@@ -224,7 +248,7 @@ impl Network {
             };
         }
         match self.links.get_mut(&(from.to_string(), to.to_string())) {
-            Some(link) => link.transmit(now_ms, bytes, rng),
+            Some(link) => link.transmit(now_ms, bytes, lossy, rng),
             None => Transmission {
                 delay_ms: self.default_rtt_ms * 0.5,
                 dropped: false,

@@ -41,8 +41,8 @@ pub use runner::{FleetReplayer, collect_regions, run_simulation, run_simulation_
 pub use telemetry::{
     AisimPoolTelemetryCapture, CapturedPoolRequest, CapturedPoolSample,
     FLEET_TELEMETRY_SCHEMA_VERSION, FleetLifecycleEvent, FleetTelemetryCapture, FleetTimelineEvent,
-    LIFECYCLE_EVENT_SCHEMA_VERSION, PoolPressureRecord, PoolWorkerLifecycleRecord,
-    REPLAY_TELEMETRY_CLOCK, REPLAY_TELEMETRY_SCHEMA_VERSION, TelemetryPhaseBoundary,
-    TelemetryUnits,
+    LIFECYCLE_EVENT_SCHEMA_VERSION, PoolCaptureGeneration, PoolPressureRecord,
+    PoolWorkerLifecycleRecord, REPLAY_TELEMETRY_CLOCK, REPLAY_TELEMETRY_SCHEMA_VERSION,
+    TelemetryPhaseBoundary, TelemetryUnits,
 };
 pub use trace::{TracePlaybackSummary, load_trace_requests};

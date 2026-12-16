@@ -111,6 +111,9 @@ pub struct FleetSimOutput {
     pub total_egress_gb: f64,
     pub estimated_egress_cost_usd: f64,
     pub simulated_wall_ms: f64,
+    /// Trace requests and session turns never sent because they fell after
+    /// `duration_ms`.
+    pub requests_after_horizon: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_summary: Option<TracePlaybackSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -195,21 +195,36 @@ impl FleetRoutingPolicy for NoOpRoutingPolicy {
 /// `"least_in_flight"` (with locality preference when RTTs are known).
 #[derive(Debug)]
 pub struct BuiltinFleetRouter {
-    policy: String,
+    policy: BuiltinPolicy,
     rr_cursor: HashMap<String, usize>,
     region_rtts: HashMap<String, BTreeMap<String, f64>>,
     region_requests: BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BuiltinPolicy {
+    RoundRobin,
+    LeastInFlight,
+}
+
 impl BuiltinFleetRouter {
-    pub fn new(policy: impl Into<String>, regions: &[String]) -> Self {
+    /// Fails on a policy name other than `"round_robin"` or `"least_in_flight"`.
+    pub fn new(policy: &str, regions: &[String]) -> Result<Self> {
+        let policy = match policy {
+            "round_robin" => BuiltinPolicy::RoundRobin,
+            "least_in_flight" => BuiltinPolicy::LeastInFlight,
+            other => bail!(
+                "unknown routing.policy {other:?} for the built-in router; \
+                 expected \"round_robin\" or \"least_in_flight\""
+            ),
+        };
         let region_requests = regions.iter().map(|r| (r.clone(), 0u64)).collect();
-        Self {
-            policy: policy.into(),
+        Ok(Self {
+            policy,
             rr_cursor: HashMap::new(),
             region_rtts: HashMap::new(),
             region_requests,
-        }
+        })
     }
 
     fn rtt_ms(&self, from: &str, to: &str) -> f64 {
@@ -261,8 +276,8 @@ impl FleetRouter for BuiltinFleetRouter {
             .entry(request.client_region.to_owned())
             .or_insert(0) += 1;
 
-        let chosen = match self.policy.as_str() {
-            "round_robin" => {
+        let chosen = match self.policy {
+            BuiltinPolicy::RoundRobin => {
                 let cursor = self
                     .rr_cursor
                     .entry(request.client_region.to_owned())
@@ -271,7 +286,7 @@ impl FleetRouter for BuiltinFleetRouter {
                 *cursor = cursor.wrapping_add(1);
                 candidates[idx]
             }
-            _ => *candidates
+            BuiltinPolicy::LeastInFlight => *candidates
                 .iter()
                 .min_by(|a, b| {
                     let load_a = a.in_flight as f64 / a.max_concurrency.max(1) as f64;

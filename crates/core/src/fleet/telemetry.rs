@@ -178,9 +178,19 @@ pub struct AisimPoolTelemetryCapture {
     pub region: String,
     pub hardware: String,
     pub mode: String,
+    /// Each generation of the pool in this capture, in order.
+    pub generations: Vec<PoolCaptureGeneration>,
     pub requests: Vec<CapturedPoolRequest>,
     pub samples: Vec<CapturedPoolSample>,
     pub lifecycle: Vec<FleetLifecycleEvent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolCaptureGeneration {
+    pub generation: u64,
+    pub region: String,
+    pub hardware: String,
+    pub mode: String,
 }
 
 /// Worker lifecycle operation captured from a pool's AISim `OfflineRuntimeEvidence`.

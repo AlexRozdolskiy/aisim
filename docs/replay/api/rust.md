@@ -317,14 +317,20 @@ and fails for zero lanes or an empty corpus. Pass the prepared snapshots to
 virtual clock. Fleet processes scheduled control events and deliveries before
 pool work at the same timestamp. Network arrivals are admitted in pool arrival
 order. The fleet stops at `duration_ms + drain_limit_ms` and emits a row with no
-HTTP status or completion timestamp for each unfinished client request.
+HTTP status or completion timestamp for each unfinished client request. Without
+`duration_ms`, the horizon is 1 ms after the last request arrival; `sessions` require a
+positive `duration_ms`, because later turns follow simulated completions. Trace
+requests and session turns that fall after the horizon are never sent; the
+output counts them in `requests_after_horizon`.
 
 Each pool has one `pools[].id`. Routing policy adapters return a
 `FleetPolicyMatch` with a `target_pool_id` and ordered `spillover_pool_ids`.
 Fleet routes to the active generation of that ID. A replacement gets a new
 generation, so earlier generations can finish draining independently. A
 `routing_policy` document needs a `FleetRoutingPolicy` adapter: the built-in
-`NoOpRoutingPolicy` rejects one. A `FleetRouter` must select one of the
+`NoOpRoutingPolicy` rejects one. The built-in `FleetRouter` accepts
+`routing.policy` values `least_in_flight` (default) and `round_robin`, and
+rejects any other value. A `FleetRouter` must select one of the
 candidates it receives, or the run fails. A `plan_change` that lists a pool ID
 more than once fails before it changes any pool.
 
@@ -341,16 +347,34 @@ The two transfer settings override the corresponding native rank values when
 provided. Replay validates the rank configuration and owns transfer timing.
 
 Clients reach pools over directional `links`. A link serializes each transfer
-at `bandwidth_gbps`, in arrival order; `per_conn_mbps` caps one transfer's own
-rate without slowing other transfers on the link. A request that the link
-drops fails with status 504 when it would have reached the pool. TTFT uses the
-link delay when the first token left the pool, and a response never arrives
-before its first token. TPOT and response egress count the tokens the pool
-generated, which can be fewer than `output_tokens` when a request reaches the
-context limit.
+at `bandwidth_gbps`, in the order Fleet sends them; `per_conn_mbps` caps one
+transfer's own rate without slowing other transfers on the link. A request that
+the link drops fails with status 504 when it would have reached the pool. The
+response header and first token cross the return link when the pool emits that
+token, paying its propagation, jitter, queueing and serialization; TTFT ends
+when they arrive. The rest of the response follows when the pool finishes and
+never arrives before the first token. Loss is decided once, on the rest of the
+response. TPOT and response egress count the tokens the pool generated, which
+can be fewer than `output_tokens` when a request reaches the context limit.
+Egress bytes and cost count only transfers the link delivers.
 
 Scheduled events can overlap. Each `link_degrade` overrides the fields it sets
 until its `duration_ms` ends; the latest active override of a field wins, and
 an unset field keeps an earlier override or the link's value. A pool taken
 down by overlapping `pool_down` or `pool_outage` events restarts when the last
 of them ends; one without a `duration_ms` keeps it down until a `pool_restart`.
+An event's `at_ms` must be non-negative and its `duration_ms`, when set,
+positive. A `pool_scale` needs `replicas` of at least 1. A `plan_change` or
+`pool_add` that names a pool during its outage replaces that pool's
+configuration without starting it; the pool starts with the new configuration
+when the outage ends.
+
+The JSONL trace loader fails on a row without an arrival timestamp, and on a
+token count, `max_tokens`, block size or prefix hash that is not a
+non-negative integer. Integral floats such as `256.0` are accepted.
+
+Each `pool_telemetry` capture describes the latest generation of its pool ID
+and lists every generation's region, hardware and mode in `generations`. Its
+`completion_status` is `time_limited` when the fleet cutoff left work
+unfinished, `interrupted` when an outage or non-graceful retirement failed
+in-flight requests, and `completed` otherwise.

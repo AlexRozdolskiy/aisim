@@ -270,7 +270,7 @@ fn pluggable_policy_and_graceful_plan_change() {
     .unwrap();
 
     let regions = collect_regions(&cfg);
-    let router = BuiltinFleetRouter::new("least_in_flight", &regions);
+    let router = BuiltinFleetRouter::new("least_in_flight", &regions).unwrap();
     let policy = TierRoutingPolicy::default();
     let out = run_simulation_with_adapters(cfg, router, policy).unwrap();
 
@@ -399,7 +399,7 @@ fn spillover_and_same_id_replacement_keep_the_old_generation_draining() {
         "capture": { "enabled": true, "include_request_lifecycle": true }
     }))
     .unwrap();
-    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg));
+    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg)).unwrap();
     let out = run_simulation_with_adapters(cfg, router, TierRoutingPolicy::default()).unwrap();
     assert_eq!(out.records.len(), 3);
     assert_eq!(out.records[0].pool_id.as_deref(), Some("primary"));
@@ -528,7 +528,7 @@ fn local_router_is_selected_per_pool_and_preserved_on_restart() {
     let error = run_simulation(cfg.clone()).unwrap_err();
     assert!(format!("{error:#}").contains("kv_router requires a FleetPoolRunner adapter"));
     let runner = Arc::new(RecordingRunner::default());
-    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg));
+    let router = BuiltinFleetRouter::new("least_in_flight", &collect_regions(&cfg)).unwrap();
     FleetReplayer::new_with_pool_runner(cfg, router, NoOpRoutingPolicy, Some(runner.clone()))
         .unwrap()
         .run()
@@ -804,4 +804,266 @@ fn per_request_details_follow_each_request_when_ids_repeat() {
     let reused: Vec<_> = out.records.iter().map(|r| r.reused_input_tokens).collect();
     assert_eq!(reused[0], Some(0), "{reused:?}");
     assert!(reused[1].unwrap() > 0, "{reused:?}");
+}
+
+fn session(id: &str, start_ms: f64, tool_wait_ms: f64, turns: usize) -> Value {
+    let turn = json!({
+        "model": "llama",
+        "input_tokens": 32,
+        "output_tokens": 1,
+        "tool_wait_ms": tool_wait_ms
+    });
+    json!({
+        "session_id": id,
+        "stream_id": "s",
+        "tenant_id": "t",
+        "client_region": "local",
+        "start_ms": start_ms,
+        "turns": vec![turn; turns]
+    })
+}
+
+#[test]
+fn sessions_require_a_duration_and_late_work_is_counted() {
+    let cfg = serde_json::from_value(json!({
+        "pools": [timed_pool("pool", "local")],
+        "sessions": [session("s", 0.0, 0.0, 1)]
+    }))
+    .unwrap();
+    let error = run_simulation(cfg).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("sessions require a positive duration_ms"),
+        "{error:#}"
+    );
+
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [request("early", "local", 0.0, 1), request("late", "local", 50.0, 1)],
+        "sessions": [
+            // The second and third turns would start after the horizon.
+            session("tool-wait", 0.0, 100.0, 3),
+            session("starts-late", 30.0, 0.0, 2)
+        ]
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    assert_eq!(out.records.len(), 2);
+    assert_eq!(out.requests_after_horizon, 5);
+}
+
+#[test]
+fn a_config_change_during_an_outage_waits_for_the_outage_to_end() {
+    let mut upgraded = timed_pool("pool", "local");
+    upgraded["engine"]["hardware"] = json!("gb300_sxm");
+    for change in [
+        json!({ "at_ms": 4.0, "type": "plan_change", "pools": [upgraded] }),
+        json!({ "at_ms": 4.0, "type": "pool_add", "pool": upgraded }),
+    ] {
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 40.0,
+            "pools": [timed_pool("pool", "local")],
+            "requests": [
+                request("during", "local", 6.0, 1),
+                request("after", "local", 14.0, 1)
+            ],
+            "events": [
+                { "at_ms": 2.0, "duration_ms": 10.0, "type": "pool_outage", "pool_id": "pool" },
+                change
+            ]
+        }))
+        .unwrap();
+        let out = run_simulation(cfg).unwrap();
+        let status: Vec<_> = out.records.iter().map(|r| r.status_code).collect();
+        assert_eq!(status, vec![Some(503), Some(200)], "{change}");
+        let generations: Vec<_> = out
+            .pool_generations
+            .iter()
+            .map(|g| (g.generation, g.hardware.clone().unwrap(), g.started_ms))
+            .collect();
+        assert_eq!(
+            generations,
+            vec![(1, "h100_sxm".into(), 0.0), (2, "gb300_sxm".into(), 12.0)],
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn an_outage_marks_a_capture_interrupted_only_with_requests_in_flight() {
+    let run = |outage_at_ms: f64| {
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 40.0,
+            "pools": [timed_pool("pool", "local")],
+            "requests": [request("r", "local", 0.0, 5)],
+            "events": [{ "at_ms": outage_at_ms, "type": "pool_outage", "pool_id": "pool" }],
+            "capture": { "enabled": true, "include_aisim_pool_captures": true }
+        }))
+        .unwrap();
+        let tel = run_simulation(cfg).unwrap().telemetry.unwrap();
+        tel.pool_telemetry["pool"].completion_status
+    };
+    assert_eq!(run(4.0), "interrupted");
+    assert_eq!(run(30.0), "completed");
+}
+
+#[test]
+fn a_capture_lists_each_generation_and_describes_the_latest() {
+    let mut replacement = timed_pool("pool", "remote");
+    replacement["engine"]["hardware"] = json!("gb300_sxm");
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 40.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [request("old", "local", 0.0, 10), request("new", "remote", 10.0, 1)],
+        "events": [{ "at_ms": 5.0, "type": "pool_add", "graceful": true, "pool": replacement }],
+        "capture": { "enabled": true, "include_aisim_pool_captures": true }
+    }))
+    .unwrap();
+    let tel = run_simulation(cfg).unwrap().telemetry.unwrap();
+    let capture = &tel.pool_telemetry["pool"];
+    let generations: Vec<_> = capture
+        .generations
+        .iter()
+        .map(|g| (g.generation, g.region.as_str(), g.hardware.as_str()))
+        .collect();
+    assert_eq!(
+        generations,
+        vec![(1, "local", "h100_sxm"), (2, "remote", "gb300_sxm")]
+    );
+    assert_eq!(
+        (capture.region.as_str(), capture.hardware.as_str()),
+        ("remote", "gb300_sxm")
+    );
+}
+
+#[test]
+fn the_builtin_router_rejects_an_unknown_policy() {
+    let mut cfg: FleetSimConfig = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("pool", "local")]
+    }))
+    .unwrap();
+    cfg.routing.policy = "least_latency".into();
+    let error = run_simulation(cfg).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unknown routing.policy \"least_latency\""),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn malformed_events_are_rejected_at_load() {
+    for (event, message) in [
+        (
+            json!({ "at_ms": 2.0, "type": "pool_scale", "pool_id": "pool", "replicas": 0 }),
+            "replicas must be at least 1",
+        ),
+        (
+            json!({ "at_ms": 2.0, "duration_ms": 0.0, "type": "pool_outage", "pool_id": "pool" }),
+            "duration_ms must be positive",
+        ),
+        (
+            json!({ "at_ms": -1.0, "type": "pool_outage", "pool_id": "pool" }),
+            "at_ms must be finite and non-negative",
+        ),
+    ] {
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 20.0,
+            "pools": [timed_pool("pool", "local")],
+            "events": [event]
+        }))
+        .unwrap();
+        let error = run_simulation(cfg).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+#[test]
+fn trace_rows_with_malformed_fields_are_rejected() {
+    let run = |row: Value| {
+        let mut trace_file = NamedTempFile::with_suffix(".jsonl").unwrap();
+        writeln!(trace_file, "{row}").unwrap();
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 100.0,
+            "pools": [timed_pool("pool", "local")],
+            "trace": { "path": trace_file.path().to_str().unwrap() }
+        }))
+        .unwrap();
+        run_simulation(cfg).map(|out| out.records)
+    };
+    let base = json!({ "timestamp_ms": 0.0, "region": "local", "model": "llama" });
+    let with = |key: &str, value: Value| {
+        let mut row = base.clone();
+        row[key] = value;
+        row
+    };
+
+    // Integral floats are counts.
+    let records = run(with("output_tokens", json!(3.0))).unwrap();
+    assert_eq!(records[0].output_tokens, 3);
+    let records = run(with("hash_ids", json!("[7, 8]"))).unwrap();
+    assert!(records[0].ok);
+
+    let mut missing_timestamp = base.clone();
+    missing_timestamp
+        .as_object_mut()
+        .unwrap()
+        .remove("timestamp_ms");
+    for (row, message) in [
+        (missing_timestamp, "trace row 1: missing arrival timestamp"),
+        (
+            with("timestamp_ms", json!("soon")),
+            "must be a non-negative number",
+        ),
+        (
+            with("output_tokens", json!(2.5)),
+            "output token count 2.5 must be a non-negative integer",
+        ),
+        (
+            with("input_tokens", json!(-4)),
+            "input token count -4 must be a non-negative integer",
+        ),
+        (
+            with("hash_ids", json!([1, "x"])),
+            "hash \"x\" must be a non-negative integer",
+        ),
+        (
+            with("hash_ids", json!([1, 2.5])),
+            "hash 2.5 must be a non-negative integer",
+        ),
+        (
+            with("hash_ids", json!("1, -2")),
+            "hash \"-2\" must be a non-negative integer",
+        ),
+    ] {
+        let error = run(row).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+#[test]
+fn ttft_pays_serialization_and_queueing_on_the_return_link() {
+    // 260 bytes of header and one token take 2.08 ms at 1 Mbit/s.
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 1000.0,
+        "pools": [timed_pool("pool", "local")],
+        "links": [
+            { "from_region": "remote", "to_region": "local", "rtt_ms": 0.0 },
+            { "from_region": "local", "to_region": "remote", "rtt_ms": 0.0, "bandwidth_gbps": 0.001 }
+        ],
+        "requests": [request("a", "remote", 0.0, 1), request("b", "remote", 0.0, 1)]
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    let mut ttfts = Vec::new();
+    for rec in &out.records {
+        let (ttft, e2e) = (rec.ttft_ms.unwrap(), rec.e2e_ms.unwrap());
+        assert!((ttft - e2e).abs() < 1e-9, "{rec:?}");
+        ttfts.push(ttft - rec.first_token_at_ms.unwrap());
+    }
+    ttfts.sort_by(f64::total_cmp);
+    // Each pays 0.05 ms of propagation and 2.08 ms of serialization; the
+    // second leaves the pool 2 ms after the first and waits out its last 0.08 ms.
+    assert!((ttfts[0] - 2.13).abs() < 1e-9, "{ttfts:?}");
+    assert!((ttfts[1] - 2.21).abs() < 1e-9, "{ttfts:?}");
 }

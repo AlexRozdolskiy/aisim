@@ -175,26 +175,37 @@ fn parse_json_row(
         .or_else(|| req_obj.and_then(|r| r.get("request_received_ms")))
         .or_else(|| val.get("arrival_ms"))
         .or_else(|| val.get("timestamp"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+        .with_context(|| format!("trace row {seq}: missing arrival timestamp"))?;
+    let arrival_ms = arrival_ms
+        .as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .with_context(|| {
+            format!("trace row {seq}: arrival timestamp {arrival_ms} must be a non-negative number")
+        })?;
 
-    let input_tokens = arrival
-        .and_then(|a| a.get("input_tokens"))
-        .or_else(|| replay_obj.and_then(|r| r.get("input_length")))
-        .or_else(|| val.get("input_tokens"))
-        .or_else(|| val.get("input_length"))
-        .or_else(|| val.get("isl"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as usize;
+    let input_tokens = json_count(
+        arrival
+            .and_then(|a| a.get("input_tokens"))
+            .or_else(|| replay_obj.and_then(|r| r.get("input_length")))
+            .or_else(|| val.get("input_tokens"))
+            .or_else(|| val.get("input_length"))
+            .or_else(|| val.get("isl")),
+        "input token count",
+        seq,
+    )?
+    .unwrap_or(1) as usize;
 
-    let output_tokens = ground_truth
-        .and_then(|g| g.get("output_tokens"))
-        .or_else(|| req_obj.and_then(|r| r.get("output_tokens")))
-        .or_else(|| val.get("output_tokens"))
-        .or_else(|| val.get("output_length"))
-        .or_else(|| val.get("osl"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as usize;
+    let output_tokens = json_count(
+        ground_truth
+            .and_then(|g| g.get("output_tokens"))
+            .or_else(|| req_obj.and_then(|r| r.get("output_tokens")))
+            .or_else(|| val.get("output_tokens"))
+            .or_else(|| val.get("output_length"))
+            .or_else(|| val.get("osl")),
+        "output token count",
+        seq,
+    )?
+    .unwrap_or(1) as usize;
 
     let raw_model = arrival
         .and_then(|a| a.get("model"))
@@ -247,10 +258,13 @@ fn parse_json_row(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let max_tokens = arrival
-        .and_then(|a| a.get("max_tokens"))
-        .or_else(|| val.get("max_tokens"))
-        .and_then(Value::as_u64);
+    let max_tokens = json_count(
+        arrival
+            .and_then(|a| a.get("max_tokens"))
+            .or_else(|| val.get("max_tokens")),
+        "max_tokens",
+        seq,
+    )?;
 
     let stream = arrival
         .and_then(|a| a.get("stream"))
@@ -281,20 +295,24 @@ fn parse_json_row(
         .or_else(|| val.get("input_sequence_hashes"))
         .or_else(|| val.get("prefix_hashes"))
         .or_else(|| val.get("hash_ids"))
-        .map(parse_json_u64_list)
+        .map(|v| parse_json_u64_list(v, seq))
+        .transpose()?
         .unwrap_or_default();
 
-    let trace_block_size = replay_obj
-        .and_then(|r| r.get("trace_block_size"))
-        .or_else(|| val.get("trace_block_size"))
-        .or_else(|| val.get("prefix_block_tokens"))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .filter(|&v| v > 0)
-        .or_else(|| {
-            (!prefix_hashes.is_empty())
-                .then_some(cfg.prefix_block_tokens.unwrap_or(prefix_block_tokens))
-        });
+    let trace_block_size = json_count(
+        replay_obj
+            .and_then(|r| r.get("trace_block_size"))
+            .or_else(|| val.get("trace_block_size"))
+            .or_else(|| val.get("prefix_block_tokens")),
+        "trace block size",
+        seq,
+    )?
+    .map(|v| v as usize)
+    .filter(|&v| v > 0)
+    .or_else(|| {
+        (!prefix_hashes.is_empty())
+            .then_some(cfg.prefix_block_tokens.unwrap_or(prefix_block_tokens))
+    });
 
     let request_params = arrival
         .and_then(|a| a.get("request_params"))
@@ -348,44 +366,51 @@ fn parse_request_params(raw: &str) -> Option<BTreeMap<String, Value>> {
     serde_json::from_str::<BTreeMap<String, Value>>(trimmed).ok()
 }
 
-fn parse_u64_list_str(raw: &str) -> Vec<u64> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let mut val: u64 = 0;
-            let mut overflow = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                let d = u64::from(bytes[i] - b'0');
-                match val.checked_mul(10).and_then(|v| v.checked_add(d)) {
-                    Some(v) => val = v,
-                    None => overflow = true,
-                }
-                i += 1;
-            }
-            if !overflow {
-                out.push(val);
-            }
-        } else {
-            i += 1;
-        }
+/// A non-negative integer count; integral floats such as `256.0` are accepted.
+fn json_count(val: Option<&Value>, field: &str, seq: usize) -> Result<Option<u64>> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-    out
+    if let Some(n) = val.as_u64() {
+        return Ok(Some(n));
+    }
+    match val.as_f64() {
+        Some(f) if f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 => Ok(Some(f as u64)),
+        _ => bail!("trace row {seq}: {field} {val} must be a non-negative integer"),
+    }
 }
 
-fn parse_json_u64_list(val: &Value) -> Vec<u64> {
+/// Parse a list written as a string, such as `"[1, 2, 3]"` or `"1 2 3"`.
+fn parse_u64_list_str(raw: &str, seq: usize) -> Result<Vec<u64>> {
+    raw.split(|c: char| c == ',' || c == '[' || c == ']' || c.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| {
+            tok.parse::<u64>().with_context(|| {
+                format!("trace row {seq}: hash {tok:?} must be a non-negative integer")
+            })
+        })
+        .collect()
+}
+
+fn parse_json_u64_list(val: &Value, seq: usize) -> Result<Vec<u64>> {
     if let Some(arr) = val.as_array() {
         arr.iter()
-            .filter_map(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_i64().map(|n| n as u64))
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            .map(|v| match v.as_str() {
+                Some(s) => s.parse::<u64>().with_context(|| {
+                    format!("trace row {seq}: hash {s:?} must be a non-negative integer")
+                }),
+                None => json_count(Some(v), "hash", seq)?
+                    .with_context(|| format!("trace row {seq}: hash list contains null")),
             })
             .collect()
     } else if let Some(s) = val.as_str() {
-        parse_u64_list_str(s)
+        parse_u64_list_str(s, seq)
+    } else if val.is_null() {
+        Ok(Vec::new())
     } else {
-        Vec::new()
+        bail!("trace row {seq}: hash list {val} must be an array or string")
     }
 }
