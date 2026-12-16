@@ -93,6 +93,19 @@ impl OpMemo {
         self.results.len() + self.stage_children.len()
     }
 
+    /// The global token count and eager lane of `ctx` that the op at `index`
+    /// of `list` reads: `(None, false)` when its price depends on neither.
+    fn step_inputs(&self, list: OpList, index: usize, ctx: &RuntimeContext) -> (Option<u32>, bool) {
+        let list = list as usize;
+        let global = self.global_sensitive[list][index]
+            .then_some(ctx.global_num_tokens)
+            .flatten();
+        (
+            global,
+            self.eager_lane_sensitive[list][index] && ctx.eager_decode,
+        )
+    }
+
     /// The entry key of the op at `index` of `list` with its field at `value`.
     fn key(list: OpList, index: usize, value: u32) -> u64 {
         debug_assert!(index < 1 << 31, "op index {index}");
@@ -112,10 +125,7 @@ impl OpMemo {
         let Some(field) = self.fields[list as usize].get(index).copied().flatten() else {
             return query();
         };
-        let global = self.global_sensitive[list as usize][index]
-            .then_some(ctx.global_num_tokens)
-            .flatten();
-        let eager = self.eager_lane_sensitive[list as usize][index] && ctx.eager_decode;
+        let (global, eager) = self.step_inputs(list, index, ctx);
         self.results.get_or_price(
             db,
             (Self::key(list, index, field.of(ctx)), global, eager),
@@ -342,8 +352,8 @@ pub(crate) fn draft_phase_global_tokens(
     full: Option<u32>,
     phase_full: Option<u32>,
 ) -> Option<u32> {
-    if op.name().starts_with("draft_") {
-        phase_full.or(full)
+    if phase_full.is_some() && op.name().starts_with("draft_") {
+        phase_full
     } else {
         full
     }
@@ -637,15 +647,10 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
-    // Keep attention-only walks, ragged ADP steps, and plans with within-step sharing on their existing path.
+    // Keep attention-only walks and plans with within-step sharing on their existing path.
     let row = op_memo
-        .filter(|_| {
-            !only_generation_attention
-                && ctx.global_num_tokens.is_none()
-                && !ctx.eager_decode
-                && plan.is_some_and(|p| p.query_slots() == 0)
-        })
-        .map(|memo| memo.decode_row(ctx));
+        .filter(|_| !only_generation_attention && plan.is_some_and(|p| p.query_slots() == 0))
+        .map(|op_memo| (op_memo, op_memo.decode_row(ctx)));
     let mut total = 0.0_f64;
     for (index, op) in ops.iter().enumerate() {
         if only_generation_attention && !op.is_generation_attention() {
@@ -660,7 +665,13 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
             ..*ctx
         };
         let price = || shared_query(op_memo, db, OpList::Generation, index, op, &ctx, past);
-        let result = match row.as_ref().and_then(|row| row[index].as_ref()) {
+        // Ops that read a ragged step's global count or the eager lane are priced per step.
+        let slot = row.as_ref().and_then(|(op_memo, row)| {
+            row[index]
+                .as_ref()
+                .filter(|_| op_memo.step_inputs(OpList::Generation, index, &ctx) == (None, false))
+        });
+        let result = match slot {
             Some(slot) => Cow::Borrowed(slot.get_or_price(db, price)?),
             None => memo.query(index, price)?,
         };
@@ -930,6 +941,152 @@ mod tests {
         let row = |batch| memo.decode_row(&generation_op_runtime(batch, 1, 512, 1.0, 0, None));
         let rows: Vec<_> = (1..=256).map(row).collect();
         assert!(Arc::ptr_eq(&rows[0], &row(1)));
+    }
+
+    /// Each op's result in one decode walk of `ops` at `ctx`, and whether
+    /// the decode row lent it.
+    fn decode_walk(
+        ops: &[Op],
+        op_memo: &OpMemo,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+    ) -> Vec<(bool, PerformanceResult)> {
+        let mut results = Vec::new();
+        run_generation_ops_step_planned(
+            ops,
+            Some(&OpListPlan::new(ops)),
+            Some(op_memo),
+            db,
+            ctx,
+            ctx.s - 1,
+            None,
+            false,
+            |_, _, result| results.push((matches!(result, Cow::Borrowed(_)), result.into_owned())),
+        )
+        .unwrap();
+        results
+    }
+
+    #[test]
+    fn ragged_decode_walks_price_only_global_ops_off_the_row() {
+        use crate::common::enums::{DatabaseMode, MoeQuantMode, TransferPolicy};
+        use crate::operators::MoeOp;
+
+        let db = PerfDatabase::load_resolved(
+            &crate::test_systems::path(""),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            4,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        moe.attention_dp_size = 4;
+        let ops = [
+            Op::Gemm(GemmOp::new("gemm", 1024, 1024, GemmQuantMode::Bfloat16)),
+            Op::Moe(moe),
+        ];
+        let op_memo = OpMemo::new(16, &[], &ops);
+        let at = |global_num_tokens| RuntimeContext {
+            global_num_tokens,
+            ..generation_op_runtime(4, 1, 1024, 1.0, 0, None)
+        };
+        let uniform = decode_walk(&ops, &op_memo, &db, &at(None));
+        let ragged = decode_walk(&ops, &op_memo, &db, &at(Some(8204)));
+        assert!(uniform.iter().all(|(from_row, _)| *from_row));
+        // The GEMM ignores the gathered count, so the row still prices it.
+        assert_eq!(ragged[0], uniform[0]);
+        let gathered = ops[1].query_with_decode_history(&db, &at(Some(8204)), 1023);
+        assert_eq!(ragged[1], (false, gathered.unwrap()));
+        assert_ne!(ragged[1].1, uniform[1].1);
+    }
+
+    #[test]
+    fn eager_decode_walks_price_only_eager_lane_ops_off_the_row() {
+        use crate::common::enums::{DatabaseMode, MoeQuantMode, TransferPolicy};
+        use crate::operators::MoeOp;
+
+        // The masked-graph MoE prices 10 ms on its graph lane and 20 ms eager.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = write_energy_systems_root(tmp.path());
+        write_parquet(
+            &data.join("gemm_perf.parquet"),
+            &[
+                Col::Str("gemm_dtype", vec!["bfloat16"]),
+                Col::I64("m", vec![4]),
+                Col::I64("n", vec![1024]),
+                Col::I64("k", vec![1024]),
+                Col::F64("latency", vec![1.0]),
+                Col::F64("power", vec![100.0]),
+            ],
+        );
+        write_parquet(
+            &data.join("moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["nvfp4"; 2]),
+                Col::I64("num_tokens", vec![4; 2]),
+                Col::I64("hidden_size", vec![64; 2]),
+                Col::I64("inter_size", vec![64; 2]),
+                Col::I64("topk", vec![2; 2]),
+                Col::I64("num_experts", vec![4; 2]),
+                Col::I64("moe_tp_size", vec![1; 2]),
+                Col::I64("moe_ep_size", vec![1; 2]),
+                Col::Str("distribution", vec!["uniform"; 2]),
+                Col::Str(
+                    "kernel_source",
+                    vec![
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_eager",
+                    ],
+                ),
+                Col::F64("latency", vec![10.0, 20.0]),
+            ],
+        );
+        let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+            .unwrap()
+            .with_mode(DatabaseMode::Silicon, TransferPolicy::default());
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            1,
+            MoeQuantMode::Nvfp4,
+            "uniform",
+        );
+        moe.moe_kernel_source = Some("flashinfer_masked_nvfp4_graph".into());
+        let ops = [
+            Op::Gemm(GemmOp::new("gemm", 1024, 1024, GemmQuantMode::Bfloat16)),
+            Op::Moe(moe),
+        ];
+        let op_memo = OpMemo::new(16, &[], &ops);
+        let at = |eager_decode| RuntimeContext {
+            eager_decode,
+            ..generation_op_runtime(4, 1, 1024, 1.0, 0, None)
+        };
+        let graph = decode_walk(&ops, &op_memo, &db, &at(false));
+        let eager = decode_walk(&ops, &op_memo, &db, &at(true));
+        assert!(graph.iter().all(|(from_row, _)| *from_row));
+        assert_eq!(graph[1].1.latency_ms, 10.0);
+        // The GEMM has no eager lane, so the row still prices it.
+        assert_eq!(eager[0], graph[0]);
+        assert!(!eager[1].0);
+        assert_eq!(eager[1].1.latency_ms, 20.0);
     }
 
     #[test]
