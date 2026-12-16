@@ -440,16 +440,46 @@ def _disaggregated_candidate(snapshot: Path | None):
     return candidate
 
 
-def test_packed_decode_capacity_uses_validated_version_without_local_policy(tmp_path):
+def _packed_without_policy(tmp_path, worker):
     current = resolve_query_version(_SYSTEM, "vllm", "current")
     custom = tmp_path / "systems"
     custom.mkdir()
     for entry in Path(default_systems_path()).iterdir():
         if entry.name != "query_versions.yaml":
             (custom / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-    model = _native("decode", systems_paths=(str(custom),), backend_version=current)
-    packed = _moved(_calibrate(model, "decode"), tmp_path, "decode", include_perf_db=True)
+    model = _native(worker, systems_paths=(str(custom),), backend_version=current)
+    packed = _moved(_calibrate(model, worker), tmp_path, worker, include_perf_db=True)
     assert not (packed / "perf_db" / "systems" / "query_versions.yaml").exists()
+    return current, packed
+
+
+def test_packed_agg_capacity_in_mixed_mode_search(tmp_path):
+    from aisim.sweeper.config import SmartSearchConfig, Workload
+    from aisim.sweeper.search_space import enumerate_branches
+
+    current, packed = _packed_without_policy(tmp_path, "aggregated")
+
+    def branches(version):
+        space = SearchSpace(
+            model_name=_MODEL,
+            hardware_sku=_SYSTEM,
+            deployment_mode=["agg", "disagg"],
+            gpu_budget=2,
+            backend=["vllm"],
+            backend_version=version,
+            role_estimator_controls={"agg": {"estimator_config": {"state_snapshot": {"path": str(packed)}}}},
+        )
+        workload = Workload(isl=128, osl=16, concurrency=4, request_count=8)
+        config = SmartSearchConfig(search_space=space, workload=workload)
+        return {branch.deployment_mode: branch.parallel_configs for branch in enumerate_branches(config)}
+
+    literal = branches(current)
+    assert set(literal) == {"agg", "disagg"}
+    assert branches("current") == literal
+
+
+def test_packed_decode_capacity_uses_validated_version_without_local_policy(tmp_path):
+    current, packed = _packed_without_policy(tmp_path, "decode")
 
     raw = _request(packed, mode="disaggregated", role="decode")
     raw["engine"].update(backend="vllm", backend_version=current)
@@ -882,6 +912,61 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
     raw["engine"]["workers"]["aggregated"]["parallelism"]["tensor"] = 1
     with pytest.raises((ValidationError, ValueError), match=r"uses 2 GPUs per replica"):
         _space(raw)
+
+
+def test_snapshot_alias_sizes_host_offload_with_hardware_only_policy(tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # Gemma 4 has release-dependent cache geometry. Supply a small local model
+    # and an explicit transfer size to isolate the decode worker's host cache.
+    checkpoint = tmp_path / "gemma"
+    checkpoint.mkdir()
+    name = str(checkpoint)
+    config = dict(
+        architectures=["Gemma4ForConditionalGeneration"],
+        hidden_size=1024,
+        intermediate_size=2048,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=256,
+        vocab_size=1024,
+        max_position_embeddings=8192,
+        layer_types=["full_attention"] * 2,
+        global_head_dim=128,
+        num_global_key_value_heads=2,
+        attention_k_eq_v=False,
+        sliding_window=128,
+        per_layer_config={str(i): {"head_dim": 128, "num_key_value_heads": 8} for i in range(2)},
+    )
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    model = _planner(
+        "decode", kinds=("decode",), model=name, system=_SYSTEM, backend_version="0.32.0", tp=1, pp=1, attention_dp=1
+    )
+    snapshot = _moved(model, tmp_path, "decode", include_perf_db=False)
+    raw = _request(snapshot, mode="disaggregated", role="decode")
+    engine = raw["engine"]
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
+    engine.update(
+        model=name,
+        backend="vllm",
+        systems_paths=[str(hardware)],
+        kv_transfer={"bandwidth_gb_per_second": 50, "bytes_per_token": 8192},
+    )
+    workers = engine["workers"]
+    workers["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    workers["decode"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    for worker in workers.values():
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}}
+    workers["decode"]["kv_cache"].update(host_offload={"num_host_blocks": 1024}, bytes_per_token="auto")
+    for version in ("0.32.0", "current"):
+        engine["backend_version"] = version
+        prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.decode_engine_args["kv_cache_bytes_per_token"] == 8192
 
 
 def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):

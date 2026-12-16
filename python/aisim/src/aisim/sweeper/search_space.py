@@ -525,6 +525,18 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
+def _capacity_version(search_space, role: str, requested: str | None) -> str | None:
+    # Packed roots need not include the policy that validated the alias.
+    # Ordinary estimators still resolve the request under their own policy.
+    if requested in ("current", "previous", "next"):
+        snapshot = search_space.state_snapshot_role(role)
+        if snapshot is not None and snapshot.packed_root is not None:
+            saved = snapshot.identity.get("backend_version")
+            if saved not in (None, "unknown"):
+                return saved
+    return requested
+
+
 def _heterogeneous_disagg_configs(
     search_space,
     *,
@@ -712,16 +724,6 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
-        # A packed root may not carry the request's version policy. Its alias
-        # was validated against the saved release before sizing this role.
-        role_version = backend_version
-        if backend_version in ("current", "previous", "next"):
-            snapshot = search_space.state_snapshot_role(role)
-            if snapshot is not None and snapshot.packed_root is not None:
-                saved = snapshot.identity.get("backend_version")
-                if saved not in (None, "unknown"):
-                    role_version = saved
-
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -736,7 +738,7 @@ def _heterogeneous_disagg_configs(
                 ),
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
-                backend_version=role_version,
+                backend_version=_capacity_version(search_space, role, backend_version),
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
@@ -1035,13 +1037,16 @@ def _legal_parallel_configs(
     role = "agg" if deployment_mode == "agg" else "prefill"
     choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
     bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
+    version = search_space.requested_backend_version(backend)
+    if deployment_mode == "agg":
+        version = _capacity_version(search_space, role, version)
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
         gpu_budget=search_space.gpu_budget,
         deployment_mode=deployment_mode,
         backend=backend,
-        backend_version=search_space.requested_backend_version(backend),
+        backend_version=version,
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),

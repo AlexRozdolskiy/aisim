@@ -1336,6 +1336,7 @@ def _worker_engine_args(
             "aic_dcp_size",
         ):
             payload.pop(name, None)
+    cache_engine = engine
     if worker.timing.type == "default" and engine.workers.encoder is None:
         from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
@@ -1418,6 +1419,9 @@ def _worker_engine_args(
                 roots=timing.systems_paths or engine.systems_paths,
                 role=role,
             )
+            # This worker's cache geometry must use the validated version
+            # even when the hardware policy has no local operation tables.
+            cache_engine = engine.model_copy(update={"backend_version": timing_config["backend_version"]})
 
         # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
         # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
@@ -1462,7 +1466,7 @@ def _worker_engine_args(
     host_offload = cache.host_offload
     if host_offload is not None or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
-            engine,
+            cache_engine,
             worker,
             cache.bytes_per_token,
             role=role,
