@@ -3,6 +3,8 @@
 
 """Role composition, search, saved replay and native P/D execution contracts."""
 
+import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from aisim.sweeper.sample import unroll_sample
 from aisim.sweeper.sampler import RandomBranchSampler
 from aisim.sweeper.search_space import RunnerIncompatibleError, enumerate_branches
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 COMBINATIONS = [
     ("aggregated", ("aggregated",)),
@@ -109,6 +112,29 @@ def test_saved_afd_search_does_not_invent_ordinary_estimator_overrides(mode, afd
     restored = type(smart).model_validate(smart.model_dump(mode="json"))
     assert restored.search_space.afd_roles == smart.search_space.afd_roles
     assert restored.search_space.role_estimator_controls == smart.search_space.role_estimator_controls
+
+
+def test_afd_interval_search_is_rejected_but_fixed_interval_survives_replay_compilation():
+    raw = recommendation("aggregated", ("aggregated",))
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["scheduler"] = {"prefill_decode_interval": {"choices": [0, 4]}}
+    with pytest.raises(ValidationError, match="prefill_decode_interval search is unsupported for AFD"):
+        CoreRecommendationConfig.model_validate(raw)
+
+    worker["scheduler"]["prefill_decode_interval"] = 4
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    (branch,) = enumerate_branches(smart, max_seq_len=2048)
+    suggestion = RandomBranchSampler(branch, seed=7).suggest(1)[0]
+    sample = unroll_sample(
+        search_space=smart.search_space, selection=suggestion.selection, parallel_config=suggestion.parallel_config
+    )
+    deployment = build_backend_deployment(sample, backend_version="0.5.14")
+    spec = ReplaySpec(backend_deployment=deployment, workload=smart.workload.model_dump(), goal={})
+    saved = CorePredictionConfig.model_validate(_candidate_prediction(config, sample, spec, adapter_sections={}))
+    recompiled = prediction_to_replay_spec(saved)
+    execution = _materialize_engine_execution_spec(recompiled, trace_block_size=1, record_per_request=False)
+    assert execution["spec"]["engine"]["rank"]["prefill_decode_interval"] == 4
 
 
 @pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
@@ -426,6 +452,36 @@ def test_afd_worker_accepts_empty_common_parameter_blocks(key):
     CorePredictionConfig.model_validate(raw)
 
 
+@pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
+@pytest.mark.parametrize("scheduler", [None, {}, {"max_sequences": 4}, {"prefill_schedule_interval": 1}])
+def test_afd_recommendation_preserves_omitted_prefill_interval(mode, afd_roles, scheduler):
+    raw = recommendation(mode, afd_roles)
+    if scheduler is not None:
+        for role in afd_roles:
+            raw["engine"]["workers"][role]["scheduler"] = scheduler
+    source = CoreRecommendationConfig.model_validate(raw)
+    restored = CoreRecommendationConfig.model_validate_json(source.model_dump_json())
+    for role in afd_roles:
+        saved_worker = restored.engine.workers.model_dump(mode="json")[role]
+        assert saved_worker.get("scheduler") == scheduler
+
+
+@pytest.mark.parametrize(
+    "config_type,raw_factory,interval",
+    [
+        (CorePredictionConfig, prediction, 2),
+        (CoreRecommendationConfig, recommendation, 2),
+        (CoreRecommendationConfig, recommendation, {"choices": [1]}),
+        (CoreRecommendationConfig, recommendation, {"choices": [1, 2]}),
+    ],
+)
+def test_afd_rejects_vllm_prefill_interval_controls(config_type, raw_factory, interval):
+    raw = raw_factory()
+    raw["engine"]["workers"]["decode"]["scheduler"] = {"prefill_schedule_interval": interval}
+    with pytest.raises(ValidationError, match="vLLM scheduling controls are unsupported"):
+        config_type.model_validate(raw)
+
+
 @pytest.mark.parametrize("missing", ["prefill", "decode"])
 def test_pd_requires_both_roles(missing):
     raw = prediction()
@@ -702,6 +758,220 @@ def test_native_afd_topology_drives_both_timing_and_gpu_accounting():
     assert second["decode_gpus_per_worker"] == 24
     assert second["duration_ms"] == first["duration_ms"]  # same actual pass geometry while underloaded
     assert first["completed_requests"] == second["completed_requests"] == 4
+
+
+@pytest.mark.parametrize("window,expected", [(None, None), ("max", 40960), (1154, 1154)])
+@pytest.mark.parametrize("mode,roles", COMBINATIONS)
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected, mode, roles, serialization):
+    raw = prediction(mode, roles)
+    raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
+    raw["engine"].pop("context_length")
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    config = CorePredictionConfig.model_validate(raw)
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    assert ("context_length" in config.engine.model_fields_set) == (window is not None)
+    spec = prediction_to_replay_spec(config)
+    for role in roles:
+        assert spec.backend_deployment.performance_model_metadata[role]["context_length"] == expected
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("window", [None, "max"])
+@pytest.mark.parametrize("home_relative", [False, True])
+def test_predict_afd_reuses_resolved_local_checkpoint_context(
+    mode, roles, window, home_relative, tmp_path, monkeypatch
+):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    bundled = Path(__file__).parents[2] / "python/aisim/src/aisim_core/model_configs/Qwen--Qwen3-30B-A3B_config.json"
+    model_config = json.loads(bundled.read_text())
+    # Distinguish this checkpoint from the bundled model's 40960-token ceiling.
+    model_config["max_position_embeddings"] = 64
+    (checkpoint / "config.json").write_text(json.dumps(model_config))
+
+    def unexpected_lookup(model):
+        pytest.fail("AFD must use the context from its already resolved model facts")
+
+    monkeypatch.setattr("aisim.compiler.resolve_model_context_length", unexpected_lookup)
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"].update(
+        model=f"~/{os.path.relpath(checkpoint, Path.home())}" if home_relative else str(checkpoint),
+        database_mode="SOL",
+        systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+    )
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    config = CorePredictionConfig.model_validate(raw)
+    restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    spec = prediction_to_replay_spec(restored)
+    for role in roles:
+        metadata = spec.backend_deployment.performance_model_metadata[role]
+        assert metadata["context_length"] == (None if window is None else 64)
+        if window is None:
+            assert metadata["default_context_length"] == 64
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(spec)
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 4
+    assert report.metrics["total_output_tokens"] == 16
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("chunk_size,initial_admissions", [(None, 4), (1024, 1)])
+def test_native_afd_omitted_window_preserves_cold_prefill_batching(chunk_size, initial_admissions):
+    raw = prediction("aggregated", ("aggregated",))
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=1024, output_tokens=128)
+    raw["traffic"]["load"]["concurrency"] = 4
+    if chunk_size is not None:
+        raw["engine"]["workers"]["aggregated"]["afd"]["chunked_prefill_size"] = chunk_size
+    config = CorePredictionConfig.model_validate(raw)
+    restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    spec = prediction_to_replay_spec(restored)
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
+        )
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 4
+    assert report.metrics["total_output_tokens"] == 4 * 128
+    native = report.metadata["native_report"]
+    assert sum(record["first_admit_ms"] == 0 for record in native["per_request"]) == initial_admissions
+    # Restoring batching must keep the workload-sized reservation.
+    expected_gib = 18 * (1024 + 128) * (48 * 2 * 4 * 128 * 2) / (1 << 30)
+    for phase in ("prefill", "decode"):
+        memory = native["afd_memory"]["aggregated"]["pools"][phase]
+        assert memory["attention"]["components_gib_per_gpu"]["kvcache"] == expected_gib
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
+@pytest.mark.parametrize("at_limit", [False, True])
+def test_predict_afd_omitted_window_enforces_model_ceiling(role, at_limit):
+    # Qwen3-30B-A3B's bundled model maximum is 40960. Include SGLang's
+    # role-specific reserved positions when testing its public boundary.
+    input_tokens = 40953 if role != "decode" else 40957
+    raw = prediction("aggregated" if role == "aggregated" else "disaggregated", (role,))
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=input_tokens + (not at_limit), output_tokens=1)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    if at_limit:
+        execution = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=False)
+        descriptor = execution["spec"]["engine"]
+        rank = (descriptor if role == "aggregated" else descriptor[role])["rank"]
+        assert rank["max_model_len"] is None
+    else:
+        with pytest.raises(InvalidRunnerError, match=f"AFD {role} context_length=40960 cannot hold") as error:
+            _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=False)
+        assert "Reduce the workload" in str(error.value)
+        assert "or use 'max'" not in str(error.value)
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_native_afd_prefill_omitted_window_preserves_reference_admission_range():
+    import json
+
+    from aisim import _runtime
+
+    raw = prediction()
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=32, output_tokens=4)
+    raw["traffic"]["load"]["concurrency"] = 1
+    raw["traffic"]["stop"]["requests"] = 1
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    execution = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    rank = execution["spec"]["engine"]["prefill"]["rank"]
+    # A native spec may use traffic lengths independent of reference timing.
+    assert rank["max_model_len"] is None
+    rank["timing_model"]["config"].update(isl=16, osl=128)
+    report = json.loads(_runtime.run_replay_json(json.dumps(execution)))
+    assert report["completed_requests"] == 1
+    assert report["total_input_tokens"] == 32
+    assert report["total_output_tokens"] == 4
+    assert report["per_request"][0]["terminal_status"] == "completed"
+
+
+@pytest.mark.parametrize("mode,roles", COMBINATIONS + [("aggregated", ()), ("disaggregated", ())])
+@pytest.mark.parametrize("window", [None, "max", 2048])
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_prediction_adapters_receive_default_context_length(mode, roles, window, serialization):
+    from aisim.predict import compile_prediction_adapters
+    from aisim.sweeper.provider import AdapterReplaySpec
+
+    class Adapter:
+        def compile_prediction(self, raw, context):
+            return AdapterReplaySpec(config={"context_length": context.engine["context_length"]})
+
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    config = CorePredictionConfig.model_validate(raw)
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    replays = compile_prediction_adapters(config, {"router": {}}, {"test.router": Adapter()}, stack="test")
+    assert replays["test.router"].config["context_length"] == ("max" if window is None else window)
+    assert ("context_length" in config.engine.model_dump()) == (not roles or window is not None)
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("input_tokens,output_tokens", [(16, 1), (16, 4), (1024, 128)])
+def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tokens, output_tokens):
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"]["database_mode"] = "SOL"
+    raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
+    raw["traffic"]["source"].update(input_tokens=input_tokens, output_tokens=output_tokens)
+    if input_tokens == 1024:
+        # The public AFD guide's topology and workload, using analytical SOL
+        # timing rather than measured tables. This is lifecycle evidence.
+        raw["traffic"]["load"]["concurrency"] = 16
+        raw["traffic"]["stop"]["requests"] = 32
+        for role in roles:
+            raw["engine"]["workers"][role]["afd"].update(n_a_nodes=2, n_f_nodes=4, a_batch_size=64)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    for role in roles:
+        assert spec.backend_deployment.performance_model_metadata[role]["context_length"] is None
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
+        )
+    finally:
+        runner.close()
+    requests = raw["traffic"]["stop"]["requests"]
+    assert report.metrics["completed_requests"] == requests
+    assert report.metrics["total_output_tokens"] == requests * output_tokens
+    native = report.metadata["native_report"]
+    assert len(native["per_request"]) == requests
+    assert all(record["terminal_status"] == "completed" for record in native["per_request"])
+    assert all(record["output_length"] == output_tokens for record in native["per_request"])
+    # The scheduler's reserved positions must not inflate KV reservations.
+    # Qwen3-30B-A3B: 48 layers * K/V * 4 KV heads * 128 head width * fp16.
+    kv_bytes_per_token = 48 * 2 * 4 * 128 * 2
+    for role in roles:
+        batch_size = raw["engine"]["workers"][role]["afd"]["a_batch_size"]
+        expected_gib = batch_size * (input_tokens + output_tokens) * kv_bytes_per_token / (1 << 30)
+        pools = native["afd_memory"][role]["pools"]
+        for phase in ("prefill", "decode") if role == "aggregated" else (role,):
+            assert pools[phase]["attention"]["components_gib_per_gpu"]["kvcache"] == expected_gib
 
 
 def test_native_afd_backend_is_validated_before_model_loading():
@@ -1590,6 +1860,7 @@ def test_common_afd_timing_and_search_domains_survive_saved_prediction():
     )
     restored = prediction_to_replay_spec(CorePredictionConfig.model_validate(saved))
     restored_meta = restored.backend_deployment.performance_model_metadata["aggregated"]
+    assert restored.backend_deployment.agg_engine_args["max_num_seqs"] == suggestion.selection["agg_max_num_seqs"]
     assert restored_meta["quant"] == meta["quant"]
     assert restored_meta["estimator"]["database_mode"] == "SOL"
 

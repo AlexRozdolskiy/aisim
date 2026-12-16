@@ -101,8 +101,8 @@ not enable it.
 it. A runner must opt in before accepting a role with `kvcr.g3`, including
 support for serialized `Disk` residency events.
 
-`supports_kv_connector` defaults to `False`, and the built-in engine factory
-does not set it. A runner must opt in before accepting a role with
+`supports_kv_connector` defaults to `False`; the built-in engine factory sets
+it. A runner must opt in before accepting a role with
 `engine.kv_connector`: its pass driver has to call each rank connector's
 `start_load` before a pass's forward and, when that call returned `true`,
 `wait_for_save` after it, in online execution.

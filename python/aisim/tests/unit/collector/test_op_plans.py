@@ -18,6 +18,7 @@ import csv
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -28,6 +29,9 @@ from collector import skips
 from collector.case_generator import without_models
 from collector.op_plans import OP_PLANS, GemmCase, ModuleCase, OpPlan, _Run, _runners, plan, summarize
 from collector.provenance import case_plan_hash
+
+from aisim_core.sdk.hf_model_files import ModelFileCache, load_manifest
+from tests.private_configs import require_private_configs
 
 pytestmark = pytest.mark.unit
 
@@ -176,7 +180,14 @@ def test_packaged_config_fails_loudly_only_for_the_config(monkeypatch, tmp_path)
     assert op_plans._packaged_config("org/model", "hf_quant_config") == {}
     with pytest.raises(FileNotFoundError, match="org/missing has no packaged config.json"):
         op_plans._packaged_config("org/missing")
+    # A model AISim does not distribute is read from its download, which also says it has no side-car.
+    _download("org/downloaded", {"max_position_embeddings": 8192}, absent=["hf_quant_config.json"])
+    assert op_plans._max_position("org/downloaded") == 8192
+    assert op_plans._packaged_config("org/downloaded", "hf_quant_config") == {}
+    with pytest.raises(FileNotFoundError, match="run `aisim data fetch --category model-config`"):
+        op_plans._packaged_config("org/neither")
     (tmp_path / "org--broken_config.json").write_text("{not json")
+    monkeypatch.setattr(op_plans, "_manifest_models", frozenset)  # only the directory's files count here
     with pytest.raises(ValueError):
         op_plans._expand_deepep()
 
@@ -371,9 +382,13 @@ def test_msa_skips_keep_each_backends_precisions(op):
         assert (combos("trtllm", sm), combos("vllm", sm), combos("sglang", sm)) == (trtllm, vllm, sglang), sm
 
 
+def _op_cases(op, model_path):
+    return [case for case in OP_PLANS[op].expand() if case.model_path == model_path]
+
+
 def test_msa_plan_times_the_model_shards_on_the_long_context_grid():
-    cases = OP_PLANS["msa_context_module"].expand()
-    assert {case.model_path for case in cases} == {"MiniMaxAI/MiniMax-M3"}
+    cases = _op_cases("msa_context_module", "MiniMaxAI/MiniMax-M3")
+    assert cases
     # MiniMax-M3's 64 heads at TP 1 to 16.
     assert {case.num_heads for case in cases} == {64, 32, 16, 8, 4}
     dsa = {
@@ -383,8 +398,21 @@ def test_msa_plan_times_the_model_shards_on_the_long_context_grid():
     }
     # Both 1M-context models share the long-context grid.
     assert {(case.batch_size, case.seq_len, case.prefix_len) for case in cases} == dsa
-    decode = {(case.batch_size, case.seq_len) for case in OP_PLANS["msa_generation_module"].expand()}
+    decode = {(case.batch_size, case.seq_len) for case in _op_cases("msa_generation_module", "MiniMaxAI/MiniMax-M3")}
     assert {(b, s) for b in (1, 2, 4) for s in (262144, 524288, 1048575)} <= decode
+
+
+def test_msa_plan_carries_the_qsa_rows_of_the_shared_op():
+    """Qwen3.8-Flash-Next shares the MSA module op with its own per-rank shard axis."""
+    for op in ("msa_context_module", "msa_generation_module"):
+        cases = _op_cases(op, "Qwen/Qwen3.8-Flash-Next")
+        assert cases, op
+        # 24 native query heads at TP 1/2/4/8 — heads the shared grid does not carry.
+        assert {case.num_heads for case in cases} == {24, 12, 6, 3}
+        # The QSA layer and its KV stay bf16 in both artifacts.
+        assert {(case.compute_dtype, case.kv_cache_dtype, case.gemm_type) for case in cases} == {
+            ("bfloat16", "bfloat16", "bfloat16")
+        }
 
 
 def test_trtllm_msa_times_a_thinned_prefix_grid_up_to_16k_where_it_runs_the_triton_reference():
@@ -535,6 +563,7 @@ def test_plan_only_reports_op_plans_and_writes_the_table(tmp_path, monkeypatch):
 
 def test_planning_imports_no_framework():
     """--plan-only runs on any CPU: no op plan imports SGLang, vLLM, TensorRT-LLM or torch."""
+    require_private_configs()  # the DeepEP plans read the configuration of every model in the manifest
     script = """
 import sys
 for name in ("sglang", "vllm", "tensorrt_llm", "torch"):
@@ -653,11 +682,60 @@ def test_moe_ep_rows_keep_each_backends_run_arguments():
     ]
 
 
+def _download(model, config, absent=()):
+    """Cache a model's config as ``aisim data fetch --category model-config`` does, through the SDK's own writer."""
+    cache, commit = ModelFileCache(), "0123456789abcdef0123456789abcdef01234567"
+    cache.write(model, commit, "config.json", json.dumps(config).encode())
+    for name in absent:
+        cache.mark_absent(model, commit, name)
+    cache.pin(model, "main", commit)
+
+
+def test_deepep_plan_reads_downloaded_configs_and_stops_when_one_is_missing(monkeypatch, tmp_path):
+    from collector import op_plans
+
+    # A checkout holds no model configuration unless one was restored: here, one MoE model outside the manifest.
+    (tmp_path / "org--packaged_config.json").write_text(
+        json.dumps({"hidden_size": 2048, "num_experts": 64, "moe_topk": 4})
+    )
+    monkeypatch.setattr(op_plans, "_AIC_MODEL_CONFIG_DIR", str(tmp_path))
+    # The planner reads the manifest from the checkout's file, since a framework image may not import the SDK.
+    assert op_plans._manifest_models() == frozenset(load_manifest())
+    first, *others = sorted(op_plans._manifest_models())
+
+    def shapes(op):
+        return [tuple(case) for case in plan(op, "sglang", 100).cases]
+
+    # Nothing is downloaded: the plan stops, naming every model and the download. It never plans fewer shapes.
+    with pytest.raises(FileNotFoundError, match="run `aisim data fetch --category model-config`") as stopped:
+        plan("deepep_ll", "sglang", 100)
+    assert all(model in str(stopped.value) for model in (first, *others))
+
+    # One model is still missing: the plan stops and names that one.
+    for model in others:
+        _download(model, {"hidden_size": 4096})  # a dense model has no DeepEP shape
+    with pytest.raises(FileNotFoundError, match=re.escape(f"No config.json for {first} in {tmp_path}")):
+        plan("deepep_normal", "sglang", 100)
+
+    # Every model is downloaded: the downloaded shape is planned next to the packaged one.
+    _download(first, {"text_config": {"hidden_size": 5120, "num_local_experts": 16, "num_experts_per_tok": 1}})
+    assert shapes("deepep_ll") == shapes("deepep_normal") == [(2048, 64, 4), (5120, 16, 1)]
+
+    # A copy restored into the checkout is read before the download.
+    restored = {"hidden_size": 6144, "num_local_experts": 128, "num_experts_per_tok": 4}
+    (tmp_path / f"{first.replace('/', '--')}_config.json").write_text(json.dumps(restored))
+    assert shapes("deepep_ll") == [(2048, 64, 4), (6144, 128, 4)]
+
+
 def test_deepep_plans_every_packaged_moe_shape_once():
+    require_private_configs()
     for op in ("deepep_ll", "deepep_normal"):
         op_plan = plan(op, "sglang", 100)
         assert op_plan.cases == sorted(set(op_plan.cases))
-        assert len(op_plan.cases) == 25
+        # One shape per packaged checkpoint geometry; Qwen3.8-Flash-Next's
+        # 2560/512-experts/topk-10 row is one of them.
+        assert len(op_plan.cases) == 26
+        assert any((case.hidden_size, case.num_experts, case.topk) == (2560, 512, 10) for case in op_plan.cases)
         assert op_plan.rows == [case._asdict() for case in op_plan.cases]
         assert all(list(row) == ["hidden_size", "num_experts", "topk"] for row in op_plan.rows)
         # The shapes run on every SM: a kernel limit fails its shape at run time.
@@ -693,6 +771,7 @@ def test_plan_table_carries_the_dispatch_of_each_case(tmp_path):
 
 def test_plan_only_report_includes_the_wideep_ops():
     """The WideEP ops have op plans but live in the wideep registries; the report merges them like a run does."""
+    require_private_configs()  # the DeepEP plans read the configuration of every model in the manifest
     script = """
 import json
 from collector.collect import _op_plan_report

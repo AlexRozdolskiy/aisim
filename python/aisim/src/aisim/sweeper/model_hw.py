@@ -53,6 +53,10 @@ from .parallel_enum import (
 # scanned for every MoE model and then filtered by backend/KV feasibility.
 _GQA_MOE_ARCHITECTURES = frozenset({"Qwen3MoeForCausalLM"})
 
+# Backend, public worker role, topology -> rank-local token capacity upper bound.
+# None uses the standard estimate; infinity defers pruning to candidate compilation.
+FixedCapacityResolver = Callable[[str, str, ParallelShape], int | float | None]
+
 
 class NoViableParallelConfig(ValueError):
     """No parallel config can hold the model+sequence within the GPU budget."""
@@ -152,6 +156,7 @@ def parallel_configs_for(
     decode_enable_prefix_caching: bool = False,
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
     the GPU budget and can hold a ``max_seq_len``-token sequence.
@@ -317,6 +322,14 @@ def parallel_configs_for(
                 ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
+        if fixed_capacity_resolver is not None:
+            capacities = {
+                shape: fixed_capacity_resolver(backend, profile_role, shape) for shape in dict.fromkeys(shapes)
+            }
+            if any(value is not None for value in capacities.values()):
+                if any(value is None for value in capacities.values()):
+                    raise ValueError("fixed capacity must resolve every topology of a worker role")
+                return {shape for shape, value in capacities.items() if value > role_seq_len}
         if fixed_tokens is not None:
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(

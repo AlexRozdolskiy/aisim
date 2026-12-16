@@ -771,12 +771,11 @@ def test_training_nextn_requires_verify_widths_in_request_lists():
     assert fpm_learned.training_nextn([[_decode_fpm(2, 100, 0.01)]], nextn=3) == 3
 
 
-def test_trained_depth_must_be_one_a_configuration_accepts():
-    """Configuration validation accepts nextn and MTP depth 0..=5; validate_artifact keeps the loader's u32 bound."""
+def test_trained_depth_must_be_within_the_learned_fpm_range():
     with pytest.raises(ValueError, match=r"nextn must be an integer in \[0, 5\]"):
         fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 6)
     assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 5) == 5
-    for steps in (6, 2**32):
+    for steps in (6, 7, 2**32):
         for width_only in (False, True):
             fpm = _mtp_fpm(1, 50, 0.01, steps=steps)
             if width_only:

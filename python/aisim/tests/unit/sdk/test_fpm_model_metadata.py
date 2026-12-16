@@ -110,6 +110,7 @@ _WRAPPER_KEYS = {
     "Qwen3VLMoeForConditionalGeneration": "text_config",
     "Qwen3_5ForConditionalGeneration": "text_config",
     "Qwen3_5MoeForConditionalGeneration": "text_config",
+    "Qwen4ExpForConditionalGeneration": "text_config",
     "Step3p7FlashForCausalLM": "text_config",
     "Step3p7ForConditionalGeneration": "text_config",
 }
@@ -181,7 +182,7 @@ def test_wrapper_key_problem(document, problem):
 
 
 def test_every_registered_wrapper_refuses_the_other_decoder_key():
-    assert len(_WRAPPER_KEYS) == 17
+    assert len(_WRAPPER_KEYS) == 18
     for wrapper, own in _WRAPPER_KEYS.items():
         other = "llm_config" if own == "text_config" else "text_config"
         assert wrapper_key_problem({"architectures": [wrapper], other: _DECODER}) == (

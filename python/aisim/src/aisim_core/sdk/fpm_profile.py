@@ -327,10 +327,11 @@ def _validate_forward_pass_profile(config_json: str, source: str | None = None) 
     from aisim_core.sdk.models.base import _MODEL_REGISTRY
 
     family = common.ARCHITECTURE_TO_MODEL_FAMILY.get(analytical_architecture, analytical_architecture)
-    # Qwen3.5 emits GDN and NemotronH emits Mamba2, neither of which has an
-    # FPM SOL roofline. This applies to wrapper and decoder profiles alike.
-    # Auto can use direct interpolation; explicit SOL fails during validation.
-    unsupported_sol_graph = family in {"QWEN35", "NEMOTRONH"}
+    # Qwen3.5 and Qwen4-Exp emit GDN (Qwen4-Exp also MSA/QSA) and NemotronH
+    # emits Mamba2, none of which has an FPM SOL roofline. This applies to
+    # wrapper and decoder profiles alike. Auto can use direct interpolation;
+    # explicit SOL fails during validation.
+    unsupported_sol_graph = family in {"QWEN35", "QWEN4EXP", "NEMOTRONH"}
     unsupported_sol_reason = None
     if analytical_architecture == "KimiK31ForConditionalGeneration":
         # The fused decode graph models BF16 convolution state. FP32 uses a

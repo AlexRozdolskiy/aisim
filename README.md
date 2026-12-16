@@ -112,7 +112,7 @@ AISim downloads from Hugging Face in two places, and a token helps in both:
 | Download | Why a token helps |
 |---|---|
 | Operation data and other datasets from `ai-dynamo/aisim-data` | Anonymous downloads are rate limited (HTTP 429). A first download without a token can stall for minutes. |
-| `config.json` (and quantization JSON) of a model AISim does not bundle | A gated model needs a token whose account accepted the model's terms, and anonymous requests can be rate limited. |
+| `config.json` (and quantization JSON) of a model | A gated model needs a token whose account accepted the model's terms, and anonymous requests can be rate limited. |
 
 AISim uses the first token it finds and falls back to anonymous requests when there
 is none:
@@ -128,15 +128,25 @@ is none:
 input and saves it through Hugging Face's own login. AISim never writes the token to
 its own config, logs or output.
 
-**Models AISim does not bundle.** AISim reads their config from Hugging Face the first
-time a run needs it and keeps it in the data cache (`$AISIM_DATA_CACHE`, default
-`~/.cache/aisim/data/model-configs`). `main` is resolved to one commit that the cache
+**Model configs.** AISim distributes no model configuration file: the repository and the
+wheel hold none. AISim reads a model's config from the model's own Hugging Face repository,
+under that repository's license, the first time a run needs it and keeps it in the data cache
+(`$AISIM_DATA_CACHE`, default `~/.cache/aisim/data/model-configs`). `main` is resolved to one commit that the cache
 records, so later runs and offline runs (`AISIM_DATA_OFFLINE=1`) use the same file.
 A rate limit (HTTP 429) is retried with backoff, honoring `Retry-After`; a gated model
 that your token cannot read is skipped with a warning by `aisim init`. Any failure other
 than "no such file" while reading the optional `hf_quant_config.json` stops the run
 rather than dropping the quantization metadata. See
 [Hugging Face model configs](docs/reference/cli.md#model-configs).
+
+A local directory that you pass as the model path is read instead of Hugging Face.
+`aisim init --all` caches the configs of the [model manifest](docs/reference/cli.md#model-configs)
+for offline runs. A gated repository, such as `meta-llama/*`, needs a token for an account that
+accepted its license. Two supported IDs have no public Hugging Face repository,
+`Qwen/Qwen3-32B-FP8-Static-PerTensor` and `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8`: for
+these, pass a local directory that holds the checkpoint's `config.json`. For Nemotron Ultra FP8,
+the directory must also contain the checkpoint's `hf_quant_config.json`, which declares FP8 weights
+and KV cache. Omitting it can select BF16 defaults.
 
 ### Migrate an existing AISim environment
 
@@ -159,16 +169,13 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 
 ### With Dynamo
 
-Use the AISim 0.14 RC4 and matching Dynamo 1.7 RC wheels on Linux with Python
-3.12 in a fresh environment. Place the three wheels in `./wheels/`, or set
-`AISIM_RC_WHEELHOUSE` to their directory:
+In a fresh Linux environment with Python 3.12, install the published AISim
+and Dynamo wheels together so pip can select compatible releases.
 
 <!-- readme-check: dynamo-install -->
 ```bash
-python3 -m pip install \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/aisim-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo_runtime-*.whl
+python3 -m pip install --extra-index-url https://pypi.nvidia.com \
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
 python3 -m pip check
 aisim predict --help
 ```
@@ -495,6 +502,10 @@ It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Py
 The AISim wheel does not declare Dynamo as an installation dependency.
 Dynamo-owned Router, Planner, runtime, transport, and live-Mocker integrations
 consume AISim through optional adapters.
+
+### External materials notice and disclaimer
+
+**NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials. Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.**
 
 ### Packaged legal-file copies
 

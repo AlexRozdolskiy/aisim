@@ -26,7 +26,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::engine::common::speculative::normalize_conditional_accept_rates;
+use crate::engine::common::speculative::{
+    TrtllmForcedAcceptance, normalize_conditional_accept_rates,
+};
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
 use crate::engine::kv_manager::{
@@ -293,6 +295,27 @@ pub enum PreemptionMode {
     Lifo,
     /// Evict the oldest runnable request.
     Fifo,
+}
+
+/// How MTP/EAGLE verification rounds draw their accepted draft count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextnAcceptanceSampling {
+    /// Each rank samples the conditional acceptance rates from its own seeded
+    /// stream (`aic_mtp_seed` plus the rank's seed offset).
+    #[default]
+    Independent,
+    /// TensorRT-LLM's forced acceptance
+    /// (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`): a fixed pool indexed by
+    /// the forward counter and the row's generation slot, shared by every
+    /// attention-DP rank. The rates must encode a forced count.
+    TrtllmForced,
+}
+
+impl NextnAcceptanceSampling {
+    fn is_independent(&self) -> bool {
+        *self == Self::Independent
+    }
 }
 
 /// SGLang waiting-queue ordering.
@@ -1333,7 +1356,7 @@ pub struct EngineConfig {
     /// Optional prompt-plus-output token limit for every backend.
     /// Prompts at or above the limit are rejected; generation stops at the limit.
     /// For afd, None preserves the undeclared memory window; EngineFactory
-    /// derives the runtime scheduler limit from the provider's isl + osl.
+    /// derives the runtime scheduler limit with role-specific SGLang headroom.
     pub max_model_len: Option<usize>,
     /// Maximum concurrently runnable sequences. JSON null removes the explicit
     /// limit; SGLang then derives its request capacity from KV and context size.
@@ -1402,6 +1425,13 @@ pub struct EngineConfig {
     /// Base seed for deterministic worker-local MTP acceptance sampling.
     #[serde(default = "default_aic_mtp_seed")]
     pub aic_mtp_seed: u64,
+    /// How verification rounds draw accepted drafts; see
+    /// [`NextnAcceptanceSampling`].
+    #[serde(
+        default,
+        skip_serializing_if = "NextnAcceptanceSampling::is_independent"
+    )]
+    pub nextn_acceptance_sampling: NextnAcceptanceSampling,
     /// vLLM `speculative_config.disable_eagle_block_drop`: MTP keeps the
     /// non-speculative prefix-cache rules (no trailing-block drop).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1526,6 +1556,8 @@ struct EngineConfigWire {
     aic_nextn_accept_rates: Option<String>,
     #[serde(default = "default_aic_mtp_seed")]
     aic_mtp_seed: u64,
+    #[serde(default)]
+    nextn_acceptance_sampling: NextnAcceptanceSampling,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disable_eagle_block_drop: bool,
     #[serde(default)]
@@ -1615,6 +1647,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             aic_nextn: wire.aic_nextn,
             aic_nextn_accept_rates: wire.aic_nextn_accept_rates,
             aic_mtp_seed: wire.aic_mtp_seed,
+            nextn_acceptance_sampling: wire.nextn_acceptance_sampling,
             disable_eagle_block_drop: wire.disable_eagle_block_drop,
             worker_type: wire.worker_type,
             preemption_mode: wire.preemption_mode,
@@ -1669,6 +1702,7 @@ impl Default for EngineConfig {
             aic_nextn: None,
             aic_nextn_accept_rates: None,
             aic_mtp_seed: default_aic_mtp_seed(),
+            nextn_acceptance_sampling: NextnAcceptanceSampling::Independent,
             disable_eagle_block_drop: false,
             worker_type: WorkerType::Aggregated,
             preemption_mode: PreemptionMode::Lifo,
@@ -1707,15 +1741,32 @@ impl EngineConfig {
             && let TimingModelConfig::External { provider, config } = &self.timing_model
             && matches!(provider.as_str(), "afd" | "aic-afd")
         {
-            self.max_model_len = Some(Self::afd_workload_window(config)?);
+            let (isl, osl) = Self::afd_workload_lengths(config)?;
+            // SGLang reserves positions for admission and generation. Keep
+            // these runtime limits separate from workload-sized KV memory.
+            let window = match self.worker_type {
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => (isl + 7).max(isl + osl),
+                WorkerType::Decode => isl + osl + 2,
+                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+            };
+            self.max_model_len =
+                Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
     }
 
-    /// Read only the AFD workload needed to resolve an undeclared scheduler
-    /// window. Borrowing the descriptor avoids cloning the model/estimator data.
+    /// Recognize legacy scheduler declarations, which omitted headroom.
+    #[cfg(any(feature = "python", test))]
     pub(crate) fn afd_workload_window(timing: &serde_json::Value) -> Result<usize> {
+        let (isl, osl) = Self::afd_workload_lengths(timing)?;
+        usize::try_from(isl + osl).context("AFD workload window exceeds usize range")
+    }
+
+    /// Borrow the workload without cloning the model/estimator descriptor.
+    fn afd_workload_lengths(timing: &serde_json::Value) -> Result<(u64, u64)> {
         #[derive(Deserialize)]
         struct Workload {
             isl: u32,
@@ -1726,8 +1777,7 @@ impl EngineConfig {
             workload.isl > 0 && workload.osl > 0,
             "AFD isl/osl must be positive"
         );
-        usize::try_from(u64::from(workload.isl) + u64::from(workload.osl))
-            .context("AFD scheduler window exceeds usize range")
+        Ok((u64::from(workload.isl), u64::from(workload.osl)))
     }
 
     /// The public G2 exception requires the complete canonical cost identity;
@@ -2247,7 +2297,21 @@ impl EngineConfig {
             "pipeline_fill_passes must be at most {MAX_PIPELINE_FILL_PASSES}"
         );
         if let Some(nextn) = self.aic_nextn {
-            normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            let rates =
+                normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            if self.nextn_acceptance_sampling == NextnAcceptanceSampling::TrtllmForced {
+                ensure!(
+                    self.backend == Backend::Trtllm,
+                    "nextn_acceptance_sampling=trtllm_forced requires backend=trtllm"
+                );
+                ensure!(
+                    self.aic_nextn_accept_rates
+                        .as_deref()
+                        .is_some_and(|rates| !rates.trim().is_empty()),
+                    "nextn_acceptance_sampling=trtllm_forced requires explicit aic_nextn_accept_rates"
+                );
+                TrtllmForcedAcceptance::from_conditional_rates(&rates)?;
+            }
             // TensorRT-LLM verifies a whole draft round or none, so a smaller
             // budget would never schedule a generation step.
             ensure!(
@@ -2268,6 +2332,10 @@ impl EngineConfig {
             ensure!(
                 !self.disable_eagle_block_drop,
                 "disable_eagle_block_drop requires aic_nextn"
+            );
+            ensure!(
+                self.nextn_acceptance_sampling == NextnAcceptanceSampling::Independent,
+                "nextn_acceptance_sampling=trtllm_forced requires aic_nextn"
             );
         }
         ensure!(
@@ -5043,6 +5111,72 @@ mod tests {
         }
         config.backend = Backend::Vllm;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn trtllm_forced_acceptance_requires_trtllm_and_a_forced_count() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "aic_nextn": 3,
+            "aic_nextn_accept_rates": "1,0.6,0",
+            "nextn_acceptance_sampling": "trtllm_forced",
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["nextn_acceptance_sampling"],
+            "trtllm_forced",
+        );
+        config.backend = Backend::Vllm;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires backend=trtllm")
+        );
+        config.backend = Backend::Trtllm;
+
+        config.aic_nextn_accept_rates = Some("0.85,0.3,0".into());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("fraction")
+        );
+        config.aic_nextn = Some(1);
+        for rates in [None, Some(""), Some(" \t ")] {
+            config.aic_nextn_accept_rates = rates.map(str::to_owned);
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("explicit")
+            );
+        }
+        config.aic_nextn_accept_rates = Some("0.85".into());
+        config.validate().unwrap();
+        config.aic_nextn = None;
+        config.aic_nextn_accept_rates = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires aic_nextn")
+        );
+        config.nextn_acceptance_sampling = NextnAcceptanceSampling::default();
+        config.aic_nextn = Some(1);
+        config.aic_nextn_accept_rates = Some(" ".into());
+        config.validate().unwrap();
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("nextn_acceptance_sampling")
+                .is_none()
+        );
     }
 
     #[test]

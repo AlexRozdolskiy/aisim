@@ -119,6 +119,56 @@ fn disagg_completion_feedback_matches_final_slo_and_gpu_accounting() {
 }
 
 #[test]
+fn disagg_telemetry_exports_lookups_under_the_observed_role() {
+    let mut config = disagg_config();
+    for args in [&mut config.prefill_args, &mut config.decode_args] {
+        args.timing_model = crate::engine::TimingModelConfig::Fixed {
+            prefill_ms: 2.0,
+            decode_ms: 2.0,
+        };
+    }
+    let sink = ReplayTelemetryCaptureSink::new(1.0);
+    let mut report = DisaggRuntime::from_requests(
+        &config,
+        None,
+        None,
+        VecDeque::from([request(1, 64, 3, 0.0)]),
+        ReplayMode::Trace,
+    )
+    .unwrap()
+    .with_telemetry_capture(1.0, sink.clone())
+    .run()
+    .unwrap()
+    .0
+    .finish();
+    let capture = sink.finish(&mut report, true);
+    let final_sample = capture.samples.last().unwrap();
+    assert_eq!(final_sample.sample.kind, ReplayTelemetrySampleKind::Final);
+    assert_eq!(
+        final_sample
+            .sample
+            .decode_interval_metrics
+            .g1_prefix_cache_lookup,
+        Some(crate::engine::PrefixCacheLookupCounts::default())
+    );
+    let published = serde_json::to_value(final_sample).unwrap();
+    assert_eq!(
+        published["prefill_rank_intervals"],
+        serde_json::json!([{
+            "worker_id": 0,
+            "dp_rank": 0,
+            "preemptions": 0,
+            "g1_prefix_cache_lookup": {
+                "query_count": 1,
+                "queried_tokens": 64,
+                "matched_tokens": 0,
+            },
+        }])
+    );
+    assert!(published.get("decode_rank_intervals").is_none());
+}
+
+#[test]
 fn disagg_baseline_leaves_earlier_latency_pairs_for_the_first_interval_sample() {
     let samples = Arc::new(Mutex::new(Vec::new()));
     // Zero-latency passes complete the first request before telemetry starts.
@@ -1502,6 +1552,7 @@ fn canceled_handoff_completion_does_not_refinalize_a_finished_request() {
     let decode_completed_at = runtime.now_ms;
     runtime
         .process_decode_signal(
+            None,
             OutputSignal {
                 uuid,
                 token_id: Some(42),
@@ -4696,7 +4747,7 @@ mod agentic_pd_qualification {
                         replay.process_prefill_signal(signal).unwrap();
                     } else {
                         let now_ms = replay.now_ms;
-                        replay.process_decode_signal(signal, now_ms).unwrap();
+                        replay.process_decode_signal(None, signal, now_ms).unwrap();
                     }
                 }
                 assert_eq!(replay.admission.agentic_phase_evidence().unwrap(), before);

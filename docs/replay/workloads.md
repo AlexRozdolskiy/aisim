@@ -441,7 +441,7 @@ MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
 [G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
 aggregated and prefill workers. TensorRT-LLM
-and online P/D are rejected. Results are qualified `functional_only`, not hardware
+is rejected. Online P/D runs on the engine stack only. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
 

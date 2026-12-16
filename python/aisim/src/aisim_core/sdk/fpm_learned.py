@@ -949,7 +949,7 @@ def _write_training_checkpoint(
 _MAX_NEXTN = 2**32 - 1
 
 
-# Configuration validation accepts nextn (and MTP depth) 0..=5, so a deeper artifact could never be constructed.
+# Learned FPM training supports depths 0..=5. Operation-level MTP replay also supports 6 and 7.
 _MAX_TRAINED_NEXTN = 5
 
 
@@ -1028,7 +1028,7 @@ def training_nextn(
         depth = nextn or 0
     if depth > _MAX_TRAINED_NEXTN:
         raise ValueError(
-            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the depths a configuration accepts"
+            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the learned FPM training range"
         )
     _require_verify_widths(iterations, depth, full=bool(recorded))
     return depth

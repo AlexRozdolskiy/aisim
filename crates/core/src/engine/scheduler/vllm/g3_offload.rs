@@ -5,12 +5,13 @@
 //! Request termination detaches from admitted promotions rather than aborting I/O.
 use super::host_offload::{MAX_RESTORE_ROUNDS_WITHOUT_PROGRESS, RestoreRounds};
 use super::kvcr::planned_meta;
-use crate::engine::g3_offload::{Direction, Probe, SharedG3Tier};
+use crate::engine::g3_offload::{Direction, G3Tier, Probe, SharedG3Tier};
 use crate::engine::host_offload::{
     ExternalPlan, HostBlockKey, HostBlockMeta, HostTier, Lookup, TransferId,
 };
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 struct G3StagingState {
@@ -33,6 +34,60 @@ pub(super) struct HeldPrefix {
     len: usize,
     /// Whether any of the `len` keys was pending.
     pending: bool,
+    /// What the keys after these `len` came to in G3 at that stage, unless
+    /// it met a block to promote.
+    rest: Option<RestWalk>,
+}
+
+/// A walk of [`VllmG3OffloadAdapter::stage`] over the keys after the ones
+/// G2 holds that met no block G3 could promote. A request waiting for a
+/// sibling rank's write-through stages again on every wake, and such a walk
+/// only counts its probes and notes whether a key is pending, so while
+/// neither tier has changed the next one comes to the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RestWalk {
+    /// The [`G3Tier::probe_epoch`] the keys were probed at.
+    epoch: u64,
+    /// How many keys G2 lacked, each one probe of G3.
+    probes: u64,
+    /// How many of those G3 held pending.
+    pending: u64,
+    /// Whether a key was pending in either tier, the held ones included.
+    deferred: bool,
+}
+
+impl RestWalk {
+    /// Walk `keys` after the `held` ones without touching LRU or stats.
+    /// `None` when G3 holds a block to promote.
+    fn read(
+        tier: &HostTier,
+        g3: &G3Tier,
+        worker: usize,
+        keys: &[HostBlockKey],
+        held: &HeldPrefix,
+    ) -> Option<Self> {
+        let mut walk = Self {
+            epoch: g3.probe_epoch(worker),
+            probes: 0,
+            pending: 0,
+            deferred: held.pending,
+        };
+        for key in &keys[held.len..] {
+            match tier.lookup(*key) {
+                Lookup::Hit => {}
+                Lookup::Pending { .. } => walk.deferred = true,
+                Lookup::Miss => {
+                    walk.probes += 1;
+                    match g3.peek(worker, *key) {
+                        Probe::Resident => return None,
+                        Probe::Pending => (walk.pending, walk.deferred) = (walk.pending + 1, true),
+                        Probe::Miss => break,
+                    }
+                }
+            }
+        }
+        Some(walk)
+    }
 }
 
 impl HeldPrefix {
@@ -60,10 +115,20 @@ impl HeldPrefix {
         if (self.epoch, self.keys_len) != (tier.lookup_epoch(), keys.len()) {
             *self = Self::read(tier, keys);
         }
-        debug_assert_eq!(*self, Self::read(tier, keys));
+        debug_assert_eq!(
+            *self,
+            Self {
+                rest: self.rest,
+                ..Self::read(tier, keys)
+            }
+        );
         (self.len, self.pending)
     }
 }
+
+/// Stands for no deadline in [`VllmG3OffloadAdapter::deadline`]: a NaN, which
+/// no tier time is.
+const NO_DEADLINE: u64 = u64::MAX;
 
 pub(super) struct VllmG3OffloadAdapter {
     registry: SharedG3Tier,
@@ -78,6 +143,10 @@ pub(super) struct VllmG3OffloadAdapter {
     observed_completion_epoch: u64,
     /// Passes in which this rank scheduled work or emitted output.
     rank_progress: u64,
+    /// Bits of the deadline this rank last read, or [`NO_DEADLINE`].
+    deadline: AtomicU64,
+    /// The tier's epoch when `deadline` was read.
+    deadline_epoch: AtomicU64,
 }
 
 impl VllmG3OffloadAdapter {
@@ -93,6 +162,9 @@ impl VllmG3OffloadAdapter {
             epoch: 0,
             observed_completion_epoch: 0,
             rank_progress: 0,
+            deadline: AtomicU64::new(NO_DEADLINE),
+            // No tier reaches this epoch, so the first read misses.
+            deadline_epoch: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -142,8 +214,20 @@ impl VllmG3OffloadAdapter {
             self.attempted.clear();
         }
         let (held_len, mut deferred) = held.refresh(tier, keys);
-        let (mut plan, mut no_room) = (None::<ExternalPlan>, None);
         let mut registry = self.registry.lock().unwrap();
+        let epoch = registry.probe_epoch(self.worker);
+        if let Some(walk) = held.rest.filter(|walk| walk.epoch == epoch) {
+            debug_assert_eq!(
+                Some(walk),
+                RestWalk::read(tier, &registry, self.worker, keys, held)
+            );
+            registry.stats.lookup_probes += walk.probes;
+            registry.stats.lookup_pending += walk.pending;
+            return walk.deferred;
+        }
+        let (mut plan, mut no_room) = (None::<ExternalPlan>, None);
+        let stats = &registry.stats;
+        let counted = (stats.lookup_probes, stats.lookup_pending, stats.lookup_hits);
         // Like vLLM's tiering manager, which reserves each promoted block with
         // its own `prepare_write([key])`, a promotion protects only the blocks
         // it reserves: it may evict a later G2 hit of this same prefix, which
@@ -189,6 +273,18 @@ impl VllmG3OffloadAdapter {
                 },
             }
         }
+        // A walk that met no resident block has only counted its probes.
+        let stats = &registry.stats;
+        held.rest = (stats.lookup_hits == counted.2).then(|| RestWalk {
+            epoch,
+            probes: stats.lookup_probes - counted.0,
+            pending: stats.lookup_pending - counted.1,
+            deferred,
+        });
+        debug_assert_eq!(
+            held.rest,
+            RestWalk::read(tier, &registry, self.worker, keys, held)
+        );
         let plan = plan.filter(|plan| !plan.reserved().is_empty());
         let missing = plan
             .as_ref()
@@ -272,11 +368,37 @@ impl VllmG3OffloadAdapter {
     }
 
     pub(super) fn has_work(&self) -> bool {
-        self.registry.lock().unwrap().has_work(self.worker)
+        self.registry.read().has_work(self.worker)
     }
 
+    /// Replay asks every idle rank several times per timestamp, so the answer
+    /// is kept until the tier is next locked for change. This rank's own
+    /// `observed_completion_epoch` moves only in [`Self::advance`], which
+    /// locks the tier.
     pub(super) fn next_deadline(&self) -> Option<f64> {
-        let registry = self.registry.lock().unwrap();
+        let seen = self.deadline_epoch.load(Ordering::Acquire);
+        if seen == self.registry.epoch() {
+            let bits = self.deadline.load(Ordering::Relaxed);
+            let deadline = (bits != NO_DEADLINE).then(|| f64::from_bits(bits));
+            debug_assert!({
+                let registry = self.registry.read();
+                self.registry.epoch() != seen || self.read_deadline(&registry) == deadline
+            });
+            return deadline;
+        }
+        // The epoch cannot move while this holds the tier.
+        let registry = self.registry.read();
+        let deadline = self.read_deadline(&registry);
+        self.deadline.store(
+            deadline.map_or(NO_DEADLINE, f64::to_bits),
+            Ordering::Relaxed,
+        );
+        self.deadline_epoch
+            .store(self.registry.epoch(), Ordering::Release);
+        deadline
+    }
+
+    fn read_deadline(&self, registry: &G3Tier) -> Option<f64> {
         // A foreign worker may already have consumed the last completion.
         // Retain a dependency notification until this adapter observes it.
         if registry.completion_epoch != self.observed_completion_epoch {
@@ -290,7 +412,6 @@ impl VllmG3OffloadAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::g3_offload::G3Tier;
     use crate::engine::host_offload::StoreOutcome;
     use crate::engine::host_offload::{C, per_rank};
     use crate::engine::{G3OffloadConfig, G3Scope};
@@ -471,6 +592,48 @@ mod tests {
         g3.advance(&mut tier, now + 10.0);
         assert_eq!(tier.lookup(a), Lookup::Hit);
         assert!(!stage(&mut g3, &mut tier, now + 10.0));
+    }
+
+    #[test]
+    fn a_waiting_request_s_repeated_stage_follows_g3() {
+        // A request waiting for a sibling's write-through stages on every
+        // wake. Each stage counts the probes of a whole walk, and must see
+        // the blocks G3 gained or finished writing since the one before.
+        let (mut g3, mut tier, registry) = fixture(2);
+        let [a, b] = [1, 2].map(HostBlockKey::new);
+        let mut held = HeldPrefix::default();
+        let mut stage = |g3: &mut VllmG3OffloadAdapter, tier: &mut HostTier, now: f64| {
+            let restore = &mut Default::default();
+            g3.stage(tier, C, Uuid::nil(), restore, &mut held, &[a, b], None, now)
+        };
+        let write = |key| {
+            let mut r = registry.lock().unwrap();
+            r.submit(0, Direction::Write, &[key], 0.0).unwrap()
+        };
+        let lookups = || {
+            let stats = registry.lock().unwrap().snapshot();
+            (stats.lookup_probes, stats.lookup_pending, stats.lookup_hits)
+        };
+
+        write(a);
+        for stages in 1..=2 {
+            // A is pending and B is missing.
+            assert!(stage(&mut g3, &mut tier, 0.0));
+            assert_eq!(lookups(), (2 * stages, stages, 0));
+        }
+        let b_write = write(b);
+        assert!(stage(&mut g3, &mut tier, 0.0));
+        assert_eq!(lookups(), (6, 4, 0));
+        registry.lock().unwrap().cancel(b_write, 0.0);
+        assert!(stage(&mut g3, &mut tier, 0.0));
+        assert_eq!(lookups(), (8, 5, 0));
+        write(b);
+        registry.lock().unwrap().take_completed(0, 10.0);
+        tier.tick(C, 10.0);
+        // Both writes landed: promote A and B.
+        assert!(stage(&mut g3, &mut tier, 10.0));
+        assert_eq!(lookups(), (10, 5, 2));
+        assert_eq!(g3.stages.len(), 1);
     }
 
     #[test]
@@ -669,6 +832,15 @@ mod tests {
         assert!(g3.next_deadline().is_none());
         assert!(g3.stage_new(&mut tier, Uuid::nil(), &[key], 1.0));
         assert_eq!(g3.stages.len(), 1);
+    }
+
+    #[test]
+    fn deadline_polls_leave_the_epoch_alone() {
+        let (g3, _, registry) = fixture(2);
+        let epoch = registry.epoch();
+        assert!(g3.next_deadline().is_none() && !g3.has_work());
+        assert!(g3.next_deadline().is_none());
+        assert_eq!(registry.epoch(), epoch, "queries keep every kept deadline");
     }
 
     #[test]

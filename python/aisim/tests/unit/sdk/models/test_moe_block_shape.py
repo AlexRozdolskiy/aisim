@@ -11,7 +11,6 @@ layers and 1 shared expert.
 """
 
 import dataclasses
-from importlib.resources import files
 
 import pytest
 
@@ -19,7 +18,7 @@ from aisim_core.sdk.config_builders import build_model_config
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.blocks import MoEBlockShape
 from aisim_core.sdk.models.helpers import _derive_num_moe_layers, _get_model_info
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -53,7 +52,7 @@ class TestGetModelInfoDerivedMoeFields:
         ],
     )
     def test_derived_fields_match_fixture_configs(self, tmp_path, hf_id, expected_shared, expected_moe_layers):
-        fixture = files("aisim_core") / "model_configs" / f"{hf_id.replace('/', '--')}_config.json"
+        fixture = _get_model_config_path() / f"{hf_id.replace('/', '--')}_config.json"
         (tmp_path / "config.json").write_bytes(fixture.read_bytes())
         info = _get_model_info(str(tmp_path))
         assert info["num_shared_experts"] == expected_shared

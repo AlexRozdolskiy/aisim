@@ -1,0 +1,44 @@
+{
+  "decode": {
+    "details": {
+      "correction_factor": 1.0,
+      "latency_ms": 41.650164988823235,
+      "max_rank": 0,
+      "native_latency_ms": 41.650164988823235,
+      "ranks": [
+        {
+          "decode_baseline_ms": null,
+          "decode_energy_wms": 10224.215051967654,
+          "decode_ms": 41.650164988823235,
+          "latency_ms": 41.650164988823235,
+          "marginal_decode_ms": null,
+          "prefill_ms": null,
+          "queries": [],
+          "rank": 0
+        }
+      ]
+    },
+    "power_w": 245.47838057091272
+  },
+  "prefill": {
+    "details": {
+      "correction_factor": 1.0,
+      "latency_ms": 345.8908220054582,
+      "max_rank": 0,
+      "native_latency_ms": 345.8908220054582,
+      "ranks": [
+        {
+          "decode_baseline_ms": null,
+          "decode_ms": null,
+          "latency_ms": 345.8908220054582,
+          "marginal_decode_ms": null,
+          "prefill_energy_wms": 242083.74493256482,
+          "prefill_ms": 345.8908220054582,
+          "queries": [],
+          "rank": 0
+        }
+      ]
+    },
+    "power_w": 699.8848466951943
+  }
+}

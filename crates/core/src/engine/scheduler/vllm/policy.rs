@@ -7,24 +7,81 @@
 // (5df63a7203cdb9328d824a27b682e77c7b9928be) and v0.33.0
 // (4ba787ec9959e566d3b587a796dff07673324da5) grouped KV rules;
 // immutable sources and license: THIRD_PARTY_NOTICES.md.
-// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token, draft-budget
-// and whole-round rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token, draft-budget,
+// whole-round and forced-acceptance rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // MTP slot/admission rules additionally adapted from vLLM v0.32.0, commit
 // 5df63a7203cdb9328d824a27b682e77c7b9928be, vllm/v1/core/sched/scheduler.py
 // and vllm/v1/core/kv_cache_manager.py; see THIRD_PARTY_NOTICES.md.
 
 //! Engine-specific policy for the shared vLLM/TRT-LLM scheduler core.
 //!
-//! The core stays backend-neutral and delegates four policy seams here:
-//! request-length normalization, ordinary waiting admission, P/D destination
-//! admission/reservation, and preemption. Prefix accounting and no-evict
-//! headroom are implementation details of those hooks, not separate schedulers.
+//! The core delegates request-length normalization, admission and reservation,
+//! preemption, and speculative acceptance here.
 
-use crate::engine::common::protocols::{PrefillCost, SchedulingPolicy, WorkerType};
+use crate::engine::NextnAcceptanceSampling;
+use crate::engine::common::protocols::{MockEngineArgs, PrefillCost, SchedulingPolicy, WorkerType};
+use crate::engine::common::speculative::{
+    SpeculativeDecodeSampler, TrtllmForcedAcceptance, normalize_conditional_accept_rates,
+};
 use crate::engine::kv_manager::{AllocationRequirement, DestinationReservationMode, G1Manager};
 #[cfg(test)]
 use crate::engine::kv_manager::{apply_mtp_prefix_recompute, apply_prefix_recompute};
 use crate::engine::scheduler::vllm::request::RequestKvState;
+
+pub(super) enum AcceptanceSampler {
+    Independent(SpeculativeDecodeSampler),
+    TrtllmForced {
+        acceptance: TrtllmForcedAcceptance,
+        group_forwards: u64,
+    },
+}
+
+impl AcceptanceSampler {
+    pub(super) fn from_args(args: &MockEngineArgs, seed_offset: u64) -> Option<Self> {
+        let nextn = args.aic_nextn?;
+        let rates =
+            normalize_conditional_accept_rates(nextn, args.aic_nextn_accept_rates.as_deref())
+                .expect("normalized MTP acceptance rates");
+        Some(
+            match (args.scheduling_policy(), args.nextn_acceptance_sampling) {
+                (_, NextnAcceptanceSampling::Independent) => {
+                    Self::Independent(SpeculativeDecodeSampler::new(
+                        rates,
+                        args.aic_mtp_seed.wrapping_add(seed_offset),
+                    ))
+                }
+                (
+                    SchedulingPolicy::TrtllmGuaranteedNoEvict,
+                    NextnAcceptanceSampling::TrtllmForced,
+                ) => Self::TrtllmForced {
+                    acceptance: TrtllmForcedAcceptance::from_conditional_rates(&rates)
+                        .expect("validated trtllm_forced acceptance rates"),
+                    group_forwards: 0,
+                },
+                (SchedulingPolicy::Vllm, NextnAcceptanceSampling::TrtllmForced) => {
+                    unreachable!("forced acceptance requires the TRT-LLM scheduling policy")
+                }
+            },
+        )
+    }
+
+    /// Every rank counts each group forward, including when it was idle.
+    pub(super) fn finish_group_pass(&mut self, any_rank_ran_model: bool) {
+        if any_rank_ran_model && let Self::TrtllmForced { group_forwards, .. } = self {
+            *group_forwards = group_forwards.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn sample_accepted_tokens_up_to(&mut self, slot: usize, limit: usize) -> usize {
+        match self {
+            Self::Independent(sampler) => sampler.sample_accepted_tokens_up_to(limit),
+            Self::TrtllmForced {
+                acceptance,
+                group_forwards,
+            } => acceptance.total_tokens(group_forwards.wrapping_add(1), slot, limit),
+        }
+    }
+}
 
 /// The native speculative lifecycle is vLLM-specific. TRT keeps its existing
 /// no-evict/burst policy even though it shares the scheduling core.

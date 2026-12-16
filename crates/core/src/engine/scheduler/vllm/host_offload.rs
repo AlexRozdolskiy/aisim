@@ -1204,6 +1204,15 @@ impl VllmHostOffloadAdapter {
         }
     }
 
+    /// Whether a cohort that found no room waits for G2's room to change
+    /// instead of being offered again on every pass: G2 pins a completed store
+    /// while KVCR copies it or until G3 writes it. Both require
+    /// `offloading_v0_24`; a connector that `reranks_at_finish` records every
+    /// offer, so it could not skip one.
+    fn parks_cohorts_without_room(&self) -> bool {
+        (self.kvcr.as_ref()).is_some_and(|kvcr| kvcr.has_local_g2()) || self.g3.is_some()
+    }
+
     /// Prepare one missing-only, per-request write-through cohort: the prompt
     /// blocks computed so far, or for an eager store every block computed
     /// before this pass (vLLM stores a step's blocks when the next step is
@@ -1305,9 +1314,11 @@ impl VllmHostOffloadAdapter {
         }
         // A parked cohort that still misses more blocks than G2 has empty or
         // evictable ones cannot fit; it stays parked without being prepared.
+        // One that has outgrown the pool is offered once more to report it.
         if parked
-            && (self.kvcr.as_ref()).is_some_and(|kvcr| kvcr.has_local_g2())
+            && self.parks_cohorts_without_room()
             && tier.free_blocks() < missing_indices.len()
+            && end - start <= tier.capacity_blocks()
         {
             request.cohort_wait = Some(CohortWait::Short {
                 missing: missing_indices.len(),
@@ -1376,15 +1387,13 @@ impl VllmHostOffloadAdapter {
                     } else {
                         CohortWait::NoRoomAt(tier.room_epoch(now_ms))
                     });
-                } else if !structurally_unfittable
-                    && (self.kvcr.as_ref()).is_some_and(|kvcr| kvcr.has_local_g2())
-                {
-                    // Stores being copied into KVCR-owned memory stay pinned
-                    // and can leave G2 no room for as long as a copy takes.
+                } else if self.parks_cohorts_without_room() {
                     // A cohort that misses more blocks than G2 has empty or
                     // evictable ones cannot fit until that changes.
                     let missing = missing_indices.len();
-                    request.cohort_wait = Some(if tier.free_blocks() < missing {
+                    request.cohort_wait = Some(if structurally_unfittable {
+                        CohortWait::LargerThanPool
+                    } else if tier.free_blocks() < missing {
                         CohortWait::Short {
                             missing,
                             admitted: tier.admitted_blocks(),
@@ -3724,6 +3733,68 @@ mod tests {
         adapter.advance(&mut manager, stored_ms);
         offer(&mut adapter, &mut manager, &mut b, &b_lease, stored_ms);
         assert!(b.unstored_states.is_empty());
+    }
+
+    #[derive(Default)]
+    struct Retries(Mutex<usize>);
+
+    impl HostOffloadObserver for Retries {
+        fn record(&self, observation: HostOffloadObservation<'_>) {
+            if let HostOffloadObservationData::CapacityRetry { .. } = observation.event {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_cohort_g3_leaves_no_room_for_waits_for_the_g3_write() {
+        use crate::engine::g3_offload::G3Tier;
+        use crate::engine::{G3OffloadConfig, G3Scope};
+        let mut adapter = adapter(1);
+        let config = G3OffloadConfig {
+            scope: G3Scope::ClusterShared,
+            num_g3_blocks: 2,
+            latency_to_first_byte_ms: 0.0,
+            read_bandwidth_gbps: 1.0,
+            write_bandwidth_gbps: 1.0,
+            shared_read_bandwidth_gbps: 1.0,
+            shared_write_bandwidth_gbps: 1.0,
+        };
+        adapter.set_g3(G3Tier::new(config, 2, 1_000_000).unwrap(), 1);
+        let retries = Arc::new(Retries::default());
+        adapter.set_observer(retries.clone());
+        let mut manager = G1Manager::new_with_caching(3, 4, KvEventPublishers::default(), 0, true);
+        // A's block fills the one-block G2. Its store completes at 1 ms and
+        // stays pinned until G3 has written it, at 2 ms.
+        let _a = stored(&mut adapter, &mut manager, Uuid::nil(), vec![1; 4], 0.0);
+        adapter.complete_engine_boundary(&mut manager, 0.0);
+        adapter.advance(&mut manager, 1.0);
+        assert_eq!(adapter.next_deadline(), Some(2.0));
+        // B's first block finds no room. It is offered in the first pass only.
+        let id = Uuid::from_u128(1);
+        let (mut sequence, mut lease, mut b) =
+            computed(&mut manager, id, vec![2, 2, 2, 2, 3, 3, 3, 3]);
+        for now_ms in [1.0, 1.5] {
+            adapter.observe_completed_blocks(id, &mut b, &lease, 4, 8, 4, &mut manager, now_ms);
+        }
+        assert_eq!(*retries.0.lock().unwrap(), 1);
+        // The G3 write frees G2's block, but by then B's cohort is two blocks,
+        // larger than G2. It is offered once more, then waits for a
+        // readmission.
+        adapter.advance(&mut manager, 2.0);
+        assert!(matches!(
+            manager.allocate_native(id, &mut lease, 8, 0),
+            NativeAllocation::Ready { .. }
+        ));
+        manager.finalize_native_computed_prefix(id, 4, 8, &mut sequence, &mut lease);
+        for _ in 0..2 {
+            adapter.observe_completed_blocks(id, &mut b, &lease, 8, 8, 4, &mut manager, 2.0);
+        }
+        let offers = *retries.0.lock().unwrap();
+        assert_eq!(
+            (b.next_store_block, b.cohort_wait, offers),
+            (0, Some(CohortWait::LargerThanPool), 2)
+        );
     }
 
     fn connector_adapter(connector: G2Connector, capacity_blocks: usize) -> VllmHostOffloadAdapter {

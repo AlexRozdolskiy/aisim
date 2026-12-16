@@ -802,7 +802,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_)
+            | HostEmbedding(_) => Ok(()),
         }
     }
 }

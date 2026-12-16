@@ -789,6 +789,27 @@ impl ForwardPassPerfModelConfig {
             return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
         }
         crate::perfmodel::execution_profile::validate_config(self)?;
+        crate::perfmodel::config::validate_cuda_graph_batch_sizes(
+            &self.estimator_config.op_level.cuda_graph_batch_sizes,
+            &self.backend,
+            self.nextn,
+        )?;
+        if !self
+            .estimator_config
+            .op_level
+            .cuda_graph_batch_sizes
+            .is_empty()
+            && matches!(
+                self.estimation_mode,
+                EstimationMode::FpmInterpolation
+                    | EstimationMode::FpmRegression
+                    | EstimationMode::FpmLearned
+            )
+        {
+            return Err(invalid_config(
+                "estimator_config.op_level.cuda_graph_batch_sizes requires op_level or auto estimation_mode",
+            ));
+        }
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto
                 || self.fallback_policy != ForwardPassFallbackPolicy::Deny)
@@ -2409,5 +2430,29 @@ mod tests {
         cfg.validate().unwrap();
         cfg.fmha_quant_mode = Some("bfloat16".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cuda_graph_batch_sizes_round_trips_and_validates() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 2, 4, 8, 16]}}
+        }));
+        cfg.validate().unwrap();
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: ForwardPassPerfModelConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
+
+        for bad in [
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [0, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [4, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [8, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "vllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "sglang", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
     }
 }

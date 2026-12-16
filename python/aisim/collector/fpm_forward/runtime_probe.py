@@ -1246,7 +1246,12 @@ def probe_runtime(
             raise ValueError(
                 f"no bundled runtime observer for vLLM {version}; provide campaign-local --instrumentation"
             )
+    # Runtime probes launch vLLM workers; the loader rejects a manifest for any other framework.
     bundle = load_instrumentation(instrumentation) if isinstance(instrumentation, (str, Path)) else instrumentation
+    if bundle.manifest["runtime"]["framework"] != "vllm":
+        raise ValueError(
+            f"instrumentation manifest declares framework {bundle.manifest['runtime']['framework']!r}; expected 'vllm'"
+        )
     root = Path(output_dir).expanduser().resolve()
     if root.exists() and not (root / "probe-plan.json").exists():
         for path in root.iterdir():

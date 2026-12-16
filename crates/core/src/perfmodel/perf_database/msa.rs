@@ -5,9 +5,12 @@
 //!
 //! Two parquet files: `msa_context_module_perf.parquet` and
 //! `msa_generation_module_perf.parquet`, collected with the exact DSA-module
-//! row schema (architecture always `MiniMaxM3ForCausalLM`, kernel_source
-//! `"default"`, op_name `msa_context_module` / `msa_generation_module` — never
-//! a skip_indexer tag). Loading therefore reuses the DSA parquet loader
+//! row schema (architecture is the checkpoint's own — `MiniMaxM3ForCausalLM`
+//! for M3, `Qwen4ExpForConditionalGeneration` for Qwen3.8-Flash-Next QSA —
+//! kernel_source the collector's backend label from
+//! `collector/kernel_source_backends.yaml` (e.g. `MiniMaxM3SparseMSAImpl`,
+//! `vllm_qwen4exp_qsa_prefill_triton`), op_name `msa_context_module` /
+//! `msa_generation_module` — never a skip_indexer tag). Loading therefore reuses the DSA parquet loader
 //! verbatim (Python `operations/msa.py` delegates to the DSA loaders the same
 //! way), including the kernel_source -> dsa_backend bucketing that queries
 //! resolve with `select_dsa_backend`'s fallback chain.
@@ -98,8 +101,9 @@ impl MsaTable {
             kv_quant: kv_quant.name().to_string(),
             gemm_quant: gemm_quant.name().to_string(),
         };
-        // MSA rows carry kernel_source="default"; the shared loader buckets
-        // them under flashmla_kv (both buckets for bf16 KV) and the request
+        // MSA kernel_source labels are not DSA labels; the shared loader
+        // buckets them under flashmla_kv, or under trtllm when the label
+        // contains "trtllm" (both buckets for bf16 KV), and the request
         // for "trtllm" descends the same fallback chain Python's
         // `_select_dsa_backend(node, "trtllm")` uses.
         let node = nodes

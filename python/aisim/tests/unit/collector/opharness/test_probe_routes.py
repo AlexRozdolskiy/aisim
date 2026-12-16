@@ -19,6 +19,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.private_configs import require_model_config
+
 pytestmark = pytest.mark.unit
 
 COMPONENTS = Path(__file__).resolve().parents[4] / "collector" / "opharness" / "components"
@@ -98,6 +100,7 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(tmp_path, mon
     The interpreter symlink must retain its virtualenv so the child can import
     the generator's dependencies and native runtime. No weights or GPU are used.
     """
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     import aisim
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 

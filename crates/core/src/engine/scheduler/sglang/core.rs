@@ -1116,6 +1116,10 @@ impl SglangCore {
         (used + pending + retracted, requests)
     }
 
+    pub(crate) fn running_request_ids(&self) -> impl Iterator<Item = &Uuid> {
+        self.running.iter().map(|request| &request.uuid)
+    }
+
     pub(crate) fn mocker_metrics(&self) -> MockerMetrics {
         self.mocker_metrics_with_cache(0, 0)
     }

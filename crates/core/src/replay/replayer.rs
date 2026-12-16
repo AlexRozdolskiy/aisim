@@ -15,10 +15,10 @@ use std::time::Instant;
 use anyhow::Result as AnyResult;
 use uuid::Uuid;
 
-use crate::engine::KvEvictionPolicy;
 use crate::engine::belady::BeladyOracle;
 #[cfg(test)]
 use crate::engine::belady::input_sequence_hashes;
+use crate::engine::{KvEvictionPolicy, NextnAcceptanceSampling};
 use crate::replay::OfflineDisaggReplayConfig;
 use crate::replay::agg::AggRuntimeImpl;
 use crate::replay::artifact::{
@@ -32,7 +32,7 @@ use crate::replay::components::{
 use crate::replay::core::round_robin::{AggregatedRoundRobinPlacement, PoolRoundRobinPlacement};
 use crate::replay::core::{NoEngineEvents, PlacementPolicy, ReplayWorkloadSource, WorkerTopology};
 use crate::replay::disagg::DisaggRuntimeImpl;
-use crate::replay::engine::{ReplayEngineConfig, ReplayEngineFactory};
+use crate::replay::engine::{ReplayEngineConfig, ReplayEngineFactory, ReplayRoleConfig};
 use crate::replay::error::{
     placement_boundary, runtime_error, scaling_boundary, telemetry_boundary,
 };
@@ -384,6 +384,7 @@ pub struct Replayer<C = RoundRobinComposition> {
     extra_cpu_overhead: Option<ExtraCpuOverhead>,
     detokenization: Option<DetokenizationLatency>,
     max_source_steps_per_instant: NonZeroU32,
+    wall_clock: bool,
 }
 
 impl Replayer<RoundRobinComposition> {
@@ -437,7 +438,17 @@ impl<C: ReplayComposition> Replayer<C> {
             extra_cpu_overhead: None,
             detokenization: None,
             max_source_steps_per_instant: DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT,
+            wall_clock: false,
         })
+    }
+
+    /// Pace the run by the wall clock: an event at virtual time `t` is
+    /// processed no earlier than `t` after the run starts. Required by a KV
+    /// connector, whose loads and saves take real time.
+    pub fn with_wall_clock(mut self) -> Self {
+        self.wall_clock = true;
+        self.factory.set_wall_clock();
+        self
     }
 
     /// Override the serializable request list with an already-lowered,
@@ -514,19 +525,28 @@ impl<C: ReplayComposition> Replayer<C> {
     }
 
     /// Add an unqueued CPU overhead before the engine sees each request:
-    /// `base_ms + per_input_token_ms * input_tokens`. It models work that does
-    /// not contend with tokenization (HTTP receive, first-chunk processing), so
-    /// it delays every request by the same amount whatever the load. Latency
-    /// metrics still start at arrival. Both costs zero, the default, adds
-    /// nothing. It composes with [`Self::with_tokenization`].
+    /// `base_ms + per_input_token_ms * input_tokens`.
     pub fn with_extra_cpu_overhead(
+        self,
+        base_ms: f64,
+        per_input_token_ms: f64,
+    ) -> ReplayResult<Self> {
+        self.with_extra_cpu_overhead_jitter(base_ms, per_input_token_ms, 0.0)
+    }
+
+    /// Add unqueued CPU overhead and a uniform per-request delay in
+    /// `[0, jitter_ms)`. Latency metrics start at arrival, and the delay
+    /// composes with [`Self::with_tokenization`].
+    pub fn with_extra_cpu_overhead_jitter(
         mut self,
         base_ms: f64,
         per_input_token_ms: f64,
+        jitter_ms: f64,
     ) -> ReplayResult<Self> {
         for (name, value) in [
             ("extra_cpu_overhead base_ms", base_ms),
             ("extra_cpu_overhead per_input_token_ms", per_input_token_ms),
+            ("extra_cpu_overhead jitter_ms", jitter_ms),
         ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(ReplayError::InvalidSpec(format!(
@@ -537,6 +557,7 @@ impl<C: ReplayComposition> Replayer<C> {
         self.extra_cpu_overhead = Some(ExtraCpuOverhead {
             base_ms,
             per_input_token_ms,
+            jitter_ms,
         });
         Ok(self)
     }
@@ -647,6 +668,15 @@ impl<C: ReplayComposition> Replayer<C> {
         let wall_start = Instant::now();
         let engine_config = ReplayEngineConfig::parse(&self.spec.engine)?;
         engine_config.validate_topology(&self.spec.topology)?;
+        if should_warn_forced_attention_dp(
+            &self.spec.topology,
+            &engine_config,
+            self.extra_cpu_overhead,
+        ) {
+            tracing::warn!(
+                "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread."
+            );
+        }
         let ranks = dp_rank_limits(&self.spec, &engine_config);
         validate_request_dp_ranks(&self.spec, ranks)?;
         if workload_source.is_some() {
@@ -799,7 +829,8 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_max_sim_time_ms(self.spec.max_sim_time_ms)
                 .with_encoder(encoder.clone())
                 .with_tokenization(tokenization)
-                .with_detokenization(detokenization);
+                .with_detokenization(detokenization)
+                .with_wall_clock(self.wall_clock);
                 if let Some(sink) = artifact_sink {
                     runtime = runtime.with_artifact_sink(sink);
                 }
@@ -880,7 +911,8 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_max_sim_time_ms(self.spec.max_sim_time_ms)
                 .with_encoder(encoder.clone())
                 .with_tokenization(tokenization)
-                .with_detokenization(detokenization);
+                .with_detokenization(detokenization)
+                .with_wall_clock(self.wall_clock);
                 if let Some(policy) = scaling {
                     runtime = runtime.with_scaling_policy(Box::new(ScalingPolicyBoundary(policy)));
                 }
@@ -991,6 +1023,26 @@ fn validate_request_dp_ranks(spec: &ReplaySpec, limits: DpRankLimits) -> ReplayR
             })?;
     }
     Ok(())
+}
+
+fn should_warn_forced_attention_dp(
+    topology: &ReplayTopology,
+    engine: &ReplayEngineConfig,
+    extra_cpu_overhead: Option<ExtraCpuOverhead>,
+) -> bool {
+    if extra_cpu_overhead.is_some_and(|extra| extra.jitter_ms > 0.0) {
+        return false;
+    }
+    let uses_forced = |role: Option<&ReplayRoleConfig>| {
+        let (dp, rank) = role.map_or((engine.dp_size, &engine.rank), |role| {
+            (role.dp_size, &role.rank)
+        });
+        dp > 1 && rank.nextn_acceptance_sampling == NextnAcceptanceSampling::TrtllmForced
+    };
+    match topology {
+        ReplayTopology::Aggregated { .. } => uses_forced(None),
+        ReplayTopology::Disaggregated { .. } => uses_forced(engine.decode.as_ref()),
+    }
 }
 
 fn dp_rank_limits(spec: &ReplaySpec, engine_config: &ReplayEngineConfig) -> DpRankLimits {
@@ -1544,6 +1596,75 @@ mod generated_replay_tests {
     }
 
     #[test]
+    fn forced_attention_dp_warns_only_without_jitter() {
+        let topology = ReplayTopology::aggregated(1);
+        let mut engine = ReplayEngineConfig {
+            dp_size: 2,
+            ..Default::default()
+        };
+        assert!(!should_warn_forced_attention_dp(&topology, &engine, None));
+        engine.rank.nextn_acceptance_sampling = NextnAcceptanceSampling::TrtllmForced;
+        assert!(should_warn_forced_attention_dp(&topology, &engine, None));
+        let overhead = ExtraCpuOverhead {
+            base_ms: 1.0,
+            per_input_token_ms: 0.0,
+            jitter_ms: 0.0,
+        };
+        assert!(should_warn_forced_attention_dp(
+            &topology,
+            &engine,
+            Some(overhead)
+        ));
+        assert!(!should_warn_forced_attention_dp(
+            &topology,
+            &engine,
+            Some(ExtraCpuOverhead {
+                jitter_ms: 2.0,
+                ..overhead
+            }),
+        ));
+        engine.dp_size = 1;
+        assert!(!should_warn_forced_attention_dp(&topology, &engine, None));
+
+        let disagg = ReplayTopology::Disaggregated {
+            prefill: WorkerPoolSpec {
+                initial_workers: 1,
+                startup_delay_ms: 0.0,
+            },
+            decode: WorkerPoolSpec {
+                initial_workers: 1,
+                startup_delay_ms: 0.0,
+            },
+            handoff_latency_ms: 0.0,
+        };
+        let forced_role = |dp_size| ReplayRoleConfig {
+            dp_size,
+            rank: engine.rank.clone(),
+            ..Default::default()
+        };
+        let disagg_engine = ReplayEngineConfig {
+            prefill: Some(forced_role(2)),
+            decode: Some(forced_role(1)),
+            ..Default::default()
+        };
+        assert!(!should_warn_forced_attention_dp(
+            &disagg,
+            &disagg_engine,
+            None
+        ));
+        let disagg_decode_dp = ReplayEngineConfig {
+            prefill: Some(forced_role(1)),
+            decode: Some(forced_role(2)),
+            ..Default::default()
+        };
+        assert!(should_warn_forced_attention_dp(
+            &disagg,
+            &disagg_decode_dp,
+            None
+        ));
+    }
+
+    #[test]
     fn generated_concurrency_matches_eager_reports_across_backends_and_topologies() {
         for backend in [Backend::Vllm, Backend::Sglang] {
             for disagg in [false, true] {
@@ -1686,5 +1807,655 @@ mod generated_replay_tests {
                 .to_string()
                 .contains("generated requests require max_in_flight")
         );
+    }
+}
+
+#[cfg(test)]
+mod wall_clock_tests {
+    use super::*;
+    use crate::engine::kv_connector_tests::{ok, serve};
+    use crate::engine::{Backend, EngineConfig, KvConnectorConfig, TimingModelConfig};
+    use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    const FORWARD_MS: f64 = 5.0;
+    const LOAD_MS: u64 = 100;
+    const SAVE_MS: u64 = 50;
+    /// A pass with a connector step: its loads, forward and saves. No test
+    /// asserts a tight upper bound on a time, which a busy host does not keep.
+    const STEP_PASS_MS: f64 = LOAD_MS as f64 + FORWARD_MS + SAVE_MS as f64;
+
+    fn engine(connector: Option<&Path>) -> ReplayEngineConfig {
+        let mut rank = EngineConfig::for_backend(Backend::Vllm);
+        rank.block_size = 4;
+        rank.num_gpu_blocks = 128;
+        rank.max_num_seqs = 4;
+        rank.max_num_batched_tokens = 64;
+        rank.enable_prefix_caching = true;
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: FORWARD_MS,
+            decode_ms: FORWARD_MS,
+        };
+        rank.kv_connector = connector.map(|endpoint| KvConnectorConfig {
+            endpoint: endpoint.to_str().unwrap().into(),
+            timeout_ms: 30_000,
+        });
+        ReplayEngineConfig {
+            rank,
+            ..Default::default()
+        }
+    }
+
+    fn request(index: usize, arrival_time_ms: f64) -> ReplayRequest {
+        ReplayRequest {
+            cache_salt: None,
+            id: format!("r{index}"),
+            arrival_time_ms,
+            input_tokens: 8,
+            input_token_ids: Some((0..8).map(|token| (index * 100 + token) as u32).collect()),
+            output_tokens: 3,
+            output_token_ids: None,
+            dp_rank: None,
+            prefill_dp_rank: None,
+            kv_hints: None,
+            session_id: None,
+            turn_index: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn spec(
+        mut engine: ReplayEngineConfig,
+        topology: ReplayTopology,
+        requests: Vec<ReplayRequest>,
+    ) -> ReplaySpec {
+        if matches!(topology, ReplayTopology::Disaggregated { .. }) {
+            let role = ReplayRoleConfig {
+                rank: engine.rank.clone(),
+                ..Default::default()
+            };
+            engine.prefill = Some(role.clone());
+            engine.decode = Some(role);
+        }
+        ReplaySpec {
+            version: 1,
+            encoder: None,
+            topology,
+            engine: serde_json::to_value(engine).unwrap(),
+            adapters: Default::default(),
+            max_sim_time_ms: None,
+            max_in_flight: None,
+            record_per_request: true,
+            sla: Default::default(),
+            requests,
+        }
+    }
+
+    fn arrivals(arrivals_ms: &[f64]) -> Vec<ReplayRequest> {
+        arrivals_ms
+            .iter()
+            .enumerate()
+            .map(|(index, &arrival_time_ms)| request(index, arrival_time_ms))
+            .collect()
+    }
+
+    fn run(spec: ReplaySpec, wall_clock: bool) -> ReplayResult<ReplayReport> {
+        let replayer = Replayer::new(spec, ReplayEngineFactory::new())?;
+        if wall_clock {
+            replayer.with_wall_clock().run()
+        } else {
+            replayer.run()
+        }
+    }
+
+    fn first_tokens_ms(report: &ReplayReport) -> Vec<f64> {
+        let mut records = report.per_request.iter().collect::<Vec<_>>();
+        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        records
+            .iter()
+            .map(|record| record.first_token_ms.unwrap())
+            .collect()
+    }
+
+    /// What a connector worker served: its operations, when its first load
+    /// started and ended, and the failure its `close` carried.
+    struct Served {
+        ops: Vec<String>,
+        first_load: Option<(Instant, Instant)>,
+        close_error: Option<String>,
+    }
+
+    /// A connector worker that loads nothing and takes `LOAD_MS` and
+    /// `SAVE_MS` for a step, or fails its loads with `load_error`.
+    fn connector_worker(socket: &Path, load_error: Option<&'static str>) -> JoinHandle<Served> {
+        connector_worker_with_loads(socket, load_error, |_| LOAD_MS)
+    }
+
+    /// As [`connector_worker`], with its `index`th load taking
+    /// `load_ms(index)`. A load of 0 ms is a step that moves no KV data.
+    fn connector_worker_with_loads(
+        socket: &Path,
+        load_error: Option<&'static str>,
+        load_ms: fn(usize) -> u64,
+    ) -> JoinHandle<Served> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut first_load = None;
+            let mut loads = 0;
+            let messages = serve(stream, |message| {
+                Some(match message["op"].as_str().unwrap() {
+                    "lookup" => serde_json::json!({"external": 0}),
+                    "start_load" => {
+                        let started = Instant::now();
+                        let load_ms = load_ms(loads);
+                        std::thread::sleep(Duration::from_millis(load_ms));
+                        loads += 1;
+                        first_load.get_or_insert((started, Instant::now()));
+                        match load_error {
+                            Some(error) => serde_json::json!({"error": error}),
+                            None => serde_json::json!({"ok": true, "transfers": load_ms > 0}),
+                        }
+                    }
+                    "wait_for_save" => {
+                        std::thread::sleep(Duration::from_millis(SAVE_MS));
+                        ok()
+                    }
+                    _ => ok(),
+                })
+            });
+            Served {
+                ops: messages
+                    .iter()
+                    .map(|message| message["op"].as_str().unwrap().to_string())
+                    .collect(),
+                first_load,
+                close_error: messages
+                    .last()
+                    .and_then(|message| message["error"].as_str().map(str::to_string)),
+            }
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(ReplayTopology::aggregated(2))]
+    #[case::disaggregated(ReplayTopology::Disaggregated {
+        prefill: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        decode: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        handoff_latency_ms: 1.0,
+    })]
+    fn a_wall_clock_run_reports_the_virtual_times_and_takes_as_long(
+        #[case] topology: ReplayTopology,
+    ) {
+        let requests = arrivals(&[0.0, 3.0, 120.0]);
+        let offline = run(
+            spec(engine(None), topology.clone(), requests.clone()),
+            false,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let online = run(spec(engine(None), topology, requests), true).unwrap();
+        let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+        // Without real I/O the clock only paces the run.
+        let times = |report: &ReplayReport| {
+            report
+                .per_request
+                .iter()
+                .map(|record| (record.first_token_ms, record.terminal_time_ms))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&online), times(&offline));
+        let last_ms = online
+            .per_request
+            .iter()
+            .map(|record| record.terminal_time_ms)
+            .fold(0.0, f64::max);
+        assert!(last_ms > 120.0, "{last_ms}");
+        assert!(wall_ms >= last_ms, "{wall_ms} < {last_ms}");
+    }
+
+    #[test]
+    fn a_connector_step_adds_its_loads_and_saves_to_the_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+
+        let report = run(
+            spec(
+                engine(Some(&socket)),
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0]),
+            ),
+            true,
+        )
+        .unwrap();
+
+        // Only the prefill pass admits a request, so only it has a step.
+        assert_eq!(
+            worker.join().unwrap().ops,
+            [
+                "hello",
+                "request",
+                "lookup",
+                "start_load",
+                "wait_for_save",
+                "close"
+            ]
+        );
+        let first_token_ms = first_tokens_ms(&report)[0];
+        assert!(first_token_ms >= STEP_PASS_MS, "{first_token_ms}");
+    }
+
+    struct TelemetrySamples(Arc<Mutex<Vec<ReplayTelemetrySnapshot>>>);
+
+    impl ReplayTelemetryObserver for TelemetrySamples {
+        fn on_sample(&mut self, sample: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(sample);
+            Ok(())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::capture(true)]
+    #[case::observer(false)]
+    fn telemetry_ticks_preserve_pending_connector_io(#[case] capture: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let replayer = Replayer::new(
+            spec(
+                engine(Some(&socket)),
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0]),
+            ),
+            ReplayEngineFactory::new(),
+        )
+        .unwrap()
+        .with_wall_clock();
+        let report = if capture {
+            replayer.with_telemetry_capture(10.0).unwrap().run()
+        } else {
+            replayer
+                .with_telemetry_observer(10.0, Box::new(TelemetrySamples(samples.clone())))
+                .unwrap()
+                .run()
+        }
+        .unwrap();
+        assert_eq!(worker.join().unwrap().ops.last().unwrap(), "close");
+        assert_eq!(report.request_counts.completed_requests, 1);
+        assert_eq!(report.committed_prefill_tokens, 8);
+        assert_eq!(report.request_counts.total_output_tokens, 3);
+        assert!(first_tokens_ms(&report)[0] >= STEP_PASS_MS);
+        let observed = if capture {
+            report
+                .telemetry
+                .unwrap()
+                .samples
+                .into_iter()
+                .map(|row| row.sample)
+                .collect()
+        } else {
+            std::mem::take(&mut *samples.lock().unwrap())
+        };
+        // Several observational ticks occur while the only future semantic
+        // wakeup is the connector load; none may retire or retry that pass.
+        for at_ms in [10.0, 20.0, 30.0] {
+            let sample = observed
+                .iter()
+                .find(|row| row.sampled_at_ms == at_ms)
+                .unwrap();
+            assert_eq!(sample.traffic.committed_prefill_tokens, 0);
+            assert_eq!(sample.traffic.completed_requests, 0);
+        }
+        assert_eq!(
+            observed
+                .iter()
+                .map(|row| row.traffic.committed_prefill_tokens)
+                .sum::<u64>(),
+            8
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::no_canonical_event(&[0.0])]
+    #[case::later_arrival(&[0.0, 500.0])]
+    fn telemetry_ticks_during_connector_io_respect_the_time_limit(#[case] arrivals_ms: &[f64]) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker_with_loads(&socket, None, |_| 600);
+        let mut spec = spec(
+            engine(Some(&socket)),
+            ReplayTopology::aggregated(1),
+            arrivals(arrivals_ms),
+        );
+        spec.max_sim_time_ms = Some(30.0);
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_capture(10.0)
+            .unwrap()
+            .run()
+            .unwrap();
+        let returned = Instant::now();
+        // The run does not wait for the load, which a busy host may not even
+        // have started by the limit.
+        let first_load = worker.join().unwrap().first_load;
+        assert!(first_load.is_none_or(|(_, ended)| returned < ended));
+        assert_eq!(report.committed_prefill_tokens, 0);
+        assert_eq!(report.request_counts.completed_requests, 0);
+        let capture = report.telemetry.unwrap();
+        assert_eq!(capture.completion_status, "time_limited");
+        let times: Vec<_> = capture
+            .samples
+            .iter()
+            .map(|row| row.sample.sampled_at_ms)
+            .collect();
+        assert!(
+            times.contains(&10.0) && times.contains(&20.0) && times.contains(&30.0),
+            "{times:?}"
+        );
+        assert!(times.iter().all(|&at_ms| at_ms <= 30.0), "{times:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::workers(2, 1)]
+    #[case::attention_dp_ranks(1, 2)]
+    fn connector_steps_run_at_the_same_time(#[case] workers: usize, #[case] dp_size: u32) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = |worker: usize, dp_rank: u32| {
+            directory.path().join(format!("kv-{worker}-{dp_rank}.sock"))
+        };
+        let served = [(0, 0), (workers - 1, dp_size - 1)]
+            .map(|(worker, dp_rank)| connector_worker(&socket(worker, dp_rank), None));
+        let mut engine = engine(Some(&directory.path().join("kv-{worker}-{dp_rank}.sock")));
+        engine.dp_size = dp_size;
+        let mut requests = arrivals(&[0.0, 0.0]);
+        requests[1].dp_rank = Some(dp_size - 1);
+
+        run(
+            spec(engine, ReplayTopology::aggregated(workers), requests),
+            true,
+        )
+        .unwrap();
+
+        let [(first_start, first_end), (second_start, second_end)] =
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
+        // One after the other, a load would start when the other has ended.
+        assert!(first_start < second_end && second_start < first_end);
+    }
+
+    #[test]
+    fn an_arrival_during_a_connector_step_does_not_wait_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let served = [0, 1].map(|worker| {
+            connector_worker(&directory.path().join(format!("kv-{worker}.sock")), None)
+        });
+        let mut spec = spec(
+            engine(Some(&directory.path().join("kv-{worker}.sock"))),
+            ReplayTopology::aggregated(2),
+            arrivals(&[0.0, 10.0, 20.0]),
+        );
+        // The second request joins the first on its worker, during that
+        // worker's load; the third is the other worker's first.
+        spec.adapters.placement.config = serde_json::json!({"session_affinity": true});
+        for (index, session) in ["a", "a", "b"].into_iter().enumerate() {
+            spec.requests[index].session_id = Some(session.into());
+            spec.requests[index].turn_index = Some(index % 2);
+        }
+
+        run(spec, true).unwrap();
+
+        let [(_, first_end), (second_start, _)] =
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
+        assert!(second_start < first_end);
+    }
+
+    #[rstest::rstest]
+    #[case::in_the_engine_process(true, |_| LOAD_MS, true)]
+    #[case::in_a_worker_process(false, |_| LOAD_MS, false)]
+    // The second pass's step loads and saves nothing, as when LMCache has no
+    // request to act on (a prefill continued short of its next chunk).
+    #[case::without_kv_data_to_move(true, |index| [LOAD_MS, 0][index], false)]
+    fn an_in_process_connector_step_delays_the_outputs_of_the_pass_before_it(
+        #[case] async_scheduling: bool,
+        #[case] load_ms: fn(usize) -> u64,
+        #[case] delayed: bool,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker_with_loads(&socket, None, load_ms);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(async_scheduling);
+
+        // The second request arrives during the first pass, so the second
+        // pass admits it and has a step.
+        let report = run(
+            spec(
+                engine,
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0, 10.0]),
+            ),
+            true,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        // Releasing a held completion must count each pass's prefill once.
+        assert_eq!(report.committed_prefill_tokens, 16);
+
+        // The first request's first token leaves the first pass and the
+        // second's the second pass. vLLM processes the first pass's outputs
+        // after the second pass's step when it runs that step itself and the
+        // step moves KV data, which is when it processes the second pass's,
+        // and before it otherwise.
+        let first_tokens_ms = first_tokens_ms(&report);
+        let second_step_ms = load_ms(1) as f64 + FORWARD_MS + SAVE_MS as f64;
+        assert!(
+            first_tokens_ms[1] >= STEP_PASS_MS + second_step_ms,
+            "{first_tokens_ms:?}"
+        );
+        if delayed {
+            assert_eq!(first_tokens_ms[0], first_tokens_ms[1]);
+        } else {
+            assert!(
+                first_tokens_ms[0] < first_tokens_ms[1],
+                "{first_tokens_ms:?}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    // The limit falls in the first pass's load, and in the second pass's load
+    // while the worker holds the first pass's outputs. Each load that the
+    // limit cuts is long, so that a busy host does not move the limit past it.
+    // A request that arrives during the cut load is never written to the
+    // worker, even before the load's thread has sent anything; one that
+    // arrives during a load that completes is.
+    #[case::during_the_first_pass(&[0.0, 1.0], |_| 800, 200.0, false, 1)]
+    #[case::while_outputs_are_held(&[0.0, 10.0], |index| [LOAD_MS, 1_200][index], 600.0, true, 2)]
+    fn a_time_limit_ends_a_run_during_a_connector_step_and_counts_completed_passes(
+        #[case] arrivals_ms: &[f64],
+        #[case] load_ms: fn(usize) -> u64,
+        #[case] max_sim_time_ms: f64,
+        #[case] first_pass_completes: bool,
+        #[case] requests_written: usize,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker_with_loads(&socket, None, load_ms);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+        let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(arrivals_ms));
+        spec.max_sim_time_ms = Some(max_sim_time_ms);
+
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_capture(100.0)
+            .unwrap()
+            .run()
+            .unwrap();
+        let returned = Instant::now();
+
+        assert_eq!(
+            report.committed_prefill_tokens,
+            if first_pass_completes { 8 } else { 0 }
+        );
+        // A completed pass's prefill work is sampled when the pass completes,
+        // not when its held outputs leave or the run ends.
+        let sampled_by_400_ms = report
+            .telemetry
+            .unwrap()
+            .samples
+            .iter()
+            .filter(|row| row.sample.sampled_at_ms <= 400.0)
+            .map(|row| row.sample.traffic.committed_prefill_tokens)
+            .sum::<u64>();
+        assert_eq!(sampled_by_400_ms, report.committed_prefill_tokens);
+        let served = worker.join().unwrap();
+        // The run does not wait for a load that outlasts its limit.
+        assert_eq!(
+            returned < served.first_load.unwrap().1,
+            !first_pass_completes
+        );
+        let requests = served.ops.iter().filter(|op| *op == "request").count();
+        assert_eq!(requests, requests_written, "{:?}", served.ops);
+        let told = served.close_error.unwrap();
+        assert!(told.contains("time limit"), "{told}");
+    }
+
+    #[test]
+    fn a_time_limit_during_the_forward_of_a_connector_step_tells_the_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 2_000.0,
+            decode_ms: FORWARD_MS,
+        };
+        let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(&[0.0]));
+        spec.max_sim_time_ms = Some(600.0);
+
+        run(spec, true).unwrap();
+
+        // No load or save is running then, and the step is still open.
+        let served = worker.join().unwrap();
+        assert_eq!(
+            served.ops,
+            ["hello", "request", "lookup", "start_load", "close"]
+        );
+        let told = served.close_error.unwrap();
+        assert!(told.contains("time limit"), "{told}");
+    }
+
+    struct SlowObserver;
+
+    impl ReplayTelemetryObserver for SlowObserver {
+        fn on_sample(&mut self, _: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fails(Some("disk full"))]
+    #[case::succeeds(None)]
+    fn a_late_replay_loop_ends_the_run_at_its_time_limit_whatever_the_cut_load_does(
+        #[case] load_error: Option<&'static str>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker_with_loads(&socket, load_error, |_| 400);
+        // The second request arrives during the load, well after it started.
+        let mut spec = spec(
+            engine(Some(&socket)),
+            ReplayTopology::aggregated(1),
+            arrivals(&[0.0, 100.0]),
+        );
+        spec.max_sim_time_ms = Some(200.0);
+
+        // The observer keeps the replay loop away from 150 ms until 750 ms,
+        // past the limit and the load's reply.
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_observer(150.0, Box::new(SlowObserver))
+            .unwrap()
+            .run()
+            .unwrap();
+
+        assert_eq!(report.request_counts.completed_requests, 0);
+        // The reply came after the limit, so the request registered during
+        // the load is not written after it.
+        let served = worker.join().unwrap();
+        let requests = served.ops.iter().filter(|op| *op == "request").count();
+        assert_eq!(requests, 1, "{:?}", served.ops);
+    }
+
+    #[test]
+    fn the_wall_clock_reads_its_lag_after_a_wait() {
+        let mut clock = crate::replay::runtime_utils::WallClock::default();
+        clock.start();
+        clock.wait_until(5.0);
+        assert!(clock.max_lag_ms() > 0.0);
+    }
+
+    #[test]
+    fn a_blocked_prompt_fails_an_in_process_connector_run_as_it_fails_offline() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+        // The eight-token prompt never fits: every pass is empty, and the
+        // worker holds each empty completion.
+        engine.rank.max_num_batched_tokens = 4;
+        engine.rank.enable_chunked_prefill = false;
+
+        let error = run(
+            spec(engine, ReplayTopology::aggregated(1), arrivals(&[0.0])),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("effect-free zero-duration pass"), "{error}");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_connector_step_fails_the_run_and_every_session_with_the_workers_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let [failing, idle] = [(0, Some("disk full")), (1, None)].map(|(worker, load_error)| {
+            connector_worker(
+                &directory.path().join(format!("kv-{worker}.sock")),
+                load_error,
+            )
+        });
+
+        // The one request goes to the first worker, whose load fails.
+        let error = run(
+            spec(
+                engine(Some(&directory.path().join("kv-{worker}.sock"))),
+                ReplayTopology::aggregated(2),
+                arrivals(&[0.0]),
+            ),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("kv_connector step of worker 0"), "{error}");
+        assert!(error.contains("disk full"), "{error}");
+        failing.join().unwrap();
+        let told = idle.join().unwrap().close_error.unwrap();
+        assert!(told.contains("disk full"), "{told}");
     }
 }

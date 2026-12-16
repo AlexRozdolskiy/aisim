@@ -32,6 +32,7 @@ areas:
       - crates/core/tests/perfmodel/
       - crates/core/parity_tests/perfmodel/
       - crates/core/perfmodel/
+      - crates/core/src/colocation/
       - crates/tests/public-api/
       - python/aisim/
       - python/aisim/src/aisim_core/data/
@@ -327,6 +328,10 @@ shared:
     owners: [sweeper, maintainers]
   - glob: tests/sweeper/
     owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_mtp.py
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_prefill_intervals.py
+    owners: [sweeper, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]
   - glob: crates/core/examples/
@@ -433,6 +438,8 @@ shared:
     owners: [mocker, maintainers]
   - glob: crates/core/src/engine/timing.rs
     owners: [mocker, forward-pass-engine, maintainers]
+  - glob: crates/core/src/colocation/
+    owners: [forward-pass-engine, maintainers]
   - glob: crates/core/Cargo.toml
     owners: [mocker, replay, forward-pass-engine, infra, maintainers]
   - glob: crates/core/build.rs

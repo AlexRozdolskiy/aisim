@@ -171,6 +171,7 @@ The exports provide the following inputs for warmup and profiling views:
 | --- | --- |
 | Request/conversation/lane timeline | Absolute request timestamps, lineage, lane, and lifecycle events; retain canceled/failed requests |
 | ISL/OSL, TTFT, E2E, interactivity | Request lengths and timing; `itl_ms` is per-request average token gap and is null with fewer than two delivered tokens |
+| Running sessions | `running_sessions` counts distinct sessions with a scheduler-running request on each worker and across the fleet. Agentic counts distinguish repeated plays. A committed request remains counted until its pass completes while the worker still owns it. A count is null if a running request has no session identity or a scheduler does not expose its running request IDs. |
 | Queue depth | `prefill_scheduler_metrics` / `decode_scheduler_metrics`: `running_requests`, `waiting_requests`, worker/rank; plus `router_pending_*_requests` |
 | KV use | Scheduler `active_blocks`, `inactive_blocks`, `total_blocks`, `active_cache_usage`, `physical_cache_usage`; grouped caches use (`kv_cache_used_bytes` + `kv_cache_cached_bytes`) / `kv_cache_capacity_bytes`, and an absent `kv_cache_cached_bytes` counts as 0 |
 | Prefill/decode throughput | `traffic.committed_prefill_tokens` / `traffic.delivered_output_tokens`, divided by `traffic.duration_s` |
@@ -186,7 +187,11 @@ physical residency during transfers. `capacity_blocks` and `capacity_bytes`
 report the pool's configured capacity.
 
 G1 denotes the device cache. Its lookup counters are summed across workers and
-ranks within each role and sampling interval.
+ranks within each role and sampling interval. The optional
+`prefill_rank_intervals` and `decode_rank_intervals` arrays report preemptions and
+G1 prefix lookups by `worker_id` and `dp_rank`, including ranks that retired
+during the interval. Rows with no observations are omitted. Aggregated
+replay uses the decode array.
 SGLang's pass-local cache-hit/total counters and G1 prefix-cache lookup counters
 describe different populations. Router overlap and averages of per-request hit ratios
 are not substitutes for either. Missing metrics remain unavailable, and a zero
@@ -195,6 +200,12 @@ is not evidence that an unmodeled host metric was measured as zero.
 The exported pass-local cache counters are null when no such observation was
 made in that interval. A measured cold miss has zero hits and a positive token
 denominator. Grouped-cache `total_blocks` is null; use its byte capacity.
+
+The optional `traffic.rank_output_tokens` array attributes delivered tokens
+to the producing worker and attention DP rank. Rows with zero delivered tokens
+are omitted. Disaggregated replay attributes client-visible output to decode
+workers. A row can refer to a worker that retired before the client received
+its output.
 
 Delivered-token counters include tokens delivered before cancellation; headline
 output throughput still uses the existing completed-request cohort. When
@@ -253,6 +264,9 @@ has Dashboard and Request timeline tabs. It contains:
   successful-completion-accounted output view, plus speculative acceptance.
 - Conversation-level input footprint, completion status, lifecycle records,
   and a searchable conversation/worker timeline with request details.
+
+The HTML dashboard omits `running_sessions`. These counts are available in
+`telemetry-samples.jsonl`.
 
 The timeline uses thin interval lines and horizontal scrolling without zoom.
 Profiling spans the native admission window; intervals crossing its end are

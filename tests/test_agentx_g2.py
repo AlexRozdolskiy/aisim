@@ -686,12 +686,16 @@ def test_agentic_canonical_mtp_executes_with_local_g2() -> None:
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("database_mode", ["SILICON", "SOL"])
 @pytest.mark.parametrize(
     "replicas,attention_dp,scope",
     [(1, 2, "dp_rank_local"), (2, 1, "dp_rank_local"), (2, 2, "dp_rank_local"), (2, 2, "cluster_shared")],
 )
-def test_agentic_canonical_mtp_executes_on_static_g2_fleets(replicas, attention_dp, scope, tmp_path) -> None:
+def test_agentic_canonical_mtp_executes_on_static_g2_fleets(
+    replicas, attention_dp, scope, database_mode, tmp_path
+) -> None:
     config = _canonical_mtp(_config("agentx-g2-local.yaml"))
+    config["engine"]["database_mode"] = database_mode
     source = config["traffic"]["source"]
     trace = tmp_path / "trace.jsonl"
     trace.write_text(Path(source["paths"][0]).read_text().replace('"out":1', '"out":6'))
@@ -702,11 +706,15 @@ def test_agentic_canonical_mtp_executes_on_static_g2_fleets(replicas, attention_
     worker["kv_cache"]["capacity"]["blocks"] = 5
     worker["kv_cache"]["host_offload"]["scope"] = scope
     worker["parallelism"].update(replicas=replicas, attention_data=attention_dp)
+    validated = CorePredictionConfig.model_validate(config)
+    config = validated.model_dump(mode="json")
+    assert CorePredictionConfig.model_validate(config) == validated
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
     lowered = _materialize_engine_execution_spec(spec, trace_block_size=4, record_per_request=True)["spec"]
     assert lowered["topology"]["workers"]["initial_workers"] == replicas
     assert lowered["engine"]["dp_size"] == attention_dp
     assert lowered["engine"]["rank"]["aic_nextn"] == 2
+    assert lowered["engine"]["rank"]["native_host_offload"].get("scope", "dp_rank_local") == scope
     report = _run(config)
     assert report["completed_requests"] == 4
     assert report["total_output_tokens"] == 24

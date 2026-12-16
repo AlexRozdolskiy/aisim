@@ -123,6 +123,13 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
             "Pure OP-based SD (forward_model='op_level') remains supported. "
             "See docs/perf-model/methods/whole-forward.md#hybrid-fpmop-removal-and-migration."
         )
+    ple_layers = getattr(getattr(model, "extra_params", None), "ple_layer_ids", ())
+    if ple_layers and getattr(model, "_ple_placement", None) == "pinned":
+        raise NotImplementedError(
+            "forward_model='fpm' does not support pinned-host PLE placement "
+            "(FPM execution identity does not separate pinned from resident PLE curves). "
+            "Use forward_model='op_level' or resident PLE."
+        )
     # The ORIGINAL op-level lists stay alive inside the FPM ops as the
     # whole-model roofline (queried in DatabaseMode.SOL at interpolation
     # time) and as the weight-bytes inventory for memory estimation.
@@ -227,9 +234,15 @@ def get_model(
     # Model-specific mixed-precision splitters use this provenance rather than
     # trying to infer explicitness by comparing enum values after mutation.
     gemm_explicit = getattr(model_config, "_gemm_quant_mode_is_explicit", None)
-    model_info["gemm_quant_mode_is_explicit"] = (
-        model_config.gemm_quant_mode is not None if gemm_explicit is None else gemm_explicit
-    )
+    if gemm_explicit is None:
+        gemm_explicit = model_config.gemm_quant_mode is not None
+        model_config._gemm_quant_mode_is_explicit = gemm_explicit
+    model_info["gemm_quant_mode_is_explicit"] = gemm_explicit
+    moe_explicit = getattr(model_config, "_moe_quant_mode_is_explicit", None)
+    if moe_explicit is None:
+        moe_explicit = model_config.moe_quant_mode is not None
+        model_config._moe_quant_mode_is_explicit = moe_explicit
+    model_info["moe_quant_mode_is_explicit"] = moe_explicit
     _apply_model_quant_defaults(model_config, raw_config, architecture, backend_name)
     # vLLM (nvfp4_ds_mla) and TRT-LLM store FP4 MLA caches in their own layouts, which nvfp4 doesn't model.
     language = raw_config.get(common.MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)) or raw_config
@@ -360,6 +373,7 @@ from aisim_core.sdk.models.moe import MOEModel
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
 from aisim_core.sdk.models.nemotron_nas import NemotronNas
 from aisim_core.sdk.models.qwen3vl import Qwen3VLModel, Qwen3VLMoEModel
+from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 
 __all__ = [
@@ -377,6 +391,7 @@ __all__ = [
     "NemotronNas",
     "Qwen3VLMoEModel",
     "Qwen3VLModel",
+    "Qwen4ExpModel",
     "Qwen35Model",
     "_apply_model_quant_defaults",
     "_architecture_to_model_family",

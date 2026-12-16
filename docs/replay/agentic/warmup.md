@@ -94,11 +94,11 @@ it remains resident on every worker.
 Weka, Agentic Mooncake, and agentic Dynamo trace inputs use this same offline
 path. Reading a Dynamo trace does not require the Dynamo integration. Agentic
 TensorRT-LLM, G3 offload outside
-[its scope](../engine/kv-cache.md#g3-offload), G2 offload with speculation
-other than those MTP cases, and online P/D
-are rejected;
+[its scope](../engine/kv-cache.md#g3-offload), and G2 offload with speculation
+other than those MTP cases are rejected;
 the built-in runner does not silently change the requested configuration.
-Dynamo-owned routing and online integration require separate downstream
+An online run on the engine stack is the same replay paced by the wall clock.
+Dynamo-owned routing and its online integration require separate downstream
 qualification.
 
 `agentic_phases` records per-lane completion, request phase/source identity,

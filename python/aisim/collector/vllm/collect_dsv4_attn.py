@@ -39,7 +39,13 @@ from collector.case_generator import (
     DSV4_ATTN_KINDS,
     get_dsv4_sweep,
 )
-from collector.helper import benchmark_with_power, get_sm_version, log_perf
+from collector.helper import (
+    MODEL_CONFIG_FETCH_HINT,
+    benchmark_with_power,
+    get_sm_version,
+    log_perf,
+    model_config_path,
+)
 from collector.op_plans import plan_cases
 from collector.registry_types import PerfFile
 from collector.vllm.utils import (
@@ -108,9 +114,11 @@ def _read_model_config(model_id: str) -> dict:
         with open(os.path.join(model_id, "config.json"), encoding="utf-8") as f:
             return json.load(f)
 
-    config_file = MODEL_CONFIGS_DIR / f"{model_id.replace('/', '--')}_config.json"
+    config_file = Path(model_config_path(model_id, directory=MODEL_CONFIGS_DIR))
     if not config_file.exists():
-        raise FileNotFoundError(f"AIC packaged config not found for model_id={model_id!r}: {config_file}")
+        raise FileNotFoundError(
+            f"AIC packaged config not found for model_id={model_id!r}: {config_file}. {MODEL_CONFIG_FETCH_HINT}"
+        )
     with open(config_file, encoding="utf-8") as f:
         return json.load(f)
 

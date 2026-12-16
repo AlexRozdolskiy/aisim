@@ -78,7 +78,12 @@ from collector.case_generator import (
     without_models,
 )
 from collector.coverage import includes_long_context, long_context_coverage, long_context_points
-from collector.helper import _AIC_MODEL_CONFIG_DIR
+from collector.helper import (
+    _AIC_MODEL_CONFIG_DIR,
+    MODEL_CONFIG_FETCH_HINT,
+    missing_model_configs,
+    model_config_path,
+)
 
 # Plan logs go to the collector log, never stdout: --plan-only prints JSON there.
 logger = logging.getLogger(__name__)
@@ -687,15 +692,36 @@ class DeepepCase(NamedTuple):
     __str__ = __repr__ = _list_form
 
 
+_MODEL_MANIFEST = Path(__file__).resolve().parents[1] / "src" / "aisim_core" / "data" / "hf_model_manifest.json"
+
+
+@functools.cache
+def _manifest_models() -> frozenset[str]:
+    """The models whose configuration ``aisim data fetch --category model-config`` downloads: the SDK's manifest.
+
+    Read from this checkout's file, not through the SDK: a framework image may hold no AISim install, or one
+    built from another commit, and a plan depends on the checkout alone.
+    """
+    return frozenset(json.loads(_MODEL_MANIFEST.read_text(encoding="utf-8"))["models"])
+
+
 def _expand_deepep() -> list[DeepepCase]:
-    """Every distinct ``(hidden_size, num_experts, topk)`` among the packaged MoE model configs, in order.
+    """Every distinct ``(hidden_size, num_experts, topk)`` among the supported MoE model configs, in order.
+
+    AISim distributes no model configuration, so each one is a copy restored into the checkout or the download
+    of a model in the manifest. A plan that lacked one of the manifest's models would lose its shape without a
+    trace, so a missing one raises.
 
     Field names differ across DeepSeek, Qwen, Llama, MiniMax and gpt-oss
     configs; VL models nest the language config under ``text_config``.
     """
+    paths = set(Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"))
+    listed = {model: Path(model_config_path(model, directory=_AIC_MODEL_CONFIG_DIR)) for model in _manifest_models()}
+    if missing := [model for model, path in listed.items() if not path.exists()]:
+        raise missing_model_configs(missing, _AIC_MODEL_CONFIG_DIR)
     shapes = set()
-    for path in Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"):
-        # A packaged config that does not parse is a packaging error, not a shape to skip.
+    for path in sorted(paths | set(listed.values())):
+        # A config that does not parse is an error, not a shape to skip.
         config = json.loads(path.read_text())
         text = config.get("text_config") or {}
         num_experts = (
@@ -1198,22 +1224,44 @@ def _mla_module_plan(phase: str) -> OpPlan:
 def _packaged_config(model_path: str, kind: str = "config") -> dict:
     """A checkpoint's packaged config.json (kind "config") or hf_quant_config.json.
 
-    Every planned model ships its config.json; a missing one is a packaging
-    error and raises, since the plan would otherwise read every field as
-    absent and queue a different case set. hf_quant_config.json ships for
+    Every planned model has its config.json, packaged or, for a model AISim
+    does not distribute, restored or downloaded (:func:`model_config_path`).
+    A missing one raises, since the plan would otherwise read every field as
+    absent and queue a different case set. hf_quant_config.json exists for
     ModelOpt checkpoints only, so a missing one is {}.
     """
-    path = Path(_AIC_MODEL_CONFIG_DIR) / f"{model_path.replace('/', '--')}_{kind}.json"
+    path = Path(model_config_path(model_path, kind, directory=_AIC_MODEL_CONFIG_DIR))
     if path.exists():
         return json.loads(path.read_text())
     if kind == "config":
-        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}")
+        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}. {MODEL_CONFIG_FETCH_HINT}")
     return {}
 
 
 def _max_position(model_path: str) -> int | None:
-    value = _packaged_config(model_path).get("max_position_embeddings")
+    """The checkpoint's RoPE/context bound, from its decoder config when it has one.
+
+    A multimodal checkpoint (Qwen3.8-Flash-Next) keeps the decoder fields under
+    ``text_config``; the outer config carries only the multimodal envelope, so
+    reading the top level alone would leave the sweep unbounded (and queue
+    points past the rotary table, which serving cannot issue).
+    """
+    config = _packaged_config(model_path)
+    value = (config.get("text_config") or {}).get("max_position_embeddings") or config.get("max_position_embeddings")
     return int(value) if value else None
+
+
+def _compressed_block_width(model_path: str) -> int:
+    """Tokens compressed into one sparse block (QSA's ``indexer_compress_ratio``), or 1.
+
+    A compressed-attention route addresses a prefix only in whole groups: SGLang
+    asserts ``prefix % ratio == 0`` on the device, so every planned prefix of
+    such a checkpoint is raised to a group boundary before it reaches a
+    collector.
+    """
+    config = _packaged_config(model_path)
+    value = (config.get("text_config") or {}).get("indexer_compress_ratio") or config.get("indexer_compress_ratio")
+    return int(value) if value and int(value) > 1 else 1
 
 
 def _modelopt_quant(model_path: str) -> dict:
@@ -1330,41 +1378,79 @@ def _long_context_points(phase: str, sweep, max_position: int | None) -> list[tu
     return [(batch, length, 0) for batch, length in sorted(grid) if max_position is None or length < max_position]
 
 
+def _compressed_prefix_points(points, width: int, max_position: int | None):
+    """Raise every prefix to the compressed-group width, deduped in the aligned space.
+
+    A compressed-attention route addresses a prefix only in whole groups: SGLang
+    asserts ``prefix % width == 0`` on the device and a violation poisons the
+    CUDA context for the rest of the sweep. Rounding up can also collide two
+    declared anchors on one addressable prefix (1 and 4 both become 4), and a
+    raised point must not cross the RoPE table, so ceiling points are dropped
+    instead of moved.
+    """
+    if width <= 1:
+        return points
+    aligned, seen = [], set()
+    for batch, length, prefix in points:
+        point = (batch, length, -(-prefix // width) * width)
+        if max_position is not None and point[2] + length > max_position:
+            continue
+        if point not in seen:
+            seen.add(point)
+            aligned.append(point)
+    return aligned
+
+
 def _sparse_module_expand(
-    attention_type: str, phase: str, *, shared_index_only: bool = False
+    attention_type: str | tuple[str, ...], phase: str, *, shared_index_only: bool = False
 ) -> Callable[[], list[ModuleCase]]:
+    attention_types = (attention_type,) if isinstance(attention_type, str) else tuple(attention_type)
+
     def expand() -> list[ModuleCase]:
         """Every (precision, heads, point) of each checkpoint, at the projection GEMMs it stands for."""
         sweep = get_mla_module_sweep_spec(_MODULE_SWEEP)
-        precisions = get_mla_module_precision_specs(_MODULE_SWEEP, phase=phase, attention_type=attention_type)
-        cases = []
-        for model, gemms in _sparse_module_models(attention_type):
-            if shared_index_only and not _shares_dsa_index(model.model_path):
-                continue
-            # A row that declares its tensor_parallel_sizes measures only the heads those shards run.
-            shards = model.tensor_parallel_sizes
-            shard_heads = {model.native_num_heads // tp for tp in shards} if shards else None
-            points = _long_context_points(phase, sweep, _max_position(model.model_path))
-            for precision in precisions:
-                if precision.gemm_type not in gemms:
+        cases: list[ModuleCase] = []
+        for kind in attention_types:
+            precisions = get_mla_module_precision_specs(_MODULE_SWEEP, phase=phase, attention_type=kind)
+            kind_cases: list[ModuleCase] = []
+            for model, gemms in _sparse_module_models(kind):
+                if shared_index_only and not _shares_dsa_index(model.model_path):
                     continue
-                for num_heads in sweep.inner_sweep_head_counts:
-                    if shard_heads is not None and num_heads not in shard_heads:
+                # A row that declares its tensor_parallel_sizes measures only the heads those
+                # shards run. The shared grid keeps its own order (main's plans pin it);
+                # a shard count it does not carry (Qwen3.8-Flash-Next's 6 and 3) is
+                # appended in descending order after the shared ones.
+                if model.tensor_parallel_sizes:
+                    shard_heads = {model.native_num_heads // tp for tp in model.tensor_parallel_sizes}
+                    head_counts = [heads for heads in sweep.inner_sweep_head_counts if heads in shard_heads]
+                    head_counts += sorted(shard_heads - set(sweep.inner_sweep_head_counts), reverse=True)
+                else:
+                    head_counts = list(sweep.inner_sweep_head_counts)
+                max_position = _max_position(model.model_path)
+                points = _long_context_points(phase, sweep, max_position)
+                if kind == "qsa":
+                    points = _compressed_prefix_points(points, _compressed_block_width(model.model_path), max_position)
+                for precision in precisions:
+                    if precision.gemm_type not in gemms:
                         continue
-                    cases += [
-                        ModuleCase(
-                            length,
-                            batch,
-                            num_heads,
-                            precision.kv_cache_dtype,
-                            precision.compute_dtype,
-                            precision.gemm_type,
-                            model.model_path,
-                            prefix,
-                        )
-                        for batch, length, prefix in points
-                    ]
-        return _with_history_module_cases(cases, attention_type, phase, sweep, shared_index_only=shared_index_only)
+                    for num_heads in head_counts:
+                        kind_cases += [
+                            ModuleCase(
+                                length,
+                                batch,
+                                num_heads,
+                                precision.kv_cache_dtype,
+                                precision.compute_dtype,
+                                precision.gemm_type,
+                                model.model_path,
+                                prefix,
+                            )
+                            for batch, length, prefix in points
+                        ]
+            cases.extend(
+                _with_history_module_cases(kind_cases, kind, phase, sweep, shared_index_only=shared_index_only)
+            )
+        return cases
 
     return expand
 
@@ -1672,10 +1758,17 @@ def _sglang_msa_rows(phase: str) -> Callable[[list, int | None], list[tuple[list
 
 
 def _msa_module_plan(phase: str) -> OpPlan:
-    """An MSA module op. vLLM times one point per task (run_msa_module_worker takes the case)."""
+    """An MSA or QSA module op. vLLM times one point per task (run_msa_module_worker takes the case).
+
+    One op carries both sparse attention kinds because the perf consumer keys on
+    ``msa_context_module`` / ``msa_generation_module``: MiniMax-M3's MSA and
+    Qwen4-Exp's compressed QSA persist under the architecture each checkpoint
+    declares. A backend that serves only one kind leaves the other's cases out
+    through ``collector/skips.py``.
+    """
     return OpPlan(
         ModuleCase,
-        _sparse_module_expand("msa", phase),
+        _sparse_module_expand(("msa", "qsa"), phase),
         dtype_field=("kv_cache_dtype", "compute_dtype", "gemm_type"),
         group_fields=_MODULE_GROUP,
         batch_rows={"trtllm": _trtllm_module_rows(), "sglang": _sglang_msa_rows(phase)},

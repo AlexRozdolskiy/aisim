@@ -92,7 +92,7 @@ fn shape_coverage(op: &Op) -> ShapeCoverage {
     let combined = |ops: &[Op]| ops.iter().map(shape_coverage).max().unwrap_or(Total);
     match op {
         Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => KimiCurve,
-        Op::Embedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
+        Op::Embedding(_) | Op::HostEmbedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
         Op::CustomAllReduce(comm) if comm.tp_size <= 1 => Total,
         Op::Nccl(comm) if comm.num_gpus <= 1 => Total,
         Op::Overlap(group) => combined(&group.group_a).max(combined(&group.group_b)),

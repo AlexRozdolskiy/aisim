@@ -147,7 +147,7 @@ NCCL fails communicator init in a container without an IMEX channel.
 ```bash
 python -m collector.glm53flash_attention_launch --backend vllm --checkpoint nvfp4 --tp 1 \
   --system b300_sxm --arch amd64 [--kv-cache-dtype bfloat16] \
-  --config src/aisim_core/model_configs/nvidia--GLM-5.3-Flash-NVFP4_config.json \
+  --config <the checkpoint's config.json> \
   [--context-class long] [--only-sets ...] --account <account> --partition <partition> \
   --attempt <local dir> --remote-attempt <shared dir> --remote-source <shared collector copy> \
   --remote-model <checkpoint dir> --image <sqsh> --source-commit <sha>

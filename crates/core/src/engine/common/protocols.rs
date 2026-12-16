@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::engine::common::hashing::Token;
 use crate::engine::common::perf_model::PerfModel;
-use crate::engine::config::{NativeHostOffloadConfig, StateCacheConfig};
+use crate::engine::config::{NativeHostOffloadConfig, NextnAcceptanceSampling, StateCacheConfig};
 use crate::engine::{FrontendConfig, ImageSpec, KvEvent};
 
 /// Sink for neutral KV-cache events emitted by a rank.
@@ -76,9 +76,9 @@ pub(crate) struct ForwardPassSnapshot {
     pub wall_time_secs: f64,
 }
 
-/// Internal request shape consumed by the moved schedulers.
+/// The request a scheduler receives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct DirectRequest {
+pub struct DirectRequest {
     pub tokens: Vec<Token>,
     pub max_output_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,8 +96,10 @@ pub(crate) struct DirectRequest {
 }
 
 impl DirectRequest {
+    /// Output tokens the request generates: its planned tokens when it has
+    /// them, else `max_output_tokens`.
     #[inline]
-    pub(crate) fn effective_max_output_tokens(&self) -> usize {
+    pub fn effective_max_output_tokens(&self) -> usize {
         self.output_token_ids
             .as_ref()
             .map_or(self.max_output_tokens, Vec::len)
@@ -115,7 +117,7 @@ pub(crate) struct PrefillCost {
 
 /// One output signal produced by a scheduler pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct OutputSignal {
+pub struct OutputSignal {
     pub uuid: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<Token>,
@@ -240,6 +242,8 @@ pub(crate) struct MockEngineArgs {
     pub aic_nextn_accept_rates: Option<String>,
     #[builder(default = "42")]
     pub aic_mtp_seed: u64,
+    #[builder(default = "NextnAcceptanceSampling::Independent")]
+    pub nextn_acceptance_sampling: NextnAcceptanceSampling,
     /// MTP keeps vLLM's non-speculative prefix-cache rules.
     #[builder(default = "false")]
     pub disable_eagle_block_drop: bool,

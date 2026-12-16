@@ -474,6 +474,48 @@ def test_a_fixed_timing_replay_never_resolves_a_version_from_performance_data(lo
     assert stated.extra_cpu_overhead["base_ms"] == pytest.approx(_measured().extra_cpu_overhead["base_ms"])
 
 
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+@pytest.mark.parametrize("environment_root", ["unset", "directory", "missing", "file"])
+def test_custom_prefill_and_decode_validate_roots_without_opening_the_operation_dataset(
+    monkeypatch, tmp_path, timing_type, environment_root
+):
+    import aisim.sweeper.forward_pass_estimator as estimator
+    import aisim_core.sdk.perf_database as perf_database
+    from aisim_core.data import default_systems
+
+    monkeypatch.setattr(estimator, "resolve_systems_paths", lambda *a, **kw: pytest.fail("opened operation tables"))
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: pytest.fail("expanded default root"))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    root = tmp_path / "systems"
+    if environment_root != "unset":
+        if environment_root == "directory":
+            root.mkdir()
+        elif environment_root == "file":
+            root.write_text("not a directory")
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+
+    timing = {"type": timing_type}
+    if timing_type == "fixed":
+        timing.update(prefill_ms=10, decode_ms=2)
+    worker = {
+        "timing": timing,
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 256}},
+    }
+    config = _prediction(
+        model="Qwen/Qwen3-32B-FP8",
+        hardware="h200_sxm",
+        mode="disaggregated",
+        workers={"prefill": worker, "decode": worker},
+    )
+    if environment_root in {"missing", "file"}:
+        with pytest.raises(ValueError, match=f"forward-pass systems path is not a directory: {re.escape(str(root))}"):
+            prediction_to_replay_spec(config)
+        return
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    assert deployment.deployment_mode == "disagg"
+
+
 def test_two_host_cpus_of_one_sku_cannot_write_over_each_other(tmp_path):
     root = tmp_path / "dataset"
     first = _tokenizer_run(tmp_path, "first", framework="vllm", version="0.31.0", tokenizer="qwen2", per_token_us=1.5)

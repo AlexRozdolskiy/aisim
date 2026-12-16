@@ -21,9 +21,12 @@ automatically (same idiom as the model registry). Identity is content-based:
 parameters, and the draft checkpoint config — never a display name — so two
 same-named community drafts with different configs are mechanically distinct.
 
-Accepted-token progress deliberately stays OUT of this layer: aic-core owns
-iteration cost only; the caller supplies its acceptance assumption (for
-example as ``decode_tokens_per_iteration`` of ``run_agg``).
+Accepted-token progress deliberately stays OUT of this layer: the caller
+converts its accepted-draft-token assumption to output tokens per iteration
+when calling ``run_agg`` with
+``decode_tokens_per_iteration=model.spec_scheme.expected_progress(accepted_tokens)``.
+For three n-gram draft tokens and 1.5 accepted draft tokens, this is 2.5 output
+tokens per iteration, including the bonus/anchor token.
 """
 
 from __future__ import annotations
@@ -64,8 +67,9 @@ class SpeculationConfig:
         depth = scheme.verify_width() - 1
         if isinstance(scheme, EagleScheme) and (scheme.is_tree or depth != len(scheme.tree_shape)):
             raise ValueError("speculative replay requires an EAGLE chain with one verification token per draft")
-        if self.kind != "none" and not 1 <= depth <= 5:
-            raise ValueError("speculative replay requires 1..5 draft tokens")
+        limit = 7 if self.kind == "mtp" else 5
+        if self.kind != "none" and not 1 <= depth <= limit:
+            raise ValueError(f"speculative replay requires 1..{limit} draft tokens")
         return depth
 
     def identity_hash(self) -> str:

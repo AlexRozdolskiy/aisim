@@ -20,6 +20,25 @@ For now, preserve the current replay behavior and the balanced checks above.
 Changes to async settlement belong to DEP #11018; do not approximate them here
 with replay-level timing tricks or new hard assertions.
 
+## Wall-clock runs
+
+`Replayer::with_wall_clock` paces the same event loop: `advance_now_ms` sleeps
+until the wall clock reaches the next virtual time. This is the one place
+replay sleeps, and it changes no virtual time.
+
+Real I/O is the one source of times the loop does not know in advance. A pass
+with a KV connector step has no scheduled completion while its loads or saves
+run on their threads. Its wakeup is the I/O's end: `step` waits for it
+alongside the next scheduled event and the run's time limit, and `finish_connector_io` then schedules
+the completion. Keep that pairing: a pass in flight must have a scheduled
+completion or connector I/O in flight.
+
+A late loop can find I/O that ended after the next scheduled event or the time
+limit. `finish_connector_io` leaves it unfinished until the loop has reached
+its end time, so events keep their order whatever the host does. Nothing that
+follows a reply, such as writing the requests registered during the call, may
+run on the I/O thread.
+
 ## Eager forward-pass execution
 
 Starting an epoch commits one non-preemptive batch. Later arrivals or commands
@@ -36,6 +55,11 @@ at the boundary. Visibility is split:
   wait for the shared completion boundary. With vLLM `launch`, a rank holds a
   pass's outputs past that boundary until its engine loop would return them;
   the driver releases them through `take_due_emissions`, outside any pass.
+  With a KV connector that vLLM runs in the engine process, the worker holds
+  them until the next pass is issued and its connector step has run, or
+  until that step's loads have ended when the worker reports that the step
+  moves no KV data. That release time is the end of real I/O, which only the driver sees, so
+  `EngineComponent` holds them (`held_completions`), not the engine.
 - All ranks in an attention-DP group, including ranks with no work in the
   current epoch, share the slowest-rank completion boundary.
 - Do not generalize this guarantee to the whole `EngineComponent` or to other

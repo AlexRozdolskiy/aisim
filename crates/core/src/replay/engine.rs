@@ -682,6 +682,10 @@ impl ReplayRoleFactory {
         self.factory.can_hold_outputs()
     }
 
+    pub(crate) fn uses_sglang_host_loop(&self) -> bool {
+        self.factory.uses_sglang_host_loop()
+    }
+
     pub(crate) fn reset_timing_evidence(&self) -> anyhow::Result<()> {
         self.factory.reset_timing_evidence()
     }
@@ -815,6 +819,10 @@ pub struct ReplayEngineFactory {
     decode_timing: Option<Arc<dyn TimingModel>>,
     /// Prices the encoder pool's forwards; resolved like a rank's model.
     encoder_timing: Option<Arc<dyn TimingModel>>,
+    /// Whether the run is paced by the wall clock, which a KV connector needs.
+    wall_clock: bool,
+    /// Replaces the backend's built-in scheduler on every rank of every role.
+    scheduler: Option<crate::engine::SchedulerBuilder>,
 }
 
 impl ReplayEngineFactory {
@@ -824,6 +832,8 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -833,6 +843,8 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -845,12 +857,34 @@ impl ReplayEngineFactory {
             prefill_timing: prefill,
             decode_timing: decode,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
+    }
+
+    /// Put the scheduler `build` returns behind every rank, in place of the
+    /// backend's own; see [`EngineFactory::with_scheduler`].
+    pub fn with_scheduler(
+        mut self,
+        build: impl Fn(
+            crate::engine::generalized::RankIdentity,
+            Arc<dyn TimingModel>,
+        ) -> anyhow::Result<Box<dyn crate::engine::Scheduler>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.scheduler = Some(Arc::new(build));
+        self
     }
 
     pub fn with_encoder_timing(mut self, timing: Arc<dyn TimingModel>) -> Self {
         self.encoder_timing = Some(timing);
         self
+    }
+
+    pub(crate) fn set_wall_clock(&mut self) {
+        self.wall_clock = true;
     }
 
     /// The model pricing the encoder pool; it never falls back to a rank's.
@@ -926,10 +960,17 @@ impl ReplayEngineFactory {
         });
         let g3_config = role.rank.g3_offload.take();
         let kvcr_config = role.rank.kvcr.take();
-        if role.rank.kv_connector.is_some() {
-            // Loads and saves take real time, which only a wall-clock pass driver spends.
+        if role.rank.kv_connector.is_some() && !self.wall_clock {
+            // Loads and saves take real time, which only a wall-clock run spends.
             return Err(ReplayError::InvalidSpec(
                 "kv_connector requires online execution".into(),
+            ));
+        }
+        if role.rank.kv_connector.is_some() && role.prefill_context_parallel_size > 1 {
+            // Whether vLLM runs the connector in the engine process is taken
+            // from the tensor and attention-DP sizes alone.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector does not support context parallelism".into(),
             ));
         }
         let pipeline_size = pipeline_parallel_size(&role.rank.timing_model)?;
@@ -981,7 +1022,12 @@ impl ReplayEngineFactory {
             Some(timing) => EngineFactory::with_timing_model(role.rank, Arc::clone(timing)),
             None => EngineFactory::new(role.rank),
         }
-        .map_err(engine_error)?;
+        .map_err(engine_error)?
+        .with_tensor_parallel_size(role.tensor_parallel_size);
+        let factory = match &self.scheduler {
+            Some(build) => factory.with_scheduler_builder(Arc::clone(build)),
+            None => factory,
+        };
         Ok(ReplayRoleFactory {
             factory,
             needs_belady_oracle: config.kv_eviction_policy == KvEvictionPolicy::Belady,

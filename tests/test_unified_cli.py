@@ -630,13 +630,23 @@ def test_predict_rejects_telemetry_outside_offline_engine(tmp_path, monkeypatch,
     assert runner.spec is None
 
 
-def test_predict_requires_telemetry_from_selected_runner(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "resolve_runner_factory", lambda _: _Factory(_Runner()))
+@pytest.mark.parametrize(
+    ("flag", "missing"),
+    [("--capture-telemetry", "replay telemetry"), ("--capture-per-request", "per-request prediction records")],
+)
+def test_predict_requires_captured_output_from_selected_runner(tmp_path, monkeypatch, capsys, flag, missing):
+    class NoCaptureRunner(_Runner):
+        def run(self, *args, **kwargs):
+            report = super().run(*args, **kwargs)
+            del report.metadata["native_report"]["per_request"]
+            return report
+
+    monkeypatch.setattr(cli, "resolve_runner_factory", lambda _: _Factory(NoCaptureRunner()))
     path = tmp_path / "prediction.yaml"
     path.write_text(yaml.safe_dump(_prediction_config().model_dump(mode="json", exclude_none=True)))
     output = tmp_path / "out"
-    assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), "--capture-telemetry"]) == 1
-    assert "did not provide replay telemetry" in capsys.readouterr().err
+    assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), flag]) == 1
+    assert f"did not provide {missing}" in capsys.readouterr().err
     assert not (output / "prediction.json").exists()
 
 
@@ -2240,7 +2250,7 @@ def test_prediction_rollback_keeps_a_file_another_writer_put_in_place(tmp_path, 
     root = tmp_path / "out"
     root.mkdir()
 
-    def replace_then_fail(output, value, newline):
+    def replace_then_fail(output, value, newline, requests_file):
         # Another writer swaps in its own report while this call is serializing.
         (root / "prediction.json").unlink()
         (root / "prediction.json").write_text("replacement\n")
@@ -2419,16 +2429,16 @@ def test_result_appearing_after_cleanup_is_refused(tmp_path, monkeypatch) -> Non
 
 
 def test_result_writers_refuse_to_replace_files_that_appeared(tmp_path) -> None:
-    from aisim.output import write_prediction_report, write_requests
-
     root = prepare_output_directory(tmp_path / "out", overwrite=False)
-    (root / "prediction.json").write_text("someone else's result")
     (root / "requests.jsonl").write_text("theirs\n")
 
     with pytest.raises(ValueError, match="appeared after the output directory was prepared"):
-        write_prediction_report(root, {"summary": {}}, exclusive=True)
+        write_prediction_report(root, {"per_request": [{"id": 1}]}, exclusive=True, with_requests=True)
+    assert not (root / "prediction.json").exists()
+
+    (root / "prediction.json").write_text("someone else's result")
     with pytest.raises(ValueError, match="appeared after the output directory was prepared"):
-        write_requests(root, [{"id": 1}], exclusive=True)
+        write_prediction_report(root, {"summary": {}}, exclusive=True)
 
     assert (root / "prediction.json").read_text() == "someone else's result"
     assert (root / "requests.jsonl").read_text() == "theirs\n"
@@ -3340,7 +3350,8 @@ def test_streamed_prediction_outputs_match_one_shot_json(tmp_path, with_details)
 def test_prediction_report_writes_each_request_row_on_one_compact_line(tmp_path) -> None:
     rows = [{"uuid": "a\nb", "routing_history": [{"pool": "agg", "queue_wait_ms": 0.0}]}, {"b": math.inf, "a": "é"}]
     details = {"sections": {"summary": {"metrics": {"per_request": rows[:1]}}}, "empty": {}}
-    path = write_prediction_report(tmp_path, {"z": [{"y": "\n"}], "per_request": rows, "details": details})
+    report = {"z": [{"y": "\n"}], "per_request": rows, "details": details}
+    path = write_prediction_report(tmp_path, report, with_requests=True)
     assert path.read_text() == (
         "{\n"
         '  "details": {\n'
@@ -3366,18 +3377,25 @@ def test_prediction_report_writes_each_request_row_on_one_compact_line(tmp_path)
         "  ]\n"
         "}\n"
     )
+    assert (tmp_path / "requests.jsonl").read_text() == (
+        '{"routing_history":[{"pool":"agg","queue_wait_ms":0.0}],"uuid":"a\\nb"}\n{"a":"\\u00e9","b":Infinity}\n'
+    )
 
 
 def test_prediction_report_without_request_rows_matches_one_shot_json(tmp_path) -> None:
     nested = {"per_request": {"not": "rows"}, "y": [1, {"x": "\n"}], "empty": {}, "numbered": {2: "b", 1: "a"}}
     report = {"completed_requests": 0, "per_request": [], "z": nested}
-    path = write_prediction_report(tmp_path, report)
+    path = write_prediction_report(tmp_path, report, with_requests=True)
     assert path.read_bytes() == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
+    assert (tmp_path / "requests.jsonl").read_text() == ""
 
 
 def test_failed_prediction_report_leaves_no_file(tmp_path):
     with pytest.raises(TypeError):
         write_prediction_report(tmp_path, {"bad": object()})
+    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(TypeError):
+        write_prediction_report(tmp_path, {"per_request": [{"ok": 1}, {"bad": object()}]}, with_requests=True)
     assert list(tmp_path.iterdir()) == []
 
 

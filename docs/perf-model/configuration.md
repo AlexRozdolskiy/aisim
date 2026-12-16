@@ -242,6 +242,13 @@ API uses each scheme's parameter validation rather than a shared 1–5 draft-tok
 limit. The existing n-gram contract retains vLLM and 1–5 draft tokens. Replay's
 backend, scheme, and scheduling limits remain separate.
 
+For ordinary SGLang tensor-parallel DSA models, enabling MTP preserves the
+checkpoint's target dense-prefix layers and their projection precision. The
+legacy draft approximation adds separate MoE layers; it does not replace target
+dense layers or add fractional dense layers. This remains an approximate draft
+cost, including its inherited quantization. It does not represent GLM's measured
+BF16 draft module or its separate draft/extension forwards exactly.
+
 Rust callers now construct the public struct instead of the former
 `ForwardPassSpeculationConfig::Ngram` enum variant:
 
@@ -332,7 +339,7 @@ layer, not this cost configuration. The returned model continues to estimate
 iteration latency; the existing calls remain supported. For
 prediction and AgentX, the [registered-scheme Replay input](../replay/engine/speculation.md#registered-schemes)
 adds acceptance and a seed while retaining this cost identity. That path uses
-the existing linear 1–5-token executor and requires fixed KV capacity; broader
+the linear executor (up to seven MTP tokens, or five for other schemes) and requires fixed KV capacity; broader
 cost-model support does not imply broader scheduler support.
 
 ### Estimator controls
@@ -346,6 +353,18 @@ fields report their nested paths. The supported namespaces are:
   an absolute `path` and lowercase `sha256`. See
   [external execution profiles](methods/op-level.md#external-execution-profiles)
   for admission, data isolation and query limits.
+- `op_level.cuda_graph_batch_sizes`: optional list of strictly ascending
+  positive integers specifying captured decode CUDA-graph logical batch sizes
+  (default `[]`, disabled). TensorRT-LLM only: non-empty values are rejected
+  for non-TensorRT-LLM backends, for explicit FPM modes (`fpm_interpolation`,
+  `fpm_regression`, `fpm_learned`), and when any capture multiplied by
+  `nextn + 1` overflows `u32`. Applies only when the `op_level` estimator is
+  selected (under `estimation_mode: auto`, fallback to an FPM estimator does
+  not apply op-level padding). Decode-only steps at or below the largest
+  captured size pad to the smallest captured size (lockstep across
+  attention-DP ranks, shared across static, diagnostic, and iteration decode
+  queries); prefill/mixed steps and batches above the largest captured size
+  stay eager.
 - `features`: `attention_kv_weight`, `prefill_attention_pair_weight`, and
   `ffn_token_weight`, each defaulting to 1.0. These currently affect regression
   only; positive finite values are required when regression is constructed.
@@ -1679,7 +1698,7 @@ handled as follows:
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |
 | `deployment_limits.max_num_batched_tokens`, `max_num_seqs` | Required. The role's `max_batched_tokens` and `max_sequences` domains keep only values at most the recorded limit; an empty domain is an error. |
-| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Replay accepts only 1–5 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation uses `engine.nextn` and requires `engine.nextn_accepted`; prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
+| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Fixed recommendation uses `engine.nextn` (1–5 draft tokens) and requires `engine.nextn_accepted`. Depths 6–7 are prediction-only for this snapshot route. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
 
 A snapshot whose `backend_version` is unset (`null`) is rejected: save the
 deployed version or `"unknown"`. `deployment_limits.num_gpus` and

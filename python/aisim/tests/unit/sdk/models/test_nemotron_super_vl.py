@@ -3,9 +3,9 @@
 
 """nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4, text path only.
 
-The packaged configuration files are unmodified copies of the upstream files at
-revision da5b2650a835292c678994a1fa3fb653250fb508
-(model_configs/NEMOTRON35_SUPER_VL_NVFP4_PROVENANCE.md). Vision inputs are out of
+The configuration files the tests read are unmodified copies of the upstream files
+at revision da5b2650a835292c678994a1fa3fb653250fb508. AISim does not distribute
+them: Full CI restores them (tests/private_configs.py). Vision inputs are out of
 scope: AISim models the text path of this vision-language model.
 """
 
@@ -14,12 +14,10 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import aisim_core
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config
 from aisim_core.sdk import models as core_models
 from aisim_core.sdk.backends.factory import get_backend
@@ -28,12 +26,15 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError, PerfDataNotAv
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import _get_model_info
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
-from aisim_core.sdk.utils import _load_model_config_from_model_path, get_model_config_from_model_path
+from aisim_core.sdk.utils import (
+    _get_model_config_path,
+    _load_model_config_from_model_path,
+    get_model_config_from_model_path,
+)
 
 pytestmark = pytest.mark.unit
 
 MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
-_CONFIGS = Path(aisim_core.__file__).parent / "model_configs"
 # nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650a835292c678994a1fa3fb653250fb508, byte for byte.
 _PACKAGED_SHA256 = {
     "config": "35189a8038d1b1f934e58cba50eb7e97b42a4da569424e35b9fd1048058bc7ea",
@@ -43,7 +44,8 @@ _PACKAGED_SHA256 = {
 
 @pytest.mark.parametrize("suffix", list(_PACKAGED_SHA256))
 def test_bundle_is_the_pinned_upstream_bytes(suffix):
-    data = (_CONFIGS / f"nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4_{suffix}.json").read_bytes()
+    name = f"nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4_{suffix}.json"
+    data = (_get_model_config_path() / name).read_bytes()
     assert hashlib.sha256(data).hexdigest() == _PACKAGED_SHA256[suffix]
 
 

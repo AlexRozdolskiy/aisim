@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::engine::{EngineConfig, G3Scope, TimingModelConfig};
+use crate::engine::{EngineConfig, G3Scope, PrefixCacheLookupCounts, TimingModelConfig};
 use crate::replay::components::NoReplayMetadata;
 use crate::replay::core::NoEngineEvents;
 use crate::replay::core::round_robin::AggregatedRoundRobinPlacement;
@@ -141,6 +141,63 @@ fn aggregate_completion_feedback_matches_final_slo_and_gpu_accounting() {
     assert!((final_sample.gpu_seconds - report.throughput.gpu_hours * 3600.0).abs() < 1e-9);
     let encoded = serde_json::to_value(samples.last().unwrap()).unwrap();
     assert_eq!(encoded["completion_feedback"]["schema_version"], 1);
+}
+
+#[test]
+fn aggregate_telemetry_exports_only_observed_rank_intervals() {
+    let sink = ReplayTelemetryCaptureSink::new(10.0);
+    let later = DirectRequest {
+        max_output_tokens: 21,
+        ..request(2, 31.0)
+    };
+    let mut runtime = runtime(VecDeque::from([request(1, 0.0), later]))
+        .with_telemetry_capture(10.0, sink.clone());
+    assert_eq!(
+        runtime.step().unwrap(),
+        ReplayStepOutcome::Settled { now_ms: 0.0 }
+    );
+    assert_eq!(
+        runtime.step().unwrap(),
+        ReplayStepOutcome::Settled { now_ms: 1.0 }
+    );
+    // Retire worker 0 between samples and start worker 1 for the second request.
+    runtime.apply_scaling_with_tick(0, None).unwrap();
+    runtime.apply_scaling_with_tick(1, None).unwrap();
+
+    let mut report = runtime.run().unwrap().0.finish();
+    let capture = sink.finish(&mut report, true);
+    let samples = &capture.samples;
+    let published = serde_json::to_value(&samples[1]).unwrap();
+    assert_eq!(published["sampled_at_ms"], 10.0);
+    assert_eq!(published["decode_scheduler_metrics"][0]["worker_id"], 1);
+    assert_eq!(
+        published["decode_rank_intervals"],
+        json!([{
+            "worker_id": 0,
+            "dp_rank": 0,
+            "preemptions": 0,
+            "g1_prefix_cache_lookup": {
+                "query_count": 1,
+                "queried_tokens": 4,
+                "matched_tokens": 0,
+            },
+        }])
+    );
+    assert!(published.get("prefill_rank_intervals").is_none());
+    let next = serde_json::to_value(&samples[2]).unwrap();
+    assert_eq!(next["sampled_at_ms"], 20.0);
+    assert!(next.get("decode_rank_intervals").is_none());
+
+    let decode_only = samples
+        .iter()
+        .find(|sample| {
+            sample.sample.traffic.delivered_output_tokens > 0
+                && sample.sample.decode_interval_metrics.g1_prefix_cache_lookup
+                    == Some(PrefixCacheLookupCounts::default())
+        })
+        .expect("decode-only interval with lookup reporting enabled");
+    let encoded = serde_json::to_value(decode_only).unwrap();
+    assert!(encoded.get("decode_rank_intervals").is_none());
 }
 
 #[test]

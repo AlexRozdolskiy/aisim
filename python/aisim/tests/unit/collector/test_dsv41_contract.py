@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import csv
+import hashlib
 import json
 import shutil
 from importlib import metadata
@@ -23,6 +24,51 @@ from collector.sglang.dsv41_contract import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("decoder_replay", [False, True])
+@pytest.mark.parametrize("source", ["downloaded", "restored", "missing"])
+def test_manifest_hash_reads_available_configuration(tmp_path, monkeypatch, source, decoder_replay):
+    from aisim_core.sdk import hf_model_files, models, utils
+    from aisim_core.sdk.deepseek_v41 import MODEL_PATH
+
+    restored = tmp_path / "restored"
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(restored))
+    # Synthetic metadata: model construction is separate from the raw-document
+    # provenance read under test, so this requires no private configuration.
+    raw = '{"test_metadata": {"revision": 1}, "model_type": "synthetic"}'
+    if source == "restored":
+        restored.mkdir()
+        (restored / f"{MODEL_PATH.replace('/', '--')}_config.json").write_text(raw)
+    elif source == "downloaded":
+        cache = hf_model_files.ModelFileCache()
+        commit = "a" * 40
+        cache.write(MODEL_PATH, commit, "config.json", raw.encode())
+        cache.pin(MODEL_PATH, "main", commit)
+
+        def no_package_config(*args, **kwargs):
+            pytest.fail("The manifest must read the downloaded cache when no restored copy exists")
+
+        monkeypatch.setattr(utils, "_load_pre_downloaded_hf_config", no_package_config)
+
+    def no_network():
+        pytest.fail("Manifest construction must not download metadata")
+
+    monkeypatch.setattr(hf_model_files, "make_transport", no_network)
+    profile = "decoder_bounded" if decoder_replay else "full"
+    monkeypatch.setattr(
+        models,
+        "get_model",
+        Mock(return_value=SimpleNamespace(context_ops=[], generation_ops=[], execution_profile=profile)),
+    )
+    if source == "missing":
+        with pytest.raises(FileNotFoundError, match="aisim data fetch --category model-config"):
+            build_manifest(4, decoder_replay)
+        return
+    manifest = build_manifest(4, decoder_replay)
+    canonical = json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert manifest["config_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
+    assert manifest["execution_profile"] == profile
 
 
 def indexer_shape_fixture():
@@ -542,18 +588,23 @@ def test_registry_provenance_covers_execution_and_geometry_dependencies(tmp_path
 
     root = Path(__file__).resolve().parents[3]
     assert family_for_perf_file("dsv41_module_perf.parquet", load_family_map()) == "dsv41"
+    config_file = "src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4.1-Flash_config.json"
     dependencies = (
         "collector/sglang/collect_dsv41_module.py",
         "collector/sglang/dsv41_native_runner.py",
         "collector/sglang/dsv41_humming.py",
         "collector/sglang/dsv41_workloads.py",
         "src/aisim_core/sdk/models/deepseek_v41.py",
-        "src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4.1-Flash_config.json",
+        config_file,
     )
     for relative in dependencies:
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / relative, target)
+        if relative == config_file:
+            # Hash coverage needs only synthetic bytes, not a distributed checkpoint configuration.
+            target.write_text('{"synthetic": true}\n')
+        else:
+            shutil.copyfile(root / relative, target)
     original_hash = provenance.collector_hash(tmp_path)
     for relative in dependencies:
         target = tmp_path / relative

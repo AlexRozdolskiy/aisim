@@ -56,8 +56,8 @@ engine:
 | `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. Also the per-rank SGLang prefill ceiling when an explicit chunk is set. See [SGLang note](#batch-limits). |
 | `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
-| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
-| `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
+| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | `{choices: [1, 8]}` for aggregated attention DP > 1 | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.prefill_decode_interval` | `0` | `{choices: [0, 8]}` for aggregated attention DP > 1 | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
@@ -417,6 +417,10 @@ release, so waiting sources may be blocked even when no prefill is running.
 <a id="vllm-prefill-schedule-interval"></a>
 
 ### vLLM prefill schedule interval
+
+For `recommend`, set `workers.aggregated.scheduler.prefill_schedule_interval` to a
+positive integer or a list under `choices`. Only aggregated vLLM candidates with
+`attention_data > 1` use this domain. DP1 and disaggregated candidates use 1.
 
 `prefill_schedule_interval: N` admits prefill work only on every `N`-th pass of
 an attention-DP group. It mirrors vLLM's `prefill_schedule_interval`, which
@@ -800,6 +804,12 @@ by the configured timing provider, such as an observed whole-iteration cost.
 <a id="sglang-prefilldecode-interval"></a>
 
 ### SGLang prefill/decode interval
+
+For `recommend`, set `workers.aggregated.scheduler.prefill_decode_interval` to a
+nonnegative integer or a list under `choices`. Only aggregated SGLang candidates
+with `attention_data > 1` use this domain. DP1 and disaggregated candidates use 0.
+A mixed-backend search can declare both intervals under the same aggregated worker.
+The optimizer visits each eligible backend and interval in turn while searching its other settings.
 
 `prefill_decode_interval: N` blocks new prefill and prefill-chunk continuation
 for the next `N` scheduler rounds after a round that ran prefill (an EXTEND

@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from tools.prediction_regression_gate import compare, grid
 
+from tests.private_configs import require_model_config
+
 pytestmark = pytest.mark.unit
 
 HEADER = [*compare.KEY_FIELDS, "status", "value_ms", "err"]
@@ -190,8 +192,10 @@ def test_relabels_must_be_one_to_one(tmp_path: Path) -> None:
 
 
 def test_shipped_relabels_match_the_bundled_model_list() -> None:
-    bundled = set(grid.bundled_models())
     targets = set(compare.MODEL_RELABELS.values())
+    for model in sorted(targets):
+        require_model_config(model)
+    bundled = set(grid.bundled_models())
     assert len(targets) == len(compare.MODEL_RELABELS)
     assert targets <= bundled
     assert not (compare.MODEL_RELABELS.keys() - targets) & bundled

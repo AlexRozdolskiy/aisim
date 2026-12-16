@@ -10,7 +10,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
+import operator
+import warnings
 from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -21,6 +25,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     StrictBool,
+    TypeAdapter,
     field_validator,
     model_serializer,
     model_validator,
@@ -53,6 +58,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
+NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -598,6 +604,7 @@ class SchemeSpeculationConfig(StrictModel):
     draft_model_path: Annotated[str, Field(strict=True, min_length=1)] | None = None
     draft_config: dict[str, Any] | None = None
     expected_accepted_tokens: NonNegativeFloat
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
     # vLLM speculative_config.disable_eagle_block_drop: prefix-cache hits keep
     # their last matched block.
@@ -615,6 +622,13 @@ class SchemeSpeculationConfig(StrictModel):
         maximum = self.num_speculative_tokens
         if maximum == 0:
             raise ValueError("omit speculation to disable it")
+        if self.acceptance_rates is not None:
+            if self.kind != "mtp" or len(self.acceptance_rates) != maximum:
+                raise ValueError("MTP acceptance_rates requires one conditional probability per draft position")
+            if not math.isclose(
+                self.expected_accepted_tokens, sum(itertools.accumulate(self.acceptance_rates, operator.mul))
+            ):
+                raise ValueError("expected_accepted_tokens must match the MTP acceptance curve")
         if self.expected_accepted_tokens > maximum:
             raise ValueError(f"expected_accepted_tokens must be within [0, {maximum}] accepted draft tokens")
         return self
@@ -625,19 +639,54 @@ class SchemeSpeculationConfig(StrictModel):
 
     def cost_config(self) -> dict[str, Any]:
         return self.model_dump(
-            exclude={"expected_accepted_tokens", "seed", "disable_eagle_block_drop"}, exclude_none=True
+            exclude={"expected_accepted_tokens", "acceptance_rates", "seed", "disable_eagle_block_drop"},
+            exclude_none=True,
         )
 
     @model_serializer(mode="wrap")
     def _omit_default_block_drop(self, handler: Any) -> dict[str, Any]:
         # Keep the existing descriptor shape unless the switch is on.
         payload = handler(self)
+        if payload.get("acceptance_rates") is None:
+            payload.pop("acceptance_rates", None)
         if payload.get("disable_eagle_block_drop") is False:
             payload.pop("disable_eagle_block_drop")
         return payload
 
 
+class MtpDepthSearch(StrictModel):
+    """Candidate depths share a prefix of the same conditional acceptance curve."""
+
+    kind: Literal["mtp"]
+    depth: Choices[Annotated[int, Field(strict=True, ge=0, le=7)]]
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
+    seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
+    disable_eagle_block_drop: StrictBool = False
+
+    @model_validator(mode="after")
+    def _validate_curve(self) -> MtpDepthSearch:
+        if len(self.acceptance_rates) != max(self.depth.choices):
+            raise ValueError("acceptance_rates must cover exactly the largest MTP depth")
+        return self
+
+    def at_depth(self, depth: int) -> SchemeSpeculationConfig | None:
+        if depth not in self.depth.choices:
+            raise ValueError(f"unconfigured MTP depth {depth}")
+        if depth == 0:
+            return None
+        rates = self.acceptance_rates[:depth]
+        return SchemeSpeculationConfig(
+            kind="mtp",
+            params={"depth": depth},
+            acceptance_rates=rates,
+            expected_accepted_tokens=sum(itertools.accumulate(rates, operator.mul)),
+            seed=self.seed,
+            disable_eagle_block_drop=self.disable_eagle_block_drop,
+        )
+
+
 SpeculationConfig = NgramSpeculationConfig | SchemeSpeculationConfig
+SPECULATION_ADAPTER = TypeAdapter(SpeculationConfig)
 
 
 class TimingConfig(StrictModel):
@@ -1079,14 +1128,32 @@ class TokenizationConfig(StrictModel):
 
 
 class ExtraCpuOverheadConfig(StrictModel):
-    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
+
+    ``jitter_ms`` adds a uniform per-request spread in ``[0, jitter_ms)`` on top.
+    """
 
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.base_ms or self.per_input_token_us)
+        return bool(self.base_ms or self.per_input_token_us or self.jitter_ms)
+
+    @property
+    def jitter_only(self) -> bool:
+        return self.model_fields_set == {"jitter_ms"}
+
+    @model_serializer(mode="wrap")
+    def _serialize_overhead(self, handler: Any):
+        payload = handler(self)
+        if self.jitter_only:
+            payload.pop("base_ms", None)
+            payload.pop("per_input_token_us", None)
+        elif self.jitter_ms == 0:
+            payload.pop("jitter_ms", None)
+        return payload
 
 
 class DetokenizationConfig(StrictModel):
@@ -1159,6 +1226,9 @@ class EstimatorPolicyConfig(StrictModel):
         # False across saved configuration round trips.
         if "enable_eplb" not in self.model_fields_set:
             payload.pop("enable_eplb", None)
+        # The default keeps saved configurations byte-identical.
+        if payload.get("nextn_acceptance_sampling") == "independent":
+            payload.pop("nextn_acceptance_sampling")
         return payload
 
     @model_validator(mode="after")
@@ -1313,12 +1383,24 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
+    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
+    # forced acceptance shared by every attention-DP rank.
+    nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
     kv_connector: KvConnectorConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers) and "context_length" not in self.model_fields_set:
+            payload.pop("context_length", None)
+        return payload
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1368,6 +1450,8 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
                 "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
                 "request-path CPU time; use one"
             )
+        if self.nextn_acceptance_sampling == "trtllm_forced" and has_afd(self.workers):
+            raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1384,6 +1468,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_prediction_launch(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
+        _validate_nextn_acceptance_sampling(self)
         return self
 
 
@@ -1456,7 +1541,15 @@ class ParallelismRecommendationConfig(StrictModel):
         return self
 
 
-class SchedulerRecommendationConfig(StrictModel):
+PREFILL_INTERVAL_FIELDS = {"vllm": "prefill_schedule_interval", "sglang": "prefill_decode_interval"}
+
+
+class PrefillIntervalSearch(StrictModel):
+    prefill_schedule_interval: PositiveInt | Choices[PositiveInt] | None = None
+    prefill_decode_interval: NonNegativeInt | Choices[NonNegativeInt] | None = None
+
+
+class SchedulerRecommendationConfig(PrefillIntervalSearch):
     chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
@@ -1491,6 +1584,8 @@ class KvCapacityRecommendationConfig(StrictModel):
 
 
 class KvCacheRecommendationConfig(StrictModel):
+    state_cache: StateCachePredictionConfig | None = None
+    prefix_match_unit: PositiveU64 | None = None
     block_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     prefix_caching: bool = True
     decode_radix_cache: bool = False
@@ -1500,11 +1595,9 @@ class KvCacheRecommendationConfig(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_state_cache_recommendation(cls, value: Any) -> Any:
+    def _reject_hicache_recommendation(cls, value: Any) -> Any:
         if isinstance(value, dict) and value.get("hicache") is not None:
             raise ValueError("hicache currently supports prediction only; recommendation is not supported")
-        if isinstance(value, dict) and value.get("state_cache") is not None:
-            raise ValueError("state_cache currently supports prediction only; recommendation is not supported")
         return value
 
 
@@ -1624,7 +1717,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
-    speculation: NgramSpeculationConfig | None = None
+    speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None
 
@@ -1654,6 +1747,23 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
             unknown = sorted(set(self.backend_version) - backends)
             if unknown:
                 raise ValueError(f"backend_version contains unconfigured backend(s): {unknown}")
+        for role in ("aggregated", "prefill", "decode"):
+            worker = getattr(self.workers, role)
+            if worker is None or is_afd_worker(worker):
+                continue
+            for backend, field in PREFILL_INTERVAL_FIELDS.items():
+                if getattr(worker.scheduler, field) is not None and (role != "aggregated" or backend not in backends):
+                    raise ValueError(f"{field} search requires an aggregated {backend} worker")
+            cache = worker.kv_cache
+            if cache.state_cache is not None:
+                if backends != {"vllm"} or not modes <= {"aggregated", "disaggregated"}:
+                    raise ValueError("state_cache requires backend=vllm and mode=aggregated or disaggregated")
+                if not isinstance(self.speculation, MtpDepthSearch):
+                    raise ValueError("state_cache currently supports prediction only or an MTP depth search")
+                if cache.state_cache.num_speculative_states is not None:
+                    raise ValueError("the MTP depth search supplies state_cache.num_speculative_states")
+            elif cache.prefix_match_unit is not None:
+                raise ValueError("prefix_match_unit recommendation requires state_cache")
         _validate_recommendation_host_offload(self)
         _validate_recommendation_host(self, modes=modes, backends=backends)
         for role in ("aggregated", "prefill", "decode"):
@@ -1795,7 +1905,6 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                         max_batched_tokens=worker.scheduler.max_batched_tokens,
                         pd_rank=pd_pair and role != "aggregated",
                     )
-                    # Only a prediction states the interval. The search space and the onboarding plan run with 1.
                     if backend_version == "0.33.0" and worker.scheduler.prefill_schedule_interval != 1:
                         raise ValueError(
                             "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 "
@@ -2163,11 +2272,11 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 # checks a recurrent one there.
                 if state.bytes_per_request is not None:
                     _require_block_drop_off(engine.speculation)
-            elif worker.scheduler.async_scheduling is True:
+            elif getattr(worker.scheduler, "async_scheduling", None) is True:
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
             elif backends != {"vllm"} or not cache.prefix_caching:
                 raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
-            if role != "aggregated" and cache.kvcr is not None:
+            if role != "aggregated" and getattr(cache, "kvcr", None) is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
             raise ValueError(f"{kind} speculation requires op_level timing")
@@ -2175,6 +2284,27 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
             raise ValueError(f"{kind} speculation requires explicit fixed KV capacity on workers.{role}")
         if kind != "ngram" and worker.timing.type != "default":
             raise ValueError(f"{kind} speculation requires default timing to preserve draft costs")
+
+
+def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
+    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.backend != "trtllm":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")
+    if engine.speculation is not None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn and nextn_accepted, not speculation")
+    if not engine.nextn or engine.nextn_accepted is None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn > 0 and nextn_accepted")
+    if (engine.extra_cpu_overhead is None or engine.extra_cpu_overhead.jitter_ms == 0) and any(
+        worker is not None and not is_afd_worker(worker) and worker.parallelism.attention_data > 1
+        for worker in (engine.workers.aggregated, engine.workers.decode)
+    ):
+        warnings.warn(
+            "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks "
+            "in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread.",
+            stacklevel=3,
+        )
 
 
 def _validate_worker_hardware(*, modes: set[str], workers) -> None:

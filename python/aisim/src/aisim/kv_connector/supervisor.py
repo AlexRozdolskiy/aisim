@@ -85,7 +85,9 @@ class LMCacheEngine:
         return self._rank0("lookup", request_id, local, length)
 
     def start_load(self, step: dict) -> tuple[float, dict[str, int]]:
-        return self._slowest(self._all("load", self._rank0("schedule", step)))
+        # LMCache loads and saves only for the requests its metadata names.
+        metadata, self.step_transfers = self._rank0("schedule", step)
+        return self._slowest(self._all("load", metadata))
 
     def wait_for_save(self) -> tuple[float, dict[str, int]]:
         return self._slowest(self._all("save"))

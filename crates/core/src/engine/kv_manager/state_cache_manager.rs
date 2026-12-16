@@ -691,8 +691,12 @@ impl StateCacheManager {
             .align_block_size
             .filter(|_| self.prefill_checkpoint)
             .and_then(|block| {
-                StateAlignRules::state_cache(block, block, true, self.speculative_drop())
-                    .checkpoint(cached, known, known, known)
+                StateAlignRules::state_cache_admission_checkpoint(
+                    block,
+                    cached,
+                    known,
+                    self.speculative_drop(),
+                )
             });
         let initial = self.plan(pool, None, known, checkpoint);
         let fresh = self.fresh_blocks(&initial);

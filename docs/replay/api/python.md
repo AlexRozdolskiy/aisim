@@ -104,6 +104,14 @@ tracked in [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885).
 See the [Rust observer contract](rust.md#reports-and-capture) for the
 completion feedback fields; telemetry capture does not export this block.
 
+In simulator releases with per-rank telemetry, capture samples include
+`prefill_rank_intervals` and `decode_rank_intervals` when their roles have rank
+rows. Dynamo's `ReplayTelemetrySnapshot` TypedDict in `_core.pyi` omits both keys.
+
+Offline telemetry capture includes `running_sessions` in the native report
+samples. Observer snapshots omit the key when capture is off. Dynamo's
+`ReplayTelemetrySnapshot` TypedDict also omits the key.
+
 ## HTML dashboard
 
 The CLI `--export-html` flag enables telemetry and writes a standalone

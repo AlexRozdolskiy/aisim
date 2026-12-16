@@ -516,6 +516,121 @@ def test_frozen_profile_content_invalidates_resume_without_changing_cell_ids(tmp
         runner._load_checkpoint(checkpoint, second, resume=True)
 
 
+@pytest.mark.parametrize("architecture", ["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"])
+@pytest.mark.parametrize("worker_type", ["decode", "aggregated"])
+def test_qwen_profile_resume_preserves_role_cache_policy(
+    tmp_path, request, no_models_or_timing_data, architecture, worker_type
+):
+    from collector.fpm_forward.config import collection_phases
+    from collector.fpm_forward.runtime_memory import validate_saved_plan
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    from .test_fpm_forward import _layer_config
+
+    # Read hardware specs directly; profile-only collection needs no op-latency dataset.
+    previous = perf_database.explicit_systems_paths()
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous))
+    perf_database.set_systems_paths([str(PACKAGED_SYSTEMS_DIR)])
+    config = _layer_config(
+        tmp_path,
+        {
+            "architectures": [architecture],
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+        },
+    )
+    enabled = worker_type == "aggregated"
+    # Synthetic accepted profile: these bounds test launch compatibility, not measured H200 capacity.
+    profile = _profile()
+    profile.update(model=str(config), architecture=architecture, num_experts=0, context_length=4096)
+    deployment = profile["deployments"][0]
+    deployment.update(
+        system="h200_sxm",
+        backend_version="0.33.0",
+        worker_type=worker_type,
+        tp=2,
+        dp=1,
+        moe_tp=1,
+        moe_ep=1,
+        gemm_quant_mode="bfloat16",
+        moe_quant_mode="bfloat16",
+        fmha_quant_mode="bfloat16",
+        kv_cache_dtype="bfloat16",
+        resources={
+            "cache_layout": "grouped",
+            "cache_groups": [
+                dict(name="attention", kind="attention", num_layers=1, block_size_tokens=16, page_size_bytes=4096),
+                dict(
+                    name="gdn",
+                    kind="state",
+                    num_layers=1,
+                    block_size_tokens=16 if enabled else 4096,
+                    page_size_bytes=4096,
+                    blocks_per_request=1,
+                ),
+            ],
+            "max_num_tokens": 4096,
+            "max_batch_size": 16,
+            "provenance": "Synthetic role-specific hybrid cache geometry.",
+            "runtime_memory": {
+                "kv_cache_bytes": 1 << 24,
+                "gpu_memory_utilization": 0.9,
+                "max_model_len": 4096,
+                "enable_prefix_caching": enabled,
+                "mamba_cache_mode": "align" if enabled else "none",
+                "runtime_framework_version": "0.33.0",
+                "provenance": "Synthetic accepted probe settings.",
+            },
+        },
+    )
+    profile["deployments"] = [deployment]
+    options = replace(
+        FPMCollectionOptions.from_args(cli._parser().parse_args(_argv(profile))),
+        max_gpus=2,
+        gpu_counts=(2,),
+        parallel_presets=("tp",),
+        kv_cache_dtypes=("bfloat16",),
+        worker_type=worker_type,
+        max_num_batched_tokens=4096,
+        max_num_seqs=16,
+        vllm_max_model_len=4096,
+    )
+    kwargs = dict(
+        options=options,
+        system="h200_sxm",
+        selected_ops=set(),
+        model_config_path=str(config),
+        collector_config={"runtime_backend_version": "0.33.0"},
+    )
+    first = _plan(profile, **kwargs)
+    saved = json.loads(json.dumps(first.to_dict()))
+    validate_saved_plan(saved)
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": first.sha256, "cells": {}}))
+    resumed = _plan(saved["fpm_profile"], **kwargs)
+    assert runner._load_checkpoint(checkpoint, resumed, resume=True)["plan_sha256"] == first.sha256
+    assert {cell.workload_kind for cell in resumed.cells} == set(collection_phases(worker_type))
+    for cell in resumed.cells:
+        target = tmp_path / cell.cell_id
+        target.mkdir()
+        runner._render_cell(resumed, cell, target, {})
+        script = (target / "run.sh").read_text()
+        accepted = resumed.deployment_profile(cell).resources.runtime_memory
+        assert accepted.enable_prefix_caching is enabled
+        assert accepted.mamba_cache_mode == ("align" if enabled else "none")
+        assert ("--no-enable-prefix-caching" in script) is not enabled
+        if cell.workload_kind == "decode":
+            assert runner._configured_sampling_metadata(resumed, cell, smoke=False)["decode_prefix_caching"] == (
+                "enabled" if enabled else "disabled"
+            )
+
+
 @pytest.mark.parametrize(
     "controls",
     [

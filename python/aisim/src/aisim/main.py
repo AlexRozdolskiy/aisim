@@ -44,7 +44,6 @@ from .output import (
     write_recommendation_csv,
     write_recommendation_result,
     write_recommendations,
-    write_requests,
     write_telemetry,
 )
 from .output_adapter import (
@@ -222,15 +221,14 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
         if not isinstance(telemetry, dict):
             raise RuntimeError("selected stack did not provide replay telemetry")
         native = {**native, "telemetry": write_telemetry(root, telemetry, exclusive=True)}
-    report_path = write_prediction_report(root, native, exclusive=True)
-    write_afd_qualification_artifacts(root, spec, memory=native.get("afd_memory"))
     if args.capture_per_request:
         records = native.get("per_request")
         if not isinstance(records, list):
             raise RuntimeError("selected stack did not provide per-request prediction records")
         if any(not isinstance(record, dict) for record in records):
             raise RuntimeError("per-request records must be JSON mappings")
-        write_requests(root, records, exclusive=True)
+    report_path = write_prediction_report(root, native, exclusive=True, with_requests=args.capture_per_request)
+    write_afd_qualification_artifacts(root, spec, memory=native.get("afd_memory"))
     phases = result.report.metadata.get("agentic_phases")
     preparation_aborted = isinstance(phases, dict) and phases.get("phase") == "aborted"
     if preparation_aborted:

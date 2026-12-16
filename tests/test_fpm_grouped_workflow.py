@@ -29,6 +29,7 @@ from aisim.sweeper.config import Workload
 from aisim.sweeper.kv_load import resolve_kv_load
 from aisim.sweeper.model_hw import parallel_configs_for
 from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
+from aisim_core.sdk.utils import _get_model_config_path
 
 pytestmark = pytest.mark.unit
 
@@ -8016,13 +8017,11 @@ def test_grouped_pd_prediction_replays_measured_bytes_with_the_vllm_0330_probe_g
 
     from collector.fpm_forward.runtime_observations import validate_observation_phase
 
-    import aisim_core
-
     campaign = tmp_path / "probe"
     shutil.copytree(_PROBE_FIXTURE, campaign)
     index = campaign / "observations.json"
     ((label, saved),) = json.loads(index.read_text())["configurations"].items()
-    bundled = Path(aisim_core.__file__).parent / "model_configs/zai-org--GLM-5.3-Flash_config.json"
+    bundled = _get_model_config_path() / "zai-org--GLM-5.3-Flash_config.json"
     for reference in saved["attempts"][0]["phases"]["prefill"]["artifacts"]:
         if Path(reference["path"]).name == "model-config.json":
             shutil.copyfile(bundled, index.parent / reference["path"])
