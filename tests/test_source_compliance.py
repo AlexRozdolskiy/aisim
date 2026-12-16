@@ -104,10 +104,11 @@ def test_repository_governance_file_lives_only_at_root(name):
     assert not (PACKAGE_ROOT / name).exists()
 
 
+@pytest.mark.parametrize("package", [PACKAGE_ROOT, ROOT / "crates" / "core"])
 @pytest.mark.parametrize("name", PACKAGED_LEGAL_FILES)
-def test_wheel_local_legal_file_matches_root(name):
+def test_packaged_legal_file_matches_root(package, name):
     canonical = ROOT / name
-    packaged = PACKAGE_ROOT / name
+    packaged = package / name
 
     assert canonical.is_file()
     assert packaged.is_file()

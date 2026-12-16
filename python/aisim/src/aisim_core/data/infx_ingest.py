@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.e2e import (
     INFERENCEX_CONFIG_FIELDS,
     E2eConfigurationData,
@@ -134,6 +135,7 @@ def urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> Ht
     """Stdlib transport; HTTP error statuses are responses, network failures raise ``OSError``."""
     request = urllib.request.Request(url, headers=dict(headers))
     try:
+        show_external_materials_notice()
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
             if len(body) > MAX_RESPONSE_BYTES:

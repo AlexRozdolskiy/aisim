@@ -23,6 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.repos import retired_repo_hint
 
 
@@ -274,6 +275,7 @@ def materialize_fpm_profile(
             output.parent.mkdir(parents=True, exist_ok=True)
             url = f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{quote(item['path'], safe='/')}"
             try:
+                show_external_materials_notice()
                 with urlopen(_download_request(url), timeout=120) as response, output.open("wb") as stream:
                     shutil.copyfileobj(response, stream)
             except HTTPError as exc:

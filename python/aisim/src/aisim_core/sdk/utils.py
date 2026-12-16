@@ -454,9 +454,12 @@ def _revision_for_resolved_source(model: str, revision: str) -> str:
     if offline_requested():
         # The commit a prefetch of this alias recorded; without one, the typed missing-data error and no request.
         return ModelFiles(model, revision).sha
+    from aisim_core.data._external_materials import show_external_materials_notice
+
     url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
     try:
         request = urllib.request.Request(url, headers=_get_hf_auth_headers())
+        show_external_materials_notice()
         with urllib.request.urlopen(request, timeout=30) as response:
             metadata = json.load(response)
             commit = metadata.get("sha") if isinstance(metadata, dict) else None
