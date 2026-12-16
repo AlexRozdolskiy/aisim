@@ -47,6 +47,7 @@ use super::options::{
 };
 use super::regression::{ForwardPassSplineDiagnostics, RegressionStore};
 use super::samples::{AxisRange, StoreStats, WithOptions};
+use super::visual_language_steps::VisualLanguageSteps;
 
 /// A native iteration estimate with each rank's pricing shared; see
 /// [`ForwardPassPerfModel::estimate_native_iteration`].
@@ -137,6 +138,8 @@ pub enum ForwardPassPerfSource {
     LearnedOnline,
     /// Per-store/query causal selection between calibrated frozen and online forests.
     LearnedCausalSelector,
+    /// Exact image-conditioned language forward device clock.
+    VisualLanguageSteps,
 }
 
 /// Readiness state reported by `ForwardPassPerfDiagnostics`.
@@ -523,6 +526,7 @@ enum ForwardPassPerfMode {
         corrections: WorkloadStores<CorrectionBuckets>,
     },
     CausalSelector(Box<CalibratedOnlineModel>),
+    VisualLanguageSteps(Arc<VisualLanguageSteps>),
 }
 
 impl ForwardPassPerfModel {
@@ -858,6 +862,63 @@ impl ForwardPassPerfModel {
     /// tuning state is validated and installed. Any mismatch is an error.
     pub fn best_available(config: ForwardPassPerfModelConfig) -> Result<Self, AicError> {
         let (mut config, registered) = config.resolve_with_registration()?;
+        if let Some(source) = &config.estimator_config.visual_language_steps {
+            let steps = VisualLanguageSteps::from_parquet(&source.path, &source.sha256)?;
+            let scope = steps.scope();
+            let topology = &scope.topology;
+            let conflicts_with_profile = config.fpm_profile.as_ref().is_some_and(|profile| {
+                profile
+                    .get("model_revision")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(scope.model_revision.as_str())
+                    || profile.get("model").and_then(serde_json::Value::as_str)
+                        != Some(scope.model.as_str())
+            });
+            let configured_weight_quantization = config
+                .moe_quant_mode
+                .as_deref()
+                .or(config.gemm_quant_mode.as_deref());
+            if config.model != scope.model
+                || config.system != scope.system
+                || config.backend_version.as_deref() != Some(scope.backend_version.as_str())
+                || conflicts_with_profile
+                || config.kvcache_quant_mode.as_deref() != Some(scope.kv_cache_dtype.as_str())
+                || configured_weight_quantization != Some(scope.weight_quantization.as_str())
+                || config.tp != topology.tp
+                || config.pp != topology.pp
+                || config.attention_dp != topology.dp
+                || config.cp_size.unwrap_or(1) != topology.cp
+                || config.dcp.unwrap_or(1) != topology.dcp
+                || config.moe_tp_size.unwrap_or(config.tp) != topology.moe_tp
+                || config.moe_ep_size.unwrap_or(1) != topology.moe_ep
+            {
+                return Err(AicError::InvalidEngineConfig(
+                    "visual language Parquet scope does not match the configured model identity"
+                        .into(),
+                ));
+            }
+            let options = config.estimator_config.correction_options();
+            let mode = config.estimation_mode;
+            let database_mode = config.database_mode;
+            return Ok(Self {
+                mode: ForwardPassPerfMode::VisualLanguageSteps(Arc::new(steps)),
+                mixed_composition: None,
+                options,
+                last_warning: None,
+                provenance: Some(ForwardPassPerfProvenance {
+                    config,
+                    selected_systems_root: None,
+                    requested_estimation_mode: mode,
+                    selected_estimation_mode: mode,
+                    selection_failures: Vec::new(),
+                    requested_database_mode: database_mode,
+                    selected_database_mode: Some(database_mode),
+                }),
+                is_correction_enabled: false,
+                query_coverage: None,
+                snapshot_tuning: None,
+            });
+        }
         if let Some(path) = config
             .estimator_config
             .fpm_interpolation
@@ -872,6 +933,18 @@ impl ForwardPassPerfModel {
             return persist::restore(config, registered, &Self::select);
         }
         Self::select(config, registered)
+    }
+
+    /// Predict one exact image-conditioned vLLM language forward in milliseconds.
+    /// The query carries the measured scope and the ordered, graph-padded route.
+    /// Image encoding, sampling and host time are outside this clock.
+    pub fn estimate_visual_language_step_ms(&self, query_json: &str) -> Result<f64, AicError> {
+        let ForwardPassPerfMode::VisualLanguageSteps(steps) = &self.mode else {
+            return Err(AicError::FpmQueryUnsupported(
+                "visual language queries require estimator_config.visual_language_steps".into(),
+            ));
+        };
+        steps.estimate_latency_ms(query_json)
     }
 
     /// Select one estimator for a resolved configuration.
@@ -1228,6 +1301,9 @@ impl ForwardPassPerfModel {
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<Option<f64>, AicError> {
         match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => Err(AicError::FpmQueryUnsupported(
+                "pass the exact visual language route to estimate_visual_language_step_ms".into(),
+            )),
             ForwardPassPerfMode::Native {
                 engine,
                 corrections,
@@ -1556,6 +1632,11 @@ impl ForwardPassPerfModel {
             ..
         } = self;
         match mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                return Err(AicError::InvalidEngineConfig(
+                    "exact visual language measurements do not accept tuning observations".into(),
+                ));
+            }
             ForwardPassPerfMode::Native {
                 engine,
                 corrections,
@@ -1656,6 +1737,15 @@ impl ForwardPassPerfModel {
     /// count, and fallback warning.
     pub fn diagnostics(&self) -> ForwardPassPerfDiagnostics {
         let mut diagnostics = match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => ForwardPassPerfDiagnostics {
+                temporary_mixed_composition: None,
+                source: ForwardPassPerfSource::VisualLanguageSteps,
+                readiness: ForwardPassPerfReadiness::Ready,
+                retained_observations: 0,
+                correction_ready_buckets: 0,
+                last_warning: self.last_warning.clone(),
+                provenance: self.provenance.clone(),
+            },
             ForwardPassPerfMode::Native { corrections, .. } => {
                 let ready_buckets = corrections.ready_bucket_count();
                 ForwardPassPerfDiagnostics {
@@ -1795,6 +1885,11 @@ impl ForwardPassPerfModel {
                     .collect::<Vec<_>>()
             };
         let (worker_type, stores, corrections) = match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => (
+                Some(ForwardPassWorkerType::Aggregated),
+                Vec::new(),
+                Vec::new(),
+            ),
             ForwardPassPerfMode::Native { corrections, .. } => {
                 let worker_type = self.provenance.as_ref().map(|p| p.config.worker_type);
                 let stores = worker_type.map_or_else(Vec::new, |worker_type| {
@@ -1929,7 +2024,9 @@ impl ForwardPassPerfModel {
     /// does not guarantee coverage for an individual query.
     pub fn regression_store_diagnostics(&self) -> Vec<ForwardPassRegressionStoreDiagnostics> {
         match &self.mode {
-            ForwardPassPerfMode::Native { .. } => Vec::new(),
+            ForwardPassPerfMode::Native { .. } | ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                Vec::new()
+            }
             ForwardPassPerfMode::Regression { regression, .. } => regression.diagnostics(),
             ForwardPassPerfMode::CausalSelector(model) => {
                 workload_kinds_for(model.stable.worker_type())
@@ -2584,6 +2681,7 @@ impl ForwardPassPerfModel {
             ForwardPassPerfMode::Native { engine, .. } => Some(Arc::clone(engine)),
             ForwardPassPerfMode::Regression { .. }
             | ForwardPassPerfMode::Learned { .. }
+            | ForwardPassPerfMode::VisualLanguageSteps(_)
             | ForwardPassPerfMode::CausalSelector(_) => None,
         }
     }
@@ -2608,7 +2706,9 @@ impl ForwardPassPerfModel {
             })
         };
         match &self.mode {
-            ForwardPassPerfMode::Native { .. } => false,
+            ForwardPassPerfMode::Native { .. } | ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                false
+            }
             ForwardPassPerfMode::Regression { .. } => {
                 use super::RegressionFeatureAxis::*;
                 let Some(provenance) = &self.provenance else {
@@ -2680,7 +2780,8 @@ impl ForwardPassPerfModel {
     fn correction_factors(&self) -> Vec<f64> {
         match &self.mode {
             ForwardPassPerfMode::Native { corrections, .. } => corrections.correction_factors(),
-            ForwardPassPerfMode::Regression { .. } => Vec::new(),
+            ForwardPassPerfMode::Regression { .. }
+            | ForwardPassPerfMode::VisualLanguageSteps(_) => Vec::new(),
             ForwardPassPerfMode::Learned { corrections, .. } => corrections.correction_factors(),
             ForwardPassPerfMode::CausalSelector(model) => model.correction_factors(),
         }

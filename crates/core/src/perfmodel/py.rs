@@ -2808,6 +2808,11 @@ impl PyForwardPassPerfModel {
         serde_json::to_string(&result).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
+    fn estimate_visual_language_step_ms(&self, py: Python<'_>, query_json: &str) -> PyResult<f64> {
+        py.detach(|| self.inner.estimate_visual_language_step_ms(query_json))
+            .map_err(aic_to_py)
+    }
+
     /// Tune from observed FPM iterations. `iterations_json` is the nested list
     /// `[[iter0_rank0, ...], [iter1_rank0, ...]]` (the wrapper normalizes the
     /// convenience forms before calling). Pure-Rust compute (GIL freed).

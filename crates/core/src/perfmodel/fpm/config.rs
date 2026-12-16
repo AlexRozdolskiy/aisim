@@ -646,6 +646,15 @@ impl ForwardPassPerfModelConfig {
             self.estimator_config.correction.mode = super::CorrectionMode::Hybrid;
         }
         self.validate()?;
+        if let Some(visual) = self.estimator_config.visual_language_steps.as_mut() {
+            visual.path = std::path::absolute(&visual.path).map_err(|error| {
+                invalid_config(format!(
+                    "cannot resolve visual_language_steps.path: {error}"
+                ))
+            })?;
+            visual.sha256.make_ascii_lowercase();
+            return Ok((self, None));
+        }
         if self.estimation_mode == EstimationMode::FpmLearned {
             self.estimator_config.fpm_learned.resolve_source()?;
             if let Some(mixed) = &mut self.estimator_config.temporary_mixed_composition {
@@ -785,6 +794,47 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if let Some(visual) = &self.estimator_config.visual_language_steps {
+            if self.backend != BackendKind::Vllm
+                || self.worker_type != ForwardPassWorkerType::Aggregated
+                || self.attention_dp != 1
+                || self.estimation_mode != EstimationMode::FpmInterpolation
+                || self.fallback_policy != ForwardPassFallbackPolicy::Deny
+                || self.database_mode != DatabaseMode::Silicon
+                || self.estimator_config.fpm_interpolation.method
+                    != super::FpmInterpolationMethod::Direct
+            {
+                return Err(invalid_config(
+                    "visual_language_steps requires aggregated vLLM DP1, SILICON, explicit direct FPM and no fallback",
+                ));
+            }
+            if self
+                .estimator_config
+                .fpm_interpolation
+                .fpm_parquet_path
+                .is_some()
+                || self.estimator_config.fpm_interpolation.collect_coverage
+                || self.estimator_config.fpm_interpolation.text_only
+                || self.estimator_config.correction.enabled
+                || self.estimator_config.state_snapshot.is_some()
+                || self.encoder_parallel.is_some()
+                || self.nextn != 0
+                || self.speculation.is_some()
+                || self.decoder_replay
+            {
+                return Err(invalid_config(
+                    "visual_language_steps only prices measured language forwards, without ordinary FPM, encoder, correction, speculation or state snapshots",
+                ));
+            }
+            if visual.path.as_os_str().is_empty()
+                || visual.sha256.len() != 64
+                || !visual.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(invalid_config(
+                    "visual_language_steps requires a Parquet path and SHA-256",
+                ));
+            }
+        }
         if self.gemm_quant_mode.as_deref() == Some("fp8_ootb") {
             return Err(invalid_config("unknown gemm_quant_mode: 'fp8_ootb'"));
         }

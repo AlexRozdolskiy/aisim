@@ -69,7 +69,7 @@ pub use fpm::{
     LearnedAdaptation, LearnedDerivativeRefresh, LearnedUpdateMode, LinearFitConfig, OpLevelConfig,
     RegressionFeatureAxis, RegressionFeatureSet, RegressionFitConfig, RegressionFitKind,
     RegressionSamplingConfig, RegressionUpdatePolicy, SelectorConfig, SplineFitConfig,
-    SplineSearchConfig, UnrecordedFpmQuantMode,
+    SplineSearchConfig, UnrecordedFpmQuantMode, VisualLanguageStepConfig,
 };
 pub use fpm::{DeploymentLimit, DeploymentLimits, UNKNOWN_IDENTITY, UNKNOWN_SIZE};
 pub use fpm::{

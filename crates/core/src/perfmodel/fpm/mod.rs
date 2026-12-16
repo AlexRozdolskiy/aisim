@@ -44,6 +44,7 @@ mod samples;
 mod selector;
 mod snapshot;
 mod speculative;
+pub(crate) mod visual_language_steps;
 
 #[cfg(test)]
 mod tests;

@@ -76,7 +76,7 @@ pub use perfmodel::{
     LearnedAdaptation, LearnedDerivativeRefresh, LearnedUpdateMode, LinearFitConfig, OpLevelConfig,
     RegressionFeatureAxis, RegressionFeatureSet, RegressionFitConfig, RegressionFitKind,
     RegressionSamplingConfig, RegressionUpdatePolicy, SelectorConfig, SplineFitConfig,
-    SplineSearchConfig, UnrecordedFpmQuantMode,
+    SplineSearchConfig, UnrecordedFpmQuantMode, VisualLanguageStepConfig,
 };
 pub use perfmodel::{DeploymentLimit, DeploymentLimits, UNKNOWN_IDENTITY, UNKNOWN_SIZE};
 pub use perfmodel::{EngineConfig, OpLevelSparseKvOffload};

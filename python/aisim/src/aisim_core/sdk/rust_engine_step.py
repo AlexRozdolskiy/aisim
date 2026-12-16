@@ -889,6 +889,16 @@ class RustForwardPassPerfModel:
             )
         return json.loads(self._inner.estimate_forward_pass_detailed(_json_dumps(metrics)))
 
+    def estimate_visual_language_step_ms(self, query: Mapping[str, Any]) -> float:
+        """Return the measured language-forward CUDA interval for the exact visual route.
+
+        Select the library with ``estimator_config.visual_language_steps``. The
+        query takes ``scope`` and ``route``, including the graph padding and the
+        ordered request slots. The interval excludes image encoding, sampling
+        and host time. A measurement miss raises ``PerfDataNotAvailableError``.
+        """
+        return self._inner.estimate_visual_language_step_ms(_json_dumps(query))
+
     def tune_with_fpms(self, iterations: dict[str, Any] | list[Any]) -> None:
         """API: ``model.tune_with_fpms(iterations) -> None``.
 
@@ -1089,6 +1099,11 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
     )
     if _carries_state_snapshot(payload.get("estimator_config")):
         return None  # a snapshot restores its own pinned inputs; a pin selecting other data would only conflict
+    estimator = payload.get("estimator_config")
+    if isinstance(estimator, Mapping) and estimator.get("visual_language_steps") is not None:
+        if pin is not None:
+            raise ValueError("visual_language_steps selects its own pinned local Parquet library")
+        return None
     pin = pin if pin is not None else pin_from_environment()
     if pin is None:
         return None

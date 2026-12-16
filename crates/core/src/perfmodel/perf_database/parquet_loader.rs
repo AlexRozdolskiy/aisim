@@ -20,7 +20,7 @@
 //!   by the perf_database layer).
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -35,6 +35,7 @@ use parquet::arrow::arrow_reader::{
 use parquet::basic::{ConvertedType, Type as PhysicalType};
 use parquet::errors::ParquetError;
 use parquet::schema::types::{SchemaDescriptor, Type};
+use sha2::{Digest, Sha256};
 
 use crate::common::error::AicError;
 
@@ -55,10 +56,22 @@ pub struct PerfReader {
 
 impl PerfReader {
     pub fn open(path: &Path) -> Result<Self, AicError> {
+        Self::open_inner(path, None)
+    }
+
+    /// Open and verify the same file descriptor before decoding its metadata.
+    pub(crate) fn open_verified(path: &Path, expected_sha256: &str) -> Result<Self, AicError> {
+        Self::open_inner(path, Some(expected_sha256))
+    }
+
+    fn open_inner(path: &Path, expected_sha256: Option<&str>) -> Result<Self, AicError> {
         let mut file = File::open(path).map_err(|source| AicError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        if let Some(expected) = expected_sha256 {
+            verify_file_sha256(&mut file, path, expected)?;
+        }
         // Surface unresolved git-lfs pointers with a clear message before
         // the parquet reader emits its less-specific "Invalid Parquet"
         // error. Parquet starts with the magic bytes "PAR1"; an unresolved
@@ -103,6 +116,11 @@ impl PerfReader {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Recheck the same file descriptor after all decoded rows are consumed.
+    pub(crate) fn verify_sha256(&mut self, expected_sha256: &str) -> Result<(), AicError> {
+        verify_file_sha256(&mut self.file, &self.path, expected_sha256)
     }
 
     /// Returns the position of `name` in the parquet schema. Errors when the
@@ -196,6 +214,27 @@ impl PerfReader {
             }
         }))
     }
+}
+
+fn verify_file_sha256(file: &mut File, path: &Path, expected: &str) -> Result<(), AicError> {
+    let io_error = |source| AicError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let position = file.stream_position().map_err(io_error)?;
+    file.rewind().map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let hashed = std::io::copy(file, &mut hasher);
+    let reset = file.seek(SeekFrom::Start(position));
+    hashed.map_err(io_error)?;
+    reset.map_err(io_error)?;
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err(AicError::PerfDatabase(format!(
+            "parquet SHA-256 mismatch at {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn parquet_error(path: &Path, source: ParquetError) -> AicError {

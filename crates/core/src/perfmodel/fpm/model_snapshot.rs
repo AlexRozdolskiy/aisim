@@ -31,6 +31,12 @@ use super::super::snapshot::{
 };
 use super::*;
 
+fn visual_snapshot_unsupported() -> AicError {
+    invalid(
+        "visual_language_steps can be reopened from the pinned model configuration; portable state snapshots are unsupported",
+    )
+}
+
 /// Options for [`ForwardPassPerfModel::save_state_snapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -548,7 +554,7 @@ impl ForwardPassPerfModel {
         }
         let mut stage = Stage::new(path)?;
         let destination = stage.destination().to_path_buf();
-        let kind = self.snapshot_kind();
+        let kind = self.snapshot_kind()?;
         let mut native = None;
         let mut learned_record = None;
         let mut identity = match (&self.provenance, kind) {
@@ -561,6 +567,9 @@ impl ForwardPassPerfModel {
             }
         };
         match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                return Err(visual_snapshot_unsupported());
+            }
             ForwardPassPerfMode::Native { engine, .. } => {
                 let identity = identity.as_mut().expect("native provenance");
                 // Automatic search compiled the op-level engine without an FPM library path, and
@@ -725,7 +734,7 @@ impl ForwardPassPerfModel {
 
         let state = StateFile {
             layout_version: STATE_SNAPSHOT_LAYOUT_VERSION,
-            state: self.snapshot_state(),
+            state: self.snapshot_state()?,
         };
         let bytes = snapshot::encode_state(&state)?;
         // Prove the written bytes restore before publishing them.
@@ -824,8 +833,11 @@ impl ForwardPassPerfModel {
         })
     }
 
-    fn snapshot_kind(&self) -> StateSnapshotKind {
-        match &self.mode {
+    fn snapshot_kind(&self) -> Result<StateSnapshotKind, AicError> {
+        Ok(match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                return Err(visual_snapshot_unsupported());
+            }
             ForwardPassPerfMode::Native { .. } => StateSnapshotKind::Native,
             ForwardPassPerfMode::Regression { .. } => StateSnapshotKind::Regression,
             ForwardPassPerfMode::Learned {
@@ -836,7 +848,7 @@ impl ForwardPassPerfModel {
             }
             ForwardPassPerfMode::Learned { .. } => StateSnapshotKind::LearnedFrozen,
             ForwardPassPerfMode::CausalSelector(_) => StateSnapshotKind::CausalSelector,
-        }
+        })
     }
 
     fn learned_worker_type(&self) -> Option<ForwardPassWorkerType> {
@@ -847,8 +859,11 @@ impl ForwardPassPerfModel {
         }
     }
 
-    fn snapshot_state(&self) -> SnapshotState {
-        match &self.mode {
+    fn snapshot_state(&self) -> Result<SnapshotState, AicError> {
+        Ok(match &self.mode {
+            ForwardPassPerfMode::VisualLanguageSteps(_) => {
+                return Err(visual_snapshot_unsupported());
+            }
             ForwardPassPerfMode::Native { corrections, .. } => SnapshotState::Native {
                 corrections: corrections.clone(),
             },
@@ -862,7 +877,7 @@ impl ForwardPassPerfModel {
                 corrections: model.correction_stores().to_vec(),
                 selector: model.selector_states(),
             },
-        }
+        })
     }
 
     /// Validate decoded state against this model's configured stores and
@@ -1148,14 +1163,14 @@ fn restore_verified(
         )?,
         _ => select(base.clone(), registered)?,
     };
-    if model.snapshot_kind() != manifest.kind
+    let model_kind = model.snapshot_kind()?;
+    if model_kind != manifest.kind
         && !(manifest.kind == StateSnapshotKind::CausalSelector
             && matches!(model.mode, ForwardPassPerfMode::CausalSelector(_)))
     {
         return Err(invalid(format!(
             "configuration constructed a {:?} model for a {:?} snapshot",
-            model.snapshot_kind(),
-            manifest.kind
+            model_kind, manifest.kind
         )));
     }
     if let Some(native) = &manifest.native {
