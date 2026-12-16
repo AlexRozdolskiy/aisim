@@ -3540,18 +3540,20 @@ def test_a_malformed_timing_draft_leaves_the_previous_staging_intact(root, profi
     assert load(root, user_config(profile), tmp_path).kind == "library"  # a valid draft still loads for timing
 
 
-@pytest.mark.parametrize("active_source", ["none", "sdk", "env", "env-default", "config"])
+@pytest.mark.parametrize("active_source", ["none", "sdk", "env", "env-old", "env-default", "env-conflict", "config"])
 @pytest.mark.parametrize("has_yaml", [True, False])
 def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
     root, profile, tmp_path, monkeypatch, active_source, has_yaml
 ):
     from aisim_core.data.ensure import DataPin, ensure_data
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk import perf_database
+    from aisim_core.sdk import perf_database, systems_env
+    from aisim_core.sdk.systems_env import ConflictingSystemsPathError
 
     make_entry(root, profile, resources=RESOURCES)
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
     active = tmp_path / ("default" if active_source == "env-default" else "active")
@@ -3567,14 +3569,28 @@ def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
     if active_source == "sdk":
         perf_database.set_systems_paths([str(active)])
     elif active_source == "env":
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(active))
+    elif active_source == "env-old":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+        monkeypatch.setattr(systems_env, "_warned", False)
     elif active_source == "env-default":
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", "default")
+    elif active_source == "env-conflict":
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(active))
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "deprecated"))
     elif active_source == "config":
         config["systems_paths"] = [str(active)]
     pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "empty-cache")
-    result = ensure_data(config, pin)
+    if active_source == "env-conflict":
+        with pytest.raises(ConflictingSystemsPathError):
+            ensure_data(config, pin)
+        return
+    if active_source == "env-old":
+        with pytest.warns(FutureWarning, match="AISIM_SYSTEMS_PATH"):
+            result = ensure_data(config, pin)
+    else:
+        result = ensure_data(config, pin)
     staged = Path(result.config["systems_paths"][0])
     assert (staged / "h200_sxm.yaml").read_text() == (
         hardware + "\n# active hardware\n" if has_yaml and active_source != "none" else hardware
@@ -3594,7 +3610,7 @@ def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_pa
     make_entry(root, profile, resources=RESOURCES)
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     default = tmp_path / "default"
     table = default / "data/h200_sxm/vllm/0.25.1/default_only.txt"
     table.parent.mkdir(parents=True)
@@ -3631,7 +3647,7 @@ def test_fpm_pin_can_explicitly_request_default_operation_data(root, profile, tm
     policy = "groups: []\n# requested default policy\n"
     (default / "perf_data_reuse_manifest.yaml").write_text(policy)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(default))
     config = user_config(profile)
     if sdk:
@@ -3660,7 +3676,7 @@ def test_fpm_only_pin_offline_cli(root, profile, tmp_path, monkeypatch, capsys, 
     make_entry(root, profile, resources=resources)
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(root))
     monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
@@ -4075,9 +4091,9 @@ def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(
     )
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if absent_fallback:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unmounted-fallback"))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "unmounted-fallback"))
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
     config = {**CONFIG, "estimation_mode": "auto"}
     if absent_fallback:
@@ -4104,7 +4120,7 @@ def test_invalid_explicit_roots_reject_before_staging(root, profile, tmp_path, m
     make_entry(root, profile, resources=RESOURCES)
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
     invalid = tmp_path / invalid_root
     if invalid_root == "file":

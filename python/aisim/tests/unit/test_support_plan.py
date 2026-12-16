@@ -312,7 +312,7 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(
         override.mkdir()
         (override / "h200_sxm.yaml").write_text("gpu: {mem_capacity: 150000000000}\n")
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     before = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     check_plan(request, root)
     assert (
@@ -334,7 +334,7 @@ def test_legacy_profile_plan_overwrite_repairs_missing_hardware(tmp_path, monkey
     frozen = json.loads(fixture.read_text())
     request = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"]))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     _, documents = plan_module._plan_documents(
         request, tmp_path, planner=plan_module._PlannerVersion.BEFORE_OFFLINE_HARDWARE
     )

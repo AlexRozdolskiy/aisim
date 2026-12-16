@@ -128,7 +128,7 @@ def test_naive_m3_explicit_version_renders_with_cold_offline_cache(tmp_path, mon
     from aisim_core.sdk import perf_database
 
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
@@ -137,7 +137,7 @@ def test_naive_m3_explicit_version_renders_with_cold_offline_cache(tmp_path, mon
     if source == "sdk":
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
     elif source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     params = build_naive_generator_params(
         model_name="MiniMaxAI/MiniMax-M3",
         total_gpus=8,
@@ -166,9 +166,9 @@ def test_m3_sizing_override_requires_sm_for_kernel_selection(tmp_path, monkeypat
         spec["gpu"]["sm_version"] = sm_version
     (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
 
     def build():
         return build_naive_generator_params(
@@ -362,7 +362,7 @@ def test_scored_m3_candidate_keeps_kernel_selection_with_ambient_hardware(tmp_pa
     if ambient_sm is not None:
         spec["gpu"]["sm_version"] = ambient_sm
     (ambient / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(ambient))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(ambient))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(ambient)])
     # Kernel selection needs only the architecture; this test does not claim
     # checkpoint geometry or measure MiniMax performance.
@@ -449,9 +449,9 @@ def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeyp
     spec = {"gpu": {"mem_capacity": 200_000_000_000, "sm_version": sm_version}, "node": {"num_gpus_per_node": 8}}
     (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
     expected = "msa" if sm_version == 100 else None
     naive = build_naive_generator_params("MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", backend_version=_RC29)
@@ -493,7 +493,7 @@ def test_m3_candidate_render_uses_its_hardware_roots(tmp_path, monkeypatch, mode
         spec["gpu"]["sm_version"] = sm
         (directory / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(ambient)])
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(ambient))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(ambient))
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
         model_name="MiniMaxAI/MiniMax-M3", backend="trtllm", backend_version=_RC29, hardware_sku="b200_sxm", adapters={}

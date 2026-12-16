@@ -6424,7 +6424,7 @@ def test_grouped_onboarding_plan_with_cold_offline_cache(grouped_case, tmp_path,
 
     profile, _ = grouped_case
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")

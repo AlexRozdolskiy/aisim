@@ -728,7 +728,7 @@ def test_guided_legacy_terminal_resume_after_cell_reclamation(
     request = SupportRequest.model_validate(payload)
     assert not request.profile_deployment().resources.memory_ready
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     # Supply local synthetic metadata to the real public collector resolver.
     Path(request.identity.model, "config.json").write_text(json.dumps(case["plan"].capability.model_config.payload))
     root = tmp_path / "legacy-terminal"

@@ -780,9 +780,9 @@ def test_explicit_probe_hardware_qualifies_custom_collection_layout(tmp_path, mo
     hardware.mkdir()
     (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {200 * 1024**3}}}\nnode: {{num_gpus_per_node: 2}}\n")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)] if override_source == "sdk" else None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if override_source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(hardware))
     launch["system_spec"] = perf_database.load_hardware_spec("gb200")
     probe = runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(extra[1]))
     # The binding is owned and participates in the probe's frozen identity.
@@ -930,7 +930,7 @@ def test_guided_probe_and_collection_render_the_same_hardware(tmp_path, monkeypa
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
     else:
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
 
     bundle = load_instrumentation(extra[1])
     probe = runtime_probe.build_runtime_probe_plan("tp4", launch, bundle)
@@ -970,9 +970,9 @@ def test_standalone_probe_preserves_active_memory_budget(tmp_path, monkeypatch, 
     # at 85% utilization: the independent bound is 68 GiB = 73,014,444,032 B.
     (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {80 * 1024**3}}}\n")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)] if override_source == "sdk" else None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if override_source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(hardware))
     args = cli._parser().parse_args([*argv, *(extra if with_probe else [])])
     cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
     with pytest.raises(ValueError, match="no memory-feasible|No memory-feasible|memory budget|memory admission"):
@@ -1073,7 +1073,7 @@ def test_capacity_only_gb200_collection_renders_two_four_gpu_nodes(tmp_path, mon
     hardware.mkdir()
     (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {200 * 1024**3}}}\n")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(hardware))
     args = cli._parser().parse_args(argv)
     cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
     plan, overrides = entry.resolve_inputs(args, cases)

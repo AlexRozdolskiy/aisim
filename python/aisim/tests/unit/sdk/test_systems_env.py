@@ -162,6 +162,7 @@ def _tool_systems_root() -> list[str]:
 READERS = {
     "forward-pass roots": lambda: res._resolve_forward_pass_systems_paths(()),
     "deployment roots": lambda: perf_database.resolve_deployment_systems_paths(None),
+    "hardware roots": lambda: perf_database.hardware_systems_paths()[:1],
     "request roots": lambda: list(_request_systems_paths()),
     "data tools": _tool_systems_root,
 }

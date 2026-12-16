@@ -6361,7 +6361,7 @@ def test_profile_free_render_keeps_operation_hardware_lookup(
     if sdk_override:
         perf_database.set_systems_paths([str(override)])
     before = plan.to_dict()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     rendered = tmp_path / "rendered"
     rendered.mkdir()
     _render_cell(plan, cell, rendered, {})
@@ -6393,7 +6393,7 @@ def test_profile_free_render_missing_hardware_uses_packaged_or_historical_defaul
     (operations / "h20.yaml").write_text("{}")
     if sdk_override:
         (operations / "h20.yaml").unlink()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(operations))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(operations))
     args = collector_cli._parser().parse_args(
         [
             "--backend",

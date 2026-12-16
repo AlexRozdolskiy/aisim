@@ -3144,7 +3144,7 @@ def test_legacy_repeatability_checks_source_placement_before_launch(
     spec = plan.system_spec
     spec["node"]["num_gpus_per_node"] = ambient_gpus_per_node
     (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: legacy.aic_revision)
     calls = _fake_collector(monkeypatch)
     kwargs = {**_args((legacy, source, checkpoint), tmp_path), "samples": 2}

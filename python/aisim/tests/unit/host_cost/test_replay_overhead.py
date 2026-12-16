@@ -486,14 +486,14 @@ def test_custom_prefill_and_decode_validate_roots_without_opening_the_operation_
     monkeypatch.setattr(estimator, "resolve_systems_paths", lambda *a, **kw: pytest.fail("opened operation tables"))
     monkeypatch.setattr(default_systems, "default_systems_path", lambda: pytest.fail("expanded default root"))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     root = tmp_path / "systems"
     if environment_root != "unset":
         if environment_root == "directory":
             root.mkdir()
         elif environment_root == "file":
             root.write_text("not a directory")
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(root))
 
     timing = {"type": timing_type}
     if timing_type == "fixed":

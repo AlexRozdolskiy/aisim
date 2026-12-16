@@ -142,7 +142,7 @@ def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypat
     override = tmp_path / "override"
     override.mkdir()
     if change != "root":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     if change == "edit":
         (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 193273528320}\nnode: {num_gpus_per_node: 8}\n")
     packaged = _plan(profile)
@@ -150,7 +150,7 @@ def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypat
     assert spec["node"]["num_gpus_per_node"] == 8
     spec["node"]["num_gpus_per_node"] = 4
     (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     four_gpu_nodes = _plan(profile)
     assert four_gpu_nodes.sha256 != packaged.sha256
     assert four_gpu_nodes.system_spec["node"]["num_gpus_per_node"] == 4
@@ -214,9 +214,9 @@ def test_malformed_selected_hardware_is_a_cli_input_error(
     hardware.write_text(content)
     roots = [str(empty), str(selected)]
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", roots if source == "sdk" else None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     if source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(selected))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(selected))
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps(hardware_profile))
     monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
@@ -265,7 +265,7 @@ def test_onboard_collection_uses_saved_hardware_despite_environment(
     override = tmp_path / "override"
     override.mkdir()
     (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 180000000000}\nnode: {num_gpus_per_node: 4}\n")
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     campaign = tmp_path / "campaign"
     plan = create_plan(request, campaign)
     # Independent capacity/budget oracle: packaged B200 is 180 GiB; 168 GB of
@@ -312,7 +312,7 @@ def no_models_or_timing_data(monkeypatch):
         monkeypatch.setattr(module, "get_model", forbidden)
     monkeypatch.setattr(memory_admission.KVCacheEstimator, "from_request", forbidden)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     for module in (capabilities, perf_database):
         monkeypatch.setattr(module, "get_database", forbidden)
@@ -883,7 +883,7 @@ def test_profile_admission_reads_real_hardware_yaml(
     if root_source == "sdk":
         perf_database.set_systems_paths([str(tmp_path)])
     elif root_source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     if has_yaml:
         (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
     expected = 200_000_000_000 if has_yaml and root_source != "packaged" else 180 << 30
@@ -892,7 +892,7 @@ def test_profile_admission_reads_real_hardware_yaml(
 
 
 def test_profile_admission_reports_a_missing_gpu_section(tmp_path, monkeypatch, no_models_or_timing_data):
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     (tmp_path / "b200_sxm.yaml").write_text("node: {num_gpus_per_node: 8}\n")
     with pytest.raises(ValueError, match=r"missing gpu.mem_capacity.*b200_sxm.*hardware roots"):
         _plan(_profile())
@@ -942,7 +942,7 @@ def test_profile_admission_honors_explicit_total_memory_fraction(tmp_path, monke
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000
     (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     options = FPMCollectionOptions.from_args(
         cli._parser().parse_args([*_argv(profile), "--fpm-gpu-memory-utilization", "0.5"])
     )
@@ -1736,7 +1736,7 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
     override = tmp_path / "override"
     override.mkdir()
     (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(override))
     current = _plan(_profile())
     assert current.system_spec["node"]["num_gpus_per_node"] == 4
     saved = current.to_dict()
@@ -1890,7 +1890,7 @@ def test_legacy_smoke_resume_checks_only_selected_cell_placement(
 def test_profile_plan_rejects_duplicate_hardware_capacities(
     tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data
 ):
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     (tmp_path / "b200_sxm.yaml").write_text(
         "gpu:\n  mem_capacity: 180000000000\n  mem_capacity: 360000000000\n"
         "  sm_version: 100\nnode: {num_gpus_per_node: 8}\n"

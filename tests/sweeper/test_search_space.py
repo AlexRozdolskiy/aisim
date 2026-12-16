@@ -1592,7 +1592,7 @@ def test_mixed_presets_select_the_catalog_as_without_presets(
         "AISIM_DATA_CATEGORIES",
         "AISIM_OP_LATENCY_LOCAL",
         "AISIM_OP_LATENCY_DATASET",
-        "AICONFIGURATOR_SYSTEMS_PATH",
+        "AISIM_SYSTEMS_PATH",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))

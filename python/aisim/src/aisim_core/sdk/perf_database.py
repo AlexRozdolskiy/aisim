@@ -187,10 +187,11 @@ def get_systems_paths() -> list[str]:
 def hardware_systems_paths() -> list[str]:
     """SDK or environment hardware roots, then packaged definitions; never initializes the operation dataset."""
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.systems_env import systems_path_from_env
 
     active = explicit_systems_paths()
     if active is None:
-        env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+        env_root = systems_path_from_env()
         active = [] if env_root is None else [env_root]
     if any(not isinstance(p, str) or not p.strip() for p in active):
         raise ValueError("systems_paths entries must be nonempty strings")
