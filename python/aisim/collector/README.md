@@ -228,6 +228,30 @@ does not select FPM templates or resolve the backend version. See the
 for guided setup, omitted-version detection inside the target image, and
 publication identity.
 
+Profile-based collection freezes the selected hardware YAML into the collection
+plan, binding both GPU memory admission and the rendered GPUs per node to its
+SHA-256. With `--fpm-model-profile`, `--fpm-system-spec PATH` selects that YAML explicitly; otherwise the
+ordered SDK/environment hardware roots and then packaged definitions apply.
+Guided onboarding passes `systems/<gpu>.yaml` from its saved campaign, so a
+later environment override cannot change collection capacity or node placement.
+Launch-only runtime probes use packaged hardware too, matching the campaign's
+formal collection node count even when SDK or environment overrides are set.
+Low-level collection with accepted probe facts still defaults to the active
+SDK/environment hardware roots, followed by packaged definitions. It rejects
+placement that differs from the accepted probe, including a conflicting active
+override. Pass `--fpm-system-spec PATH` with the saved campaign YAML explicitly
+to use its hardware binding.
+Rendering a frozen plan does not resolve hardware roots again. A selected
+hardware file must declare a positive integer `gpu.mem_capacity` in bytes;
+incomplete or corrupt overrides fail instead of using generic memory defaults.
+
+On `--resume`, a schema-v11 profile campaign written before the hardware freeze
+keeps its original plan hash, artifact directory and completed cells when the
+retained plan verifies and every other serialized input still matches. This
+includes the collector source revision and admission results; changed settings
+or source revisions still fail the checkpoint check. Keep the original archived
+`collection-plan.json` beside its cell artifacts for this compatibility path.
+
 The low-level entry point also accepts `--fpm-backend-version LABEL` for dataset
 identity and `--fpm-runtime-backend-version VERSION` for an independently observed
 package-version pin. Guided onboarding supplies that pin after its image

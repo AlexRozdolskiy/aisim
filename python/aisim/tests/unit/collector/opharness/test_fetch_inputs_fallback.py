@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_configs import require_model_config
+
 pytestmark = pytest.mark.unit
 COMPONENTS = Path(__file__).resolve().parents[4] / "collector" / "opharness" / "components"
 
@@ -24,6 +26,7 @@ def _load():
 
 
 def test_gated_repo_without_token_uses_bundled_config(tmp_path, monkeypatch):
+    require_model_config("meta-llama/Meta-Llama-3.1-8B")
     fi = _load()
     monkeypatch.setattr(
         fi,

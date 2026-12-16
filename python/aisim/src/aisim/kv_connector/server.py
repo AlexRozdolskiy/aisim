@@ -111,7 +111,8 @@ class Session:
             **{name: len(step[name]) for name in ("new", "resumed", "running", "finished")},
             "loaded_tokens": self._account("loaded", loaded),
         }
-        return {"ok": True, "load_ms": load_ms}
+        # An engine that does not say whether the step moves KV data is taken to move some.
+        return {"ok": True, "load_ms": load_ms, "transfers": getattr(self._engine, "step_transfers", True)}
 
     def _op_wait_for_save(self, message: dict) -> dict:
         if self._step is None:

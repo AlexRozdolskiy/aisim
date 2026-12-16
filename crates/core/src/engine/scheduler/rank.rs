@@ -48,6 +48,23 @@ pub fn engine_seed_offset(identity: RankIdentity) -> Result<u64> {
         .ok_or_else(|| anyhow!("native mock-engine seed offset overflow"))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RankForwardBatch {
+    pub(crate) prefill: bool,
+    pub(crate) decode: bool,
+    pub(crate) duration_ms: f64,
+}
+
+impl RankForwardBatch {
+    fn for_work(prefill: bool, decode: bool) -> Option<Self> {
+        (prefill || decode).then_some(Self {
+            prefill,
+            decode,
+            duration_ms: 0.0,
+        })
+    }
+}
+
 /// One preserved vLLM/SGLang scheduler rank behind the neutral contract.
 pub struct SchedulerRank {
     core: EngineCore,
@@ -68,12 +85,15 @@ pub struct SchedulerRank {
     tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
+    capture_forward_batches: bool,
+    forward_batch: Option<RankForwardBatch>,
     /// Steps between the prefill cadence steps of an attention-DP group.
     prefill_schedule_interval: usize,
     /// Whether the prepared group step defers new prefills.
     throttle_prefills: bool,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
+    afd_request_kv_capacity: Option<(usize, WorkerType)>,
 }
 
 /// vLLM's engine loop returns a pass's outputs only after it launches the
@@ -106,6 +126,22 @@ impl HeldOutputs {
 }
 
 impl SchedulerRank {
+    pub(crate) fn set_afd_request_kv_capacity(
+        &mut self,
+        capacity: Option<usize>,
+        worker_type: WorkerType,
+    ) {
+        self.afd_request_kv_capacity = capacity.map(|tokens| (tokens, worker_type));
+    }
+
+    pub(crate) fn enable_forward_batch_telemetry(&mut self) {
+        self.capture_forward_batches = true;
+    }
+
+    pub(crate) fn take_forward_batch(&mut self) -> Option<RankForwardBatch> {
+        self.forward_batch.take()
+    }
+
     /// vLLM `launch`: whether the engine loop launches another pass now, so
     /// that the outputs it has not returned wait for that launch.
     fn launches_next_pass(&self) -> bool {
@@ -201,6 +237,11 @@ impl SchedulerRank {
         }
     }
 
+    /// Construct a low-level rank with an already resolved timing model.
+    ///
+    /// AFD is unsupported through this constructor or [`RankEngine::new`].
+    /// Use [`crate::engine::EngineFactory::build_rank`] for AFD so the factory
+    /// resolves the scheduler window and installs per-request KV capacity checks.
     pub fn new_with_timing_model(
         identity: RankIdentity,
         config: &EngineConfig,
@@ -274,9 +315,12 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            capture_forward_batches: false,
+            forward_batch: None,
             prefill_schedule_interval,
             throttle_prefills: false,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
+            afd_request_kv_capacity: None,
         })
     }
 
@@ -301,9 +345,12 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            capture_forward_batches: false,
+            forward_batch: None,
             prefill_schedule_interval: config.prefill_schedule_interval,
             throttle_prefills: false,
             held_outputs: None,
+            afd_request_kv_capacity: None,
         })
     }
 
@@ -360,6 +407,7 @@ impl RankEngine for SchedulerRank {
     type PassCompletionEffects = PassCompletionEffects;
     type InternalEffects = PassStartEffects;
 
+    /// Low-level construction; AFD requires [`crate::engine::EngineFactory`].
     fn new(identity: RankIdentity, config: &Self::Config) -> Result<Self> {
         let timing = config.built_in_timing_model()?;
         let seed_offset = engine_seed_offset(identity)?;
@@ -376,6 +424,53 @@ impl RankEngine for SchedulerRank {
         | Command::SubmitHandoffPrefill { request, .. }
         | Command::ReserveDestination { request, .. } = &command
         {
+            if let Some((capacity, role)) = self.afd_request_kv_capacity {
+                // Transferred KV bypasses prefill even on an aggregated rank.
+                let role = if matches!(command, Command::ReserveDestination { .. }) {
+                    WorkerType::Decode
+                } else {
+                    role
+                };
+                let input = request.tokens.len();
+                let output = request
+                    .output_token_ids
+                    .as_ref()
+                    .map_or(request.max_output_tokens, Vec::len);
+                // Native output is a maximum: SGLang first caps it by the
+                // resolved context. Keep physical capacity out of that cap
+                // so genuine pool shortages still reject the request.
+                let output = match &self.core {
+                    EngineCore::Sglang(core) => output.min(core.context_output_limit(input)),
+                    EngineCore::Vllm(_) | EngineCore::Custom(_) => output,
+                };
+                let required = match role {
+                    // No generation headroom, but the prompt must still fit
+                    // one A replica. The backend checks its decode reserve
+                    // separately against the pooled scheduler capacity.
+                    WorkerType::Decode if output == 0 => Some(input),
+                    WorkerType::Prefill => input.checked_add(7),
+                    WorkerType::Decode => input.checked_add(output).and_then(|n| n.checked_add(2)),
+                    // max(input + 7, input + output + 2), without overflowing.
+                    WorkerType::Aggregated => input
+                        .checked_add(output.max(5))
+                        .and_then(|n| n.checked_add(2)),
+                }
+                .context("AFD request scheduler positions exceed usize range")?;
+                // A fresh prompt at or over the context limit is not charged:
+                // SGLang rejects that request alone and the replay goes on.
+                // Only a destination reservation holds transferred KV; a plain
+                // submission to a decode rank is a fresh prompt as well.
+                let over_context = !matches!(command, Command::ReserveDestination { .. })
+                    && match &self.core {
+                        EngineCore::Sglang(core) => input >= core.context_input_limit(),
+                        EngineCore::Vllm(_) | EngineCore::Custom(_) => false,
+                    };
+                // Reject before any scheduler, handoff or pending-pass mutation.
+                ensure!(
+                    over_context || capacity >= required,
+                    "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
+                );
+            }
             ensure!(
                 matches!(self.core, EngineCore::Sglang(_))
                     || request.cache_salt.as_deref().is_none_or(str::is_empty),
@@ -500,6 +595,10 @@ impl RankEngine for SchedulerRank {
     ) -> Result<ScheduledPass<Self::PassStartEffects, Self::PendingPass>> {
         let work = self.core.schedule_pass(now_ms, self.throttle_prefills)?;
         self.scheduled_at_ms = Some(now_ms);
+        if self.capture_forward_batches {
+            self.forward_batch =
+                RankForwardBatch::for_work(work.prefill.is_some(), work.decode.is_some());
+        }
         Ok(ScheduledPass::Unpriced(work))
     }
 
@@ -540,6 +639,24 @@ impl RankEngine for SchedulerRank {
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
         let mut pass = self.core.resolve_pass(iteration)?;
         let observed_requests = std::mem::take(&mut pass.observed_requests);
+        if self.capture_forward_batches
+            && self.forward_batch.is_none()
+            && matches!(self.core, EngineCore::Custom(_))
+            && let Some(metrics) = &pass.fpm
+        {
+            // A self-priced scheduler can report its work in the result alone.
+            self.forward_batch = RankForwardBatch::for_work(
+                metrics.num_prefill_requests != 0,
+                metrics.num_decode_requests != 0,
+            );
+        }
+        if let Some(batch) = &mut self.forward_batch {
+            batch.duration_ms = match self.core {
+                // A supplied scheduler reports its forward as the pass duration.
+                EngineCore::Custom(_) => (pass.end_ms - started_at_ms).max(0.0),
+                EngineCore::Vllm(_) | EngineCore::Sglang(_) => pass.forward_time.end_ms(0.0),
+            };
+        }
         if self.tracks_attention_dp_wait && iteration.is_none() {
             self.phase_priced_forward_ns = match self.core {
                 // A supplied scheduler reports no phase times. Its pass has
@@ -876,6 +993,8 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         vllm_version: config.vllm_version.clone(),
         native_host_offload: config.resolved_host_offload(),
         state_cache: config.state_cache,
+        trtllm_hybrid_snapshots: config.trtllm.hybrid_snapshots.clone(),
+        trtllm_sparse_kv_offload: config.trtllm.sparse_kv_offload.clone(),
         prefix_match_unit: config.prefix_match_unit,
         kv_transfer_bandwidth: config.kv_transfer_bandwidth,
         kv_transfer_timing_mode: match config.kv_transfer_timing_mode {
@@ -1169,7 +1288,7 @@ mod tests {
         )
         .unwrap();
         let mut now_ms = 0.0;
-        let mut submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
+        let submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
             let request: Request = serde_json::from_value(serde_json::json!({
                 "request_id": Uuid::from_u128(id),
                 "tokens": vec![id as u32; 4],
@@ -1203,6 +1322,347 @@ mod tests {
             assert_eq!(prefills_at(&mut rank, wave_step), (0, 1), "{wave_step}");
         }
         assert_eq!(prefills_at(&mut rank, 8), (1, 0));
+    }
+
+    #[test]
+    fn trtllm_sparse_offload_config_reaches_rank_admission() {
+        let mut config = EngineConfig {
+            num_gpu_blocks: 20,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+            host_history_blocks: 3,
+            arena_blocks_per_request: 1,
+        });
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        for id in [910_001u128, 910_002] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": [1, 2, 3, 4],
+                "max_output_tokens": 4,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms: 0.0,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let pass = rank.execute_pass(0.0).unwrap();
+        assert_eq!(
+            pass.start_effects
+                .admissions
+                .iter()
+                .map(|entry| entry.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(910_001)]
+        );
+        rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id: Uuid::from_u128(910_001),
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms: pass.end_ms,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let next = rank.execute_pass(pass.end_ms).unwrap();
+        assert_eq!(
+            next.start_effects
+                .admissions
+                .iter()
+                .map(|entry| entry.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(910_002)]
+        );
+    }
+
+    #[test]
+    fn trtllm_hybrid_disagg_rank_transfers_prompt_and_state() {
+        let config = EngineConfig {
+            worker_type: WorkerType::Prefill,
+            num_gpu_blocks: 8,
+            block_size: 4,
+            max_num_seqs: 2,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            kv_transfer_bytes_per_token: Some(1_000_000),
+            kv_transfer_bandwidth: Some(1.0),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 2_000_000,
+                max_state_slots: Some(1),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let request_id = Uuid::from_u128(920_001);
+        let handoff_id = HandoffId::from(Uuid::from_u128(920_002));
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "request_id": request_id,
+            "tokens": [1, 2, 3, 4, 5, 6, 7, 8],
+            "max_output_tokens": 1,
+        }))
+        .unwrap();
+        rank.apply_command_effects(
+            Command::SubmitHandoffPrefill {
+                handoff_id,
+                request,
+            },
+            CommandContext {
+                now_ms: 0.0,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let pass = rank.execute_pass(0.0).unwrap();
+        let completion = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        let timing = completion
+            .lifecycle_events
+            .iter()
+            .find_map(|event| match event {
+                LifecycleEvent::SourceHeld {
+                    request_id: id,
+                    transfer_timing,
+                    ..
+                } if *id == request_id => Some(transfer_timing),
+                _ => None,
+            })
+            .expect("source handoff");
+        assert_eq!(timing.full_prompt_tokens, 8);
+        assert_eq!(timing.state_bytes, 2_000_000);
+        assert_eq!(timing.full_prompt_delay_ms(), Some(10.0));
+    }
+
+    #[test]
+    fn trtllm_fixed_state_pool_config_reaches_rank_admission() {
+        let config = EngineConfig {
+            num_gpu_blocks: 20,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            async_scheduling: Some(false),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(1),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        for id in [930_001u128, 930_002] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": [1, 2, 3, 4],
+                "max_output_tokens": 4,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms: 0.0,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let pass = rank.execute_pass(0.0).unwrap();
+        assert_eq!(
+            pass.start_effects
+                .admissions
+                .iter()
+                .map(|a| a.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(930_001)]
+        );
+        rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id: Uuid::from_u128(930_001),
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms: pass.end_ms,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let next = rank.execute_pass(pass.end_ms).unwrap();
+        assert_eq!(
+            next.start_effects
+                .admissions
+                .iter()
+                .map(|a| a.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(930_002)]
+        );
+    }
+
+    #[test]
+    fn trtllm_hybrid_g2_config_restores_coupled_prefix_on_rank() {
+        let mut config = EngineConfig {
+            num_gpu_blocks: 4,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            enable_prefix_caching: true,
+            async_scheduling: Some(false),
+            kv_cache_bytes_per_token: Some(16),
+            prefix_match_unit: Some(4),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(4),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            native_host_offload: Some(
+                crate::engine::NativeHostOffloadConfig::new(32)
+                    .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+                    .with_bandwidths(0.0, 0.0),
+            ),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.hybrid_snapshots = Some(crate::engine::TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        for (id, tokens, output) in [
+            (940_001u128, (0..12).collect::<Vec<_>>(), 0),
+            (940_002u128, (100..112).collect(), 0),
+            (940_003u128, (0..12).collect(), 1),
+        ] {
+            let request_id = Uuid::from_u128(id);
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": request_id,
+                "tokens": tokens,
+                "max_output_tokens": output,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+            let mut admission = None;
+            let mut completed = false;
+            for _ in 0..12 {
+                let pass = rank.execute_pass(now_ms).unwrap();
+                admission = pass
+                    .start_effects
+                    .admissions
+                    .iter()
+                    .find(|a| a.request_id == request_id)
+                    .copied()
+                    .or(admission);
+                now_ms = pass.end_ms;
+                let result = rank.complete_pass(pass.pending, now_ms).unwrap();
+                completed |= result
+                    .outputs
+                    .iter()
+                    .any(|output| output.request_id == request_id && output.completed);
+                if let Some(deadline) = rank.next_internal_deadline_ms() {
+                    now_ms = now_ms.max(deadline);
+                    rank.process_internal_work(now_ms, false).unwrap();
+                }
+                if completed {
+                    break;
+                }
+            }
+            assert!(completed);
+            if id == 940_003 {
+                let admission = admission.expect("G2-restored admission");
+                assert_eq!(admission.reused_input_tokens, 8);
+                assert_eq!(
+                    admission
+                        .cache_tier_attribution
+                        .unwrap()
+                        .host_reused_input_tokens,
+                    8
+                );
+            }
+        }
     }
 
     #[rstest::rstest]

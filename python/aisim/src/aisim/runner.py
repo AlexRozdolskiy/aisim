@@ -175,12 +175,16 @@ class EngineReplayRunnerFactory:
             supports_kvcr_g3=True,
             supported_engine_model_controls=ENGINE_MODEL_CONTROL_FIELDS,
             supports_state_cache=True,
+            uses_compiler_state_cache_estimate=True,
             supports_grouped_kv_cache=True,
             supports_tokenization=True,
             supports_detokenization=True,
             supports_telemetry=True,
             supports_scheduler_launch=True,
             supports_sglang_host_loop=True,
+            # An online run is the same replay paced by the wall clock.
+            supported_execution_modes=("offline", "online"),
+            supports_kv_connector=True,
             supported_trace_formats=(
                 "mooncake",
                 "mooncake-delta",
@@ -372,6 +376,10 @@ class EngineReplayRunner:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
             execution_spec["spec"]["encoder"] = _native_encoder_spec(encoder, spec.backend_deployment)
+        if spec.execution_mode == "online":
+            if "spec" not in execution_spec:
+                execution_spec = {"spec": execution_spec}
+            execution_spec["wall_clock"] = True
         if output_requirements.capture_performance_diagnostics:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
@@ -709,15 +717,25 @@ def _materialize_afd_engine_role(
     # SGLang reserves one request position and five admission positions, then
     # rejects prompts at the input limit. Decode reserves two positions beyond
     # prompt + output. Prefill hands off after its first output token, so only
-    # aggregated/decode roles need room for the full output. This also sizes KV.
+    # aggregated/decode roles need room for the full output. An explicit window
+    # also sizes KV; Rust derives an omitted scheduler limit independently.
     # Variable-length traffic uses runtime admission instead of this fixed bound.
-    declared_window = int(context_length or 0)
+    # Public predictions retain their model ceiling even when their KV window
+    # is omitted. Native specs without that metadata keep runtime admission.
+    default_context_length = metadata.get("default_context_length")
+    if default_context_length is not None:
+        default_context_length = _positive_int(default_context_length, "default_context_length")
+    declared_window = int(context_length or default_context_length or 0)
     required_window = {"prefill": isl + 7, "decode": isl + osl + 2, "aggregated": max(isl + 7, isl + osl + 2)}[role]
     if declared_window and not variable_length_traffic and declared_window < required_window:
         requirement = {"prefill": "isl+7", "decode": "isl+osl+2", "aggregated": "max(isl+7, isl+osl+2)"}[role]
+        remedy = (
+            "Reduce the workload to fit the model's maximum context length."
+            if context_length is None
+            else f"Raise context_length to at least {required_window}, or use 'max'."
+        )
         raise InvalidRunnerError(
-            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. "
-            f"Raise context_length to at least {required_window}, or use 'max'."
+            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. {remedy}"
         )
     # Continuous-batching scheduler derivation (SglangCore injection):
     # - max_num_seqs mirrors the pool's in-flight capacity
@@ -725,8 +743,8 @@ def _materialize_afd_engine_role(
     # - num_gpu_blocks is intentionally NOT set: the native provider derives
     #   the rank's KV capacity from the per-pool memory gate's A-pool budget
     #   at construction, so runtime retraction reflects physical OOM;
-    # - chunked_prefill_size / max_prefill_tokens default to the prompt window
-    #   so every prompt pre-fills in a single pass; an explicit
+    # - chunked_prefill_size / max_prefill_tokens default to the declared or
+    #   public model window, independently of workload-sized KV; an explicit
     #   afd.chunked_prefill_size smaller than the prompt enables SGLang's
     #   native chunked prefill — each chunk pass is priced at its actual
     #   (chunk tokens, prefix) geometry by the provider, never a full frozen
@@ -755,7 +773,7 @@ def _materialize_afd_engine_role(
         if topology.get("chunked_prefill_size") is not None
         else None
     )
-    prompt_window = explicit_chunk or int(context_length or 0) or isl
+    prompt_window = explicit_chunk or int(context_length or default_context_length or 0) or isl
     if "max_num_batched_tokens" in raw:
         prompt_window = _positive_int(raw["max_num_batched_tokens"], "max_num_batched_tokens")
         if explicit_chunk is not None and explicit_chunk != prompt_window:
@@ -765,8 +783,8 @@ def _materialize_afd_engine_role(
         "afd": afd_config,
         "max_num_seqs": max_num_seqs,
         "block_size": block_size,
-        # Preserve the declaration. Rust derives the scheduler's isl+osl cap
-        # separately so a reload retains phase-specific memory reservations.
+        # Preserve the declaration. Rust derives the role's scheduler headroom
+        # separately so a reload retains workload-sized memory reservations.
         "max_model_len": context_length,
         "sglang": {
             "chunked_prefill_size": prompt_window,

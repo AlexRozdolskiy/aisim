@@ -23,10 +23,12 @@ from aisim.config.engine import (
     WorkerPredictionConfig,
     WorkersPredictionConfig,
 )
+from aisim.predict import compile_prediction_adapters
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.deploy import build_backend_deployment
 from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+from aisim.sweeper.provider import AdapterReplaySpec
 from aisim.sweeper.replay import ReplaySpec
 from aisim.sweeper.sample import unroll_sample
 from aisim_core.data.default_systems import default_systems_path
@@ -38,6 +40,32 @@ def _engine() -> dict:
         "hardware": "h200_sxm",
         "workers": {"aggregated": {}},
     }
+
+
+@pytest.mark.parametrize("mode,roles", [("aggregated", ("aggregated",)), ("disaggregated", ("prefill", "decode"))])
+@pytest.mark.parametrize("window", [None, "max", 4096])
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_regular_prediction_adapters_receive_context_length(mode, roles, window, serialization):
+    engine = {**_engine(), "mode": mode, "workers": {role: {} for role in roles}}
+    if window is not None:
+        engine["context_length"] = window
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+
+    def compile_adapter(raw, context):
+        # Adapters consume a concrete engine mapping, including default values.
+        return AdapterReplaySpec(config={**raw, "context_length": context.engine["context_length"]})
+
+    compiled = compile_prediction_adapters(
+        config,
+        {"probe": {}},
+        {"test.probe": SimpleNamespace(compile_prediction=compile_adapter)},
+        stack="test",
+    )
+    assert compiled["test.probe"].config["context_length"] == ("max" if window is None else window)
 
 
 @pytest.mark.parametrize(
@@ -2475,6 +2503,45 @@ def test_sglang_swa_prefix_tails_follow_the_deepseek_v4_architecture(tmp_path) -
     spec = _deployment(engine(model="example/model", swa_prefix_tails=100), workload={})
     assert spec.prefill_engine_args["sglang"]["swa_prefix_tails"] == 100
     assert "sglang" not in spec.decode_engine_args
+
+
+def test_sglang_swa_prefix_tails_download_a_supported_model_config_on_its_first_run(monkeypatch) -> None:
+    """AISim distributes no model config, so `auto` must not differ between a model's first run and its second."""
+    from aisim import compiler
+    from aisim_core.sdk.hf_model_files import ModelFileMissingError
+
+    downloaded = []
+
+    def download(model):
+        downloaded.append(model)
+        return {"architectures": ["DeepseekV4ForCausalLM"]}
+
+    def tails(model):
+        prefill = {"kv_cache": {}, "scheduler": {"max_sequences": 8}}
+        engine = CorePredictionConfig.model_validate(
+            {"engine": _disaggregated_engine("sglang", {}, prefill, model=model)}
+        ).engine
+        return compiler._swa_prefix_tails(engine, engine.workers.prefill, "prefill")
+
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", download)
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") == 32
+    # A model AISim does not list is never downloaded for this.
+    assert tails("example/model") is None
+    assert downloaded == ["deepseek-ai/DeepSeek-V4-Flash"]
+
+    # What an earlier run or `aisim data fetch` cached is read without a download.
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: {"architectures": ["Qwen3ForCausalLM"]})
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") is None
+    assert downloaded == ["deepseek-ai/DeepSeek-V4-Flash"]
+
+    # Offline with nothing cached: `auto` stays off, and the run reports the missing config where it needs it.
+    def unavailable(model):
+        raise ModelFileMissingError(f"offline: {model}'s config.json is not in the AISim data cache")
+
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", unavailable)
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") is None
 
 
 @pytest.mark.parametrize(

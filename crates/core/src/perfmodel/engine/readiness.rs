@@ -215,7 +215,7 @@ fn glm53_tables(op: &Op, tables: &mut std::collections::BTreeSet<&'static str>) 
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `EngineHandle`, `InferenceSession`, CLI) in every database mode: applies
+/// `EngineHandle`, CLI) in every database mode: applies
 /// the SM90 GLM-5.3-Flash sparse-KV rule to every attention op, including
 /// ops nested in token-scale, overlap, fallback, FPM (`sol_ops`) and DSV4.1
 /// stage wrappers. No table is read.
@@ -247,7 +247,7 @@ pub(super) fn validate_glm53_kv<'a>(
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `InferenceSession`, CLI): a SILICON engine containing GLM-5.3-Flash ops
+/// `EngineHandle`, CLI): a SILICON engine containing GLM-5.3-Flash ops
 /// must not load any of their tables from a borrowed source. Other models
 /// and other modes are untouched.
 pub(super) fn validate_glm53_sources<'a>(
@@ -613,6 +613,30 @@ impl Availability<'_> {
             _ => {}
         }
         match op {
+            NvsaContext(_) | NvsaGeneration(_)
+                if self.db.database_mode == DatabaseMode::Empirical =>
+            {
+                Err(AicError::EmpiricalNotImplemented("NVSA".into()))
+            }
+            NvsaContext(_) => self.any(&["nvsa_context_module_perf.parquet"]),
+            NvsaGeneration(_) => self.any(&["nvsa_generation_module_perf.parquet"]),
+            Gdp(o) => {
+                if self.db.database_mode == DatabaseMode::Empirical {
+                    return Err(AicError::EmpiricalNotImplemented("GDP".into()));
+                }
+                if self.db.state_space.gdp_has_kernel(
+                    &o.kernel_source,
+                    &o.phase,
+                    o.write_intermediate_state,
+                )? {
+                    Ok(())
+                } else {
+                    Err(AicError::PerfDatabase(format!(
+                        "GDP missing gdp_perf.parquet kernel {} phase {}",
+                        o.kernel_source, o.phase
+                    )))
+                }
+            }
             Gemm(gemm) => {
                 self.any(&["gemm_perf.parquet"])?;
                 if gemm.quant_mode == GemmQuantMode::Fp8Static {
@@ -802,7 +826,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_)
+            | HostEmbedding(_) => Ok(()),
         }
     }
 }
@@ -900,6 +925,38 @@ mod tests {
                     "{mode:?}: {error}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn nvsa_nvfp4_readiness_uses_its_own_tables() {
+        let root = systems();
+        let data = root.path().join("data/b200_sxm/vllm/0.24.0");
+        let module: crate::operators::NvsaModuleOp = serde_json::from_value(serde_json::json!({
+            "name": "nvsa", "scale_factor": 1.0, "architecture": "test",
+            "num_heads": 32, "num_kv_heads": 1, "head_dim": 256,
+            "index_n_heads": 1, "index_kv_heads": 1, "index_head_dim": 128,
+            "index_topk": 2048, "kv_cache_dtype": "nvfp4",
+            "fmha_quant_mode": "bfloat16", "verify_width": 1,
+        }))
+        .unwrap();
+        let context = Op::NvsaContext(module.clone());
+        let generation = Op::NvsaGeneration(module);
+        let db = || {
+            PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Silicon, TransferPolicy::ALL)
+        };
+        for op in [&context, &generation] {
+            let error = validate(&db(), [op].into_iter()).unwrap_err();
+            assert!(error.is_missing_perf_data());
+            assert!(error.to_string().contains("nvsa_"), "{error}");
+            assert!(!error.to_string().contains("no op-level attention data"));
+        }
+        table(&data.join("nvsa_context_module_perf.parquet"));
+        table(&data.join("nvsa_generation_module_perf.parquet"));
+        for op in [&context, &generation] {
+            validate(&db(), [op].into_iter()).unwrap();
         }
     }
 
@@ -1098,7 +1155,7 @@ mod tests {
 
     #[test]
     fn glm53_fp8_sparse_kv_is_rejected_by_every_engine_build_on_sm90() {
-        // Engine::build is shared by EngineHandle, InferenceSession and the
+        // Engine::build is shared by EngineHandle and the
         // forward-pass model, so the rule holds without readiness validation.
         let root = systems();
         for (sm, rejected) in [(Some(90), true), (Some(100), false), (None, false)] {
@@ -1402,7 +1459,7 @@ mod tests {
         let error = validate(&exact, [&op].into_iter()).unwrap_err();
         assert!(error.to_string().contains("for role pre"), "{error}");
         assert!(pre.query(&exact, &c).is_err());
-        // Every public entry point (forward-pass model, InferenceSession, CLI)
+        // Every public entry point (forward-pass model, EngineHandle, CLI)
         // builds its engine through Engine::build, which enforces the same
         // restriction before any query.
         let build = |db: PerfDatabase| {

@@ -29,6 +29,7 @@ from typing import Any
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY as UNKNOWN
 
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
+from ..config.engine import MtpDepthSearch
 
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
@@ -719,8 +720,19 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     current = value.get("aic_nextn")
     if (current or 0) != nextn and current is not None:
         raise _conflict(owner, "engine.nextn", current, nextn)
-    if value.get("speculation") is not None:
-        raise ValueError(f"engine.speculation conflicts with {owner.describe()}, which records no speculation")
+    speculation = value.get("speculation")
+    if speculation is not None:
+        kind = speculation.get("kind") if isinstance(speculation, dict) else getattr(speculation, "kind", None)
+        if kind != "mtp":
+            raise ValueError(f"engine.speculation requires an MTP depth choice of [{nextn}] for {owner.describe()}")
+        depths = MtpDepthSearch.model_validate(speculation).depth.choices
+        if depths != [nextn]:
+            raise ValueError(
+                f"engine.speculation.depth.choices={depths!r} conflicts with {owner.describe()}, "
+                f"which pins draft depth {nextn}; set choices to [{nextn}]"
+            )
+        # Keep the MTP block so the candidate retains conditional acceptance and its seed.
+        return
     if nextn:
         if value.get("nextn_accepted") is None:
             raise ValueError(

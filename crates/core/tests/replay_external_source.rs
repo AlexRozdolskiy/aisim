@@ -312,15 +312,18 @@ fn replayer_stays_send() {
     assert_send::<Replayer>();
 }
 
-#[test]
-fn external_source_refuses_detokenization_latency() {
+#[rstest::rstest]
+fn external_source_refuses_detokenization_latency(#[values(false, true)] disaggregated: bool) {
     let log = Rc::new(RefCell::new(Log::default()));
-    let error = Replayer::new(spec(Backend::Vllm, false), ReplayEngineFactory::new())
-        .unwrap()
-        .with_detokenization(1, 10.0, 0.0)
-        .unwrap()
-        .run_with_source(Box::new(ClosedLoop::new(log)))
-        .unwrap_err();
+    let error = Replayer::new(
+        spec(Backend::Vllm, disaggregated),
+        ReplayEngineFactory::new(),
+    )
+    .unwrap()
+    .with_detokenization(1, 10.0, 0.0)
+    .unwrap()
+    .run_with_source(Box::new(ClosedLoop::new(log)))
+    .unwrap_err();
     let message = error.to_string();
     assert!(message.contains("detokenization latency"), "{message}");
     assert!(message.contains("with_detokenization"), "{message}");

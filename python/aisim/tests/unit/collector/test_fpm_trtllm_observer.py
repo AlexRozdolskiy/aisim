@@ -98,6 +98,7 @@ def run(
     omit_peer=False,
     phase="decode",
     setup_cost=0.0,
+    read_cost=0.0,
     setups=None,
     closes=None,
     shutdown=True,
@@ -137,6 +138,8 @@ def run(
             raise observer.EnergyError(setup_failure)
 
         def read():
+            # The counter read takes read_cost on the reading rank's clock.
+            local.now = now() + read_cost
             if setups is not None:
                 setups.append(("read", observer_steps()))
             if energy_failure in {"nvml_permission", "nvml_error"}:

@@ -1928,8 +1928,12 @@ def test_json_schema_states_the_checkpoint_bounds_that_the_validator_checks():
     assert integer("prefill_checkpoint_alignment") == {"type": "integer", "exclusiveMinimum": 0, "maximum": 2**32 - 1}
 
 
-def test_grouped_budget_canonical_identity_and_bounds(grouped_profile):
-    config = _request(grouped_profile)
+@pytest.mark.parametrize("roots", [[], ["default"], ["~/hardware"], ["/missing/timing-root"]])
+def test_grouped_budget_canonical_identity_and_bounds(grouped_profile, monkeypatch, roots):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("capacity fetched timing data"))
+    config = {**_request(grouped_profile), "systems_paths": roots}
     budget = {
         "total_gpu_capacity_bytes": 1000,
         "memory_fraction_kind": "of_total",
@@ -2045,7 +2049,6 @@ def native_profile_config(profile_dict, monkeypatch):
         ("int8_wo", "nvfp4"),
         ("int4_wo", "nvfp4"),
         ("sq", "nvfp4"),
-        ("fp8_ootb", "nvfp4"),
         ("nvfp4", "int4_wo"),
     ],
 )
@@ -2059,6 +2062,27 @@ def test_legacy_migration_preserves_profile_precision(profile_dict, native_profi
     assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     assert resolved["fpm_profile"] == load_fpm_profile(profile_dict).model_dump(mode="json")
     assert "extra" not in resolved
+
+
+def test_profile_rejects_removed_fp8_ootb_mode(profile_dict):
+    """``fp8_ootb`` is no longer a GEMM mode, so a profile that names it fails like any unknown mode."""
+    from aisim_core.quantization import GEMMQuantMode
+
+    assert "fp8_ootb" not in GEMMQuantMode.__members__
+    profile_dict["deployments"][0]["gemm_quant_mode"] = "fp8_ootb"
+    with pytest.raises(ValidationError, match="unknown FPM gemm_quant_mode: 'fp8_ootb'"):
+        load_fpm_profile(profile_dict)
+
+
+@pytest.mark.parametrize(
+    "entry_point", [RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available]
+)
+@pytest.mark.parametrize("mode", ["auto", "op_level", "fpm_interpolation", "fpm_regression"])
+@pytest.mark.parametrize("fallback", ["deny", "allow"])
+def test_profile_free_config_rejects_removed_fp8_ootb_mode(entry_point, mode, fallback):
+    config = _request(None, estimation_mode=mode, fallback_policy=fallback, gemm_quant_mode="fp8_ootb")
+    with pytest.raises(ValueError, match="unknown gemm_quant_mode: 'fp8_ootb'"):
+        entry_point(config)
 
 
 @pytest.mark.parametrize("field", ["weight_dtype", "moe_dtype", "activation_dtype", "kv_cache_dtype"])
@@ -2714,6 +2738,64 @@ def measured_profile_roots(profile_dict, tmp_path, monkeypatch):
     return make_root
 
 
+def test_profile_resolved_cache_dtype_survives_sweeper_launch_artifacts(
+    profile_dict, checkpoint_configs, measured_profile_roots
+):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+
+    model_name = "Qwen/Qwen3-8B"
+    checkpoint_configs[model_name] = utils._load_pre_downloaded_hf_config(model_name)
+    profile_dict.update(model=model_name, architecture="Qwen3ForCausalLM", num_experts=0)
+    profile_dict["deployments"][0].update(gemm_quant_mode="bfloat16", moe_quant_mode="bfloat16")
+    config = _request(profile_dict, "direct", systems_paths=[measured_profile_roots("sweeper-launch", "genuine")])
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        diagnostics = model.diagnostics()
+        assert diagnostics["readiness"] == "ready"
+        resolved = diagnostics["provenance"]["config"]
+        assert resolved["kvcache_quant_mode"] == "fp8"
+    finally:
+        model.close()
+
+    # This is the saved public candidate shape: profile defaults live in each
+    # role's resolved estimator, while the user's top-level dtype is still unset.
+    candidate = json.loads(
+        json.dumps(
+            {
+                "config": {
+                    "deployment_mode": "agg",
+                    "model_name": model_name,
+                    "backend": "vllm",
+                    "backend_version": "0.25.1",
+                    "hardware_sku": "h200_sxm",
+                    "context_length": 4096,
+                    "tp": 2,
+                    "pp": 1,
+                    "attention_dp": 1,
+                    "moe_tp": 2,
+                    "moe_ep": 1,
+                    "replicas": 1,
+                    "used_gpus": 2,
+                    "agg_max_num_batched_tokens": 8192,
+                    "agg_max_num_seqs": 256,
+                    "agg_block_size": 64,
+                    "kvcache_quant_mode": None,
+                    "forward_pass_estimators": {"agg": {"config": resolved, "diagnostics": diagnostics}},
+                }
+            }
+        )
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+    )
+    artifacts = generate_from_request(request)
+    for name in ("run_0.sh", "k8s_deploy.yaml"):
+        assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?fp8\b", artifacts[name])
+
+
 @pytest.mark.parametrize("memory_state", ["pending", "runtime"])
 def test_direct_timings_work_without_declared_memory(profile_dict, measured_profile_roots, memory_state):
     resources = profile_dict["deployments"][0]["resources"]
@@ -3115,12 +3197,25 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
             entry_point(request)
 
 
+def test_nemotron_shortcut_profile_has_no_sol_roofline(profile_dict, checkpoint_configs):
+    # The shortcut family is registered for fitted estimators only; it has no
+    # op graph, so auto must keep the profile on direct interpolation.
+    profile_dict["architecture"] = "Nemotron4ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    request = _request(profile_dict)
+    facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
+    assert facts["registered"] is True
+    assert facts["supports_sol"] is False
+    assert "method='direct'" in facts["unsupported_sol_reason"]
+
+
 @pytest.mark.parametrize(
     "architecture",
     [
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForCausalLM",
         "NemotronHForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
     ],

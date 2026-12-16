@@ -14,10 +14,10 @@ use super::evidence::{
 };
 use super::progress::ReplayProgress;
 use super::runtime_utils::{
-    ReplayStepOutcome, dispatch_failure, next_non_telemetry_event_ms,
+    ReplayStepOutcome, WallClock, dispatch_failure, next_non_telemetry_event_ms,
     next_timestamp as choose_next_timestamp, pop_ready_scaling_tick, pop_ready_telemetry_tick,
     pop_ready_worker_completions, pop_ready_worker_ready, push_scaling_tick, push_telemetry_tick,
-    push_worker_completions, push_worker_ready, settle_internal_work,
+    push_worker_completions, push_worker_ready, settle_internal_work, warn_of_wall_clock_lag,
 };
 use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot};
 use super::telemetry::{
@@ -28,8 +28,9 @@ use super::telemetry::{
 use super::{
     components::{
         AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-        EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
-        ReplayReadyArrival, TokenizationLatency, TokenizationStage, TrafficAccumulators,
+        EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata,
+        ReplayEngineObservation, ReplayReadyArrival, TokenizationLatency, TokenizationStage,
+        TrafficAccumulators,
     },
     state::AggRequestState,
 };
@@ -93,6 +94,8 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
+    /// Paces the run when set; unset in virtual time.
+    wall_clock: Option<WallClock>,
     /// Optional scaling component. When set, `run()` seeds recurring `ScalingTick` events.
     scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
     /// Optional policy-neutral virtual-time telemetry sampler.
@@ -110,6 +113,11 @@ where
     /// Requests an external source cancelled inside a committed pass, with
     /// their scheduler. Each becomes quiescent when that pass completes.
     canceled_in_pass: Vec<(usize, Uuid)>,
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, AggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -166,6 +174,7 @@ where
             fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
+            wall_clock: None,
             scaling_policy: None,
             telemetry: None,
             telemetry_capture: None,
@@ -238,6 +247,12 @@ where
     /// it for the calibration use case this exists to serve.
     pub(crate) fn with_max_sim_time_ms(mut self, ms: Option<f64>) -> Self {
         self.max_sim_time_ms = ms;
+        self
+    }
+
+    /// Pace the run by the wall clock.
+    pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
+        self.wall_clock = paced.then(WallClock::default);
         self
     }
 
@@ -744,8 +759,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -773,9 +789,11 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -817,16 +835,32 @@ where
         // Preserve this lower-rank-first tie-break for now. Atomic settlement requires
         // splitting router state mutation from pending-admission draining.
         while let Some(completion) = pop_ready_worker_completions(&mut self.events, self.now_ms) {
-            for payload in self
-                .engine
-                .on_scheduled_completion(completion, self.now_ms)?
-            {
+            // A pass with a connector step completes when its saves end.
+            let payloads = match self.engine.advance_connector_step(completion.worker_id)? {
+                Some(released) => released,
+                None => self
+                    .engine
+                    .on_scheduled_completion(completion, self.now_ms)?,
+            };
+            for payload in payloads {
                 self.process_worker_completion_payload(payload)?;
             }
             changed = true;
         }
+        self.count_held_prefill_work();
 
         Ok(changed)
+    }
+
+    /// Count the prefill work of passes whose outputs a worker still holds.
+    fn count_held_prefill_work(&mut self) {
+        let tokens = self.engine.take_held_prefill_tokens();
+        if tokens > 0 {
+            self.collector.on_completed_prefill_work(tokens);
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.on_prefill_work(tokens);
+            }
+        }
     }
 
     fn process_worker_completion_payload(
@@ -834,7 +868,11 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> anyhow::Result<()> {
         debug_assert_eq!(payload.stage, SimulationWorkerStage::Aggregated);
-        if let Some(fpm) = &payload.fpm {
+        if let Some(fpm) = payload
+            .fpm
+            .as_ref()
+            .filter(|_| !payload.prefill_work_counted)
+        {
             self.collector
                 .on_completed_prefill_work(fpm.sum_prefill_tokens);
             if let Some(telemetry) = &mut self.telemetry {
@@ -983,6 +1021,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }
@@ -1324,25 +1370,16 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
-            match kind {
-                ReplayTelemetrySampleKind::Baseline => (
-                    self.engine.telemetry_gauges_snapshot(),
-                    ReplaySchedulerIntervalMetrics::default(),
-                    Vec::new(),
-                    ReplayTrafficMetricsSnapshot::default(),
-                ),
-                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                    let (gauges, interval, rank_intervals) =
-                        self.engine.take_telemetry_snapshot()?;
-                    (
-                        gauges,
-                        interval,
-                        rank_intervals,
-                        self.traffic.drain_telemetry(self.now_ms),
-                    )
-                }
-            };
+        let (decode, traffic) = match kind {
+            ReplayTelemetrySampleKind::Baseline => (
+                self.engine.telemetry_baseline_snapshot(),
+                ReplayTrafficMetricsSnapshot::default(),
+            ),
+            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => (
+                self.engine.take_telemetry_snapshot()?,
+                self.traffic.drain_telemetry(self.now_ms),
+            ),
+        };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1371,11 +1408,13 @@ where
             sampled_at_ms: self.now_ms,
             traffic,
             prefill_scheduler_metrics: Vec::new(),
-            decode_scheduler_metrics,
+            decode_scheduler_metrics: decode.gauges,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
-            decode_interval_metrics,
+            decode_interval_metrics: decode.interval,
             prefill_rank_intervals: Vec::new(),
-            decode_rank_intervals,
+            decode_rank_intervals: decode.rank_intervals,
+            prefill_forward_batches: None,
+            decode_forward_batches: decode.forward_batches,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),
@@ -1746,6 +1785,9 @@ where
     /// tail. Aggregated replay has no separate prefill pool, so it reports
     /// through the decode role (prefill = 0).
     pub(crate) fn advance_now_ms(&mut self, new_now_ms: f64) {
+        if let Some(clock) = &mut self.wall_clock {
+            clock.wait_until(new_now_ms);
+        }
         let dt_ms = (new_now_ms - self.now_ms).max(0.0);
         if dt_ms > 0.0 {
             let decode_worker_seconds = self.engine.worker_count() as f64 * dt_ms / 1000.0;
@@ -1949,6 +1991,10 @@ where
         if self.drive_started {
             return Ok(false);
         }
+        if let Some(clock) = &mut self.wall_clock {
+            let origin = clock.start();
+            self.engine.start_wall_clock(origin);
+        }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
             bail!("agentic_profile cannot be combined with max_sim_time_ms");
         }
@@ -1988,6 +2034,16 @@ where
         Ok(true)
     }
 
+    /// End the run at its time limit, leaving work in flight incomplete.
+    fn time_limit_reached(&self) -> ReplayStepOutcome {
+        if let Some(capture) = &self.telemetry_capture {
+            capture.mark_time_limited();
+        }
+        ReplayStepOutcome::TimeLimitReached {
+            now_ms: self.now_ms,
+        }
+    }
+
     /// Advance to the next fully settled semantic timestamp without rebuilding
     /// engine, router, placement, or KV state.
     pub(crate) fn step(&mut self) -> anyhow::Result<ReplayStepOutcome> {
@@ -2010,6 +2066,44 @@ where
 
         loop {
             let (next_timestamp_ms, canonical_timestamp_ms) = self.next_timestamps();
+            // Connector loads and saves end at a time only the wall clock
+            // tells, so wait for them alongside the next scheduled event.
+            if self.engine.connector_io_in_flight() {
+                // The run's time limit ends the wait as a scheduled event does.
+                let cap_ms = self
+                    .max_sim_time_ms
+                    .filter(|_| !self.admission.is_agentic_preparing());
+                let until_ms = match (next_timestamp_ms, cap_ms) {
+                    (Some(next_ms), Some(cap_ms)) => Some(next_ms.min(cap_ms)),
+                    (next_ms, cap_ms) => next_ms.or(cap_ms),
+                };
+                let scheduled = self.engine.finish_connector_io(self.now_ms, until_ms)?;
+                if !scheduled.is_empty() {
+                    for scheduled in scheduled {
+                        push_worker_completions(
+                            &mut self.events,
+                            &mut self.next_event_seq,
+                            scheduled,
+                        );
+                    }
+                    continue;
+                }
+                // A telemetry tick can end this wait while I/O still owns
+                // the next semantic wakeup. Sample without retrying workers,
+                // then keep waiting; only reaching the cap ends the run.
+                if let Some(next_ms) = next_timestamp_ms
+                    && canonical_timestamp_ms.is_none_or(|at_ms| next_ms < at_ms)
+                    && cap_ms.is_none_or(|cap_ms| next_ms <= cap_ms)
+                {
+                    self.sample_telemetry_only_timestamp(next_ms)?;
+                    continue;
+                }
+                if let Some(cap_ms) = cap_ms
+                    && canonical_timestamp_ms.is_none_or(|at_ms| at_ms > cap_ms)
+                {
+                    return Ok(self.time_limit_reached());
+                }
+            }
             let Some(canonical_timestamp_ms) = canonical_timestamp_ms else {
                 // Aggregated workers have no external handoff dependency. If
                 // the event queue is empty while an engine still owns a
@@ -2031,12 +2125,7 @@ where
                 && !self.admission.is_agentic_preparing()
                 && canonical_timestamp_ms > cap_ms
             {
-                if let Some(capture) = &self.telemetry_capture {
-                    capture.mark_time_limited();
-                }
-                return Ok(ReplayStepOutcome::TimeLimitReached {
-                    now_ms: self.now_ms,
-                });
+                return Ok(self.time_limit_reached());
             }
             let next_timestamp_ms = next_timestamp_ms
                 .expect("canonical replay activity must have a next scheduled timestamp");
@@ -2059,6 +2148,8 @@ where
     fn run_to_completion(&mut self) -> anyhow::Result<()> {
         while let ReplayStepOutcome::Settled { .. } = self.step()? {}
         if !self.drive_finalized {
+            // A pass that completed at once reports its work here at the latest.
+            self.count_held_prefill_work();
             self.publish_final_telemetry_sample()?;
             self.drive_finalized = true;
         }
@@ -2075,7 +2166,32 @@ where
         } else {
             self.collector.begin_batch_reporting();
         }
-        self.run_to_completion()?;
+        let ran = self.run_to_completion();
+        // Every run that does not finish ends the sessions with the reason, so
+        // that the workers report what they did and write no request that was
+        // registered during a step the run did not see end.
+        match &ran {
+            Err(failure) => self.engine.fail_kv_connectors(failure),
+            Ok(()) if self.profile_canceled_requests > 0 && !self.engine.is_drained() => {
+                // Cancellation can retire every request while a committed
+                // connector pass still has its forward or saves unfinished.
+                // Preserve the client cutoff and cancellation report, and tell
+                // the workers why their sessions cannot close successfully.
+                self.engine.fail_kv_connectors(&anyhow::anyhow!(
+                    "agentic profile ended with unfinished server work after client cancellation"
+                ));
+            }
+            Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
+                self.engine.close_kv_connectors()?;
+            }
+            Ok(()) => self.engine.fail_kv_connectors(&anyhow::anyhow!(
+                "the run reached its time limit with requests unfinished"
+            )),
+        }
+        ran?;
+        if let Some(clock) = &self.wall_clock {
+            warn_of_wall_clock_lag(clock);
+        }
 
         self.progress.finish();
         if let Some(snapshot) = self.admission.agentic_trajectory_snapshot() {
@@ -2424,6 +2540,142 @@ mod agentic_warmup_tests {
                     assert_eq!(profile.canceled_requests, 0);
                 }
             }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::during_the_forward(false)]
+    #[case::before_a_load_that_fails_later(true)]
+    fn profile_cancel_during_a_connector_step_preserves_report_and_fails_session(
+        #[case] load_fails_later: bool,
+    ) {
+        use crate::engine::KvConnectorConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = if load_fails_later {
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            std::thread::spawn(move || {
+                crate::engine::kv_connector_tests::serve(listener.accept().unwrap().0, |message| {
+                    Some(match message["op"].as_str().unwrap() {
+                        "lookup" => serde_json::json!({"external": 0}),
+                        "start_load" => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            serde_json::json!({"error": "disk full"})
+                        }
+                        _ => crate::engine::kv_connector_tests::ok(),
+                    })
+                })
+            })
+        } else {
+            crate::engine::kv_connector_tests::empty_worker(&socket)
+        };
+        let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
+            AgenticMooncakeHeader {
+                schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+                version: AGENTIC_MOONCAKE_VERSION,
+                block_size: 64,
+                hash_id_scope: AgenticHashIdScope::Local,
+                source: AgenticSourceProvenance {
+                    format: "self-authored".into(),
+                    digest: "connector-profile-cancellation".into(),
+                },
+            },
+            vec![AgenticMooncakeRow {
+                request_id: "request".into(),
+                play_id: "play".into(),
+                session_id: "session".into(),
+                model: "model".into(),
+                input_length: Some(128),
+                output_length: Some(1),
+                hash_ids: Some(vec![10, 20]),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let prepared = graph
+            .prepare_snapshots(1, AgenticSnapshotOptions::seeded(42))
+            .unwrap();
+        let play = prepared.context().prepare_play_from_start(0, 0).unwrap();
+        let driver = WorkloadDriver::new_agentic_snapshots(
+            PreparedAgenticSnapshots::from_plays(vec![play]).unwrap(),
+            64,
+            true,
+            1.0,
+        )
+        .unwrap();
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                block_size: 64,
+                num_gpu_blocks: 64,
+                enable_prefix_caching: true,
+                kv_connector: Some(KvConnectorConfig {
+                    endpoint: socket.to_str().unwrap().into(),
+                    timeout_ms: 30_000,
+                }),
+                timing_model: TimingModelConfig::Fixed {
+                    prefill_ms: 100.0,
+                    decode_ms: 0.0,
+                },
+                ..EngineConfig::for_backend(Backend::Vllm)
+            },
+            ..Default::default()
+        };
+        let mut factory = ReplayEngineFactory::new();
+        factory.set_wall_clock();
+        let factory = factory
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .unwrap();
+        let mut replay = Runtime::new_composed(
+            factory,
+            AdmissionQueue::new_workload(driver, ReplayMode::Trace),
+            1,
+            None,
+            |dp, topology| Ok(AggregatedRoundRobinPlacement::new(dp, topology)),
+        )
+        .unwrap()
+        .with_wall_clock(true)
+        .with_per_request_records(true);
+        replay
+            .admission
+            .enable_agentic_profile(crate::replay::loadgen::AgenticProfileOptions {
+                duration_seconds: 0.01,
+                response_grace_seconds: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        replay.ensure_drive_started().unwrap();
+        assert!(replay.engine.connector_io_in_flight());
+        if load_fails_later {
+            // The replay loop is late: the 10 ms cutoff has passed and the
+            // load has failed after it. The cutoff still comes first.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        } else {
+            // Settle the real load explicitly so the cutoff lands in the modeled
+            // forward, independently of how the OS schedules the I/O thread.
+            let scheduled = replay
+                .engine
+                .finish_connector_io(0.0, None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(scheduled.at_ms > 10.0);
+            push_worker_completions(&mut replay.events, &mut replay.next_event_seq, scheduled);
+        }
+
+        // The run returns its report, and the session ends with the reason.
+        let result = replay.run();
+        let messages = worker.join().unwrap();
+        let report = result.unwrap().0.finish();
+        assert_eq!(report.agentic_profile.unwrap().canceled_requests, 1);
+        if !load_fails_later {
+            let close = messages.last().unwrap();
+            assert_eq!(close["op"], "close");
+            assert_eq!(
+                close["error"],
+                "agentic profile ended with unfinished server work after client cancellation"
+            );
         }
     }
 
@@ -2968,6 +3220,22 @@ mod agentic_warmup_tests {
                                 .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
                     }));
                 }
+                let profile_passes: Vec<_> = capture
+                    .samples
+                    .iter()
+                    .filter(|row| row.phase == "profile")
+                    .filter_map(|row| row.sample.decode_forward_batches)
+                    .collect();
+                let prompt_passes: u64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.pass_count)
+                    .sum();
+                let prompt_ms: f64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.duration_ms)
+                    .sum();
+                assert_eq!(prompt_passes, 1);
+                assert!((prompt_ms - 10.0).abs() < 1e-8, "{backend:?}: {prompt_ms}");
                 assert!(
                     capture
                         .samples

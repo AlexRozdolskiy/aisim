@@ -159,6 +159,10 @@ pub trait Scheduler: Send + Sync {
     /// `end_ms` must be finite and not before the pass's `now_ms`. The first
     /// result that carries a request must list it in `admissions`: the
     /// replay counts a request's tokens and completion only after that.
+    /// Every result must list all requests its pass carries in
+    /// [`EnginePassResult::committed_requests`], including requests that
+    /// produce no output. Replay uses that membership to defer a canceled
+    /// request's quiescence until the pass ends, while suppressing its output.
     fn resolve_pass(&mut self, iteration: Option<&IterationMs>)
     -> anyhow::Result<EnginePassResult>;
 

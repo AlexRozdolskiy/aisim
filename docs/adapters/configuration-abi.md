@@ -5,10 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Configuration adapter ABI
 
-Configuration compilation, SDK sweep providers and the legacy recipe importer
-are separate interfaces. The public CLI invokes `SimulationConfigAdapter`;
-Sweeper accepts `SweepConfigProvider` independently. External recipe ingestion
-is the `aisim.sdk.config_adapter` package.
+Configuration compilation and SDK sweep providers are separate interfaces.
+The public CLI invokes `SimulationConfigAdapter`; Sweeper accepts
+`SweepConfigProvider` independently.
 
 ## SimulationConfigAdapter v3
 

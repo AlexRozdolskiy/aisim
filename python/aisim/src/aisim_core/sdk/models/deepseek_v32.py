@@ -147,6 +147,12 @@ def _dense_mlp_groups(
     if raw_config.get("hidden_act", "silu") != "silu":
         raise ValueError("DSA dense-prefix composition requires the silu activation")
     patterns = [str(pattern) for pattern in quant_exclude_patterns(raw_config)]
+    # Compare patterns with no wildcard or regex syntax as strings so large
+    # exclusion lists (e.g. FP8 GLM's 541-712 paths) don't thrash re's 512-entry cache.
+    matchers = []
+    for pattern in patterns:
+        expression = pattern.replace(".", r"\.").replace("*", ".*")
+        matchers.append((pattern, None if expression == re.escape(pattern) else expression))
     targets_only = modelopt_mixed_precision_targets(raw_config) is not None
 
     def quant_mode(layer: int, projection: str) -> common.GEMMQuantMode:
@@ -163,9 +169,12 @@ def _dense_mlp_groups(
             raise ValueError("DSA dense gate_proj and up_proj must use the same quantization for their fused GEMM")
         if all(skipped):
             return common.GEMMQuantMode.bfloat16
-        for pattern in patterns:
-            expression = pattern.replace(".", r"\.").replace("*", ".*")
-            if any(re.fullmatch(expression, candidate) for candidate in (name, *name.split("."))):
+        candidates = (name, *name.split("."))
+        for pattern, expression in matchers:
+            if expression is None:
+                if pattern in candidates:
+                    return common.GEMMQuantMode.bfloat16
+            elif any(re.fullmatch(expression, candidate) for candidate in candidates):
                 return common.GEMMQuantMode.bfloat16
         if targets_only:
             # Targets-only MIXED_PRECISION: an unlisted projection runs

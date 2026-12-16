@@ -11,7 +11,7 @@ from typing import Any
 
 from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_blocks
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
-from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, resolve_block_size
+from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
 from .sample import sample_systems_paths
 
@@ -440,6 +440,8 @@ def build_backend_deployment(
             for role in (("agg",) if mode == "agg" else ("prefill", "decode"))
         },
     }
+    if sample.get("tokenization") is not None:
+        common["tokenization"] = TokenizationConfig.model_validate(sample["tokenization"]).replay_payload()
     for role, estimator in forward_pass_estimators.items():
         common["performance_model_metadata"]["aggregated" if role == "agg" else role] = {
             "provider": "aic",

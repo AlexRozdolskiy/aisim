@@ -109,6 +109,8 @@ def test_public_plan_does_not_filter_framework_kernel_limits(monkeypatch, tmp_pa
     for name, config in configs.items():
         (tmp_path / f"{name}_config.json").write_text(json.dumps(config))
     monkeypatch.setattr(op_plans, "_AIC_MODEL_CONFIG_DIR", str(tmp_path))
+    # Only the configs written above count: no model's config is expected from a restore or a download.
+    monkeypatch.setattr(op_plans, "_manifest_models", frozenset)
     monkeypatch.setattr(collect_deepep_normal, "get_sm_version", lambda: 90)
 
     assert collect_deepep_normal.get_deepep_normal_test_cases() == [

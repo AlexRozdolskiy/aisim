@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationInfo, field_validator
 
 from aisim_core.data.fpm_layout import OTHER_CATEGORY_PREFIXES, PHYSICAL_PREFIX, storage_path
 
@@ -109,9 +109,16 @@ class Identity(_Record):
 
     @field_validator("parallelism")
     @classmethod
-    def normalize_parallelism(cls, value):
+    def normalize_parallelism(cls, value, info: ValidationInfo):
         if value is None:
             return None
+        # Check explicit degrees before normalization makes a stated 1 indistinguishable from an unknown degree.
+        settings = info.data.get("effective_settings", {})
+        if settings.get("operator_profile") == "dsv41":
+            aggregated = value.get("aggregated", {})
+            for key in ("tp", "moe_tp"):
+                if key in aggregated and aggregated[key] != settings.get("tp_size"):
+                    raise ValueError(f"Explicit {key} conflicts with the DeepSeek-V4.1 profile identity")
         out = {}
         for role, dims in value.items():
             if not role:
@@ -369,11 +376,11 @@ def prepare_execution_profile(root: Path, manifest_path: str, output_dir: Path) 
 
     output_dir must not exist. Canonical construction validates the compiled
     basis and retained runtime inputs without changing profile bytes or pins.
-    Model metadata must be bundled or in an existing local model directory.
+    Model metadata must already be downloaded or in an existing local model directory.
     Callers keep both the output and any local model directory for later reloads.
     """
     from aisim_core.sdk import RustForwardPassPerfModel
-    from aisim_core.sdk.common import DefaultHFModels
+    from aisim_core.sdk.utils import _load_available_hf_config
 
     root, output_dir = Path(root), Path(output_dir).absolute()
     manifest = check_manifest(root, manifest_path)
@@ -392,9 +399,10 @@ def prepare_execution_profile(root: Path, manifest_path: str, output_dir: Path) 
     if not isinstance(config, dict):
         raise ValueError("predictor config must be a JSON object")
     model = config.get("model")
-    if isinstance(model, str) and model not in DefaultHFModels and not Path(model).is_dir():
+    if isinstance(model, str) and not Path(model).is_dir() and _load_available_hf_config(model) is None:
         raise ValueError(
-            "offline profile preparation requires bundled model metadata or an existing local model directory"
+            "offline profile preparation requires model metadata that is already downloaded "
+            f"(`aisim data fetch --category model-config --model {model}`) or an existing local model directory"
         )
     selection = config
     for key in ("estimator_config", "op_level", "execution_profile"):

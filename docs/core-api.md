@@ -53,7 +53,7 @@ See the [prediction configuration guide](reference/cli.md) for timing and worklo
 | `runner_factory` | Required keyword supplying a factory compatible with the compiled replay. |
 | `adapter_configs` | Optional raw adapter blocks keyed by section name. |
 | `providers` | Resolved config adapters keyed by `"<stack>.<section>"`; required for every supplied adapter block. Core config does not accept Router/Planner top-level sections. |
-| `execution_mode` | Defaults to `"offline"`; the selected runner must support the requested mode. The built-in engine stack is offline. |
+| `execution_mode` | Defaults to `"offline"`; the selected runner must support the requested mode. The built-in engine stack supports `"offline"` and `"online"`. |
 | `output_requirements` | Optional `ReplayOutputRequirements` from `aisim.sweeper.replay`. Omission enables raw-report capture except for analytical EPD. An explicit value replaces that default. |
 
 `PredictionResult` contains:

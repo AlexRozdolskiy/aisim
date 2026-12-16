@@ -8,6 +8,18 @@ on:
       ARTIFACTORY_TOKEN:
         description: Required caller mapping; each job resolves its protected environment's token
         required: true
+      AISIM_PRIVATE_TEST_CONFIGS:
+        description: Model configurations AISim tests with but does not distribute (part 1 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_2:
+        description: Model configurations AISim tests with but does not distribute (part 2 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_3:
+        description: Model configurations AISim tests with but does not distribute (part 3 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_4:
+        description: Model configurations AISim tests with but does not distribute (part 4 of the payload)
+        required: false
     inputs:
       pr_number:
         description: Explicit PR identity for an isolated PR qualification
@@ -242,6 +254,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+      - name: Stage reviewed model configurations before evaluated code runs
+        # Restore with the trusted checkout and an isolated interpreter before installing the evaluated wheel.
+        # Later steps copy only the restored files and never receive the payload environment.
+        shell: bash
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+        run: python -I -S scripts/ci/private_test_configs.py restore --keep-existing --directory "${RUNNER_TEMP}/fpe-model-configs"
       - uses: ./.github/actions/wheel-storage
         with:
           scope: ${{ inputs.pr_number != '' && 'pr' || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'official' || 'preview') }}
@@ -270,6 +292,38 @@ jobs:
           if runtime not in owned:
               raise SystemExit(f"native runtime is not owned by the installed AISim wheel: {runtime}")
           print(runtime)
+          PY
+      - id: model-configs
+        name: Locate the installed wheel's model configuration directory (no secret)
+        shell: bash
+        run: |
+          python - <<'PY' >> "${GITHUB_OUTPUT}"
+          from importlib.util import find_spec
+          from pathlib import Path
+          spec = find_spec("aisim_core")
+          directory = Path(spec.submodule_search_locations[0]) / "model_configs" if spec else None
+          print(f"directory={directory or ''}")
+          PY
+      - name: Add model configurations that the wheel does not distribute
+        # A wheel holds no model configuration file. The reviewed copies go into the installed package, where a
+        # file that an older wheel ships is never replaced, so that probes do not read them from Hugging Face.
+        if: steps.model-configs.outputs.directory != ''
+        shell: bash
+        env:
+          MODEL_CONFIG_DIRECTORY: ${{ steps.model-configs.outputs.directory }}
+        run: |
+          python -I -S - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+          source = Path(os.environ["RUNNER_TEMP"]) / "fpe-model-configs"
+          if source.is_dir():
+              target = Path(os.environ["MODEL_CONFIG_DIRECTORY"])
+              target.mkdir(exist_ok=True)
+              for config in source.glob("*.json"):
+                  destination = target / config.name
+                  if not destination.exists():
+                      shutil.copyfile(config, destination)
           PY
       - name: Generate strict-native op-level coverage through the FPE SDK
         env:

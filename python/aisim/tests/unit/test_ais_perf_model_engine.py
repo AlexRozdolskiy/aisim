@@ -2412,6 +2412,7 @@ OTHER_OWN_ENGINE_FIELDS = {
         "mode",
         "model",
         "speculation",
+        "tokenization",
         "workers",
     },
 }

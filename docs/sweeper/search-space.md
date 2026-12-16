@@ -112,6 +112,12 @@ Mixed MoE tensor/expert parallelism is allowed where the backend topology rules
 permit it (TensorRT-LLM/SGLang); vLLM still rejects mixed MoE TP/EP. Admission
 checks topology and memory, not complete timing-data coverage. Candidate evaluation
 still rejects a pin if the selected estimator lacks the required timing data.
+In a mixed preset/automatic P/D search, an analytical KV estimate skips and logs
+a preset whose TP width has no backend activation-memory coefficient; a viable
+sibling preset can still be searched. Automatic allocations are sized only when
+they can pair with a KV-feasible preset within both candidate GPU bounds.
+Complete pin lists, including aggregated presets, still require every pinned
+configuration to have a supporting backend.
 
 Explicit parallelism presets are validated strictly. If a candidate exceeds
 `optimization.constraints.max_candidate_gpus`, recommendation stops before search
@@ -233,7 +239,7 @@ optimizer:
 
 | Knob | Default | Default Range | Preset | Rules |
 |---|---:|---|---|---|
-| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`. |
+| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`; finite branches whose size bound fits in the initial batch allocation use sampling without replacement. |
 | `optimizer.max_trials` | `320` | `x` | `-` | Positive total trial budget. |
 | `optimizer.parallelism` | `16` | `x` | `-` | Positive. |
 | `optimizer.candidate_timeout_seconds` | `600` | `x` | `-` | Positive wall-clock limit per candidate. |
@@ -244,6 +250,19 @@ The progress bar counts settled suggestions, including cache hits, unsupported c
 failures and timeouts. The summary separately reports actual evaluations and cache hits;
 `suggesting` means time is being spent in the optimizer, while `evaluating` means candidates
 are being materialized or replayed. Suggestion time is reported at the end.
+
+`bayesian` normally selects the seeded Bayesian sampler. If a conservative bound
+on a finite branch's size fits in its initial batch allocation and trial budget, it
+instead uses the random sampler to visit every legal point without replacement
+and then signals exhaustion. This fallback allows at most one retry per complete
+configuration after a timeout or host-resource refusal, within the trial budget.
+The bound includes supported backend/topology pairs, integer and adapter choices,
+and expanded conditional arms. The CLI first batch is bounded by
+`optimizer.parallelism` and the branch's initial share of `optimizer.max_trials`.
+Sampler selection happens before any branch runs; trials inherited from an exhausted
+branch do not change that selection, even if they make the later branch's first
+ask large enough to cover its finite space. Larger or continuous spaces keep
+adaptive Bayesian search.
 
 `random` visits shuffled legal backend/topology pairs before returning to their scheduler
 and workload domains. Finite complete configurations are sampled without replacement,
@@ -373,6 +392,12 @@ runner. If every selected backend/topology pair is runner-incompatible, prefligh
 `prefill_decode_interval` requires SGLang. Mixed-backend searches may specify
 either or both fields. Other backends and attention DP1 candidates keep their
 defaults. A setting that no selected backend or mode consumes is rejected.
+
+## SDK: Request Tokenization
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.tokenization` | Unset (off) | Uses fixed `workers`, `base_ms`, and `per_input_token_us` for every candidate with the offline Engine runner. See [request tokenization](../replay/engine/README.md#tokenization) for units and supported deployments. |
 
 <a id="sampler-algorithm-override"></a>
 

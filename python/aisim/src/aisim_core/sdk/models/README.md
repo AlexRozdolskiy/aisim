@@ -67,21 +67,13 @@ on SGLang 0.5.14 SM90 FA3, for the measured BF16 model with 512-rank KV and
 64-dimensional RoPE. FA3 uses BF16 compute with either BF16 or FP8 KV storage.
 This mapping does not consult profile availability. Explicit FMHA overrides,
 FPM identities, Blackwell, and unaudited runtime/geometry combinations remain
-unchanged. Native compilation, KV memory construction, and the estimate-path
-FMHA resolver share this rule. Task preserves explicit-versus-inferred provenance
-when building each role's model config, including AFD's static prefill pool
-and its inherited aggregate overrides. Direct aggregate/prefill sweeps, the
-legacy `agg_pareto()` API, and prefill-session construction also resolve against
-their database's runtime version and system.
-Explicit modes and decode-only construction remain unchanged.
-Task YAML keeps inferred FMHA modes unset so loading it preserves runtime
-precision resolution; `to_dict()` still reports the resolved public fields.
+unchanged. Native compilation, KV memory construction, and
+`resolve_context_fmha_by_data()` share this rule.
 Wide-EP's implicit FlashInfer backend is outside the FA3 mapping.
 The raw three-argument `get_model()` API has no database version or system
 specification. External callers, including Dynamo's legacy estimator, must call
 the resolver with their database context before construction to adopt this mapping.
-It is exported by both `aisim_core.sdk.models` and the legacy
-`aisim.sdk.models` package.
+It is exported by `aisim_core.sdk.models`.
 `tests/unit/sdk/models/test_context_fmha_compat.py` checks the real constructed
 context-op identities through these callers, including `KVCacheEstimator.from_request()`,
 for inferred precision and explicit FP8 overrides.
@@ -120,6 +112,7 @@ Each model class has a `create(cls, model_info, model_config, backend_name)` cla
 | HybridMoEModel | Passes MoE args + calls `set_hybrid_config()` after construction |
 | NemotronNas | Applies block configs from `extra_params` after construction |
 | Qwen35Model | Standard args, simple wrapper |
+| NemotronShortcutModel | Passes MoE args and the raw config (quantization and module exclusions for resident weights) |
 
 ### Key Files
 
@@ -150,6 +143,8 @@ Current wiring status per family:
 | HYBRIDMOE (`hybrid_moe.py`) | builder (fused only) | not wired — raises `ValueError` on `moe_comm_backend` |
 | MINIMAXM3 (`minimax_m3.py`) | builder (fused only; shared triplet stays hand-wired) | not wired — raises `ValueError` on `moe_comm_backend` |
 | QWEN35 (`qwen35.py`), GEMMA4 (`gemma4.py`), NEMOTRONH (`nemotron_h.py`), DEEPSEEKV4 (`deepseek_v4.py`) | hand-wired MoE spans | not wired (builder adoption is backlog; DeepSeek-V4 owns its own MegaMoE path) |
+| QWEN4EXP (`qwen4_exp.py`) | rides QWEN35's hand-wired spans | not wired |
+| NEMOTRONSHORTCUT (`nemotron_shortcut.py`) | vLLM: none (fitted estimator only); TRT-LLM: hand-wired shortcut latent MoE spans | not wired |
 
 Moving the remaining hand-wired MoE spans (including the DeepSeek fused spans, whose generation dialect differs from the builder's transcription) onto the builder is tracked backlog, not a prerequisite for large-EP work: a family becomes large-EP-ready by adopting the builder for its MoE block and joining `LARGE_EP_READY_FAMILIES`.
 

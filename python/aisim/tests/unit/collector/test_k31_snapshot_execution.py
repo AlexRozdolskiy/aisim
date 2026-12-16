@@ -18,7 +18,7 @@ from .test_fpm_profile_collection import no_models_or_timing_data  # noqa: F401
 from .test_fpm_repeatability import _write_campaign
 from .test_fpm_runner import _write_provenance
 from .test_fpm_runtime_memory import _typed, _vllm_config
-from .test_k31_planner_precision import inputs  # noqa: F401
+from .test_k31_planner_precision import inputs, probe_context  # noqa: F401
 from .test_k31_runtime_observations import _set_state_dtypes
 from .test_runtime_observations import _mutate, _replace_launch, _write
 
@@ -275,6 +275,7 @@ def native_execution(snapshot, native_source, request, monkeypatch):
         runtime_instrumentation=bound["runtime_instrumentation"],
         runtime_configuration="tp2",
         runtime_launch=bound["runtime_launch"],
+        runtime_probe_context=probe_context(bound),
         generator_overrides=generator_overrides,
     )
     root = index_path.parent

@@ -107,7 +107,7 @@ from its mutable tag alone.
 
 ### DSA operations
 
-The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9/data/op-latency)
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/314ce55a65a9a6ed4a2e08f6d902bd1d31a57b24/data/op-latency)
 provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
 B300 SXM, GB200 and GB300. Each system covers the original 11 decode
 coordinates at TP1/2/4/8. GB300 and B300 SXM also include TP8 at batch 1 and 4

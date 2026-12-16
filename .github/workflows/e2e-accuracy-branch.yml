@@ -10,6 +10,18 @@ on:
         required: true
       HF_READ_AISIM_INFX_CACHE:
         required: true
+      AISIM_PRIVATE_TEST_CONFIGS:
+        description: Model configurations AISim tests with but does not distribute (part 1 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_2:
+        description: Model configurations AISim tests with but does not distribute (part 2 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_3:
+        description: Model configurations AISim tests with but does not distribute (part 3 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_4:
+        description: Model configurations AISim tests with but does not distribute (part 4 of the payload)
+        required: false
     inputs:
       pr_number:
         description: Verified PR identity for previews; empty for non-PR previews
@@ -311,6 +323,25 @@ jobs:
           wheel = next((Path(os.environ['RUNNER_TEMP']) / 'accuracy-wheel').glob('*.whl'))
           print(wheel_identity(wheel))
           PYCODE
+      - name: Add model configurations that the wheel does not distribute
+        # A wheel holds no model configuration file. Main's code puts the reviewed copies into the installed
+        # package, where it never replaces a file that an older wheel ships, so that the predictors do not read
+        # them from Hugging Face. The evaluated interpreter does not run in this step.
+        if: hashFiles('trusted/scripts/ci/private_test_configs.py') != ''
+        shell: bash
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+        run: |
+          package=$(echo "${RUNNER_TEMP}"/accuracy-venv/lib/python3.*/site-packages/aisim_core)
+          if [[ ! -d "${package}" ]]; then
+            echo "::notice::the evaluated wheel has no aisim_core package"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/ci/private_test_configs.py restore \
+            --keep-existing --directory "${package}/model_configs"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-dataset
@@ -565,6 +596,24 @@ jobs:
           echo "${WHEEL_SHA256}  $(echo "${RUNNER_TEMP}"/agentx-wheel/*.whl)" | sha256sum --check --strict
           python -m pip install "${RUNNER_TEMP}"/agentx-wheel/*.whl
           python -m pip install --require-hashes -r scripts/e2e_accuracy/requirements.txt
+      - name: Add model configurations that the wheel does not distribute
+        # As in the E2E shards: main's code adds the reviewed copies to the installed package, never replaces a
+        # file that an older wheel ships, and the evaluated interpreter does not run in this step.
+        if: hashFiles('trusted/scripts/ci/private_test_configs.py') != ''
+        shell: bash
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+        run: |
+          package=$(echo "${RUNNER_TEMP}"/agentx-venv/lib/python3.*/site-packages/aisim_core)
+          if [[ ! -d "${package}" ]]; then
+            echo "::notice::the evaluated wheel has no aisim_core package"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/ci/private_test_configs.py restore \
+            --keep-existing --directory "${package}/model_configs"
       - name: Resolve the AgentX revision and options (no secret)
         shell: bash
         env:

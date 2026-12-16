@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,7 @@ class OpTreeLoad:
     lookup_files: tuple[str, ...]
     runtime_paths: frozenset[str]  # every runtime input the manifests declare, relative to ``root``
     seconds: float
+    profile_sha256: tuple[tuple[str, str], ...] = ()  # verified manifest paths and digests for isolated profiles
 
 
 def _op_latency_index(tree: Path) -> CategoryIndex:
@@ -101,6 +102,18 @@ def read_entry_manifest(
     return manifest
 
 
+def _profile_specs(systems: Path, packaged: Path) -> Iterator[tuple[Path, Path]]:
+    """Pair each isolated op profile with its packaged, profile-specific hardware specs."""
+    profiles = systems / "op-profiles"
+    if not profiles.is_dir():
+        return
+    source = packaged / "profiles"
+    for spec in source.rglob("*.yaml"):
+        target = profiles / spec.relative_to(source)
+        if (target.parent / "data" / spec.stem).is_dir():
+            yield spec, target
+
+
 def composed_root_matches(
     systems: Path,
     tree: Path,
@@ -139,6 +152,10 @@ def composed_root_matches(
                     for p in (source.rglob("*") if source.is_dir() else [source])
                     if p.is_file()
                 )
+            for spec, target in _profile_specs(systems, Path(packaged_systems)):
+                if not _same_tree(spec, target):
+                    return False
+                expected_files.add(target.relative_to(systems).as_posix())
         actual_files = {p.relative_to(systems).as_posix() for p in systems.rglob("*") if p.is_file() or p.is_symlink()}
         if actual_files != expected_files:
             return False
@@ -232,11 +249,23 @@ def load_op_latency_tree(
                     shutil.copytree(source, destination / source.name)
                 else:
                     shutil.copyfile(source, destination / source.name)
+            for spec, target in _profile_specs(destination, Path(packaged_systems)):
+                if target.exists():
+                    raise LoaderError(f"dataset artifact conflicts with packaged profile spec: {target}")
+                shutil.copyfile(spec, target)
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)
         raise
+    profile_sha256 = tuple((path, sha) for path, (sha, _) in declared.items() if path.startswith("op-profiles/"))
     return OpTreeLoad(
-        destination, len(entries), files, size, lookups, frozenset(runtime), time.perf_counter() - started
+        destination,
+        len(entries),
+        files,
+        size,
+        lookups,
+        frozenset(runtime),
+        time.perf_counter() - started,
+        profile_sha256,
     )
 
 

@@ -150,9 +150,22 @@ impl MoeExpertComputeOp {
     /// - SOL / SOL_FULL / EMPIRICAL — `EmpiricalNotImplementedError` BEFORE
     ///   any table access (:1206-1210).
     pub fn query(&self, db: &PerfDatabase, num_tokens: u32) -> Result<PerformanceResult, AicError> {
+        self.query_with_global_tokens(db, num_tokens, None)
+    }
+
+    pub fn query_with_global_tokens(
+        &self,
+        db: &PerfDatabase,
+        num_tokens: u32,
+        global_num_tokens: Option<u32>,
+    ) -> Result<PerformanceResult, AicError> {
         // moe_comm.py:1291 — attention DP globalizes tokens through the A2A
         // dispatch.
-        let mut tokens = num_tokens.saturating_mul(self.attention_dp_size.max(1));
+        let mut tokens = if self.attention_dp_size > 1 {
+            global_num_tokens.unwrap_or_else(|| num_tokens.saturating_mul(self.attention_dp_size))
+        } else {
+            num_tokens
+        };
         // moe_comm.py:1292-1294.
         let kernel_source = match &self.kernel_source {
             Some(kernel) => kernel.clone(),
@@ -493,6 +506,20 @@ mod tests {
         assert!(
             (unscaled.latency_ms - 0.40).abs() > 1e-9,
             "adp must move the token key, got {unscaled:?}"
+        );
+    }
+
+    #[test]
+    fn supplied_global_tokens_replace_uniform_dp_scaling() {
+        let (_tmp, db) = synthetic_db(DatabaseMode::Silicon);
+        let mut scaled = op();
+        scaled.attention_dp_size = 5;
+        let got = scaled.query_with_global_tokens(&db, 20, Some(80)).unwrap();
+        assert!((got.latency_ms - 0.25).abs() < 1e-12);
+        scaled.attention_dp_size = 1;
+        assert_eq!(
+            scaled.query_with_global_tokens(&db, 100, Some(80)).unwrap(),
+            scaled.query(&db, 100).unwrap()
         );
     }
 

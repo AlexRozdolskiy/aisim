@@ -219,17 +219,28 @@ python -m aisim_core.sdk.fpm_learned train \
   [MTP speculative decoding](configuration.md#mtp-speculative-decoding)). The
   trainer reads it from the step fields `spec_num_steps` and
   `spec_num_draft_tokens`, which must agree on one chain depth
-  (`spec_num_draft_tokens = spec_num_steps + 1`) across active steps. The
-  SGLang FPM hook extension proposed in
-  [ai-dynamo/aisim#872](https://github.com/ai-dynamo/aisim/pull/872) records
-  them; no hook in this release does. They describe the draft chain's shape,
-  which other chain-draft schemes such as EAGLE share, so they do not prove
-  the steps ran MTP: train only on captures from an MTP deployment. For
-  telemetry without these fields, declare the depth with `--nextn N`; the
-  default is 0 (no speculative decoding). The depth must be 0 to 5, the range
-  a configuration accepts. Train one artifact per depth. Per-request extend
-  lengths must match the verify width replay queries at that depth (see the
-  linked section).
+  (`spec_num_draft_tokens = spec_num_steps + 1`) across active speculative steps.
+  For MTP, the SGLang hook records an exact decode width of `nextn + 1`.
+  The [Dynamo vLLM hook](design.md#step-diagnostics-dynamo-vllm) sets
+  `spec_verify_width_is_limit` to `true` to mark the recorded verify width
+  as an upper bound. A vLLM decode request can extend
+  by 1 through `nextn + 1` tokens inclusive. If a vLLM MTP capture lists
+  requests in decode-only steps, at least one of those requests must extend
+  by more than 1 token, even when `--nextn` supplies the depth. Mixed steps
+  and steps without request lists do not count toward this check.
+  A confirmed non-speculative vLLM configuration records zeros. When the fixed
+  depth is unavailable, including for batch-dependent MTP, the hook omits both
+  counts. For captures without these fields, pass `--nextn N` only if independent
+  evidence such as the deployment configuration confirms one fixed MTP depth
+  throughout the capture. The maximum observed width cannot establish a fixed
+  depth. A capture that mixes depths can pass the width checks at the maximum
+  depth. Verify the deployment used MTP because other chain-draft schemes
+  such as EAGLE share the same field values.
+  The trainer defaults to 0 and accepts depths from 0 to 5.
+  Train one artifact per depth.
+  Older vLLM hook captures may contain false zeros. Recollect with the updated
+  hook when a known MTP deployment reports zero. An explicit `--nextn` must
+  still agree with any recorded depth.
 - `--join-ranks` defaults to `none`: every record is one iteration.
   `counter` keys records by `(worker_id, counter_id)` and rejects repeated
   keys, but refuses records from more than one `dp_rank` per key. Dynamo's

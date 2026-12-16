@@ -16,6 +16,15 @@ import os
 
 import pytest
 
+# pytest registers these hooks and this fixture by name: see tests/private_configs.py.
+from tests.private_configs import (  # noqa: F401
+    _private_configs_are_not_downloaded,
+    needs_model_config,
+    pytest_make_collect_report,
+    pytest_runtest_call,
+    pytest_runtest_setup,
+)
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(

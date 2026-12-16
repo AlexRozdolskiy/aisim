@@ -5,9 +5,7 @@
 
 Tests use these where they need a static or aggregated summary from the inputs a
 caller types: model and system names, a backend version and quantization strings.
-:func:`core_worker` uses ``aisim_core`` only. :func:`speculative_estimate` adds the
-``speculative`` block and the accepted-token projection, which only
-``aisim.sdk.speculative`` provides.
+Every function uses ``aisim_core`` only.
 """
 
 from __future__ import annotations
@@ -27,6 +25,8 @@ from aisim_core.sdk.models import (
     resolve_nvfp4_for_system,
 )
 from aisim_core.sdk.perf_database import PerfDatabase, get_database_view
+from aisim_core.sdk.speculation import SpeculationConfig
+from aisim_core.sdk.speculation.base import resolve_speculation_config
 
 
 def core_worker(
@@ -89,47 +89,38 @@ def speculative_estimate(
     osl: int,
     batch_size: int,
     ctx_tokens: int | None = None,
-    speculative: dict | None = None,
-    nextn: int = 0,
-    nextn_accepted: float | None = None,
+    speculation: SpeculationConfig | None = None,
+    accepted_tokens: float = 0.0,
     **worker: Any,
 ) -> InferenceSummary:
     """Return the summary of one ``agg``, ``static_ctx`` or ``static_gen`` estimate.
 
-    ``speculative`` is the block with ``method``, ``params``, a draft checkpoint and the
-    measured ``accepted_tokens``; ``nextn`` and ``nextn_accepted`` are the MTP pair. An
-    aggregated run schedules the expected tokens of one decode iteration. A static run
-    prices one iteration, and the profile then divides its TPOT by that progress.
-    ``ctx_tokens`` defaults to ``isl``. ``worker`` passes quantization strings,
-    ``forward_model`` and ``systems_paths`` to :func:`core_worker`.
+    ``speculation`` is the speculative-decoding scheme of the worker and
+    ``accepted_tokens`` the measured number of draft tokens accepted per iteration.
+    An aggregated run schedules the expected tokens of one decode iteration, which
+    the scheme derives from ``accepted_tokens``. A static run prices one iteration
+    and ignores ``accepted_tokens``. ``ctx_tokens`` defaults to ``isl``. ``worker``
+    passes quantization strings, ``forward_model`` and ``systems_paths`` to
+    :func:`core_worker`.
     """
-    # The only AIC SDK module here: no surviving API resolves the block or projects a static run.
-    from aisim.sdk.speculative import SpeculativeDecodingProfile, resolve_speculative_block
-
-    resolution = resolve_speculative_block(speculative, nextn=nextn, nextn_accepted=nextn_accepted)
+    if speculation is not None:
+        speculation = resolve_speculation_config(speculation)
     model, database, backend = core_worker(
         model_path,
         system_name,
         backend_name,
         backend_version,
         context_role=mode != "static_gen",
-        speculation=resolution.speculation_config,
-        nextn=resolution.nextn,
+        speculation=speculation,
         **worker,
     )
-    if resolution.speculation_config is not None:
-        profile = SpeculativeDecodingProfile.from_scheme(model.spec_scheme, resolution.accepted_tokens)
-    else:
-        profile = SpeculativeDecodingProfile.from_inputs(resolution.nextn, resolution.nextn_accepted)
     runtime_config = RuntimeConfig(batch_size=batch_size, isl=isl, osl=osl)
     if mode == "agg":
-        summary = backend.run_agg(
+        return backend.run_agg(
             model,
             database,
             runtime_config,
             ctx_tokens=isl if ctx_tokens is None else ctx_tokens,
-            decode_tokens_per_iteration=profile.tokens_per_iteration,
+            decode_tokens_per_iteration=model.spec_scheme.expected_progress(accepted_tokens),
         )
-        return profile.project_summary(summary, role="agg")
-    summary = backend.run_static(model, database, runtime_config, mode)
-    return profile.project_summary(summary, role="prefill" if mode == "static_ctx" else "decode")
+    return backend.run_static(model, database, runtime_config, mode)

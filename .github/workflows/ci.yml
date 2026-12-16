@@ -338,6 +338,11 @@ jobs:
     with:
       expected_sha: ${{ github.sha }}
       old-ref: ${{ needs.select-full-ci.outputs.comparison-base }}
+    secrets:
+      AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+      AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+      AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+      AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
 
   cargo-deny:
     name: Cargo Deny (workspace, ${{ matrix.arch }})
@@ -446,6 +451,13 @@ jobs:
         uses: ./.github/actions/prefetch-op-latency-data
         with:
           github-env: "true"
+      - name: Download the public model configurations the embedded tests read
+        # AISim distributes no model configuration and this job receives no secret, so the five
+        # configurations come from Hugging Face. The KV-cache round trip opens no connection:
+        # it reads what this step cached.
+        run: >-
+          aisim data fetch --category model-config --model
+          MiniMaxAI/MiniMax-M2.5,Qwen/Qwen3-0.6B,Qwen/Qwen3-32B,Qwen/Qwen3.8-2.4T-A95B-FP8,openai/gpt-oss-20b
       - name: Test with Python embedding enabled
         run: |
           export AIC_REQUIRE_EMBEDDED_ROUND_TRIP=1
@@ -818,6 +830,17 @@ jobs:
           echo "AISIM_TEST_WHEEL=${GITHUB_WORKSPACE}/${wheels[0]}" >> "${GITHUB_ENV}"
           echo "AISIM_LOCK_CONSTRAINTS=${constraints}" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/prefetch-op-latency-data
+      - name: Restore model configurations that are not distributed
+        # AISim distributes no model configuration: the repository and the wheel hold no configuration file.
+        # The tests and the collector read them from the checkout. A fork has no secrets: its tests that need
+        # one are skipped.
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+          REQUIRE_PAYLOAD: ${{ github.repository == 'ai-dynamo/aisim' && '--require' || '' }}
+        run: python scripts/ci/private_test_configs.py restore --github-env ${REQUIRE_PAYLOAD}
       - name: Check installed versions against uv.lock
         run: python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"
       - name: Run repository and package contracts
@@ -830,8 +853,10 @@ jobs:
           python -m pytest -q \
             python/aisim/tests/unit/cli/test_aisim_compatibility.py \
             python/aisim/tests/cross_package
+          # Fast CI checks the bundled configuration inventory on a tree without the restored files.
           python -m pytest -q -c pytest.ini tests -n 4 \
-            --ignore=tests/test_ci_workflow_contracts.py
+            --ignore=tests/test_ci_workflow_contracts.py \
+            --ignore=tests/test_bundled_configs.py
       - name: Run unit tests
         if: matrix.shard.suite == 'unit'
         run: >-
@@ -1055,6 +1080,17 @@ jobs:
       - name: Install AISim and development dependencies
         run: python -m pip install './python/aisim[dev]'
       - uses: ./.github/actions/prefetch-op-latency-data
+      - name: Restore model configurations that are not distributed
+        # AISim distributes no model configuration: the repository and the wheel hold no configuration file.
+        # The tests and the collector read them from the checkout. A fork has no secrets: its tests that need
+        # one are skipped.
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+          REQUIRE_PAYLOAD: ${{ github.repository == 'ai-dynamo/aisim' && '--require' || '' }}
+        run: python scripts/ci/private_test_configs.py restore --github-env ${REQUIRE_PAYLOAD}
       - name: Run engine-step golden regression suite
         run: >-
           python -m pytest -q -rx -n 4

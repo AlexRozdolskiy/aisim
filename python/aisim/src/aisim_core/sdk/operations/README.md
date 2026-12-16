@@ -38,7 +38,7 @@ Performance evaluation happens through the engine surfaces:
   `build_ops_json([...])`, or `evaluate_context_ops` /
   `evaluate_generation_ops` over a compiled spec;
 - **per-phase**: `run_static_per_op` and friends;
-- **whole runs**: `run_static` / `InferenceSession`.
+- **whole runs**: `run_static` / `run_agg`.
 
 (The deprecated `PerfDatabase.query_*` / `Operation.query()` shims were
 removed after their one-release window. `sdk/engine.py::_evaluate_single_op`

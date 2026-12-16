@@ -12,6 +12,7 @@ pub mod sglang;
 mod source_holds;
 pub mod vllm;
 
+pub(crate) use rank::RankForwardBatch;
 pub use rank::{SchedulerRank, engine_seed_offset};
 
 #[cfg(test)]
@@ -290,7 +291,9 @@ pub struct AdmissionEvent {
 #[non_exhaustive]
 pub struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
-    /// Requests the pass committed work for.
+    /// All requests the pass carries, including those with no output. Supplied
+    /// schedulers must populate this so cancellation waits for the pass to end
+    /// before reporting quiescence; see [`Scheduler::resolve_pass`].
     pub committed_requests: Vec<Uuid>,
     /// Requests that the forward this pass observes ran or kept KV for
     /// (SGLang host loop); empty otherwise.

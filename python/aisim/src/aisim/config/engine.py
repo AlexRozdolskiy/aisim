@@ -24,6 +24,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     PrivateAttr,
+    SerializationInfo,
     StrictBool,
     TypeAdapter,
     field_validator,
@@ -1126,6 +1127,15 @@ class TokenizationConfig(StrictModel):
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
 
+    def replay_payload(self) -> dict[str, int | float] | None:
+        if self.base_ms == 0 and self.per_input_token_us == 0:
+            return None
+        return {
+            "workers": self.workers,
+            "base_ms": self.base_ms,
+            "per_input_token_ms": self.per_input_token_us / 1000.0,
+        }
+
 
 class ExtraCpuOverheadConfig(StrictModel):
     """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
@@ -1392,6 +1402,32 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
     kv_connector: KvConnectorConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any, info: SerializationInfo):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers):
+            if "context_length" not in self.model_fields_set:
+                payload.pop("context_length", None)
+            elif (
+                info.exclude_defaults
+                and self.context_length == "max"
+                and (info.include is None or "context_length" in info.include or "__all__" in info.include)
+                and (
+                    info.exclude is None
+                    or (
+                        info.exclude.get("context_length", info.exclude.get("__all__")) not in (True, ...)
+                        if isinstance(info.exclude, Mapping)
+                        else "context_length" not in info.exclude and "__all__" not in info.exclude
+                    )
+                )
+            ):
+                # Here the schema default is an authored reservation policy.
+                # Compact dumps must not turn explicit "max" into omission.
+                payload["context_length"] = self.context_length
+        return payload
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1708,6 +1744,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
+    tokenization: TokenizationConfig | None = None
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None

@@ -98,5 +98,101 @@ rank. They retain the completed payload and retry without reopening NVML or
 resampling the window. A rank becomes eligible to publish only after its
 record is installed. Cleanup and the separate `published.json` diagnostic
 cannot undo a committed generation. Diagnostic writes also have at most three attempts.
-The integrated launch and publication
-qualification are tracked separately in AISIM-2520 PR 3.
+The collector pilot below runs the integrated launch and qualifies the
+published power.
+
+## Run the collector pilot
+
+From a one-node Slurm job with two assigned H200 SXM GPUs, use the
+collector environment with the built AISim Rust extension, PyArrow and pynvml.
+The stock OpenEngine bindings and Dynamo sidecar interpreter must be available
+on the node. Use the following point file. The decode point may omit its zero
+`total_prefill_tokens`:
+
+```json
+{
+  "schema_version": 1,
+  "prefill": [{"batch_size": 4, "total_prefill_tokens": 8192, "total_kv_read_tokens": 0}],
+  "decode": [{"batch_size": 4, "total_prefill_tokens": 0, "total_kv_read_tokens": 32768}]
+}
+```
+
+```bash
+python -m collector.fpm_forward --backend trtllm --gpu h200_sxm \
+  --model-path Qwen/Qwen3-32B-FP8 --fpm-max-gpus 2 \
+  --fpm-benchmark-points-file points.json \
+  --fpm-trtllm-model-snapshot "$SNAPSHOT" \
+  --fpm-trtllm-bindings "$OPENENGINE_BINDINGS" \
+  --fpm-trtllm-sidecar-python "$DYNAMO_PYTHON" \
+  --fpm-artifact-root "$FRESH_ARTIFACT_ROOT" --fpm-database-root "$FRESH_DATABASE_ROOT"
+```
+
+Add `--plan-only` to print the fixed two-point plan without a Slurm allocation.
+The pilot pins TP2/DP1, FP8 block weights, a BF16 KV cache, eager execution,
+one warmup iteration and its own Slurm launch. The only arguments it accepts
+are the ones in the command above, plus `--plan-only`, `--fpm-measure-power`,
+`--fpm-worker-type aggregated` and the rc29 `--fpm-backend-version` and
+`--fpm-runtime-backend-version`. Supplying any other argument is an input error
+that names it, even when the value matches a default, such as
+`--fpm-executor kubernetes` or `--fpm-gpu-counts 1 2`.
+
+Before it launches anything, the collector checks the staged snapshot against
+`trtllm_model_manifest.json`. That file holds the size and SHA-256 of every
+file in Qwen3-32B-FP8 at revision `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`,
+taken from the Hugging Face tree API for that revision. Each file must be
+present with the listed size and hash. The snapshot may also contain the
+repository's README, license and `.gitattributes`, and hidden directories of
+download metadata. Any other file is an input error. All files, including
+the seven weight shards (about 34 GB), are hashed in full and in parallel, so
+storage read speed sets the time. `allocation.json` records the time as
+`model_hash_seconds`.
+
+Each phase serves identical seeded traffic with the observer off and on.
+After the serving drive returns, the collector records `drive_finished_s` and
+writes a shutdown request in the arm's shared raw directory. The container
+launcher sends SIGTERM directly to the OpenEngine server, whose rc29 signal
+handler stops gRPC and calls `llm.shutdown()`, including the observer's shutdown
+hook. Signaling the local `srun` process would instead force Slurm tasks down
+with SIGKILL. The collector waits up to 60 seconds for engine exit before
+tearing down the frontend and sidecar, retaining forced Slurm termination as
+the timeout fallback. `observer_published` reports whether the committed
+`.aisim-published/current/publication.json` exists; the earlier latency
+checkpoint and the diagnostic `published.json` marker do not establish that
+final publication committed. An unfinished publication retains saved latency
+with null power.
+
+Before publishing a measured power value, the collector checks the session's
+handshake files against both rank records. Both ranks must record the same
+anchor and window iterations, and the last window iteration must be the one
+announced in `closing.json`. For both boundaries, `boundary-<it>-rank1.json`
+must hold rank 1's recorded completion time and `boundary-<it>-read.json` must
+have status `read`. An `abandoned` read reports `rank_boundary_timeout`. Any
+other missing or mismatched file reports `rank_boundary_mismatch`.
+
+The collector then checks the leader's NVML read brackets against both rank
+records. The opening read must start after both ranks complete the anchor
+iteration and end before either rank schedules the first window iteration.
+The closing read must start after both ranks complete the closing iteration and
+end before `drive_finished_s`, because neither rank records a later step. Rank
+0 cannot schedule its next iteration until its own read returns, so these
+checks cannot detect an NVML stall on rank 0. Rank 0 also waits for rank 1's
+closing completion before the closing read, and that wait is idle time inside
+the window. The two read brackets plus that closing wait must therefore cover
+at most 2% of the energy window. This is the pilot's accepted measurement-overhead
+tolerance, not a bound on total power-measurement error. The opening wait ends
+before the window starts and is not counted. `acceptance.json` records `nvml_read_s`,
+`closing_wait_s` and `idle_budget_used`, the fraction of that 2% used. A
+failed check reports `ambiguous_energy_boundaries`.
+
+The observer publishes `benchmark.json` and `collector-provenance.json` in the
+pod directory as relative symlinks through `.aisim-published/current`. The
+collector reads them in place and never copies the pod directory.
+
+The collector requires the same two GPU UUIDs across both phases, stores the
+observed decode coordinate, records the number of other jobs on the node at
+startup, and publishes a schema-8 pair through the shared finalizer.
+`acceptance.json` reports the serving-frame rate and mean power deltas, the
+clock evidence, including `nvml_read_s`, and the reason when a point has no
+power. That reason comes from the observer's artifact or from the collector's
+own checks. `profile-query.json` contains the native FPM query for both points.
+The command exits unsuccessfully when either point lacks qualified power.

@@ -1,0 +1,31 @@
+{
+  "aic_revision": "582e54b5f85f628c25a6406e76ed1d139f8b76b5",
+  "backend": "trtllm",
+  "backend_version": "1.3.0rc29",
+  "collector_attempt_ids": [
+    "2813f77fda76435793c0ba2f1ce59e9c",
+    "5d803b1f799e40549a08da222d2dd991"
+  ],
+  "coordinate_system": "iteration_totals_balanced_v1",
+  "measurement_policy": "trtllm_observer_single_sample_power_window_v1",
+  "measurement_repeats": 1,
+  "model_paths": [
+    "Qwen/Qwen3-32B-FP8"
+  ],
+  "parquet_sha256": "f23026b3f43ebd76cea5003f0a6a5651c6a0813a6e2a57676a0ca0a8f407a22a",
+  "row_count": 2,
+  "runtime_grid_digests": [
+    "6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20"
+  ],
+  "runtime_run_ids": [
+    "slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c",
+    "slurm-7333135-5d803b1f799e40549a08da222d2dd991"
+  ],
+  "schema_name": "aic_fpm_forward_perf",
+  "schema_version": 8,
+  "source_plan_sha256": [
+    "5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940"
+  ],
+  "system": "h200_sxm",
+  "warmup_repeats": 0
+}

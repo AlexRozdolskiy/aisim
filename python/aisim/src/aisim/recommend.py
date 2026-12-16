@@ -29,6 +29,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
+from .sweeper.forward_pass_estimator import request_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -119,6 +120,8 @@ def _run_recommendation(
         raise ValueError("encoder pools require --stack engine without adapters")
     if config.engine.speculation is not None and (stack != "engine" or adapter_configs):
         raise ValueError(f"{config.engine.speculation.kind} speculation requires --stack engine without adapters")
+    if config.engine.tokenization is not None and stack != "engine":
+        raise ValueError("engine.tokenization requires --stack engine")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
     if config.traffic is None:
         workload = smart.workload
@@ -327,6 +330,7 @@ def recommendation_to_sweeper(
         "estimation_mode",
         "fallback_policy",
         "estimator_config",
+        "tokenization",
     ):
         if name in engine:
             search_space[name] = deepcopy(engine[name])
@@ -1068,6 +1072,8 @@ def _candidate_prediction(
                 engine[name] = deepcopy(raw_engine[name])
     if sample.get("speculation") is not None:
         engine["speculation"] = deepcopy(sample["speculation"])
+    if sample.get("tokenization") is not None:
+        engine["tokenization"] = deepcopy(sample["tokenization"])
     if deployment.encoder is not None:
         from .config.epd import encoder_prediction_fields
 
@@ -1140,13 +1146,13 @@ def _candidate_prediction(
             }
             # Per-role roots can differ; preserve them next to the role's timing.
             # A packed snapshot's own root moves with the snapshot, which the
-            # timing already names. A regression or learned model reads no
-            # performance data, so its prediction names no root to relocate.
-            if (
-                resolved["systems_paths"]
-                and resolved["estimation_mode"] not in _FITTED_MODES
-                and packed_systems_root(resolved["estimator_config"]) is None
-            ):
+            # timing already names. Fitted models need only the hardware
+            # definitions the caller selected for deployment.
+            if resolved["estimation_mode"] in _FITTED_MODES:
+                configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                if configured:
+                    timing["systems_paths"] = list(request_systems_paths(configured))
+            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]

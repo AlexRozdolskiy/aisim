@@ -325,11 +325,40 @@ impl MoeOp {
     }
 
     pub fn query(&self, db: &PerfDatabase, num_tokens: u32) -> Result<PerformanceResult, AicError> {
-        // Attention-dp scales up the total input tokens (all dp ranks
-        // all-gather into one shared expert pool) -- mirrors Python
-        // `MoE.query` (`x = x * attention_dp_size`). Applied exactly once,
-        // before the perf-DB resolution keys off the token count.
-        let num_tokens = num_tokens.saturating_mul(self.attention_dp_size.max(1));
+        self.query_with_global_tokens(db, num_tokens, None)
+    }
+
+    pub fn query_with_global_tokens(
+        &self,
+        db: &PerfDatabase,
+        num_tokens: u32,
+        global_num_tokens: Option<u32>,
+    ) -> Result<PerformanceResult, AicError> {
+        self.query_with_execution_lane(db, num_tokens, global_num_tokens, false)
+    }
+
+    pub fn query_with_execution_lane(
+        &self,
+        db: &PerfDatabase,
+        num_tokens: u32,
+        global_num_tokens: Option<u32>,
+        eager_decode: bool,
+    ) -> Result<PerformanceResult, AicError> {
+        if (eager_decode || (global_num_tokens.is_some() && self.attention_dp_size > 1))
+            && self.moe_kernel_source.as_deref() == Some("flashinfer_masked_nvfp4_graph")
+        {
+            // TODO(trtllm-tolist-fix): remove the masked-MoE lane override with the fused kernel.
+            let mut eager = self.clone();
+            eager.moe_kernel_source = Some("flashinfer_masked_nvfp4_eager".into());
+            return eager.query_with_execution_lane(db, num_tokens, global_num_tokens, false);
+        }
+        // Attention-DP gathers the global tokens into one expert pool.
+        // Without an iteration-wide count, assume uniform ranks.
+        let num_tokens = if self.attention_dp_size > 1 {
+            global_num_tokens.unwrap_or_else(|| num_tokens.saturating_mul(self.attention_dp_size))
+        } else {
+            num_tokens
+        };
 
         // Database-mode dispatch, mirroring the Python `_query_moe_table`
         // tail (`database._query_silicon_or_hybrid`): EMPIRICAL always
@@ -1181,6 +1210,87 @@ mod tests {
         );
         op.moe_kernel_source = Some("moe_torch_flow_min_latency".into());
         (tmp, db, op)
+    }
+
+    #[test]
+    fn peer_prefill_selects_eager_masked_moe_on_decode_rank() {
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = write_energy_systems_root(tmp.path());
+        // Synthetic exact rows, not measured latencies: 1/10 ms graph, 2/20 ms eager.
+        write_parquet(
+            &data.join("moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["nvfp4"; 4]),
+                Col::I64("num_tokens", vec![4, 8204, 4, 8204]),
+                Col::I64("hidden_size", vec![4096; 4]),
+                Col::I64("inter_size", vec![2048; 4]),
+                Col::I64("topk", vec![2; 4]),
+                Col::I64("num_experts", vec![8; 4]),
+                Col::I64("moe_tp_size", vec![1; 4]),
+                Col::I64("moe_ep_size", vec![1; 4]),
+                Col::Str("distribution", vec!["uniform"; 4]),
+                Col::Str(
+                    "kernel_source",
+                    vec![
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_eager",
+                        "flashinfer_masked_nvfp4_eager",
+                    ],
+                ),
+                Col::F64("latency", vec![1.0, 10.0, 2.0, 20.0]),
+            ],
+        );
+        let mut op = MoeOp::new(
+            "moe",
+            4096,
+            2048,
+            2,
+            8,
+            1,
+            1,
+            MoeQuantMode::Nvfp4,
+            "uniform",
+        );
+        op.attention_dp_size = 4;
+        op.moe_kernel_source = Some("flashinfer_masked_nvfp4_graph".into());
+
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+        ] {
+            let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(mode, TransferPolicy::ALL);
+            let graph = op.query_with_global_tokens(&db, 2051, None).unwrap();
+            let eager = op.query_with_global_tokens(&db, 2051, Some(8204)).unwrap();
+            let mut eager_reference = op.clone();
+            eager_reference.attention_dp_size = 1;
+            eager_reference.moe_kernel_source = Some("flashinfer_masked_nvfp4_eager".into());
+            assert_eq!(eager, eager_reference.query(&db, 8204).unwrap(), "{mode:?}");
+            assert_ne!(graph.latency_ms, eager.latency_ms, "{mode:?}");
+            if mode != DatabaseMode::Empirical {
+                assert_eq!((graph.latency_ms, eager.latency_ms), (10.0, 20.0));
+            }
+            let mut single_rank = op.clone();
+            single_rank.attention_dp_size = 1;
+            assert_eq!(
+                single_rank
+                    .query_with_global_tokens(&db, 4, Some(8204))
+                    .unwrap(),
+                single_rank.query(&db, 4).unwrap(),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            op.moe_kernel_source.as_deref(),
+            Some("flashinfer_masked_nvfp4_graph")
+        );
     }
 
     fn assert_explicit_low_latency_rejects_ineligible_queries(mode: DatabaseMode) {
