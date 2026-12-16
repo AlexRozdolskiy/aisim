@@ -39,6 +39,14 @@ from .test_fpm_measurement_evidence import _add_measurement_protocol
 pytestmark = pytest.mark.unit
 
 _DENSE_SKIP = {"enabled": True, "warm_eligible": False, "skip_reason": "dense_model_content_insensitive"}
+_ATTENTION_035 = {"type": "AttentionSpec", "dtype": "bfloat16", "head_size": 32, "num_kv_heads": 2, "block_size": 16}
+_RETENTION_035 = {"manager": "FullAttentionManager", "manager_params": {}, "sliding_window_reach": 0}
+_FULL_035 = {**_ATTENTION_035, **_RETENTION_035}
+_WRAPPED_035 = {
+    "type": "SimpleNamespace",
+    "specs": [_ATTENTION_035, {**_ATTENTION_035, "num_kv_heads": 1, "head_size": 64}],
+    **_RETENTION_035,
+}
 _FULL = {
     "type": "FullAttentionSpec",
     "dtype": "torch.bfloat16",
@@ -135,6 +143,118 @@ def test_gate_skipped_points_without_dense_evidence_stay_fake_fallback(tmp_path)
     case = _gate_skipped(_dense_cell(tmp_path))
     case[0].capability.is_moe = True
     assert _regimes(case) == {"fake_fallback"}
+
+
+def _dense_035(tmp_path, group, *, version="0.35.0"):
+    case = _dense_cell(tmp_path, groups=[group], native_skip=True)
+    path = case[-1]
+    provenance = path.with_name("collector-provenance.json")
+    for file, section, key in ((provenance, "runtime", "backend_version"), (path, "engine", "versions")):
+        payload = json.loads(file.read_text())
+        payload[section][key] = version if section == "runtime" else {"vllm": version}
+        file.write_text(json.dumps(payload))
+    return case
+
+
+@pytest.mark.parametrize("group", [_FULL_035, _WRAPPED_035], ids=["single", "multiple"])
+def test_dense_035_full_retention_preserves_native_samples(tmp_path, group):
+    plan, cell, directory, path = _dense_035(tmp_path, group)
+    before = path.read_bytes()
+    rows = aggregate_cell(plan, cell, directory, expected_attempt_id="attempt")
+    assert [row["latency_ms"] for row in rows] == [10.0, 20.0]
+    assert {row["kv_seed_regime"] for row in rows} == {"skip:dense_model_content_insensitive"}
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        _ATTENTION_035,
+        {**_FULL_035, "manager": "SlidingWindowManager"},
+        {**_FULL_035, "manager_params": {"sliding_window": 128}},
+        {**_FULL_035, "sliding_window_reach": False},
+        {**_FULL_035, "sliding_window_reach": 128},
+        {**_FULL_035, "specs": [_ATTENTION_035]},
+        {**_FULL_035, "non_causal": True},
+        {**_FULL_035, "sliding_window": 128},
+        {**_WRAPPED_035, "specs": []},
+        {**_WRAPPED_035, "specs": [_ATTENTION_035, {"type": "MambaSpec"}]},
+        {**_WRAPPED_035, "specs": [_ATTENTION_035, {**_ATTENTION_035, "attention_chunk_size": 32}]},
+    ],
+)
+def test_dense_035_unsupported_cache_stays_fallback(tmp_path, group):
+    assert _regimes(_dense_035(tmp_path, group)) == {"fake_fallback"}
+
+
+@pytest.mark.parametrize("version", ["0.33.0", "0.35.1", "0.35.0+local"])
+def test_new_dense_spec_requires_exact_035(tmp_path, version):
+    assert _regimes(_dense_035(tmp_path, _FULL_035, version=version)) == {"fake_fallback"}
+
+
+def _set_dense_model(case, **fields):
+    plan, cell, _directory, path = case
+    capability = plan.capability
+    source = capability.model_config.payload
+    source.update(fields)
+    capability.model_config = ResolvedModelConfig(source, source_kind="explicit", source_reference="test")
+    payload = json.loads(path.read_text())
+    payload["engine"]["model"] = _engine(plan, cell)["model"]
+    path.write_text(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("sliding_window", 128),
+        ("attention_chunk_size", 16),
+        ("is_causal", False),
+        ("layer_types", ["full_attention", "sliding_attention"]),
+        ("text_config", {"use_sliding_window": True}),
+    ],
+)
+def test_dense_035_full_retention_does_not_prove_full_attention(tmp_path, field, value):
+    case = _dense_035(tmp_path, _FULL_035)
+    _set_dense_model(case, **{field: value})
+    assert _regimes(case) == {"fake_fallback"}
+
+
+@pytest.mark.parametrize(
+    "model_type,architecture,eligible",
+    [
+        ("llama", "LlamaForCausalLM", True),
+        ("qwen3", "Qwen3ForCausalLM", True),
+        ("gemma2", "Gemma2ForCausalLM", False),
+        ("other", "OtherForCausalLM", False),
+        ("llama", "OtherForCausalLM", False),
+    ],
+)
+def test_dense_035_omitted_layer_types_require_known_defaults(tmp_path, model_type, architecture, eligible):
+    case = _dense_035(tmp_path, _FULL_035)
+    _set_dense_model(case, model_type=model_type, architectures=[architecture])
+    assert _regimes(case) == {"skip:dense_model_content_insensitive" if eligible else "fake_fallback"}
+
+
+@pytest.mark.parametrize(
+    "changes,eligible",
+    [
+        ({}, True),
+        ({"architectures": ["OtherForSequenceClassification"]}, False),
+        ({"is_causal": None}, False),
+        ({"num_hidden_layers": 3}, False),
+        ({"layer_types": ["full_attention", "sliding_attention"]}, False),
+    ],
+)
+def test_dense_035_explicit_compute_evidence(tmp_path, changes, eligible):
+    case = _dense_035(tmp_path, _FULL_035)
+    config = {
+        "model_type": "other",
+        "architectures": ["OtherForCausalLM"],
+        "num_hidden_layers": 2,
+        "layer_types": ["full_attention", "full_attention"],
+        "is_causal": True,
+    }
+    _set_dense_model(case, **{**config, **changes})
+    assert _regimes(case) == {"skip:dense_model_content_insensitive" if eligible else "fake_fallback"}
 
 
 @pytest.mark.parametrize(
@@ -551,11 +671,13 @@ def test_quality_source_revalidates_exact_old_or_new_published_classification(qu
         _collection_source(case["request"], case["root"])
 
 
+@pytest.mark.parametrize("cache_group", [None, _FULL_035, _WRAPPED_035], ids=["legacy-spec", "single", "multiple"])
 @pytest.mark.parametrize("legacy", [True, False])
-def test_public_finalization_preserves_old_or_new_dense_classification(tmp_path, legacy):
+def test_public_finalization_preserves_old_or_new_dense_classification(tmp_path, legacy, cache_group):
     import pyarrow.parquet as pq
 
-    _request, root = build_completed_collection(tmp_path)
+    version = "0.27.0" if cache_group is None else "0.35.0"
+    _request, root = build_completed_collection(tmp_path, framework_version=version)
     campaign = next((root / "fpm-artifacts").iterdir())
     plan = load_repeatability_source(campaign)
     rows = []
@@ -564,12 +686,14 @@ def test_public_finalization_preserves_old_or_new_dense_classification(tmp_path,
         if cell.workload_kind == "decode":
             path = directory / "raw/pod-0/benchmark.json"
             payload = json.loads(path.read_text())
-            payload["engine"] = _engine(plan, cell)
+            payload["engine"] = _engine(plan, cell, groups=[cache_group] if cache_group else None)
             payload["kvwarm"] = _DENSE_SKIP
             for row, group in zip(payload["results"], payload["iteration_groups"], strict=True):
                 row["kv_seed_regime"] = "fake_fallback"
                 row["point"]["sample_reasons"] = ["kvwarm_fake_fallback"]
                 group["point"]["sample_reasons"] = ["kvwarm_fake_fallback"]
+            if cache_group:
+                _use_native_dense_skip(payload)
             path.write_text(json.dumps(payload))
         rows.extend(
             aggregate_cell(

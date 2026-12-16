@@ -39,7 +39,7 @@ _LOCK_NAME = ".support.lock"
 _GLM_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 # Mirror collector.fpm_forward.runtime.fpm_memory_observer.MEMORY_SUPPORTED_VERSIONS, the keys of SOURCE_MANIFESTS
 # and audited_release; onboard init must not import the observer. A test keeps the copies equal.
-MEMORY_OBSERVATION_VERSIONS = ("0.27.0", "0.32.0", "0.33.0")
+MEMORY_OBSERVATION_VERSIONS = ("0.27.0", "0.32.0", "0.33.0", "0.35.0")
 SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
 
 

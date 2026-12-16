@@ -794,6 +794,10 @@ def test_grouped_automatic_intake_defers_rank_resources_until_after_topology(tmp
 # Collection observes pending memory on the vLLM versions of support/plan.py MEMORY_OBSERVATION_VERSIONS, also for a
 # grouped cache of full and sliding attention, whose specs the memory reader of the collection accepts. A draft whose
 # cache geometry is pending the runtime probe stops with the probe guidance before this review.
+_TIMINGS_ONLY = (
+    "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0, 0.35.0; "
+    "this version can collect timings only."
+)
 _PENDING_MEMORY_LINES = {
     "0.27.0": [
         "  Memory is observed during initialized vLLM 0.27.0 collection.",
@@ -803,9 +807,7 @@ _PENDING_MEMORY_LINES = {
         "  Memory is observed during initialized vLLM 0.33.0 collection.",
         "  Collection policy: synchronous scheduling in both phases, matching supported prefill benchmarking.",
     ],
-    "0.28.0": [
-        "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; this version can collect timings only."
-    ],
+    "0.28.0": [_TIMINGS_ONLY],
 }
 
 
@@ -1292,7 +1294,7 @@ def _guided_review_transcript(tmp_path, monkeypatch, capsys, version):
     return capsys.readouterr().out.splitlines()
 
 
-@pytest.mark.parametrize("version", ["0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.35.0"])
 def test_guided_review_states_that_supported_versions_observe_memory(tmp_path, monkeypatch, capsys, version):
     lines = _guided_review_transcript(tmp_path, monkeypatch, capsys, version)
     assert f"  Memory is observed during initialized vLLM {version} collection." in lines
@@ -1317,18 +1319,12 @@ def test_guided_review_names_the_audited_release_for_a_patch_release(tmp_path, m
 
 def test_guided_review_refuses_a_pre_release(tmp_path, monkeypatch, capsys):
     lines = _guided_review_transcript(tmp_path, monkeypatch, capsys, "0.33.1rc0")
-    assert (
-        "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; this version can collect timings only."
-        in lines
-    )
+    assert _TIMINGS_ONLY in lines
 
 
 def test_guided_review_states_that_an_unsupported_version_collects_timings_only(tmp_path, monkeypatch, capsys):
     lines = _guided_review_transcript(tmp_path, monkeypatch, capsys, "0.31.0")
-    assert (
-        "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; this version can collect timings only."
-        in lines
-    )
+    assert _TIMINGS_ONLY in lines
     assert not any("Memory is observed during initialized vLLM" in line for line in lines)
     assert not any(line.startswith("  Collection policy:") for line in lines)
 

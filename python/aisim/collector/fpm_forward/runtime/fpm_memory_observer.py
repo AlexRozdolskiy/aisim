@@ -32,6 +32,20 @@ The same reads were audited against vLLM 0.32.0, commit
 https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1
 https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1
 
+vLLM 0.35.0 (4cc0dd4cb95e7cbe783e2532778520cfda95b914), local full attention:
+- v1/kv_cache_interface.py:457-522, 629-650, 683-757 and
+  model_executor/layers/attention/attention.py:742-750 split the per-layer
+  AttentionSpec from the group's FullAttentionManager retention policy.
+- v1/worker/gpu/model_runner.py:691-755, 862-891 and gpu/attn_utils.py:200-271
+  initialize the runner cache and attention groups. v1/worker/utils.py:596-642
+  still binds strided views for fixed allocations.
+- v1/engine/core.py:408-422 commits extensible caches after warmup.
+  v1/worker/extensible_kv_cache.py:225-267, 326-366, 499-594 describes the
+  committed tensor placements and rebinds the runner and layer views.
+- v1/core/kv_cache_manager.py:189-219 and block_pool.py:140-165, 918
+  retain the shared pool, watermark, null block and free-block count.
+https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm
+
 A final patch release of 0.32 or 0.33, such as 0.33.1, is accepted only when the imported vllm
 package reports the same version as the package metadata and every file in SOURCE_MANIFESTS for its
 audited release (0.32.0 or 0.33.0) is installed once and byte-identical to that release. Its
@@ -58,8 +72,8 @@ from typing import Any
 
 SCHEMA_NAME = "aisimulate_fpm_runtime_memory"
 SCHEMA_VERSION = 1
-MEMORY_SUPPORTED_VERSIONS = ("0.27.0", "0.32.0", "0.33.0")
-EXECUTION_SUPPORTED_VERSIONS = ("0.27.0", "0.28.0", "0.32.0", "0.33.0")
+MEMORY_SUPPORTED_VERSIONS = ("0.27.0", "0.32.0", "0.33.0", "0.35.0")
+EXECUTION_SUPPORTED_VERSIONS = ("0.27.0", "0.28.0", "0.32.0", "0.33.0", "0.35.0")
 # The one vLLM version whose probe records carry the hybrid cache evidence. The probe compares the exact string.
 HYBRID_EVIDENCE_VERSION = "0.33.0"
 # Audited release to {path relative to the installation root: SHA-256}. Made by vllm_source_manifest.py.
@@ -274,6 +288,8 @@ def _runtime_source(payload: dict, pinned: dict, version: str) -> None:
 
 RESULTS_DIR = Path("/results")
 _SPEC_MODULE = "vllm.v1.kv_cache_interface."
+_ATTENTION_SPEC = _SPEC_MODULE + "AttentionSpec"
+_FULL_MANAGER = "vllm.v1.core.single_type_kv_cache_manager.FullAttentionManager"
 _UNIFORM_SPEC = _SPEC_MODULE + "UniformTypeKVCacheSpecs"
 _MAMBA_SPEC = _SPEC_MODULE + "MambaSpec"
 _CONV_CLASS = "vllm.models.inkling.nvidia.sconv_swa_attn.InklingConvState"
@@ -857,7 +873,37 @@ def _shared(values: list[Any], label: str) -> Any:
     return values[0]
 
 
-def cache_groups(cache_config: Any, *, hybrid_evidence: bool = False, vllm_config: Any = None) -> list[dict[str, Any]]:
+def _full_attention_group(group: Any, names: list[str]) -> dict[str, Any]:
+    """Read vLLM 0.35.0's per-layer specs only for ordinary full retention."""
+    manager = group.manager_config.manager_cls
+    manager_type = f"{manager.__module__}.{manager.__qualname__}"
+    if manager_type != _FULL_MANAGER:
+        raise ValueError(f"unsupported runtime cache manager: {manager_type}")
+    if list(group.kv_cache_specs) != names:
+        raise ValueError("cache group specs do not match its layer names")
+    block = _positive(group.block_size, "cache block size")
+    specs = list(group.kv_cache_specs.values())
+    for spec in specs:
+        if _class_name(spec) != _ATTENTION_SPEC or spec.cache_role is not None or spec.tokens_per_state != 1:
+            raise ValueError(f"unsupported runtime cache spec: {_class_name(spec)}")
+        if _positive(spec.block_size, "layer block size") != block:
+            raise ValueError("cache group and layer block sizes disagree")
+    return {
+        "layer_names": names,
+        "spec_type": _ATTENTION_SPEC,
+        "manager_type": manager_type,
+        "block_size_tokens": block,
+        "spec_page_size_bytes": _shared(
+            [_positive(spec.page_size_bytes, "cache spec page size") for spec in specs], "page size"
+        ),
+        "sliding_window": None,
+        "dtype": _shared([_spec_dtype(spec) for spec in specs], "dtype"),
+    }
+
+
+def cache_groups(
+    cache_config: Any, *, hybrid_evidence: bool = False, vllm_config: Any = None, backend_version: str | None = None
+) -> list[dict[str, Any]]:
     """Record every cache group with its spec class, block, page, window and dtype.
 
     ``hybrid_evidence`` maps the vLLM 0.33.0 spec classes of SPEC_KINDS and adds
@@ -866,17 +912,12 @@ def cache_groups(cache_config: Any, *, hybrid_evidence: bool = False, vllm_confi
     one window and one state, and the group dtype is None when layers differ.
     Live worker/scheduler callers pass ``vllm_config`` to observe each Mamba
     spec's startup reservation as well; without it the historical shape is kept.
-    Without it, only FullAttentionSpec and SlidingWindowSpec groups are supported
-    and the record is the one vLLM 0.27.0, 0.28.0, 0.32.0 and 0.33.0 runtimes have.
+    Plain records support FullAttentionSpec and SlidingWindowSpec through 0.33.0.
+    On 0.35.0 they require AttentionSpec with FullAttentionManager.
     """
     groups = []
     all_names: set[str] = set()
     for group in cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        spec_type = _class_name(spec)
-        kind = spec_kind(spec) if hybrid_evidence else None
-        if not hybrid_evidence and spec_type not in _LEGACY_SPECS:
-            raise ValueError(f"unsupported runtime cache spec: {spec_type}")
         if getattr(group, "is_eagle_group", False):
             raise ValueError("speculative cache groups are unsupported")
         # vLLM 0.32.0 KVCacheGroupSpec adds host_resident and role (v1/kv_cache_interface.py:1451, :1456;
@@ -892,6 +933,14 @@ def cache_groups(cache_config: Any, *, hybrid_evidence: bool = False, vllm_confi
         if len(names) != len(set(names)) or all_names.intersection(names):
             raise ValueError("runtime cache group layer aliases are unsupported")
         all_names.update(names)
+        if backend_version == "0.35.0":
+            groups.append(_full_attention_group(group, names))
+            continue
+        spec = group.kv_cache_spec
+        spec_type = _class_name(spec)
+        kind = spec_kind(spec) if hybrid_evidence else None
+        if not hybrid_evidence and spec_type not in _LEGACY_SPECS:
+            raise ValueError(f"unsupported runtime cache spec: {spec_type}")
         if spec_type == _UNIFORM_SPEC:
             specs = dict(spec.kv_cache_specs)
             if list(specs) != names:
@@ -1016,9 +1065,14 @@ def _shared_by_allocations(
 
 
 def _layer_strided_allocations(
-    config: Any, groups: list[dict[str, Any]], layers: dict[str, Any], storages: dict[tuple[str, int], int]
+    config: Any,
+    groups: list[dict[str, Any]],
+    layers: dict[str, Any],
+    storages: dict[tuple[str, int], int],
+    *,
+    committed_tensors: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Check a vLLM 0.32.0 or 0.33.0 plan, where every tensor places its ``layers`` in one buffer.
+    """Check the layer-strided tensor plan and its backing storage.
 
     The page of layer l for block b starts at offset + l * layer_stride + b * block_stride
     (v1/kv_cache_interface.py 0.32.0:1413-1415, 0.33.0:1479-1481), so the last page of the last
@@ -1039,19 +1093,31 @@ def _layer_strided_allocations(
     expected: dict[tuple[str, int], int] = {}
     covered: set[str] = set()
     allocations = []
-    for tensor in config.kv_cache_tensors:
+    total_size = sum(storages.values())
+    tensors = config.kv_cache_tensors if committed_tensors is None else committed_tensors
+    for tensor in tensors:
         if getattr(tensor, "host_resident", False):
             raise ValueError("host-resident cache tensors are unsupported")
         names = list(tensor.layers)
-        if not names or covered.intersection(names) or any(name not in layers for name in names):
+        if (
+            not names
+            or len(set(names)) != len(names)
+            or covered.intersection(names)
+            or any(name not in layers for name in names)
+        ):
             raise ValueError("runtime tensor allocation has missing or duplicate cache layers")
         keys = set().union(*(layer_storages[name] for name in names))
         if len(keys) != 1:
             raise ValueError("runtime-declared shared tensor uses different physical storages")
         key = next(iter(keys))
-        if expected and key not in expected:
+        if committed_tensors is None and expected and key not in expected:
             raise ValueError("cache tensors with layer strides use multiple backing allocations")
         size = _positive(tensor.size, "configured cache tensor bytes")
+        if committed_tensors is not None:
+            # vLLM reports the total for each tensor, but offsets are relative to its committed segment.
+            if size != total_size:
+                raise ValueError("committed cache tensor size disagrees with physical storage")
+            size = storages[key]
         if key in expected and expected[key] != size:
             raise ValueError("packed allocation sizes disagree")
         layer_stride, block_stride, offset = (
@@ -1080,12 +1146,32 @@ def _layer_strided_allocations(
     return allocations
 
 
-def worker_memory(worker: Any, *, hybrid_evidence: bool = False) -> dict[str, Any]:
+def _committed_allocation(worker: Any, allocated: int) -> tuple[int, list[Any]]:
+    """Read the post-warmup cache limit and placements from vLLM 0.35.0."""
+    runner = worker.model_runner
+    extensible = runner.extensible_kv_cache
+    config = runner.kv_cache_config
+    # The runner retains the reservation in kv_cache_tensors. Only compact layouts
+    # rebind layer views to committed storage (extensible_kv_cache.py:225-267, 552-594).
+    layout = runner.cache_config.get_resolved_kv_cache_layout()
+    if not layout.is_block_compact:
+        raise ValueError("extensible cache lacks compact committed views")
+    measured = _positive(worker._fpm_measured_blocks, "post-warmup cache block limit")
+    committed = _positive(extensible.num_committed_blocks, "committed cache block count")
+    if committed != config.num_blocks or committed > measured:
+        raise ValueError("committed cache blocks disagree with the post-warmup limit or runner")
+    stride = _positive(extensible.bytes_per_block, "committed cache block bytes")
+    if allocated != committed * stride:
+        raise ValueError("committed cache bytes disagree with the bound storage")
+    # Only usable block bytes count. The driver's granule rounding adds no blocks.
+    return measured * stride, extensible.committed_kv_cache_tensors(config, layout, committed)
+
+
+def worker_memory(worker: Any, *, hybrid_evidence: bool = False, backend_version: str | None = None) -> dict[str, Any]:
     """Read the initialized cache groups, storage and allocation plan of one worker.
 
-    ``hybrid_evidence`` records the vLLM 0.33.0 evidence of ``cache_groups``;
-    without it the groups are the ones vLLM 0.27.0, 0.28.0, 0.32.0 and 0.33.0
-    runtimes have. The shape of the allocation record picks its reader.
+    ``hybrid_evidence`` records the vLLM 0.33.0 evidence of ``cache_groups``.
+    For extensible caches, read the committed views after warmup.
     """
     if not getattr(worker, "_fpm_cache_initialized", False):
         raise ValueError("worker cache initialization was not observed")
@@ -1093,19 +1179,33 @@ def worker_memory(worker: Any, *, hybrid_evidence: bool = False) -> dict[str, An
     if getattr(runner, "shared_kv_cache_layers", None):
         raise ValueError("cross-layer KV sharing is not yet supported by memory finalization")
     config = runner.kv_cache_config
-    groups = cache_groups(config, hybrid_evidence=hybrid_evidence, vllm_config=worker.vllm_config)
+    groups = cache_groups(
+        config, hybrid_evidence=hybrid_evidence, vllm_config=worker.vllm_config, backend_version=backend_version
+    )
     storages = _tensor_storages(runner.kv_caches)
     context = worker.vllm_config.compilation_config.static_forward_context
     layers = {name: context[name] for group in groups for name in group["layer_names"]}
+    allocated = sum(storages.values())
+    available = worker._fpm_available_cache_bytes
+    committed_tensors = None
+    if backend_version == "0.35.0":
+        if set(runner.kv_caches_by_layer) != set(layers):
+            raise ValueError("runtime cache layer bindings differ from the allocation plan")
+        extensible = runner.extensible_kv_cache
+        if worker.vllm_config.cache_config.enable_extensible_kv_cache != (extensible is not None):
+            raise ValueError("extensible cache configuration disagrees with the runner")
+        if extensible is not None:
+            available, committed_tensors = _committed_allocation(worker, allocated)
     # The record shape selects the reader. vLLM 0.27.0 names the aliases of each tensor in shared_by
-    # (v1/kv_cache_interface.py:952); 0.32.0 and 0.33.0 place layers by stride and have no shared_by
-    # (0.32.0:1424-1429, 0.33.0:1490-1495). Every other shape stays unresolved.
+    # (v1/kv_cache_interface.py:952). Later audited releases place layers by stride.
     tensors = config.kv_cache_tensors
     if all(
         hasattr(item, "layers") and hasattr(item, "layer_stride") and not hasattr(item, "shared_by") for item in tensors
     ):
-        allocations = _layer_strided_allocations(config, groups, layers, storages)
-    elif all(hasattr(item, "shared_by") and not hasattr(item, "layers") for item in tensors):
+        allocations = _layer_strided_allocations(config, groups, layers, storages, committed_tensors=committed_tensors)
+    elif backend_version != "0.35.0" and all(
+        hasattr(item, "shared_by") and not hasattr(item, "layers") for item in tensors
+    ):
         allocations = _shared_by_allocations(config, layers, storages)
     else:
         raise ValueError("unsupported runtime cache tensor record")
@@ -1134,8 +1234,8 @@ def worker_memory(worker: Any, *, hybrid_evidence: bool = False) -> dict[str, An
     }
     return {
         "num_blocks": _positive(config.num_blocks, "cache block count"),
-        "available_cache_bytes": _positive(worker._fpm_available_cache_bytes, "profiled cache budget"),
-        "allocated_cache_bytes": sum(storages.values()),
+        "available_cache_bytes": _positive(available, "profiled cache budget"),
+        "allocated_cache_bytes": allocated,
         "storages": [
             {"device": key[0], "pointer": key[1], "size_bytes": size} for key, size in sorted(storages.items())
         ],
@@ -1145,12 +1245,13 @@ def worker_memory(worker: Any, *, hybrid_evidence: bool = False) -> dict[str, An
     }
 
 
-def scheduler_memory(scheduler: Any, config: Any, *, hybrid_evidence: bool = False) -> dict[str, Any]:
+def scheduler_memory(
+    scheduler: Any, config: Any, *, hybrid_evidence: bool = False, backend_version: str | None = None
+) -> dict[str, Any]:
     """Read the initialized block pool of one scheduler.
 
     ``hybrid_evidence`` adds the vLLM 0.33.0 block sizes, Mamba cache mode and
-    startup capacity, and records the ``cache_groups`` evidence without the kind;
-    without it the record is the one vLLM 0.27.0, 0.28.0, 0.32.0 and 0.33.0 runtimes have.
+    startup capacity, and records the ``cache_groups`` evidence without the kind.
     """
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
@@ -1172,7 +1273,9 @@ def scheduler_memory(scheduler: Any, config: Any, *, hybrid_evidence: bool = Fal
         "null_block_id": pool.null_block.block_id,
         "watermark_blocks": manager.watermark_blocks,
         "pool_count": 1,
-        "groups": cache_groups(config, hybrid_evidence=hybrid_evidence, vllm_config=scheduler.vllm_config),
+        "groups": cache_groups(
+            config, hybrid_evidence=hybrid_evidence, vllm_config=scheduler.vllm_config, backend_version=backend_version
+        ),
     }
     if hybrid_evidence:
         # vLLM 0.33.0 Scheduler.block_size and hash_block_size (core/sched/scheduler.py:218, :350);
@@ -1247,7 +1350,12 @@ def observe(
             )
         ):
             raise ValueError("manual KV allocation or offloaded cache is unsupported by runtime memory finalization")
-        payload["cache"] = worker_memory(owner) if kind == "worker" else scheduler_memory(owner, cache_config)
+        version = payload["backend_version"]
+        payload["cache"] = (
+            worker_memory(owner, backend_version=version)
+            if kind == "worker"
+            else scheduler_memory(owner, cache_config, backend_version=version)
+        )
         payload["status"] = "resolved"
     except Exception as error:
         payload.update(status="unresolved", error=f"{type(error).__name__}: {error}")

@@ -3869,7 +3869,7 @@ def test_import_keeps_plain_records_of_a_patch_release(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "version", ["0.26.0", "0.28.1", "0.31.0", "0.34.0", "0.33.0rc1", "0.33.0.dev1", "0.33.0+custom"]
+    "version", ["0.26.0", "0.28.1", "0.31.0", "0.34.0", "0.35.0", "0.33.0rc1", "0.33.0.dev1", "0.33.0+custom"]
 )
 def test_import_refuses_unaudited_runtime_even_when_bundle_and_launch_agree(tmp_path, version):
     path, launches = observation_fixture(tmp_path, version=version)

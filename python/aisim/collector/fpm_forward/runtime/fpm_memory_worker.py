@@ -58,6 +58,19 @@ class FpmResourceWorker(FpmExecutionWorker):
 
     def compile_or_warm_up_model(self):
         result = super().compile_or_warm_up_model()
+        # vLLM 0.35.0 gpu_worker.py:1298-1316 reports the measured limit here.
+        # engine/core.py:408-422 commits the minimum across ranks in a later RPC.
+        self._fpm_measured_blocks = getattr(result, "num_kv_blocks", None)
+        if self._fpm_measured_blocks is None:
+            self._observe_memory()
+        return result
+
+    def extend_kv_cache(self, num_blocks):
+        result = super().extend_kv_cache(num_blocks)
+        self._observe_memory()
+        return result
+
+    def _observe_memory(self):
         parallel = self.vllm_config.parallel_config
         dp_rank = getattr(parallel, "data_parallel_index", None)
         if dp_rank is None:
@@ -65,4 +78,3 @@ class FpmResourceWorker(FpmExecutionWorker):
         observe(
             "worker", self, dp_rank=dp_rank, tp_rank=get_tp_group().rank_in_group, pp_rank=get_pp_group().rank_in_group
         )
-        return result

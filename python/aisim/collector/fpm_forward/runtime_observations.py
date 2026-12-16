@@ -52,7 +52,6 @@ from .runtime.fpm_memory_observer import (
     _SPEC_MODULE,
     _WINDOW_SPECS,
     HYBRID_EVIDENCE_VERSION,
-    MEMORY_SUPPORTED_VERSIONS,
     NIXL_TRANSFER_SOURCE_HASHES,
     audited_release,
 )
@@ -2321,10 +2320,9 @@ def _configuration(
     if not bundle.manifest.get("source_notes") or not bundle.manifest["runtime"].get("source_files"):
         raise ValueError("runtime source mapping requires hashed source_notes and runtime.source_files")
     bulk_import = phase is None
-    # Reuse the memory observer's audited releases and patch-release policy. This route also supports the exact
-    # campaign-local 0.28.0 adapter audited in runtime/instrumentation/vllm-0.28.0.md, which uses shared slots.
+    # The probe/import adapters have their own audit scope. vLLM 0.35.0 only has collection hooks.
     runtime_version = bundle.manifest["runtime"]["version"]
-    release = audited_release(runtime_version, (*MEMORY_SUPPORTED_VERSIONS, "0.28.0"))
+    release = audited_release(runtime_version, ("0.27.0", "0.28.0", "0.32.0", "0.33.0"))
     from .runtime_k31 import LEGACY_SOURCE_REVISION, is_audited_runtime
 
     is_k31_runtime = is_audited_runtime(bundle.manifest["runtime"])

@@ -110,6 +110,12 @@ def _memory(provenance, phase, model, revision):
         "sliding_window": None,
         "dtype": "torch.bfloat16",
     }
+    version = provenance["runtime"]["backend_version"]
+    if version == "0.35.0":
+        group.update(
+            spec_type="vllm.v1.kv_cache_interface.AttentionSpec",
+            manager_type="vllm.v1.core.single_type_kv_cache_manager.FullAttentionManager",
+        )
     settings = {
         "model_config": {
             "model": model,
@@ -152,7 +158,7 @@ def _memory(provenance, phase, model, revision):
         "schema_name": "aisimulate_fpm_runtime_memory",
         "schema_version": 1,
         "collector_provenance": provenance,
-        "backend_version": "0.27.0",
+        "backend_version": version,
         "status": "resolved",
         "dp_rank": 0,
         "resolved_config": settings,
@@ -201,7 +207,11 @@ def _memory(provenance, phase, model, revision):
 
 
 def _prepare_collection(
-    tmp_path: Path, extra_init_args: tuple[str, ...] = (), framework_version: str = "0.27.0"
+    tmp_path: Path,
+    extra_init_args: tuple[str, ...] = (),
+    framework_version: str = "0.27.0",
+    *,
+    declared_memory: bool = False,
 ) -> tuple[SupportRequest, Path]:
     source = tmp_path / "config.json"
     _write(
@@ -226,16 +236,21 @@ def _prepare_collection(
     checkpoint = tmp_path / "checkpoint"
     _write(checkpoint / "config.json", json.loads(source.read_text()))
     overrides = tmp_path / "overrides.json"
-    _write(
-        overrides,
-        {
-            "fmha_quant_mode": "bfloat16",
-            "comm_quant_mode": "half",
-            "kv_cache_dtype": "bfloat16",
-            "max_num_tokens": 64,
-            "max_batch_size": 4,
-        },
-    )
+    resources = {
+        "fmha_quant_mode": "bfloat16",
+        "comm_quant_mode": "half",
+        "kv_cache_dtype": "bfloat16",
+        "max_num_tokens": 64,
+        "max_batch_size": 4,
+    }
+    if declared_memory:
+        resources.update(
+            weights_bytes=2 * 1024**3,
+            activations_bytes=32 * 1024**2,
+            runtime_overhead_bytes=16 * 1024**2,
+            comm_overhead_bytes=16 * 1024**2,
+        )
+    _write(overrides, resources)
     original = tmp_path / "draft.yaml"
     assert (
         cli.main(
@@ -282,12 +297,16 @@ def _prepare_collection(
     root = (tmp_path / "collection").resolve()
     assert cli.main(["onboard", "plan", "--config", str(original), "--output-dir", str(root)]) == 0
     request = SupportRequest.from_yaml(root / "request.yaml")
-    assert request.profile_deployment().resources.memory_source == "pending"
+    assert request.profile_deployment().resources.memory_source == ("declared" if declared_memory else "pending")
     return request, root
 
 
 def build_completed_collection(
-    tmp_path: Path, *, extra_init_args: tuple[str, ...] = (), plan_changes: dict | None = None
+    tmp_path: Path,
+    *,
+    extra_init_args: tuple[str, ...] = (),
+    plan_changes: dict | None = None,
+    framework_version: str = "0.27.0",
 ) -> tuple[SupportRequest, Path]:
     """Reusable CPU-only fixture for source and installed-wheel CLI checks.
 
@@ -300,7 +319,7 @@ def build_completed_collection(
     from collector.fpm_forward.planner import build_collection_plan
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
-    request, root = _prepare_collection(tmp_path, extra_init_args)
+    request, root = _prepare_collection(tmp_path, extra_init_args, framework_version)
     source = tmp_path / "config.json"
     manifest = json.loads((root / "support-plan.json").read_text())
     args = collector_cli._parser().parse_args(manifest["fpm"]["plan_command"][3:])
@@ -328,7 +347,7 @@ def build_completed_collection(
             "cell_id": cell.cell_id,
             "plan_sha256": plan.sha256,
             "attempt_id": f"attempt-{cell.workload_kind}",
-            "runtime": {"backend": "vllm", "backend_version": "0.27.0"},
+            "runtime": {"backend": "vllm", "backend_version": framework_version},
         }
         _write(raw / "collector-provenance.json", provenance)
         _write(raw / "benchmark.json", _native(cell.workload_kind))
@@ -578,7 +597,7 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
 
 
 @pytest.mark.parametrize("launcher_cpus", [16, 8, None])
-@pytest.mark.parametrize("version", ["0.28.0", "0.34.0"])
+@pytest.mark.parametrize("version", ["0.28.0", "0.34.0", "0.35.0"])
 def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
     tmp_path, monkeypatch, capsys, launcher_cpus, version
 ):
@@ -590,7 +609,9 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
 
     audited = (*observer.MEMORY_SUPPORTED_VERSIONS, *observer.EXECUTION_SUPPORTED_VERSIONS)
     unaudited = observer.audited_release(version, audited) is None
-    _request, root = _prepare_collection(tmp_path, framework_version=version)
+    # Reproduce a saved 0.35.0 launch from before rank hooks were available.
+    archived = version == "0.35.0"
+    _request, root = _prepare_collection(tmp_path, framework_version=version, declared_memory=archived)
     image = "registry.example/fpm@sha256:" + "a" * 64
 
     def cluster_command(args, **_kwargs):
@@ -610,9 +631,8 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
                 patch.setattr(importlib.metadata, "version", lambda _name: version)
                 exec(command[2].replace("/results", str(raw)), {})
         else:
-            # The fake runtime writes only the launcher's CPU pool. Missing rank records are expected only
-            # when no observer is staged; otherwise their absence must block readiness.
-            assert bool(list(raw.parent.parent.rglob("fpm_memory_worker.py"))) is not unaudited
+            # The launcher pool alone cannot qualify an audited runtime, even for an older launch.
+            assert bool(list(raw.parent.parent.rglob("fpm_memory_worker.py"))) == (not unaudited and not archived)
             cell = json.loads((raw.parent.parent / "cell.json").read_text())
             _write(raw / "benchmark.json", _native(cell["workload_kind"]))
             with monkeypatch.context() as patch:
@@ -630,13 +650,9 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
     monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "16")
     monkeypatch.setattr("collector.fpm_forward.slurm.shutil.which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(runner, "_run_command", cluster_command)
+    collection = ["onboard", "collect-fpm", "--config", str(root / "request.yaml"), "--output-dir", str(root)]
     command = [
-        "onboard",
-        "collect-fpm",
-        "--config",
-        str(root / "request.yaml"),
-        "--output-dir",
-        str(root),
+        *collection,
         "--executor",
         "slurm",
         "--image",
@@ -645,7 +661,12 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
         "/models:/models",
         "--execute",
     ]
-    smoke_status = cli.main([*command, "--smoke"])
+    with monkeypatch.context() as launch:
+        if archived:
+            launch.setattr(runner, "_observe_runtime_execution", lambda plan, cell: False)
+        smoke_status = cli.main([*command, "--smoke"])
+    if archived:
+        assert cli.main([*collection, "--check-readiness"]) == 1
     report = json.loads((root / "fpm-readiness.json").read_text())
     cells = report["selected_cells"]
     assert {item["cell"]["workload_kind"] for item in cells} == {"prefill", "decode"}
@@ -768,10 +789,11 @@ def test_public_finalize_checks_positive_immutable_revision_evidence(tmp_path, c
         assert not target.exists()
 
 
-def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_path, capsys):
+@pytest.mark.parametrize("version", ["0.27.0", "0.35.0"])
+def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_path, capsys, version):
     from aisim_core.sdk.memory import estimate_kv_cache
 
-    request, root = build_completed_collection(tmp_path)
+    request, root = build_completed_collection(tmp_path, framework_version=version)
     checkpoint = tmp_path / "session.json"
     state, _ = save_checkpoint(
         checkpoint,
@@ -830,7 +852,7 @@ def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_
         resolved.identity.model,
         "h200_sxm",
         "vllm",
-        backend_version="0.27.0",
+        backend_version=version,
         tp_size=1,
         pp_size=1,
         attention_dp_size=1,

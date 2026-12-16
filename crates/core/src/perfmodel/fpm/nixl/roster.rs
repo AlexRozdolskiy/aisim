@@ -1331,6 +1331,8 @@ fn stock_cache_normalizer(record: &Value) -> bool {
                 | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
                 // The same revision preserves cache_groups, worker_memory and scheduler_memory.
                 | "e913d8402728d9202c3547f32234378a0d0c37154079305a1925e0a422d0c1dd"
+                // The 0.35.0 collection adapter keeps the 0.33.0 probe's native spec mapping.
+                | "abd6d5c8eef17d01822b704ba2b22fd93f993a7195017c16827bc8d0581de171"
         )
     )
 }
@@ -3236,6 +3238,19 @@ pub(super) fn backends_fit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stock_cache_normalizer_recognizes_current_and_archived_observers() {
+        let binding = |sha: &str| json!({"instrumentation_binding": {"imports": {"fpm_memory_observer": {"sha256": sha}}}});
+        // Both revisions implement the 0.33.0 probe's strict raw-spec comparison.
+        for sha in [
+            "abd6d5c8eef17d01822b704ba2b22fd93f993a7195017c16827bc8d0581de171",
+            "e913d8402728d9202c3547f32234378a0d0c37154079305a1925e0a422d0c1dd",
+        ] {
+            assert!(stock_cache_normalizer(&binding(sha)));
+        }
+        assert!(!stock_cache_normalizer(&binding(&"0".repeat(64))));
+    }
 
     #[test]
     fn every_dp_worker_must_admit_one_packed_wire_for_the_tp_rank() {

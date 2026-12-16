@@ -123,6 +123,9 @@ def fake_vllm(tmp_path_factory, monkeypatch):
         ("0.33.1+cu130", None),
         ("0.33.0.post1", None),
         ("0.34.0", None),
+        ("0.35.0", "0.35.0"),
+        ("0.35.1", None),
+        ("0.35.0+cu130", None),
         ("0.31.2", None),
         ("v0.33.1", None),
         (" 0.33.1", None),
@@ -269,11 +272,11 @@ def test_audited_versions_skip_the_package_and_source_checks(fake_vllm, tmp_path
 def test_refused_versions_keep_their_messages(tmp_path, monkeypatch):
     memory, _ = _observe_both(tmp_path / "memory", monkeypatch, "0.33.1rc0")
     assert memory["error"] == (
-        "ValueError: memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; found 0.33.1rc0"
+        "ValueError: memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0, 0.35.0; found 0.33.1rc0"
     )
     _, execution = _observe_both(tmp_path / "execution", monkeypatch, "0.28.1")
     assert execution["error"] == (
-        "ValueError: execution observation requires audited vLLM ('0.27.0', '0.28.0', '0.32.0', '0.33.0')"
+        "ValueError: execution observation requires audited vLLM ('0.27.0', '0.28.0', '0.32.0', '0.33.0', '0.35.0')"
     )
     assert "audited_backend_version" not in memory
     assert "audited_backend_version" not in execution

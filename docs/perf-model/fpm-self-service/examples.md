@@ -1256,8 +1256,10 @@ the pair as in [B4](#b4-inspect-the-published-pair).
 
 ### F4. Predict watts from the table
 
-`onboard finalize` resolves runtime memory for vLLM 0.27.0, 0.32.0 and 0.33.0
-only. The memory of this campaign therefore stays pending, and the generated
+`onboard finalize` supports vLLM 0.27.0, 0.32.0, 0.33.0 and audited patches of
+0.32 and 0.33. It also supports exactly 0.35.0 for local full-history retention
+under the [runtime memory constraints](implementation.md#finalize-runtime-memory).
+This campaign uses 0.34.0, so its memory stays pending and the generated
 `predict/pilot.yaml` stops with `FPM memory is pending runtime profiling`. Use
 the example configuration of the published profile with the campaign's own
 table instead, from the repository root:
