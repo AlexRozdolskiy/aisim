@@ -288,6 +288,44 @@ fn an_arrival_joins_the_first_pass_decided_after_it() {
     );
 }
 
+fn disaggregated(engine: EngineConfig) -> ReplaySpec {
+    ReplaySpec {
+        topology: ReplayTopology::Disaggregated {
+            prefill: WorkerPoolSpec::default(),
+            decode: WorkerPoolSpec::default(),
+            handoff_latency_ms: 0.0,
+        },
+        ..spec(ReplayEngineConfig {
+            rank: engine,
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn launch_needs_aggregated_workers() {
+    // Disaggregated replay has no path that releases held outputs.
+    let Err(error) = Replayer::new(
+        disaggregated(launch(engine(64), [2.0, 20.0, 50.0], 0.0)),
+        ReplayEngineFactory::new(),
+    )
+    .and_then(|replayer| {
+        replayer
+            .with_runtime_input(ReplayRuntimeInput::Requests(
+                [request(&(1, 8, 2, 0.0))].into(),
+            ))
+            .run()
+    }) else {
+        panic!("launch on disaggregated workers must be rejected");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("launch is supported only on aggregated workers"),
+        "{error}"
+    );
+}
+
 #[test]
 fn launch_needs_a_one_gpu_engine() {
     // With more GPUs vLLM's multiprocess executor returns a pass's outputs
