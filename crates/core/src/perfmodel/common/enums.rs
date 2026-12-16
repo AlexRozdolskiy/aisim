@@ -3,7 +3,7 @@
 
 //! Backend, database-mode, quant-mode, model-family, and perf-data-filename
 //! enums plus the `QuantMapping` payload shared by the quant-mode enums.
-//! Mirrors the enum surface of `src/aisim/sdk/common.py`.
+//! Mirrors the enum surface of `src/aisim_core/sdk/common.py`.
 //!
 //! HF-architecture-to-family routing lives in `models/registry.rs`, not
 //! here, because it carries AIC-specific lookup tables that depend on
@@ -231,6 +231,10 @@ pub enum GemmQuantMode {
     Fp8Static,
     Sq,
     Fp8Block,
+    /// Reserved wire slot. Python operation construction and canonical configuration
+    /// reject `fp8_ootb`. It keeps its place because bincode encodes a variant by position:
+    /// removing it renumbers the three variants below it, which needs an
+    /// `ENGINE_SPEC_SCHEMA_VERSION` bump. Remove it together with that bump.
     Fp8Ootb,
     Nvfp4,
     Nvfp4Wo,
@@ -579,6 +583,8 @@ pub enum ModelFamily {
     Qwen3VlMoe,
     DeepSeekV41,
     Glm53Flash,
+    #[serde(rename = "NEMOTRONSHORTCUT")]
+    NemotronShortcut,
 }
 
 impl ModelFamily {
@@ -597,6 +603,7 @@ impl ModelFamily {
             Self::KimiK25 => "KIMIK25",
             Self::NemotronNas => "NEMOTRONNAS",
             Self::NemotronH => "NEMOTRONH",
+            Self::NemotronShortcut => "NEMOTRONSHORTCUT",
             Self::HybridMoe => "HYBRIDMOE",
             Self::Qwen35 => "QWEN35",
             Self::Gemma4Mix => "GEMMA4MIX",
@@ -654,6 +661,9 @@ pub enum PerfDataFilename {
     Dsv4MegamoeModule,
     MoeA2a,
     MoeExpertCompute,
+    Gdp,
+    NvsaContextModule,
+    NvsaGenerationModule,
 }
 
 impl PerfDataFilename {
@@ -693,6 +703,9 @@ impl PerfDataFilename {
             Self::Dsv4MegamoeModule => "dsv4_megamoe_module_perf.parquet",
             Self::MoeA2a => "moe_a2a_perf.parquet",
             Self::MoeExpertCompute => "moe_expert_compute_perf.parquet",
+            Self::Gdp => "gdp_perf.parquet",
+            Self::NvsaContextModule => "nvsa_context_module_perf.parquet",
+            Self::NvsaGenerationModule => "nvsa_generation_module_perf.parquet",
         }
     }
 }
@@ -711,6 +724,22 @@ mod tests {
     #[test]
     fn database_mode_default_is_silicon() {
         assert_eq!(DatabaseMode::default(), DatabaseMode::Silicon);
+    }
+
+    #[test]
+    fn retired_gemm_mode_preserves_wire_slots() {
+        // bincode's historical discriminants are part of engine spec schema 32.
+        // Retiring a public mode must not renumber the modes after it.
+        for (mode, index) in [
+            (GemmQuantMode::Fp8Ootb, 7_u32),
+            (GemmQuantMode::Nvfp4, 8),
+            (GemmQuantMode::Nvfp4Wo, 9),
+            (GemmQuantMode::W4a16Nvfp4, 10),
+        ] {
+            let bytes = index.to_le_bytes();
+            assert_eq!(bincode::serialize(&mode).unwrap(), bytes);
+            assert_eq!(bincode::deserialize::<GemmQuantMode>(&bytes).unwrap(), mode);
+        }
     }
 
     #[test]
@@ -815,6 +844,16 @@ mod tests {
         assert_eq!(ModelFamily::Qwen3VlMoe.as_str(), "QWEN3VL_MOE");
         assert_eq!(ModelFamily::DeepSeekV32.as_str(), "DEEPSEEKV32");
         assert_eq!(ModelFamily::KimiK25.as_str(), "KIMIK25");
+        let shortcut = ModelFamily::NemotronShortcut;
+        assert_eq!(shortcut.as_str(), "NEMOTRONSHORTCUT");
+        assert_eq!(
+            serde_json::to_string(&shortcut).unwrap(),
+            "\"NEMOTRONSHORTCUT\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelFamily>("\"NEMOTRONSHORTCUT\"").unwrap(),
+            shortcut
+        );
     }
 
     #[test]
@@ -836,6 +875,15 @@ mod tests {
         assert_eq!(
             PerfDataFilename::Dsv4HcaGenerationModule.as_str(),
             "dsv4_hca_generation_module_perf.parquet"
+        );
+        assert_eq!(PerfDataFilename::Gdp.as_str(), "gdp_perf.parquet");
+        assert_eq!(
+            PerfDataFilename::NvsaContextModule.as_str(),
+            "nvsa_context_module_perf.parquet"
+        );
+        assert_eq!(
+            PerfDataFilename::NvsaGenerationModule.as_str(),
+            "nvsa_generation_module_perf.parquet"
         );
     }
 }

@@ -478,3 +478,46 @@ fn cancel_after_foreign_advance_and_before_delivery_is_terminal_once() {
     assert_eq!(r.snapshot().read.cancelled_jobs, 0);
     assert_eq!(r.pools[&0].entries[&key(1)].pins, 0);
 }
+
+#[test]
+fn probe_epoch_moves_only_when_a_probe_answer_changes() {
+    let mut cfg = config(G3Scope::WorkerLocal);
+    cfg.num_g3_blocks = 1;
+    cfg.read_bandwidth_gbps = 1.0;
+    cfg.write_bandwidth_gbps = 1.0;
+    let shared = G3Tier::new(cfg, 2, 1_000_000).unwrap();
+    let mut tier = shared.lock().unwrap();
+    let mut seen = tier.probe_epoch(0);
+    let mut moved = |tier: &G3Tier| std::mem::replace(&mut seen, tier.probe_epoch(0)) != seen;
+
+    // A write to another WorkerLocal pool leaves worker 0's epoch alone.
+    tier.submit(1, Direction::Write, &[key(9)], 0.0).unwrap();
+    assert!(!moved(&tier));
+
+    // Write submit (absent -> pending) and cancel (pending -> absent).
+    let cancelled = tier.submit(0, Direction::Write, &[key(1)], 0.0).unwrap();
+    assert!(moved(&tier));
+    tier.cancel(cancelled, 0.0);
+    assert!(moved(&tier));
+
+    // Write submit and completion (pending -> resident).
+    tier.submit(0, Direction::Write, &[key(1)], 0.0).unwrap();
+    assert!(moved(&tier));
+    tier.take_completed(0, 1.0);
+    assert!(moved(&tier));
+
+    // Peeks, probes, declined writes, and reads change no probe answer.
+    assert_eq!(tier.peek(0, key(1)), Probe::Resident);
+    assert_eq!(tier.probe(0, key(1)), Probe::Resident);
+    assert!(tier.submit(0, Direction::Write, &[key(1)], 1.0).is_none());
+    let read = tier.submit(0, Direction::Read, &[key(1)], 1.0).unwrap();
+    assert!(tier.submit(0, Direction::Write, &[key(2)], 1.0).is_none());
+    tier.cancel(read, 1.0);
+    tier.submit(0, Direction::Read, &[key(1)], 1.0).unwrap();
+    tier.take_completed(0, 2.0);
+    assert!(!moved(&tier));
+
+    // Evicting key(1) to admit key(2) moves the epoch.
+    tier.submit(0, Direction::Write, &[key(2)], 2.0).unwrap();
+    assert!(moved(&tier));
+}

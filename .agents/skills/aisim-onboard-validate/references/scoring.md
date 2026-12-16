@@ -39,9 +39,9 @@ and `runner.close()`; request
 `ReplayOutputRequirements(include_raw_report=True, capture_per_request=True)` when auditing
 admission). Verify signatures at the checkout under test.
 
-- Never score `cli_estimate` (`aisim.legacy_cli.api.cli_estimate`) or a wrapper around it,
-  including the [`aisim-dev-adapt-server-config`](../../aisim-dev-adapt-server-config/SKILL.md)
-  estimate path. Replay models scheduling and KV admission that the analytical estimate does not.
+- Never score an analytical (static) estimate or a wrapper around one. `cli_estimate` of AISim
+  0.15.0 and earlier (`aisim.legacy_cli.api.cli_estimate`) was one. Replay models scheduling and
+  KV admission that the analytical estimate does not.
 - When replay is unsupported or fails for a cell, report that outcome. Do not fall back to an
   analytical estimate, and do not relabel one as replay.
 - Verify that the loaded native extension matches the Python checkout before scoring.

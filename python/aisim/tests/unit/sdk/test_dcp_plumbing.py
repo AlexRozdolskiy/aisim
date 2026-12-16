@@ -15,7 +15,7 @@ contract:
 
 Deployment policy (whether one worker may combine prefill CP with DCP) is
 deliberately NOT a model-building concern; it lives in the topology layer and
-is covered by the compiler / task_v2 tests.
+is covered by the compiler tests.
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 
 import pytest
 
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.perf_database import (
     PerfDataNotAvailableError,
     has_perf_data_not_available_cause,
 )

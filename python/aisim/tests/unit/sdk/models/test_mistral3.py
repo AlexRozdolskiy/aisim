@@ -19,11 +19,11 @@ import json
 
 import pytest
 
-from aisim.sdk import common, utils
-from aisim.sdk import config as sdk_config
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.models import get_model, get_model_family
-from aisim.sdk.models.blocks.vit import build_encoder_ops
+from aisim_core.sdk import common, utils
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.models import get_model, get_model_family
+from aisim_core.sdk.models.blocks.vit import build_encoder_ops
 
 pytestmark = pytest.mark.unit
 

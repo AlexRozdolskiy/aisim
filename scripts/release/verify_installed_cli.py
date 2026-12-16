@@ -32,8 +32,6 @@ def verify(wheel: Path) -> dict:
             "aisim",
             "aisim._runtime",
             "aisim_core",
-            "aisim.legacy_cli",
-            "aisim.legacy_cli.entrypoint",
         ):
             module = importlib.import_module(name)
             path = Path(module.__file__).resolve()

@@ -11,10 +11,10 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.operations import warm_all_op_data as _warm_lazy_op_caches
-from aisim.sdk.operations.base import Operation
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common
+from aisim_core.sdk.operations import warm_all_op_data as _warm_lazy_op_caches
+from aisim_core.sdk.operations.base import Operation
+from aisim_core.sdk.perf_database import PerfDatabase
 
 # ``_warm_lazy_op_caches`` is a thin alias for ``warm_all_op_data`` —
 # the public helper that walks every ``Operation`` subclass and calls

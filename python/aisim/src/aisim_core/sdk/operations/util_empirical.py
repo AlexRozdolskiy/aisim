@@ -19,8 +19,8 @@ What remains here, by design:
   :func:`capture_provenance` / :func:`worst_provenance` summarise a run's
   effective data source (support-matrix HYBRID labelling);
 * :func:`quant_profile` — the (memory, compute) classification key of the
-  per-op util-LEVEL admission tables (``task_v2``'s validate gate consults
-  those via ``xprofile_util_level_known``); metadata, not estimation math.
+  per-op util-LEVEL admission tables (see ``xprofile_util_level_known``);
+  metadata, not estimation math.
 
 The single-oracle contract test
 (``tests/cross_package/test_single_oracle_contract.py``) freezes this

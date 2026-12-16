@@ -28,12 +28,12 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
-from aisim.sdk import config, perf_database, rust_engine_step
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.inference_session import InferenceSession
-from aisim.sdk.models import get_model
-from aisim.sdk.models.helpers import _get_model_info
-from aisim.sdk.operations import clear_all_op_caches
+from aisim_core.sdk import config, perf_database, rust_engine_step
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.models import BaseModel, get_model
+from aisim_core.sdk.models.helpers import _get_model_info
+from aisim_core.sdk.operations import clear_all_op_caches
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,15 @@ CASES = {
 }
 
 
+@dataclass(frozen=True)
+class _Session:
+    """The model, perf database and backend that one case is timed on."""
+
+    model: BaseModel
+    database: perf_database.PerfDatabase
+    backend: BaseBackend
+
+
 @contextlib.contextmanager
 def _suppress_output(enabled: bool):
     if not enabled:
@@ -103,7 +112,7 @@ def _build_session(
     case: BenchmarkCase,
     *,
     suppress_loader_output: bool,
-) -> tuple[InferenceSession, config.RuntimeConfig]:
+) -> tuple[_Session, config.RuntimeConfig]:
     with _suppress_output(suppress_loader_output):
         database = perf_database.get_database(case.system_name, case.backend_name, case.backend_version)
         if database is None:
@@ -126,7 +135,7 @@ def _build_session(
         osl=case.osl,
         prefix=case.prefix,
     )
-    return InferenceSession(model, database, backend), runtime_config
+    return _Session(model, database, backend), runtime_config
 
 
 def _clear_caches(case: BenchmarkCase) -> None:
@@ -187,7 +196,7 @@ def _percentile(samples: list[float], percentile: float) -> float:
 
 
 def _phase_call(
-    session: InferenceSession,
+    session: _Session,
     runtime_config: config.RuntimeConfig,
     *,
     phase: str,
@@ -198,7 +207,7 @@ def _phase_call(
 
     def call() -> float:
         with _suppress_output(suppress_output):
-            return session.run_static_latency_only(runtime, mode=mode, stride=1)
+            return session.backend.run_static_latency_only(session.model, session.database, runtime, mode, stride=1)
 
     return call
 
@@ -207,16 +216,16 @@ def _measure_session_setup_ms(
     case: BenchmarkCase,
     *,
     suppress_loader_output: bool,
-) -> tuple[float, InferenceSession, config.RuntimeConfig]:
+) -> tuple[float, _Session, config.RuntimeConfig]:
     start = time.perf_counter_ns()
     session, runtime_config = _build_session(case, suppress_loader_output=suppress_loader_output)
     return (time.perf_counter_ns() - start) / 1_000_000.0, session, runtime_config
 
 
-def _measure_rust_estimator_setup_ms(session: InferenceSession) -> float:
+def _measure_rust_estimator_setup_ms(session: _Session) -> float:
     rust_engine_step._engine_handle_cache_clear()
     start = time.perf_counter_ns()
-    rust_engine_step._cached_engine_handle(session._model, session._database)
+    rust_engine_step._cached_engine_handle(session.model, session.database)
     return (time.perf_counter_ns() - start) / 1_000_000.0
 
 

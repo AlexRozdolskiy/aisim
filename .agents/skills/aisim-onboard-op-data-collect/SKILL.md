@@ -213,7 +213,7 @@ Snapshot coverage by real queries at the current pins, without GPU time:
 - Run the requested cells through `aisim predict --stack engine -c <config> --detail source`. It
   tags each op `silicon`, `empirical`, `estimated`, `sol` or `mixed`. `silicon` also covers donor
   rows and values interpolated or extrapolated from measured rows.
-- Load `aisim.sdk.perf_database.get_database(...)` once with `shared_layer=False` (the primary
+- Load `aisim_core.sdk.perf_database.get_database(...)` once with `shared_layer=False` (the primary
   channel alone) and once with the default. Fetch each needed table from both with
   `fetch_table_view(db, "<attribute>")` from `aisim_core.sdk.engine_table_view`, for example
   `"_gemm_data"` (`VIEW_KEY_LAYERS` there lists the attributes). A view holds the table's rows by
@@ -394,7 +394,7 @@ tagged `silicon`. Collect such rows in a seeded working directory instead
 
 - `pytest tests/unit/sdk/test_common.py tests/unit/sdk/database tests/unit/collector -q`.
 - Load the database with
-  `aisim.sdk.perf_database.get_database("<system>", "<backend>", "<version>", systems_paths=<root>)`,
+  `aisim_core.sdk.perf_database.get_database("<system>", "<backend>", "<version>", systems_paths=<root>)`,
   once with `shared_layer=False` (primary only) and once with the default shared layer, and
   compare their table views for the originally missing keys, as in
   [step 4](#4-audit-reuse-then-plan): a key that only the default view holds still comes from a

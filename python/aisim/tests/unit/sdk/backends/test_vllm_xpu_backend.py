@@ -379,16 +379,14 @@ def test_agg_run_mixed_reserves_decode_slots_from_the_budget(monkeypatch) -> Non
 
 
 def test_direct_run_mixed_estimates_the_scheduled_step_as_given(monkeypatch) -> None:
-    # Public API: InferenceSession hands over already-scheduled work, so neither the
+    # Public API: run_mixed is handed already-scheduled work, so neither the
     # budget conversion nor the occupancy cap may rewrite the caller's counts.
-    from aisim.sdk.inference_session import InferenceSession
-
     backend = VLLMXPUBackend()
     captured = {}
     _capture_mixed_step(monkeypatch, captured)
     rc = SimpleNamespace(isl=100, osl=100)
     step = MixedStepInput(context_tokens=1000, num_decode_requests=50)
-    InferenceSession(model=MagicMock(), database=MagicMock(), backend=backend).run_mixed(rc, step)
+    backend.run_mixed(MagicMock(), MagicMock(), rc, step)
     assert captured["step"] == step
 
 

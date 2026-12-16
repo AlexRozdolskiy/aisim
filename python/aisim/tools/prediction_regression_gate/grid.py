@@ -151,7 +151,7 @@ def bundled_models() -> list[str]:
 
 def _version_sort_key(version: str) -> tuple:
     """PEP 440 ordering where possible; unparseable names sort last, lexically."""
-    from aisim.sdk.common import parse_support_matrix_version
+    from aisim_core.sdk.common import parse_support_matrix_version
 
     parsed = parse_support_matrix_version(version)
     return (1, version) if parsed is None else (0, parsed)
@@ -210,7 +210,7 @@ def enumerate_combos(
     (system, backend) — the PR profile. "all" keeps every data-carrying
     version — the scheduled/full profile.
     """
-    from aisim.sdk.perf_database import get_latest_database_version
+    from aisim_core.sdk.perf_database import get_latest_database_version
 
     combos: list[Combo] = []
     root = data_root()

@@ -72,12 +72,11 @@ def test_aisim_native_runtime_imports_from_installed_distribution():
     assert callable(runtime.run_replay_with_artifacts_json)
 
 
-def test_aisim_exposes_unified_and_aiconfigurator_console_scripts():
+def test_aisim_exposes_only_the_unified_console_scripts():
     distribution = importlib.metadata.distribution("aisim")
 
     scripts = {entry.name: entry.value for entry in distribution.entry_points if entry.group == "console_scripts"}
     assert scripts == {
-        "aiconfigurator": "aisim.legacy_cli.entrypoint:main",
         "aisim": "aisim.supervision:main",
         "aisimulate": "aisim.supervision:main",
     }

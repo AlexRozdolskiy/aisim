@@ -11,9 +11,9 @@ with ZERO source changes: no new model class, no new family registration, no
 builder variant, no flag. On sglang AND vllm:
 
 (a) the PR 1 coverage probes report the collected shape;
-(b) Task resolution offers large-EP candidate tuples for exactly the covered
-    EPs, resolving the right per-phase comm backends (context -> deepep_ht,
-    generation -> deepep_ll);
+(b) the planner's resolution (``MatrixTask``) offers large-EP candidate tuples
+    for exactly the covered EPs, resolving the right per-phase comm backends
+    (context -> deepep_ht, generation -> deepep_ll);
 (c) one candidate's op graph builds through ``get_model`` and every emitted
     large-EP op ``.query()``s the synthetic tables end to end with finite
     latencies -- while an uncovered tuple of the same task builds the fused
@@ -37,12 +37,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from tools.support_matrix.support_matrix import MatrixTask
 
-from aisim.sdk import common
-from aisim.sdk.models import get_model, get_model_family
-from aisim.sdk.operations.moe_comm import MoEAllToAll, MoEExpertCompute
-from aisim.sdk.perf_database import databases_cache, get_database, set_systems_paths
-from aisim.sdk.task_v2 import Task
+from aisim_core.sdk import common
+from aisim_core.sdk.models import get_model, get_model_family
+from aisim_core.sdk.operations.moe_comm import MoEAllToAll, MoEExpertCompute
+from aisim_core.sdk.perf_database import databases_cache, get_database, set_systems_paths
 
 pytestmark = pytest.mark.unit
 
@@ -247,16 +247,24 @@ def synth_systems(tmp_path):
         databases_cache.clear()
 
 
-def _synth_task(model_path: str, backend: str, **overrides) -> Task:
-    kwargs = {
-        "serving_mode": "agg",
-        "model_path": model_path,
-        "system_name": SYNTH_SYSTEM,
-        "backend_name": backend,
-        "backend_version": SYNTH_VERSION,
-    }
-    kwargs.update(overrides)
-    return Task(**kwargs)
+def _synth_task(model_path: str, backend: str) -> MatrixTask:
+    return MatrixTask(
+        serving_mode="agg",
+        model_path=model_path,
+        system_name=SYNTH_SYSTEM,
+        backend_name=backend,
+        backend_version=SYNTH_VERSION,
+        total_gpus=10**6,  # a budget that clamps nothing
+        database_mode="SILICON",
+        transfer_policy=None,
+    )
+
+
+def _resolves(task, parallel):
+    """The per-phase comm backends of a topology the planner prices as large EP; None when it stays fused."""
+    if not task._is_large_ep("agg", parallel):
+        return None
+    return task.build_model_config(role="agg", parallel=parallel).moe_comm_backend
 
 
 DEEPEP_BOTH_PHASES = {"context": "deepep_ht", "generation": "deepep_ll"}
@@ -280,33 +288,33 @@ def test_coverage_probes_report_the_synthetic_shape(synth_systems, backend):
 
 
 # ---------------------------------------------------------------------------
-# (b) Task resolution offers large-EP tuples for exactly the covered EPs
+# (b) the planner's resolution offers large-EP tuples for exactly the covered EPs
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_task_resolution_produces_large_ep_candidates(synth_systems, synth_model_path, backend):
     t = _synth_task(synth_model_path, backend)
-    assert t.model_family == "MOE"
+    assert t._family == "MOE"
 
     # Per-tuple rule: covered EP-only tuples resolve the deepep pair ...
     for ep in (8, 16):
-        assert t._resolve_moe_comm_backend("agg", (1, 1, ep, 1, ep, 1)) == DEEPEP_BOTH_PHASES
+        assert _resolves(t, (1, 1, ep, 1, ep, 1)) == DEEPEP_BOTH_PHASES
     # ... uncovered EP / MoE-TP / trivial-EP tuples stay fused.
-    assert t._resolve_moe_comm_backend("agg", (1, 1, 4, 1, 4, 1)) is None
-    assert t._resolve_moe_comm_backend("agg", (2, 1, 8, 2, 8, 1)) is None
-    assert t._resolve_moe_comm_backend("agg", (1, 1, 1, 1, 1, 1)) is None
+    assert _resolves(t, (1, 1, 4, 1, 4, 1)) is None
+    assert _resolves(t, (2, 1, 8, 2, 8, 1)) is None
+    assert _resolves(t, (1, 1, 1, 1, 1, 1)) is None
 
     # The DEFAULT enumeration reaches the covered EPs: sglang unions its
     # static multi-node ladder in when coverage is non-empty; vllm derives
     # its ladder FROM the covered EP sizes (data-only enablement, no static
     # ladder ships), so both reach every covered EP.
-    large = [tup for tup in t.iter_parallel("agg") if t._resolve_moe_comm_backend("agg", tup)]
+    large = [tup for tup in t.iter_parallel("agg") if _resolves(t, tup)]
     assert large, "default ladders must produce large-EP candidates for the covered shape"
     assert all(tup[3] == 1 for tup in large)  # moe_tp == 1 by the rule
     assert {tup[4] for tup in large} == {8, 16}
     if backend == "sglang":
-        assert 16 in t.agg_moe_ep_candidates  # the unioned multi-node ladder
+        assert 16 in t._lists["agg"]["moe_ep_list"]  # the unioned multi-node ladder
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -337,14 +345,9 @@ def _large_ep_ops(op_list) -> list:
     return found
 
 
-def _built_model(t: Task, model_path: str, backend: str, parallel):
-    """What the sweep does per point: the task's ModelConfig for the tuple,
-    the tuple's widths, then ``get_model``."""
-    tp, pp, dp, moe_tp, moe_ep, cp = parallel
-    mc = t.build_model_config(role="agg", parallel=parallel)
-    mc.tp_size, mc.pp_size, mc.attention_dp_size = tp, pp, dp
-    mc.moe_tp_size, mc.moe_ep_size, mc.cp_size = moe_tp, moe_ep, cp
-    return get_model(model_path, mc, backend)
+def _built_model(t: MatrixTask, model_path: str, backend: str, parallel):
+    """What the planner does per topology: the task's ModelConfig for the tuple, then ``get_model``."""
+    return get_model(model_path, t.build_model_config(role="agg", parallel=parallel), backend)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -375,10 +378,10 @@ def test_candidate_graph_builds_and_large_ep_ops_query_finitely(synth_systems, s
 def test_hopper_fp8_trtllm_coverage_emission_and_rust_lookup(synth_systems, synth_model_path):
     """Coverage and graph emission use the same serving wire-dtype contract."""
     task = _synth_task(synth_model_path, "trtllm")
-    task.moe_quant_mode = common.MoEQuantMode.fp8_block
-    task._large_ep_coverage_cache.clear()
+    task._quant["agg"]["moe_quant_mode"] = common.MoEQuantMode.fp8_block
+    task._coverage = task._large_ep_coverage(common.MoEQuantMode.fp8_block)
 
-    assert task._large_ep_coverage("agg") == {
+    assert task._coverage == {
         "context": {"trtllm_deepep_ht": {8, 16}},
         "generation": {"trtllm_deepep_ll": {8, 16}},
     }
@@ -413,22 +416,6 @@ def test_uncovered_tuple_of_the_same_task_builds_the_fused_graph(synth_systems, 
 
 
 # ---------------------------------------------------------------------------
-# guard: a str-typed moe_quant_mode is a caller bug, not "no coverage"
-# ---------------------------------------------------------------------------
-
-
-def test_str_moe_quant_mode_raises_type_error(synth_systems, synth_model_path):
-    """The compute-coverage probe keys the moe_ep table on ``MoEQuantMode``
-    members; a str (a caller bypassing ``_resolve_quant_str``) would miss every
-    key and silently disable large-EP exploration — raise loudly instead."""
-    t = _synth_task(synth_model_path, "sglang")
-    t.moe_quant_mode = "bfloat16"
-    t._large_ep_coverage_cache.clear()
-    with pytest.raises(TypeError, match="MoEQuantMode"):
-        t._large_ep_coverage("agg")
-
-
-# ---------------------------------------------------------------------------
 # fixtures only: nothing was added to the source tree to make this pass
 # ---------------------------------------------------------------------------
 
@@ -438,7 +425,7 @@ def test_source_tree_is_untouched_fixtures_only(synth_systems, synth_model_path)
     resolved into the existing MOE family (no new family, no new model class),
     and the builder registry still holds exactly the two variants the package
     registers at import (no test-local ``register_moe_block``)."""
-    from aisim.sdk.models.blocks.moe import _MOE_BLOCK_REGISTRY, LARGE_EP_READY_FAMILIES
+    from aisim_core.sdk.models.blocks.moe import _MOE_BLOCK_REGISTRY, LARGE_EP_READY_FAMILIES
 
     assert get_model_family(synth_model_path) == "MOE"
     assert "MOE" in LARGE_EP_READY_FAMILIES

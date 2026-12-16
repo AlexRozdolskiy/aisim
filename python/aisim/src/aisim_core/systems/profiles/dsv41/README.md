@@ -5,15 +5,36 @@ SPDX-License-Identifier: Apache-2.0
 
 # DeepSeek-V4.1 operator databases
 
-These systems roots contain the measured operator tables used by the
-DeepSeek-V4.1 SILICON predictor. They are included in the Python distribution.
+The wheel supplies hardware definitions. The [pinned dataset](../../../data/op_latency_pin.json)
+supplies the measured tables and collection sidecars. On first use AISim
+verifies and caches the operation data, pairing each profile's tables
+with the matching hardware definitions under `op-profiles/dsv41/`.
+Call `dsv41_systems_path` to select a profile. For offline use, run a prediction
+with the target model and profile once while connected. This caches the model
+configuration as well as the operation tables. Then set `AISIM_DATA_OFFLINE=1`
+with the same `AISIM_DATA_CACHE`. A dataset override must include the selected profile
+with the NCCL version from its packaged hardware definition and the SGLang
+version documented below for that system and TP size. Each profile manifest
+must declare `operator_profile: dsv41`, `tp_size`, `execution_profile` (`full` or
+`decoder_bounded`) and `runtime_version` in `effective_settings`. AISim checks
+that each table and sidecar goes to the matching profile, system, operation
+family, backend and version. Keep the profile path and its entire `data/`
+tree free of symlinks. AISim rejects undeclared Parquet files anywhere under
+`data/` and extra files of any kind in a verified version directory.
+
+The provenance records here describe the [original collection files](https://github.com/ai-dynamo/aisim/tree/0ad86d84c5e071b3637d7c550246f034393ef4f6/python/aisim/src/aisim_core/systems/profiles/dsv41).
+The dataset adds the AISim Parquet schema, updates sidecar hashes and
+omits container identifiers. Its manifests link the original file hashes
+to the published tables. All 6,444 measurement rows are unchanged.
+The [migration summary](https://github.com/ai-dynamo/aisim/blob/f8afc5ba9b681aeaa2ad04fdf79a6b72fbc553b2/python/aisim/tests/unit/data/dsv41_migration.json)
+records keys, table shapes and latency checks for all six system and profile combinations.
 End-to-end ground truth, raw experiment logs, and prediction reports remain in
 external verification archives.
 
 The database versions identify immutable collection images: `dev-800cc9adea5b`
 for GB300 and `dev-c4ca651192e5` for B300. Each suffix uses the first 12 characters
 of that image's SHA-256 digest. Complete image and source identities are recorded
-below and in the collection sidecars. Both systems contain TP4 data. B300 TP2
+below and in the original collection records. Both systems contain TP4 data. B300 TP2
 full calibration is also available in the separate `tp2/full/` systems root described below. TP2 bounded is available in `tp2/decoder_bounded/`.
 
 | System | Systems root | `decoder_replay` | V4.1 module rows | GEMM / MoE / NCCL rows |
@@ -23,10 +44,12 @@ full calibration is also available in the separate `tp2/full/` systems root desc
 | B300 | `full/` | `false` | 985 | 46 / 23 / 46 |
 | B300 | `decoder_bounded/` | `true` | 1029 | 46 / 23 / 46 |
 
-Each root contains `gb300.yaml`, `b300_sxm.yaml` and the standard
+The TP4 roots (`full/` and `decoder_bounded/`) contain both `gb300.yaml` and
+`b300_sxm.yaml`. The TP2 roots (`tp2/full/` and `tp2/decoder_bounded/`) contain
+only `b300_sxm.yaml`. All four roots use the standard
 `data/<system>/<family>/<backend>/<version>/` layout, with a collection sidecar
-and SHA-256 for each Parquet file. Latencies are in milliseconds. These are
-physical operator points, not independent workload counts.
+and SHA-256 for each Parquet file. Latencies are in milliseconds. Row counts
+represent physical operator points, which can share a workload.
 
 ## Selecting a database
 
@@ -36,9 +59,7 @@ and `enable_shared_layer=False`. Set TP and MoE TP to 4, and PP, MoE EP and
 attention DP to 1. Set `systems_path` to the matching root:
 
 ```python
-from pathlib import Path
-
-import aisim_core
+from aisim_core.data.dsv41 import dsv41_systems_path
 
 decoder_replay = False
 system_name = "b300_sxm"  # or "gb300"
@@ -46,10 +67,7 @@ backend_version = {
     "gb300": "dev-800cc9adea5b",
     "b300_sxm": "dev-c4ca651192e5",
 }[system_name]
-profile = "decoder_bounded" if decoder_replay else "full"
-systems_path = str(
-    Path(aisim_core.__file__).parent / "systems" / "profiles" / "dsv41" / profile
-)
+systems_path = str(dsv41_systems_path(tp_size=4, decoder_replay=decoder_replay))
 ```
 
 Pass `system_name`, `backend_version`, `systems_path` and `decoder_replay` into the prediction configuration.
@@ -65,7 +83,7 @@ operators can still contribute to a whole-model total.
 
 ## B300 TP2 full operator database
 
-Use `systems_path` ending in `systems/profiles/dsv41/tp2/full`,
+Use `systems_path=str(dsv41_systems_path(tp_size=2, decoder_replay=False))`,
 `system_name="b300_sxm"`, `backend="sglang"`,
 `backend_version="dev-c4ca651192e5-tp267c0e788b4b2"`, TP and MoE TP 2,
 PP/MoE EP/attention DP 1, and `decoder_replay=False`. Retain the strict
@@ -90,7 +108,7 @@ The bounded root below has separate measurements.
 
 ## B300 TP2 bounded operator database
 
-Use `systems_path` ending in `systems/profiles/dsv41/tp2/decoder_bounded`
+Use `systems_path=str(dsv41_systems_path(tp_size=2, decoder_replay=True))`
 with the same TP2 backend version and parallelism above, and
 `decoder_replay=True`. This profile contains 1,029 V4.1 module, 46 GEMM,
 23 MoE and 46 NCCL records from 154 frozen workloads, including the nine
@@ -136,8 +154,8 @@ root above uses its own source-qualified startup runtime and raw measurements.
 
 [B300 TP4 provenance](b300-tp4-provenance.json) records table hashes, runtime and
 checkpoint identities, collection settings, and hashes binding the external
-raw archive and admission receipts. The tables and sidecars are unchanged
-copies of the admitted outputs. The build's Git revision is unknown; the
+raw archive and admission receipts. Its hashes identify the admitted outputs
+before dataset publication. The build's Git revision is unknown. The
 serving-contract reference below is not asserted to identify the entire image.
 
 ## GB300 measurement scope and provenance
@@ -156,7 +174,7 @@ different image, and the reference source commit below does not identify the
 entire captured runtime.
 
 The database selector uses the image hash, while `runtime.version` in the
-unchanged historical sidecars records the package-reported `0.0.0.dev0`.
+dataset sidecars records the package-reported `0.0.0.dev0`.
 That field is collection evidence, not the version to request when loading
 these databases. Do not use the mutable `dev-dsv41` image tag to identify them.
 
@@ -167,12 +185,12 @@ routing. CUDA graphs and fused all-reduce were disabled. Coverage is limited
 to the measured geometry and runtime; these tables do not qualify alternative
 topologies, offload, output equivalence, or general serving accuracy.
 
-All 18 GB300 database file contents are byte-identical copies from AISim commit
+Before publication, all 18 GB300 database files were copied byte for byte from AISim commit
 [`24faa2e263c75c137c091b8e80b7c2d36740b864`](https://github.com/ai-dynamo/aisim/tree/24faa2e263c75c137c091b8e80b7c2d36740b864/data/experimental/deepseek-v41/gb300-silicon/indexer-identity-v2/prefix-refinement),
 under `data/experimental/deepseek-v41/gb300-silicon/indexer-identity-v2/`
 `prefix-refinement/{full,decoder_bounded}/systems/`. Only the SGLang version
 directory names changed from `0.0.0.dev0` to `dev-800cc9adea5b`; the NCCL
-`2.29.7` paths and all measurements and sidecars are unchanged. The archive preserves the
+`2.29.7` paths and all measurements were unchanged. The archive preserves the
 [sampling and collection records](https://github.com/ai-dynamo/aisim/blob/24faa2e263c75c137c091b8e80b7c2d36740b864/data/experimental/deepseek-v41/gb300-silicon/prefix-refinement-v1/README.md)
 and [original prediction input bindings](https://github.com/ai-dynamo/aisim/blob/24faa2e263c75c137c091b8e80b7c2d36740b864/data/experimental/deepseek-v41/prediction-refresh-20260914/silicon/original-input-bindings.json).
 
@@ -181,9 +199,8 @@ changed from 8 to 32 after auditing the captured runtime source. Latency bits
 and all other columns were preserved; this was not a new measurement of loaded
 module dimensions. The
 [derivation and source audit](https://github.com/ai-dynamo/aisim/blob/24faa2e263c75c137c091b8e80b7c2d36740b864/data/experimental/deepseek-v41/gb300-silicon/indexer-identity-v2/README.md)
-bind original and derived table hashes. Collection sidecars retain the original
-producer identities, rather than attributing old measurements to the current
-collector.
+bind original and derived table hashes. The archived collection records
+retain the original producer identities.
 
 The geometry follows SGLang's modified serving contracts at
 [`1aa0e962b206102b7c439a4a0c4981cfec6e87bc`](https://github.com/sgl-project/sglang/tree/1aa0e962b206102b7c439a4a0c4981cfec6e87bc),

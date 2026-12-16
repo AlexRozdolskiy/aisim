@@ -29,7 +29,7 @@ from tools.forward_perf_gate.measurement import (
     redirect_output,
 )
 
-from aisim.sdk.errors import (
+from aisim_core.sdk.errors import (
     EmpiricalNotImplementedError,
     MissingSystemFlopsError,
     PerfDataNotAvailableError,

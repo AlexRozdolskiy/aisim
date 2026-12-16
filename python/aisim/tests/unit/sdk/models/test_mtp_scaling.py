@@ -12,9 +12,9 @@ Tests that verify:
 
 import pytest
 
-from aisim.sdk import common, models
-from aisim.sdk import config as sdk_config
-from aisim.sdk.utils import HuggingFaceDownloadError
+from aisim_core.sdk import common, models
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.utils import HuggingFaceDownloadError
 
 pytestmark = pytest.mark.unit
 
@@ -38,7 +38,7 @@ class TestMTPScaling:
 
         Formula: (nextn + num_layers) / num_layers
         """
-        from aisim.sdk.models import mtp_scale_factor
+        from aisim_core.sdk.models import mtp_scale_factor
 
         assert mtp_scale_factor(0, 64) == 1.0
         assert mtp_scale_factor(2, 64) == pytest.approx((2 + 64) / 64)

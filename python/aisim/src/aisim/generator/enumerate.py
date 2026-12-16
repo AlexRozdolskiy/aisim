@@ -26,13 +26,13 @@ from aisim.generator.naive import (
     _get_system_config,
 )
 from aisim.generator.rendering.engine import render_backend_templates
-from aisim.sdk import common
-from aisim.sdk.models import check_is_moe
-from aisim.sdk.utils import (
+from aisim_core.sdk import common
+from aisim_core.sdk.models import check_is_moe
+from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
+from aisim_core.sdk.utils import (
     enumerate_parallel_config,
     get_model_config_from_model_path,
 )
-from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
 
 logger = logging.getLogger(__name__)
 
@@ -388,7 +388,7 @@ def enumerate_profiling_configs(
         enable_wideep: DEPRECATED name, kept for API compatibility. Only
             widens the multi-node enumeration breadth here (which parallel
             lists get enumerated); it selects no modeling path — the SDK's
-            ``enable_wideep`` task flags are deprecated and ignored, with
+            ``enable_wideep`` flags are deprecated and ignored, with
             large-EP participation decided per config from perf-data
             coverage. For MoE models larger than half a node the internal
             VRAM rule below auto-enables it regardless of this argument.

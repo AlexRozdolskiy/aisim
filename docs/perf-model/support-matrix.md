@@ -61,6 +61,26 @@ marks every row of this checkpoint `FAIL` with `ENCODER_UNSUPPORTED`,
 because the export declares a vision encoder that AISim does not
 model; the SDK tests cover the text path.
 
+Nemotron shortcut checkpoints that declare `Nemotron4ForConditionalGeneration`
+(vLLM `nemotron_shortcut`) build from the nested `text_config`. AISim reads
+the layer kinds — gated delta product (GDP) mixers, attention (sparse, with a
+128-dim indexer, when the config sets `index_topk`), dense MLP and shortcut
+latent MoE — and `tie_word_embeddings`, which vLLM requires `text_config` to declare.
+On vLLM, AISim computes attention KV per token and resident weights on one rank, with routed
+experts in BF16 or MXFP8 as the checkpoint declares them; the configured
+`moe_quant_mode` does not change resident weights. On vLLM it has no operation graph:
+`op_level` estimation is refused, so time Nemotron shortcut with
+`fpm_regression` or `fpm_learned`. The GDP state per request and, with sparse
+attention, the indexer keys per token are not derived, so token capacity from
+a memory budget is refused. Supply an FPM profile with measured resources, or
+for replay set `kv_cache.capacity.blocks`, `kv_cache.bytes_per_token`
+(attention K/V plus any indexer keys) and the
+[state cache](../replay/engine/kv-cache.md#state-cache).
+On vLLM, vision and the MTP layers are not modeled. TensorRT-LLM provides an
+`op_level` graph for GDP, NVSA, shortcut latent MoE, BF16 MTP and Pixtral ViT.
+It also sizes per-rank KV, index and GDP state and MTP scratch, including through
+`estimate_state_cache(..., backend="trtllm")`.
+
 The bundled `nvidia/Qwen3.5-397B-A17B-NVFP4-V2` export has the same text
 configuration as `nvidia/Qwen3.5-397B-A17B-NVFP4` and a different
 quantization recipe. Its routed experts are NVFP4. Its Gated DeltaNet (GDN)
@@ -109,7 +129,7 @@ defines coverage and the 0.9 publication gate.
 
 | Path | Power support |
 | --- | --- |
-| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay, unified prediction and recommendation, and the legacy CLI publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
+| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay and unified prediction and recommendation publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
 | `fpm_interpolation`, SOL or direct method, schema-8 vLLM self-benchmark table: AIC-compatible static, aggregated and disaggregated paths without EPD | Numeric watts at coverage of at least 0.9. Checked by synthetic contract tests only; not yet qualified against measured power. |
 | Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation`, `estimate_forward_pass_time_ms()` iteration queries | Latency only. |

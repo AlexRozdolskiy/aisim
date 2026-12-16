@@ -63,6 +63,7 @@ pub(crate) struct ReplayReadyArrival<Metadata> {
     pub(crate) metadata: Metadata,
     pub(crate) replay_hashes: Option<ReplayRequestHashes>,
     pub(crate) session_id: Option<String>,
+    pub(crate) synthetic_session_id: bool,
     pub(crate) turn_index: Option<usize>,
 }
 
@@ -76,6 +77,7 @@ impl<Metadata> ReplayReadyArrival<Metadata> {
             play_id: self.play_id,
             dispatched_at_ms: self.dispatched_at_ms,
             session_id: self.session_id,
+            synthetic_session_id: self.synthetic_session_id,
             turn_index: self.turn_index,
         }
     }
@@ -557,6 +559,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
                         metadata: Metadata::from_hashes(None),
                         replay_hashes: None,
                         session_id,
+                        synthetic_session_id: false,
                         turn_index,
                     }));
                 }
@@ -584,6 +587,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
                         metadata: Metadata::from_hashes(metadata_hashes),
                         replay_hashes,
                         session_id,
+                        synthetic_session_id: ready.synthetic_session_id,
                         turn_index,
                     })
                 })
@@ -640,6 +644,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
                             metadata: Metadata::from_hashes(metadata_hashes),
                             replay_hashes,
                             session_id,
+                            synthetic_session_id: ready.synthetic_session_id,
                             turn_index,
                         })
                     })
@@ -684,6 +689,7 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             metadata: Metadata::from_hashes(None),
             replay_hashes: None,
             session_id,
+            synthetic_session_id: false,
             turn_index,
         }
     }

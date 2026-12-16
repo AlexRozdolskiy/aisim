@@ -11,13 +11,13 @@ is triton, so without a per-architecture default the older kernel's rows answer 
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.attention_lanes import (
+from aisim_core.sdk import common
+from aisim_core.sdk.attention_lanes import (
     ATTENTION_BACKEND_CHOICES,
     resolve_attention_lane_order,
     resolve_attention_override_lanes,
 )
-from aisim.sdk.errors import UnsupportedAttentionBackendError
+from aisim_core.sdk.errors import UnsupportedAttentionBackendError
 
 pytestmark = pytest.mark.unit
 

@@ -8,10 +8,9 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import aisim_core
-from aisim.sdk import common, config, engine
-from aisim.sdk.models import get_model
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config, engine
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.utils import _get_model_config_path
 
 # Both public-model tests disable the shared layer, so every table they touch must exist
 # under the queried version itself. The 2026-10 and 2026-11 campaigns (vLLM 0.30.0 and
@@ -58,7 +57,7 @@ def test_trtllm_without_a_qualified_skip_producer_retains_all_full():
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_public_model_preserves_equivalent_regex_projection_exclusions(tmp_path):
-    raw = json.loads((Path(aisim_core.__file__).parent / "model_configs/zai-org--GLM-5.2-FP8_config.json").read_text())
+    raw = json.loads((_get_model_config_path() / "zai-org--GLM-5.2-FP8_config.json").read_text())
     latencies = []
     for index, suffix in enumerate(("", "$")):
         checkpoint = tmp_path / str(index)

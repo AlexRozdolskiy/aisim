@@ -4,7 +4,7 @@
 //! GEMM family perf tables: gemm, compute_scale, scale_matrix.
 //!
 //! Mirrors the SILICON-mode query algorithm of
-//! `aisim.sdk.operations.gemm.GEMM._query_*_table`. SOL / EMPIRICAL
+//! `aisim_core.sdk.operations.gemm.GEMM._query_*_table`. SOL / EMPIRICAL
 //! / HYBRID modes layer formulaic fallbacks on top of these queries; they
 //! live with the operator code in `operators/gemm.rs`.
 //!

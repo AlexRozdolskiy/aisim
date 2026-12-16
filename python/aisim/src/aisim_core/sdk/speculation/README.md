@@ -9,53 +9,19 @@ Speculation adds draft operations and widens target verification. The performanc
 
 This package supports `ngram`, `eagle3`, `dflash`, `dspark`, `draft_model`, and `mtp`. Draft schemes require their checkpoint configuration; n-gram drafting has no draft network, weights, or KV cache. `dense_draft.py` contains shared draft geometry rather than a separate registered scheme.
 
-## Estimate command
+## Configuration
 
-The compatibility command shipped in the `aisim` wheel accepts `--spec-method`, `--spec-num-draft-tokens`, `--spec-accepted-tokens`, and, for a separate checkpoint, `--spec-draft-model-path`:
-
-```bash
-aiconfigurator cli estimate \
-  --model-path Qwen/Qwen3-8B \
-  --system h100_sxm --backend vllm --backend-version current \
-  --estimate-mode static_gen --isl 64 --osl 128 --batch-size 8 \
-  --gemm-quant-mode bfloat16 --kvcache-quant-mode bfloat16 \
-  --fmha-quant-mode bfloat16 \
-  --spec-method ngram --spec-num-draft-tokens 3 \
-  --spec-accepted-tokens 1.5
-```
-
-Here `1.5` is an illustrative acceptance assumption. The target verifies four tokens per request and the expected output progress is 2.5 tokens per iteration. N-gram requires `trigger_rate=1.0`; mixed drafted and draft-less rounds are rejected until weighted round costs are supported.
-
-Non-MTP schemes support `agg`, `static`, `static_ctx`, and `static_gen` estimates. MTP retains the existing `nextn`/`nextn_accepted` behavior, including disaggregated estimates. The unified `aisim predict` and `aisim recommend` commands do not acquire speculative configuration through this migration.
-
-## Python and task configuration
+Core SDK callers configure `ModelConfig(speculation=SpeculationConfig(...))`, which selects the scheme and its draft length:
 
 ```python
-from aisim.legacy_cli.api import cli_estimate
-
-result = cli_estimate(
-    mode="static_gen",
-    model_path="Qwen/Qwen3-8B",
-    system_name="h100_sxm",
-    backend_name="vllm",
-    backend_version="current",
-    isl=64,
-    osl=128,
-    batch_size=8,
-    gemm_quant_mode="bfloat16",
-    kvcache_quant_mode="bfloat16",
-    fmha_quant_mode="bfloat16",
-    speculative={
-        "method": "ngram",
-        "params": {"num_speculative_tokens": 3},
-        "accepted_tokens": 1.5,
-    },
-)
+speculation = SpeculationConfig(kind="ngram", params={"num_speculative_tokens": 3})
 ```
 
-The same `speculative` mapping can be supplied to an aggregate `Task` or its experiment YAML. Non-MTP schemes are rejected for disaggregated, AFD, and EPD tasks. `accepted_tokens` must be finite and between zero and the configured draft count. Explicit MTP uses `params: {depth: N}` and is equivalent to `nextn=N` with the same acceptance assumption. Do not combine an active legacy MTP configuration with a speculative block.
+With three draft tokens the target verifies four tokens per request. N-gram, EAGLE-3, and standalone-draft schemes use `num_speculative_tokens`; DFlash and DSpark use `num_draft_tokens`; MTP uses `depth`. N-gram requires `trigger_rate=1.0`; mixed drafted and draft-less rounds are rejected until weighted round costs are supported. The model exposes the resulting scheme and verification width. Model construction snapshots the speculation inputs; changing the caller's configuration requires building a new model.
 
-Core SDK callers configure `ModelConfig(speculation=SpeculationConfig(...))`. N-gram, EAGLE-3, and standalone-draft schemes use `num_speculative_tokens`; DFlash and DSpark use `num_draft_tokens`; MTP uses `depth`. The model exposes the resulting scheme and verification width. Model construction snapshots the speculation inputs; changing the caller's configuration requires building a new model. Core timing APIs return iteration cost; applying accepted-token progress is the upper layer's responsibility.
+Core timing APIs return iteration cost; applying accepted-token progress is the caller's responsibility. The scheme's `expected_progress(accepted_tokens)` gives the output tokens per iteration: with an illustrative acceptance assumption of `1.5`, the n-gram example above progresses 2.5 tokens per iteration, and an aggregate estimate takes that value as `decode_tokens_per_iteration` of `run_agg`.
+
+Non-MTP schemes support `run_agg` and the `static`, `static_ctx`, and `static_gen` modes of `run_static`. MTP retains the existing `nextn` behavior. The unified `aisim predict` and `aisim recommend` commands do not acquire speculative configuration through this migration.
 
 Standalone drafts support registry model families, including MoE, subject to their existing backend and performance-data coverage requirements. Draft TP defaults to target TP and can be set with `params.draft_tp_size`; expert TP follows draft TP, while the existing configuration resolver derives expert parallelism. Each draft step repeats the native generation graph, including composite operations, while reusing the same weights and prefill graph.
 

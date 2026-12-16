@@ -4,8 +4,8 @@
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import LoadedOpData
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import LoadedOpData
 
 pytestmark = pytest.mark.unit
 
@@ -148,9 +148,9 @@ def test_supported_quant_modes_admit_fp8_static_from_its_own_rows_with_scale_mat
 
 
 @pytest.mark.parametrize("strict_provenance", [False, True])
-def test_fp8_static_parquet_rows_reach_the_listing_and_validate(tmp_path, monkeypatch, strict_provenance):
+def test_fp8_static_parquet_rows_reach_the_listing(tmp_path, monkeypatch, strict_provenance):
     """Final consumer of a table with fp8_static rows: a parquet file goes
-    through the engine table view to the GEMM listing and to Task.validate().
+    through the engine table view to the GEMM listing.
     Synthetic systems root: the public b200_sxm spec with its own data folder
     that holds only bfloat16 and fp8_static GEMM rows plus fp8 scale_matrix
     rows (invented latencies). There is no fp8 GEMM row and no compute_scale
@@ -161,7 +161,6 @@ def test_fp8_static_parquet_rows_reach_the_listing_and_validate(tmp_path, monkey
     import pyarrow.parquet as pq
     import yaml
 
-    from aisim.sdk.task_v2 import Task
     from aisim_core.sdk import perf_database as pdb
 
     shutil.copy(pdb.get_systems_paths()[0] + "/b200_sxm.yaml", tmp_path / "b200_sxm.yaml")
@@ -202,24 +201,6 @@ def test_fp8_static_parquet_rows_reach_the_listing_and_validate(tmp_path, monkey
         db = pdb.get_database("b200_sxm", "vllm", "0.30.0", database_mode="SILICON")
         assert db.supported_quant_mode["gemm"] == ["bfloat16", "fp8_static"]
         assert common.GEMMQuantMode.fp8_static in db._gemm_data  # the rows passed the engine table view
-
-        def task(quant, mode, policy=None):
-            return Task(
-                serving_mode="agg",
-                model_path="meta-llama/Meta-Llama-3.1-8B",
-                system_name="b200_sxm",
-                backend_name="vllm",
-                backend_version="0.30.0",
-                gemm_quant_mode=quant,
-                database_mode=mode,
-                transfer_policy=policy,
-            )
-
-        task(common.GEMMQuantMode.fp8_static, "SILICON").validate()
-        # fp8_static rows are no transfer donor: fp8 needs XPROFILE from bfloat16.
-        with pytest.raises(ValueError, match="Unsupported gemm quant mode 'fp8'"):
-            task(common.GEMMQuantMode.fp8, "HYBRID", "balanced").validate()
-        task(common.GEMMQuantMode.fp8, "HYBRID").validate()
     finally:
         pdb.set_systems_paths(previous)
 

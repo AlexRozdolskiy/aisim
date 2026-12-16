@@ -6,13 +6,24 @@ SPDX-License-Identifier: Apache-2.0
 # AISim
 
 AISim predicts LLM serving behavior and searches for deployment
-configurations offline, without bringing up a GPU serving cluster. The Python
+configurations without bringing up a GPU serving cluster. The Python
 package includes the simulation engine, performance estimator and profiles,
 Replay, Sweeper, and deployment generation through the generator API.
 
 [Website](https://ai-dynamo.org/aisim/) ·
 [Repository](https://github.com/ai-dynamo/aisim) ·
 [CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/reference/cli.md)
+
+The wheel includes hardware definitions. Before working offline, cache
+the operation tables from Hugging Face. They include the
+[DeepSeek-V4.1 SILICON profiles](https://github.com/ai-dynamo/aisim/blob/main/python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+you plan to use.
+
+## External materials notice and disclaimer
+
+Before the first remote model configuration or dataset request, the CLI and Python API write this notice to standard error once per process. Local reads and AISim cache hits do not trigger it.
+
+**NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials. Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.**
 
 ## Install
 
@@ -143,22 +154,19 @@ Estimator coverage is separate from serving-accuracy and deployment validation.
 Use the published evidence for your workload and verify deployment choices with
 real benchmarks.
 
-## Legacy CLI compatibility
+## Migrating from AIConfigurator
 
-The current AISim wheel provides the legacy `aiconfigurator` command.
-It will be removed in a later AISim release, after the workflows retained in AISim
-have verified replacements in the unified `aisim` CLI or generator API. Unsupported
-workflows will be removed without replacements. The migration guide names that
-release before it ships. Use `aisim` for new prediction and recommendation workflows. The
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the wheel installs no `aiconfigurator` command. Use `aisim` for prediction and
+recommendation workflows. The
 [migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md)
-explains replacements and remaining differences; the
-[legacy CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/cli.md)
-documents retained commands.
+maps each AIC command to its replacement and lists the workflows that have
+none.
 
 The canonical Python imports are `aisim` and `aisim_core`. AISim
 0.13.0 removes the `aiconfigurator` and `aiconfigurator_core` import namespaces;
 see the [Python source migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md#python-imports-and-resources)
-for replacement imports. The legacy executable remains available as described above.
+for replacement imports.
 
 When upgrading from standalone AIConfigurator, remove the old distributions first
 so that AISim owns the installed files:

@@ -3,14 +3,20 @@
 
 """Architecture tests for the Gemma 4 vision tower and language adapter."""
 
+import json
 from copy import deepcopy
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.models import get_model
-from aisim.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
+from aisim_core.sdk import common, config, perf_database
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.utils import (
+    _load_pre_downloaded_hf_config,
+    _parse_hf_config_json,
+    get_model_config_from_model_path,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -320,3 +326,48 @@ class TestGemma4VisionRuntime:
         assert captured["s"] == 280
         assert captured["imbalance_correction_scale"] == 1.25
         assert captured["visual_block_upper_triangle"] is True
+
+
+@pytest.mark.parametrize(("backend", "map_only"), [("sglang", False), ("vllm", False), ("vllm", True)])
+@pytest.mark.parametrize("version", ["previous", "current"])
+def test_gemma_single_point_uses_the_selected_release(tmp_path, version, backend, map_only):
+    """A config that spells the global-attention shape per layer prices like the released one."""
+    document = _load_pre_downloaded_hf_config("google/gemma-4-26B-A4B")
+    text = document["text_config"]
+    runtime = config.RuntimeConfig(batch_size=1, isl=128, osl=8, ttft=2000, tpot=1000)
+    database = perf_database.get_database_view("gb300", backend, version, allow_missing_data=True, database_mode="SOL")
+    results = []
+    for shape in ("released", "explicit"):
+        directory = tmp_path / shape
+        directory.mkdir()
+        if shape == "explicit":
+            text["per_layer_config"] = {
+                str(i): {"num_key_value_heads": text["num_global_key_value_heads"], "head_dim": text["global_head_dim"]}
+                for i, kind in enumerate(text["layer_types"])
+                if kind == "full_attention"
+            }
+            if map_only:
+                del text["global_head_dim"], text["num_global_key_value_heads"]
+        (directory / "config.json").write_text(json.dumps(document))
+        # The checkpoint's own (inferred) BF16 modes on one GB300 GPU.
+        model_config = config.ModelConfig(
+            tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=1,
+            gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+            moe_quant_mode=common.MoEQuantMode.bfloat16,
+            kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+            fmha_quant_mode=common.FMHAQuantMode.bfloat16,
+            system="gb300",
+            num_gpus_per_node=4,
+            _gemm_quant_mode_is_explicit=False,
+        )
+        model = get_model(str(directory), model_config, backend, database=database)
+        point = (
+            get_backend(backend, "gb300", system_spec=database.system_spec)
+            .run_agg(model, database, runtime, ctx_tokens=BaseBackend.effective_prefill_isl(str(directory), runtime))
+            .get_result_dict()
+        )
+        assert point["ttft"] > 0 and point["tpot"] > 0
+        results.append((point["ttft"], point["tpot"], point["memory"]))
+    assert results[0] == results[1]

@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -66,7 +71,7 @@ class _FakeTask:
                 setattr(self, f"{role}_backend_version", "0.5.14")
 
     def iter_parallel(self, _role):
-        # Production Task.iter_parallel() yields mutable lists.  The matrix
+        # Production MatrixTask.iter_parallel() yields mutable lists.  The matrix
         # planner must normalize them before deduplicating topologies.
         return iter([[2, 1, 1, 1, 2, 1]])
 
@@ -539,3 +544,56 @@ def test_result_outputs_are_deterministic_while_run_metrics_remain_separate(tmp_
 def test_probe_workload_rejects_invalid_prefix():
     with pytest.raises(ValueError, match="prefix"):
         ProbeWorkload(isl=128, prefix=129).validate()
+
+
+@pytest.mark.parametrize("inventory_only", [False, True], ids=["current-harness", "pre-sdk-removal-harness"])
+def test_harness_imports_real_inventory_and_discovers_combinations(tmp_path, monkeypatch, inventory_only):
+    root = Path(__file__).resolve().parents[5]
+    monkeypatch.syspath_prepend(str(root))
+    spec = importlib.util.spec_from_file_location("release_fpe", root / "scripts/fpe/run_release_fpe.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    destination = release.prepare_harness(root, tmp_path / "harness")
+    # Discovery reads directory metadata only. No operation measurements or
+    # model downloads are needed to check the copied inventory's real imports.
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "b200_sxm.yaml").write_text("data_dir: data/b200_sxm\n")
+    for backend in ("vllm", "sglang", "trtllm"):
+        version = systems / "data/b200_sxm/gemm" / backend / "1.0"
+        version.mkdir(parents=True)
+        (version / "inventory.fixture").touch()
+    if inventory_only:
+        # Pre-removal tooling copies only these three source modules. Keep its
+        # contract independent of prepare_harness's current helper-file list.
+        for path in (destination / "tools/support_matrix").glob("*.py"):
+            if path.name not in {
+                "__init__.py",
+                "support_matrix.py",
+                "fpe_support_matrix.py",
+                "generate_fpe_support_matrix.py",
+            }:
+                path.unlink()
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from aisim_core.sdk import perf_database\n"
+            "perf_database.set_systems_paths([sys.argv[1]])\n"
+            "from tools.support_matrix.support_matrix import SupportMatrix, a2a_covers_parallel\n"
+            "from tools.support_matrix import generate_fpe_support_matrix, fpe_support_matrix\n"
+            "combinations = SupportMatrix().generate_combinations()\n"
+            "assert combinations and all(len(cell) == 4 for cell in combinations)\n"
+            "assert {(s, b) for _, s, b, _ in combinations} == "
+            "{('b200_sxm', b) for b in ('vllm', 'sglang', 'trtllm')}\n"
+            "assert a2a_covers_parallel({(8, 1)}, framework='vllm', comm_backend='deepep_ll', "
+            "moe_ep_size=16, expected_nodes=2, gpus_per_node=8)\n",
+            str(systems),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(destination)},
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr

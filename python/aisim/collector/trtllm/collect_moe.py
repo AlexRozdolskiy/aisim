@@ -29,10 +29,12 @@ from collector.case_generator import get_common_moe_test_cases, get_moe_quantiza
 from collector.helper import (
     EXIT_CODE_RESTART,
     FIRST_POINT_WARMUP_SECONDS,
+    MODEL_CONFIG_FETCH_HINT,
     balanced_logits,
     benchmark_with_power,
     get_sm_version,
     log_perf,
+    model_config_path,
     power_law_logits_v3,
 )
 from collector.op_plans import plan_cases
@@ -113,10 +115,13 @@ def _declared_moe_routing(model_name: str):
 
 
 def _packaged_model_config(model_name: str) -> dict:
-    """The checked-in HF config of ``model_name`` (its text sub-config for VLM wrappers)."""
-    config_path = _MODEL_CONFIG_ROOT / f"{model_name.replace('/', '--')}_config.json"
+    """The checked-in, or downloaded, HF config of ``model_name`` (its text sub-config for VLM wrappers)."""
+    config_path = Path(model_config_path(model_name, directory=_MODEL_CONFIG_ROOT))
     if not config_path.exists():
-        raise FileNotFoundError(f"missing packaged model config for TRT-LLM MoE case {model_name!r}: {config_path}")
+        raise FileNotFoundError(
+            f"missing packaged model config for TRT-LLM MoE case {model_name!r}: {config_path}. "
+            f"{MODEL_CONFIG_FETCH_HINT}"
+        )
     with config_path.open() as config_file:
         config = json.load(config_file)
     return config.get("text_config", config)

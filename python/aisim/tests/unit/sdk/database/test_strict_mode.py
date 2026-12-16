@@ -33,9 +33,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.operations.base import resolve_op_data_path
-from aisim.sdk.perf_database import (
+from aisim_core.sdk import common
+from aisim_core.sdk.operations.base import resolve_op_data_path
+from aisim_core.sdk.perf_database import (
     _STRICT_VALIDATED_REQUESTS,
     PerfDatabase,
     _new_database_dict,

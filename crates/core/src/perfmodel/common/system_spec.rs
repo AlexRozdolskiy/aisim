@@ -6,7 +6,7 @@
 
 //! Typed system hardware spec parsed from `python/aisim/src/aisim_core/systems/*.yaml`.
 //!
-//! Mirrors `aisim.sdk.system_spec.SystemSpec`. The Python type
+//! Mirrors `aisim_core.sdk.system_spec.SystemSpec`. The Python type
 //! subclasses `dict`; the Rust port uses a typed struct because every
 //! downstream consumer here needs typed field access. The on-disk YAML schema
 //! is the contract; struct layout follows the YAML shape one-to-one.

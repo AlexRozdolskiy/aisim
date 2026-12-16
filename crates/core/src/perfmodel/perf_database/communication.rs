@@ -4,7 +4,7 @@
 //! Communication perf tables: custom_allreduce + NCCL + OneCCL.
 //!
 //! Mirrors the SILICON paths of
-//! `aisim.sdk.operations.communication.{CustomAllReduce, NCCL}._query_*_table`.
+//! `aisim_core.sdk.operations.communication.{CustomAllReduce, NCCL}._query_*_table`.
 //! P2P latency is computed analytically by the operator layer from
 //! `SystemSpec` fields, not from a CSV, so there's no `P2PTable` here.
 //!
@@ -1186,8 +1186,8 @@ mod tests {
     ///
     /// ```text
     /// PYTHONPATH=src python3 -c "
-    /// from aisim.sdk.perf_database import PerfDatabase
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.perf_database import PerfDatabase
+    /// from aisim_core.sdk import common
     /// db = PerfDatabase('b200_sxm','vllm','0.19.0',
     ///                   systems_root='python/aisim/src/aisim_core/systems', database_mode='SOL')
     /// for msg in [384, 1073741824, 64]:

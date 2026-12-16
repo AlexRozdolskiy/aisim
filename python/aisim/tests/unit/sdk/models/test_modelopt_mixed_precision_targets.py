@@ -13,11 +13,10 @@ linear module without an entry unquantized. An ancestor key quantizes nothing.
 nvidia/GLM-5.3-NVFP4 lists only its three dense FP8 MLP layers and the NVFP4
 routed experts, so its attention, indexer and shared experts run BF16.
 
-Synthetic fixtures use the packaged GLM-5.2-NVFP4 / DeepSeek-V3 geometry
-with a generated ModelOpt header shaped like that export. The packaged
-nvidia/GLM-5.3-NVFP4 itself is an unmodified copy of the upstream export at
-e3b8f9f2 (model_configs/GLM53_NVFP4_PROVENANCE.md); the graph and SILICON
-tests run on both.
+Synthetic fixtures use the GLM-5.2-NVFP4 / DeepSeek-V3 geometry with a
+generated ModelOpt header shaped like that export. The nvidia/GLM-5.3-NVFP4
+configuration the tests read is an unmodified copy of the upstream export at
+e3b8f9f2; the graph and SILICON tests run on both.
 """
 
 from __future__ import annotations
@@ -25,24 +24,24 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from tools.support_matrix.support_matrix import MatrixTask
 
-import aisim_core
-from aisim.sdk.task_v2 import Task
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine, perf_database
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.models import deepseek_v32, get_model
 from aisim_core.sdk.models import helpers as H
 from aisim_core.sdk.models.deepseek_v32 import _dense_mlp_groups
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
+from tests.private_configs import available_models
 
 pytestmark = pytest.mark.unit
 
-_CONFIGS = Path(aisim_core.__file__).parent / "model_configs"
+# The directory the loader reads: Full CI restores there the configurations AISim does not distribute.
+_CONFIGS = Path(str(_get_model_config_path()))
 _GLM_BASE = "nvidia--GLM-5.2-NVFP4"
 _DSV3_BASE = "deepseek-ai--DeepSeek-V3"
 _PACKAGED = "nvidia/GLM-5.3-NVFP4"
@@ -522,16 +521,35 @@ class TestDeepSeekFamily:
         explicit = _build(path, "sglang", tp_size=8, moe_ep_size=8, gemm_quant_mode=NVFP4)
         assert explicit._shared_expert_quant_mode is NVFP4
 
-    def test_task_attention_identity_follows_the_listing(self, tmp_path):
-        mixed = get_model_config_from_model_path(self._export(tmp_path / "mixed"))["raw_config"]
-        unlisted = get_model_config_from_model_path(self._export(tmp_path / "unlisted", attention=()))["raw_config"]
+    def test_planner_attention_identity_follows_the_listing(self, tmp_path, monkeypatch):
+        """Mixed attention projections bypass the profiled MLA module row, so the planner judges
+        FMHA capability on the granular table; a uniform listing keeps the module table."""
+        tables = []
+        real = perf_database.context_fmha_supported_modes
 
-        def identity_mixed(raw):
-            task = SimpleNamespace(_raw_config=raw, _role_attr=lambda role, name: NVFP4)
-            return Task._attention_quant_identity_mixed(task, "agg")
+        def capture(database, table, *args, **kwargs):
+            tables.append(table)
+            return real(database, table, *args, **kwargs)
 
-        assert identity_mixed(mixed) is True
-        assert identity_mixed(unlisted) is False
+        monkeypatch.setattr(perf_database, "context_fmha_supported_modes", capture)
+
+        def capability_tables(path):
+            tables.clear()
+            MatrixTask(
+                serving_mode="agg",
+                model_path=path,
+                system_name="gb200",
+                backend_name="sglang",
+                backend_version=perf_database.get_latest_database_version(system="gb200", backend="sglang"),
+                total_gpus=8,
+                database_mode="SILICON",
+                transfer_policy=None,
+            )
+            return set(tables)
+
+        mixed = capability_tables(self._export(tmp_path / "mixed"))
+        assert "context_mla_granular" in mixed and "context_mla" not in mixed
+        assert "context_mla" in capability_tables(self._export(tmp_path / "unlisted", attention=()))
 
     def test_guard_applies_to_the_family(self, tmp_path):
         path = self._export(tmp_path, dense_algo="FP8")
@@ -573,12 +591,7 @@ def test_packaged_targets_only_checkpoints_are_reviewed():
     scope, so the other predictions here do not move. A new member needs the
     same review.
     """
-    in_scope = {}
-    for path in sorted(DefaultHFModels):
-        info = get_model_config_from_model_path(path)
-        if H.modelopt_mixed_precision_targets(info["raw_config"]) is not None:
-            in_scope[path] = H._architecture_to_model_family(info["architecture"])
-    assert in_scope == {
+    reviewed = {
         _PACKAGED: "DEEPSEEKV32",
         "nvidia/MiniMax-M3-NVFP4": "MINIMAXM3",
         "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4": "NEMOTRONH",
@@ -587,6 +600,13 @@ def test_packaged_targets_only_checkpoints_are_reviewed():
         "nvidia/Qwen3.6-27B-NVFP4": "QWEN35",
         "nvidia/Qwen3.6-35B-A3B-NVFP4": "QWEN35",
     }
+    in_scope = {}
+    # AISim distributes no model configuration: a supported model counts where its file was restored.
+    for path in sorted(available_models(DefaultHFModels)):
+        info = get_model_config_from_model_path(path)
+        if H.modelopt_mixed_precision_targets(info["raw_config"]) is not None:
+            in_scope[path] = H._architecture_to_model_family(info["architecture"])
+    assert in_scope == {path: reviewed[path] for path in available_models(reviewed)}
 
 
 _SILICON_SYSTEMS = ("b200_sxm", "b300_sxm", "gb200", "gb300")

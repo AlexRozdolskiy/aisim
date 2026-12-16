@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aisim.sdk.perf_database import _load_collection_meta_yaml
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.sdk.perf_database import _load_collection_meta_yaml
 
 pytestmark = pytest.mark.unit
 

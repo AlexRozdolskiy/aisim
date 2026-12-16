@@ -24,7 +24,7 @@
   "phase": "single-step decode",
   "price": "Per-rank union of graph all-reduce intervals minus overlap with other graph activity. Median across TP ranks per seed, then median across seeds.",
   "lookup": "Linear in past tokens per request inside the exact measured graph batch. No extrapolation.",
-  "generation_inventory_sha256": "b15f5c2fbdcd316e796f23bfa24576e3673de02b66835250d3530deecf305ff3",
+  "generation_inventory_sha256": "fab8a5c8ee1c9a0f359bff094715aba96179d8e1f9ebb040edd09864682c6c84",
   "source_receipt_sha256": "81050baf37c355124d4ec7c2273c49f593ac8198916dead39eeda12c15e63651",
   "rows": [
     {

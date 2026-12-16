@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import pytest
 
-import aisim.sdk.common as common
-import aisim.sdk.operations as ops
-from aisim.sdk import config as cfgmod
-from aisim.sdk.utils import enumerate_parallel_config
+import aisim_core.sdk.common as common
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk import config as cfgmod
+from aisim_core.sdk.utils import enumerate_parallel_config
 
 pytestmark = pytest.mark.unit
 
@@ -68,7 +68,7 @@ def test_moe_width_validation_includes_cp():
 
 def test_model_width_assert_includes_cp():
     # MoE model __init__ asserts tp*cp*dp == moe_tp*moe_ep; cp=4 vs moe_ep=8 -> mismatch.
-    from aisim.sdk.models.gemma4 import Gemma4MixModel
+    from aisim_core.sdk.models.gemma4 import Gemma4MixModel
 
     with pytest.raises(AssertionError):
         Gemma4MixModel(
@@ -106,19 +106,6 @@ def test_enumerate_non_cp_is_six_tuple_cp_one():
         backend=common.BackendName.sglang,
     )
     assert r and all(len(c) == 6 and c[5] == 1 for c in r)
-
-
-def test_default_cp_list_auto_sweep_policy():
-    # Capability-derived: any family whose class supports_cp on sglang auto-sweeps.
-    from aisim.sdk.task_v2 import _default_cp_list_for
-
-    for fam in ("DEEPSEEKV32", "DEEPSEEKV4", "LLAMA", "GPT", "MOE", "GEMMA4MIX", "HYBRIDMOE"):
-        assert _default_cp_list_for(fam, "sglang") == [1, 2, 4, 8], fam
-    # CP only on sglang -> non-sglang backends never sweep.
-    assert _default_cp_list_for("DEEPSEEKV32", "trtllm") == [1]
-    assert _default_cp_list_for("LLAMA", "trtllm") == [1]
-    # Unknown / non-CP family falls back to [1].
-    assert _default_cp_list_for("NOT_A_REAL_FAMILY", "sglang") == [1]
 
 
 def test_enumerate_dense_cp_sweep():
@@ -182,7 +169,7 @@ def test_enumerate_cp_rejected_on_non_sglang():
 
 
 def test_cp_kv_memory_divisor():
-    from aisim.sdk.models.llama import LLAMAModel
+    from aisim_core.sdk.models.llama import LLAMAModel
 
     def _m(cp):
         return LLAMAModel("l", "LLAMA", "LlamaForCausalLM", 4, 32, 8, 128, 4096, 14336, 128256, 131072, _mkcfg(cp), {})
@@ -198,11 +185,11 @@ def test_cp_kv_memory_divisor():
 
 
 def test_supports_cp_matrix():
-    from aisim.sdk.models.deepseek import DeepSeekModel
-    from aisim.sdk.models.gemma4 import Gemma4MixModel
-    from aisim.sdk.models.gpt import GPTModel
-    from aisim.sdk.models.hybrid_moe import HybridMoEModel
-    from aisim.sdk.models.llama import LLAMAModel
+    from aisim_core.sdk.models.deepseek import DeepSeekModel
+    from aisim_core.sdk.models.gemma4 import Gemma4MixModel
+    from aisim_core.sdk.models.gpt import GPTModel
+    from aisim_core.sdk.models.hybrid_moe import HybridMoEModel
+    from aisim_core.sdk.models.llama import LLAMAModel
 
     for cls in (LLAMAModel, GPTModel, DeepSeekModel, Gemma4MixModel, HybridMoEModel):
         assert cls.supports_cp("sglang") is True, cls.__name__
@@ -215,7 +202,7 @@ def test_supports_cp_matrix():
 
 
 def test_gemma4_cp_per_type_allgather_and_zigzag():
-    from aisim.sdk.models.gemma4 import Gemma4MixModel
+    from aisim_core.sdk.models.gemma4 import Gemma4MixModel
 
     m = Gemma4MixModel(
         8,
@@ -257,7 +244,7 @@ def test_gemma4_cp_per_type_allgather_and_zigzag():
 
 
 def test_hybrid_moe_cp_per_type_allgather():
-    from aisim.sdk.models.hybrid_moe import HybridMoEModel
+    from aisim_core.sdk.models.hybrid_moe import HybridMoEModel
 
     m = HybridMoEModel(
         8,

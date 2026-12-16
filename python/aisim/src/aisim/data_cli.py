@@ -191,7 +191,19 @@ def run_fetch(args: argparse.Namespace) -> int:
     saved = load_config(config_path(cache_dir=args.cache_dir))
     repo, revision = resolve_source(args.repo, args.revision, config=saved)
     selection = build_selection(args)
-    payload = _download(selection, args, repo, revision)
+    args.offline = args.offline or hf_model_files.offline_requested()
+    # Xet can log to fd 1 from native code when it cannot open its log file.
+    # Keep those diagnostics out of the CLI's JSON stream, including on failure.
+    sys.stdout.flush()
+    with os.fdopen(os.dup(1), "wb") as result_stream:
+        os.dup2(2, 1)
+        try:
+            payload = _download(selection, args, repo, revision)
+        finally:
+            try:
+                sys.stdout.flush()
+            finally:
+                os.dup2(result_stream.fileno(), 1)
     _emit(payload)
     return 0
 
@@ -256,11 +268,11 @@ def prefetch_model_configs(
 ) -> dict[str, Any]:
     """Cache the Hugging Face metadata files of ``models`` and report each model's outcome.
 
-    A model AISim bundles needs nothing. A gated, denied or missing model is ``skipped`` and an unreachable one
-    ``failed``, both with a reason; neither stops the others. ``--offline`` and ``--dry-run`` open no connection.
+    A model whose configuration is in the model_configs directory needs nothing. A gated, denied or missing model
+    is ``skipped`` and an unreachable one ``failed``, both with a reason; neither stops the others. ``--offline``
+    and ``--dry-run`` open no connection.
     """
-    from aisim_core.sdk.common import DefaultHFModels
-    from aisim_core.sdk.utils import model_files_to_cache, validate_model_files
+    from aisim_core.sdk.utils import _has_pre_downloaded_hf_config, model_files_to_cache, validate_model_files
 
     cache = _model_config_cache(args)
     offline = bool(args.offline) or hf_model_files.offline_requested() or dry_run
@@ -272,7 +284,7 @@ def prefetch_model_configs(
         entry = hf_model_files.prefetch_model(
             model,
             revision=revision,
-            bundled=DefaultHFModels,
+            bundled={model} if _has_pre_downloaded_hf_config(model) else (),
             extra_files=model_files_to_cache,
             check_model=validate_model_files,
             transport=transport,
@@ -495,7 +507,7 @@ def run_clear(args: argparse.Namespace) -> int:
             f"Remove {len(targets)} cached revision(s) and the tables built from them ({_mib(sizes)})"
             f" under {cache.root}"
             + (
-                f", the Hugging Face model-config cache {model_cache} (offline runs of non-bundled models need it)"
+                f", the Hugging Face model-config cache {model_cache} (offline runs need it)"
                 if model_cache in extras
                 else ""
             )

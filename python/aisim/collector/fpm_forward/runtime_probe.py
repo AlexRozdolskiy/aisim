@@ -94,6 +94,17 @@ class RuntimeProbePlan:
         return self.launch["identity"]["gpu"]
 
     @property
+    def system_spec(self) -> dict[str, Any]:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.perf_database import load_system_spec
+
+        # Explicit campaign hardware is frozen in the launch identity. Guided
+        # campaigns without a binding retain the packaged, offline default.
+        if "system_spec" in self.launch:
+            return self.launch["system_spec"]
+        return json.loads(json.dumps(load_system_spec(self.system, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])))
+
+    @property
     def backend(self) -> str:
         return self.launch["identity"]["framework"]
 
@@ -135,6 +146,13 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
             raise ValueError(f"runtime probe requires identity.{name}")
     if identity["framework"] != "vllm" or identity["model_kind"] not in {"dense", "moe"}:
         raise ValueError("runtime probe requires framework=vllm and explicit model_kind=dense|moe")
+    if "system_spec" in launch:
+        from aisim.generator.naive import _get_system_config
+
+        spec = _required_mapping(launch, "system_spec")
+        # Match collection's effective node size, including capacity-only YAML.
+        per_node = _get_system_config(identity["gpu"], system_spec=spec)["gpus_per_node"]
+        spec.setdefault("node", {})["num_gpus_per_node"] = per_node
     if identity["model_revision"].lower() in {"main", "master", "latest", "head"}:
         raise ValueError("runtime probe requires a pinned model revision")
     runtime_version = identity.get("runtime_framework_version")
@@ -309,8 +327,8 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
         raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
     if not isinstance(architecture, str) or not architecture:
         raise ValueError("runtime probe model config requires an architecture")
-    from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
-    from aisim.sdk.utils import _attach_inferred_quant_fields
+    from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+    from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
     inferred = _infer_quant_modes_from_raw_config(_attach_inferred_quant_fields(config), architecture)
     # K3.1's MXFP4 checkpoint describes expert weights only. The audited
@@ -460,6 +478,8 @@ def validate_collection_probe_launch(
     profile,
     generator_overrides,
     phases=None,
+    system_spec=None,
+    probe_context=None,
 ):
     """Bind optional formal instrumentation to the actual collection inputs."""
 
@@ -549,6 +569,18 @@ def validate_collection_probe_launch(
         actual.get("K8sConfig", {}).pop("k8s_image", None)
     if semantic_generator_overrides(wanted) != semantic_generator_overrides(actual):
         raise ValueError("formal collection deployment settings differ from the accepted runtime probe")
+    if (
+        not isinstance(probe_context, dict)
+        or probe_context.get("schema_version") != LAUNCH_SCHEMA
+        or probe_context.get("launch") != launch
+        or probe_context.get("bundle_sha256") != bundle.sha256
+        or "node_layout" not in probe_context
+    ):
+        raise ValueError("formal collection requires the accepted runtime probe context with node layout evidence")
+    if _checked_node_layout(probe_context["node_layout"]) != _node_layout(
+        expected_cell.topology.total_gpus, system_spec
+    ):
+        raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
 
 
 def prepare_collection_observations(plan, root: Path, parent_attempt_id: str):
@@ -604,7 +636,12 @@ def record_collection_observations(
     def verify_context(path: Path) -> None:
         saved = read_json(path)
         expected = launch_context(
-            plan, cell, configuration=configuration, attempt_id=parent_attempt_id, saved_context=saved
+            plan,
+            cell,
+            configuration=configuration,
+            attempt_id=parent_attempt_id,
+            saved_context=saved,
+            resource_manifest=path.parent / runner.FPM_MANIFEST_FILENAME,
         )
         expected.update(collector_attempt_id=cell_attempt_id, cell_id=cell.cell_id)
         if saved != expected:
@@ -686,7 +723,13 @@ def record_collection_observations(
 
 
 def launch_context(
-    plan, cell: FPMCell, *, configuration: str, attempt_id: str, saved_context: dict[str, Any] | None = None
+    plan,
+    cell: FPMCell,
+    *,
+    configuration: str,
+    attempt_id: str,
+    saved_context: dict[str, Any] | None = None,
+    resource_manifest: Path | None = None,
 ) -> dict[str, Any]:
     from .runtime_instrumentation import runtime_binding
 
@@ -710,6 +753,12 @@ def launch_context(
             "schedulers": [{"dp_rank": dp} for dp in range(topology.dp)],
         },
     }
+    if resource_manifest is not None:
+        context["node_layout"] = _rendered_node_layout(topology.total_gpus, resource_manifest)
+    else:
+        system_spec = getattr(plan, "system_spec", None)
+        if system_spec is not None:
+            context["node_layout"] = _node_layout(topology.total_gpus, system_spec)
     if saved_context is not None:
         # Recovery compares the archived attempt's identity. A loader upgrade
         # does not invalidate its ownership or authorize relabeling old imports.
@@ -717,7 +766,185 @@ def launch_context(
             context["instrumentation_binding"] = saved_context["instrumentation_binding"]
         else:
             context.pop("instrumentation_binding")
+        if "node_layout" not in saved_context:
+            context.pop("node_layout", None)
     return context
+
+
+def _node_layout(total_gpus: int, system_spec: dict[str, Any]) -> dict[str, int]:
+    per_node = system_spec.get("node", {}).get("num_gpus_per_node", 8)
+    if type(per_node) is not int or per_node < 1:
+        raise ValueError("runtime probe requires positive node.num_gpus_per_node")
+    nodes = (total_gpus + per_node - 1) // per_node
+    if total_gpus % nodes:
+        raise ValueError("FPM GPUs must divide evenly across nodes")
+    return {"nodes": nodes, "gpus_per_node": total_gpus // nodes}
+
+
+def _rendered_node_layout(total_gpus: int, manifest: Path, *, raw: bytes | None = None) -> dict[str, int]:
+    nodes = runner.fpm_workload_node_count(runner._workload_document(runner._manifest_documents(manifest, raw=raw)))
+    if nodes < 1 or total_gpus % nodes:
+        raise ValueError("accepted runtime probe has invalid rendered node layout")
+    return {"nodes": nodes, "gpus_per_node": total_gpus // nodes}
+
+
+def _checked_node_layout(value) -> dict[str, int]:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"nodes", "gpus_per_node"}
+        or any(type(item) is not int or item < 1 for item in value.values())
+    ):
+        raise ValueError("accepted runtime probe has invalid node layout evidence")
+    return value
+
+
+def probe_node_layout(provenance, root: Path, total_gpus: int) -> dict[str, int]:
+    """Check the accepted attempt's SHA-bound placement, including pre-layout archives."""
+    wanted = None
+    if not provenance["launch_artifacts"]:
+        raise ValueError("accepted runtime probe has no retained node layout; run a fresh probe")
+    for reference in provenance["launch_artifacts"]:
+        context = _read_probe_artifact(root, reference)
+        context_path = contained_file(root, reference["path"])
+        recorded = context.get("node_layout")
+        if recorded is not None:
+            _checked_node_layout(recorded)
+        manifests = [
+            _verified_artifact_snapshot(root, artifact)
+            for artifact in provenance["runtime_artifacts"]
+            if Path(artifact["path"]).name == runner.FPM_MANIFEST_FILENAME
+            and (root / artifact["path"]).is_relative_to(context_path.parent)
+        ]
+        # Older launches have no node-layout field. Their archived render is
+        # the evidence of what ran; today's packaged YAML cannot supply it.
+        if recorded is None and not manifests:
+            raise ValueError("accepted runtime probe has no retained node layout; run a fresh probe")
+        layouts = [] if recorded is None else [recorded]
+        for manifest, raw in manifests:
+            layouts.append(_rendered_node_layout(total_gpus, manifest, raw=raw))
+        if wanted is None:
+            wanted = layouts[0]
+        if any(layout != wanted for layout in layouts):
+            raise ValueError("accepted runtime probe has inconsistent node layout evidence")
+    return wanted
+
+
+def validate_probe_node_layout(provenance, root: Path, system_spec, total_gpus: int) -> None:
+    if probe_node_layout(provenance, root, total_gpus) != _node_layout(total_gpus, system_spec):
+        raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
+
+
+def _canonical_probe_context(root: Path, references, launch) -> dict[str, Any]:
+    """Retain one real phase context for a verified multi-phase attempt."""
+    canonical_phase = collection_phases(launch.get("worker_type"))[0]
+    for reference in references:
+        context = _read_probe_artifact(root, reference)
+        if context.get("phase") == canonical_phase:
+            return context
+    raise ValueError("accepted runtime probe evidence is missing its canonical phase context")
+
+
+def load_collection_probe_context(path: Path, configuration: str) -> dict[str, Any]:
+    """Read a probe context, or recover an older import's SHA-bound rendered placement."""
+    document = read_json(path)
+    if document.get("schema_version") == LAUNCH_SCHEMA:
+        if not isinstance(document.get("launch"), dict):
+            raise ValueError("accepted runtime probe context requires launch facts")
+        if "node_layout" in document:
+            _checked_node_layout(document["node_layout"])
+        index_path = next(
+            (
+                parent / "observations.json"
+                for parent in path.absolute().parents
+                if (parent / "observations.json").is_file()
+            ),
+            None,
+        )
+        if index_path is None:
+            raise ValueError("formal collection requires completed runtime probe evidence")
+        index = read_json(index_path)
+        if index.get("schema_version") != INDEX_SCHEMA:
+            raise ValueError("unsupported runtime observation index schema")
+        entry = index.get("configurations", {}).get(configuration, {})
+        attempts = entry.get("attempts", [])
+        active = entry.get("active_attempt_id")
+        matches = [attempt for attempt in attempts if attempt.get("attempt_id") == active]
+        if len(matches) != 1 or active != document.get("attempt_id"):
+            raise ValueError("accepted runtime probe context does not match its active attempt")
+        attempt = matches[0]
+        from .runtime_instrumentation import load_instrumentation
+
+        root = index_path.parent
+        bundle = load_instrumentation(contained_file(root, attempt["bundle"]["manifest"]))
+        launch = entry["launch"]
+        if "status" not in attempt or attempt.get("status") == "captured":
+            # Historical imported indexes predate the aggregate attempt status.
+            # Formal cohorts use captured/passed rather than completed phases.
+            # Both must pass the import validator's lifecycle, cache and native
+            # attempt bindings before their retained placement can be trusted.
+            from .runtime_observations import validate_observations
+
+            result = validate_observations(index_path, {configuration: launch})[configuration]
+            if result["status"] != "complete":
+                raise ValueError("accepted runtime probe evidence is incomplete: " + "; ".join(result["diagnostics"]))
+            contexts = result["provenance"]["launch_artifacts"]
+            artifacts = result["provenance"]["runtime_artifacts"]
+        else:
+            phases = attempt.get("phases", {})
+            if (
+                attempt.get("status") != "completed"
+                or attempt["bundle"]["sha256"] != bundle.sha256
+                or set(phases) != set(collection_phases(launch.get("worker_type")))
+            ):
+                raise ValueError("accepted runtime probe evidence is incomplete")
+            contexts, artifacts = [], []
+            for name, phase in phases.items():
+                if phase.get("status") != "completed":
+                    raise ValueError("accepted runtime probe evidence is incomplete")
+                for reference in phase["artifacts"]:
+                    _verified_artifact(root, reference)
+                issue = _phase_capture_error(
+                    root,
+                    phase,
+                    phase["artifacts"],
+                    expected_context={
+                        "attempt_id": active,
+                        "phase": name,
+                        "configuration": configuration,
+                        "launch": launch,
+                        "bundle_sha256": bundle.sha256,
+                    },
+                )
+                if issue:
+                    raise ValueError("accepted runtime probe evidence is incomplete: " + issue)
+                contexts.append(phase["launch_manifest"])
+                artifacts.extend(phase["artifacts"])
+        if not any(_read_probe_artifact(root, context) == document for context in contexts):
+            raise ValueError("accepted runtime probe context differs from retained evidence")
+        # Verify the archived evidence itself. Rebuilding a probe here would
+        # consult today's model files/hardware and reject valid imported contexts.
+        layout = probe_node_layout(
+            {"launch_artifacts": contexts, "runtime_artifacts": artifacts},
+            root,
+            ParallelTopology(**launch["topology"]).total_gpus,
+        )
+        # Both phase contexts qualify the same attempt. Always retain its first
+        # serving phase so choosing the decode file cannot change the plan hash.
+        context = _canonical_probe_context(root, contexts, launch)
+        return {**context, "node_layout": layout}
+    from .runtime_observations import validate_observations
+
+    index = path.parent / "observations.json"
+    if not index.is_file():
+        raise ValueError("formal collection requires the accepted runtime probe context with node layout evidence")
+    result = validate_observations(index, {configuration: document})[configuration]
+    if result["status"] != "complete":
+        raise ValueError("accepted runtime probe evidence is incomplete: " + "; ".join(result["diagnostics"]))
+    proof = result["provenance"]
+    topology = ParallelTopology(**document["topology"])
+    layout = probe_node_layout(proof, index.parent, topology.total_gpus)
+    context = _canonical_probe_context(index.parent, proof["launch_artifacts"], document)
+    return {**context, "node_layout": layout}
 
 
 def stage_runtime_instrumentation(bundle, cell_dir: Path, context: dict[str, Any]) -> list[Path]:
@@ -897,8 +1124,29 @@ def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None)
     return "; ".join(rejections) or None
 
 
+def _retained_probe_node_layout(root: Path, phase: dict[str, Any], total_gpus: int) -> dict[str, int]:
+    """Recover completed placement from SHA-bound renders, including archive imports."""
+    artifacts = list(phase["artifacts"])
+    context = _verified_artifact(root, phase["launch_manifest"])
+    if not any(
+        Path(artifact["path"]).name == runner.FPM_MANIFEST_FILENAME
+        and (root / artifact["path"]).is_relative_to(context.parent)
+        for artifact in artifacts
+    ):
+        raise ValueError("saved runtime probe has no retained resource manifest for node layout verification")
+    return probe_node_layout(
+        {"launch_artifacts": [phase["launch_manifest"]], "runtime_artifacts": artifacts}, root, total_gpus
+    )
+
+
 def _recorded_attempt_valid(
-    root: Path, attempt: dict[str, Any], plan, bundle, phases: tuple[str, ...] = PHASES, *, partial: bool = False
+    root: Path,
+    attempt: dict[str, Any],
+    plan,
+    bundle,
+    phases: tuple[str, ...] = PHASES,
+    *,
+    partial: bool = False,
 ) -> bool:
     from .runtime_instrumentation import load_instrumentation
 
@@ -936,15 +1184,30 @@ def _recorded_attempt_valid(
             phase.update(status="failed", observation_error=message)
         attempt["status"] = "failed"
         return False
+    # Reuse may finish missing phases. They must use the same placement as the
+    # retained phases, including contexts written before node_layout existed.
+    retained_layout = None
+    for phase in attempt["phases"].values():
+        layout = _retained_probe_node_layout(root, phase, plan.cells[0].topology.total_gpus)
+        if retained_layout is not None and layout != retained_layout:
+            raise ValueError("saved runtime probe has inconsistent node layout evidence")
+        retained_layout = layout
+        if layout != _node_layout(plan.cells[0].topology.total_gpus, plan.system_spec):
+            return False
     return True
 
 
 def _verified_artifact(root: Path, reference: dict[str, Any]) -> Path:
+    return _verified_artifact_snapshot(root, reference)[0]
+
+
+def _verified_artifact_snapshot(root: Path, reference: dict[str, Any]) -> tuple[Path, bytes]:
     path = contained_file(root, reference["path"])
     digest = validate_sha256(reference.get("sha256"), "saved artifact")
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"saved artifact SHA-256 mismatch: {reference['path']}")
-    return path
+    return path, raw
 
 
 def resolve_probe_cpu_policy(
@@ -983,7 +1246,7 @@ def resolve_probe_cpu_policy(
                 if not references or any(not isinstance(reference, dict) for reference in references):
                     raise ValueError("saved CPU policy has no SHA-bound runtime launch context")
                 for reference in references:
-                    context = read_json(_verified_artifact(root, reference))
+                    context = _read_probe_artifact(root, reference)
                     if context.get("launch") != existing["launch"]:
                         raise ValueError("saved CPU policy differs from its archived runtime launch context")
             deployment.update(inherited)
@@ -1052,9 +1315,39 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
             if context_path != phase_dir / CONTEXT_FILENAME:
                 raise ValueError("saved runtime launch path does not belong to this attempt/phase")
             saved = _read_probe_artifact(root, reference)
+            resource_reference = phase.get("resource_manifest")
+            if not pending:
+                # Older attempts could save the launch context before the resource
+                # receipt failed, before allocating any worker. A failed phase has
+                # no evidence to reuse or pending teardown. Verify its context even
+                # if the failed render is absent. Completed archive imports may
+                # instead carry their render in the retained artifact list.
+                manifest = None
+            else:
+                if not isinstance(resource_reference, dict):
+                    raise ValueError("runtime probe has no saved resource manifest")
+                manifest = _verified_artifact(root, resource_reference)
             expected = launch_context(
-                previous_plan, cell, configuration=plan.configuration, attempt_id=attempt_id, saved_context=saved
+                previous_plan,
+                cell,
+                configuration=plan.configuration,
+                attempt_id=attempt_id,
+                saved_context=saved,
+                resource_manifest=manifest,
             )
+            if not pending:
+                if phase.get("status") != "failed":
+                    layout = _retained_probe_node_layout(root, phase, cell.topology.total_gpus)
+                    if "node_layout" in saved:
+                        expected["node_layout"] = layout
+                elif "node_layout" in saved:
+                    # A terminal failure supplies no reusable measurements or
+                    # pending teardown. Validate its recorded placement; a new
+                    # attempt renders with today's hardware independently.
+                    layout = _checked_node_layout(saved["node_layout"])
+                    if layout["nodes"] * layout["gpus_per_node"] != cell.topology.total_gpus:
+                        raise ValueError("saved runtime probe node layout differs from its launch topology")
+                    expected["node_layout"] = layout
             if saved != expected:
                 raise ValueError("saved runtime launch context does not match its attempt identity")
         elif phase.get("status") != "failed":
@@ -1246,7 +1539,12 @@ def probe_runtime(
             raise ValueError(
                 f"no bundled runtime observer for vLLM {version}; provide campaign-local --instrumentation"
             )
+    # Runtime probes launch vLLM workers; the loader rejects a manifest for any other framework.
     bundle = load_instrumentation(instrumentation) if isinstance(instrumentation, (str, Path)) else instrumentation
+    if bundle.manifest["runtime"]["framework"] != "vllm":
+        raise ValueError(
+            f"instrumentation manifest declares framework {bundle.manifest['runtime']['framework']!r}; expected 'vllm'"
+        )
     root = Path(output_dir).expanduser().resolve()
     if root.exists() and not (root / "probe-plan.json").exists():
         for path in root.iterdir():
@@ -1460,13 +1758,22 @@ def probe_runtime(
                     runner._render_cell(
                         plan, cell, phase_dir, probe_generator_overrides(delivery), resolve_environment=False
                     )
-                    context = launch_context(plan, cell, configuration=configuration, attempt_id=attempt_id)
+                    context = launch_context(
+                        plan,
+                        cell,
+                        configuration=configuration,
+                        attempt_id=attempt_id,
+                        resource_manifest=phase_dir / runner.FPM_MANIFEST_FILENAME,
+                    )
                     stage_runtime_instrumentation(frozen, phase_dir, context)
-                    phase["launch_manifest"] = {
-                        "path": str((phase_dir / CONTEXT_FILENAME).relative_to(root)),
-                        **runner._file_metadata(phase_dir / CONTEXT_FILENAME),
-                    }
-                    phase["resource_manifest"] = _resource_manifest_reference(root, plan, cell, phase_dir)
+                    resource_reference = _resource_manifest_reference(root, plan, cell, phase_dir)
+                    phase.update(
+                        launch_manifest={
+                            "path": str((phase_dir / CONTEXT_FILENAME).relative_to(root)),
+                            **runner._file_metadata(phase_dir / CONTEXT_FILENAME),
+                        },
+                        resource_manifest=resource_reference,
+                    )
                     phase["generator_request"] = str(phase_dir / "generator-request.json")
                     if execute:
                         runner._atomic_json(index_path, index)

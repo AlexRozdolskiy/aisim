@@ -47,7 +47,10 @@ from collector.fpm_forward.types import ParallelTopology
 
 from aisim.fpm_contract import FPM_CELL_LABEL
 
+from . import test_fpm_profile_collection
+
 pytestmark = pytest.mark.unit
+hardware_profile = test_fpm_profile_collection.hardware_profile
 
 
 def _runner(tmp_path) -> KubernetesCellRunner:
@@ -171,11 +174,11 @@ def _cell(*, phase: str = "prefill", dp: int = 1, strategy: str = "dep") -> FPMC
     )
 
 
-def _plan(cell: FPMCell):
+def _plan(cell: FPMCell, *, model_path="nvidia/GLM-5.2-NVFP4"):
     prefill_sampling = PrefillSamplingProfile.build(max_isl=8192, max_batch_size=None)
     return SimpleNamespace(
         sha256="plan-sha",
-        model_path="nvidia/GLM-5.2-NVFP4",
+        model_path=model_path,
         system="b200_sxm",
         backend="vllm",
         cells=(cell,),
@@ -186,7 +189,7 @@ def _plan(cell: FPMCell):
         ),
         capability=SimpleNamespace(
             architecture="GlmMoeDsaForCausalLM",
-            model_config=load_model_config("nvidia/GLM-5.2-NVFP4"),
+            model_config=load_model_config(model_path),
             support_level="native",
             template_id=None,
             template_version=None,
@@ -1872,6 +1875,9 @@ def _staged_run(monkeypatch, root: Path, plan, *, smoke: bool, overrides=None, e
         (cell_dir / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
         for name in ("run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
             (cell_dir / name).write_text("#!/bin/sh\n")
+        # This receipt-only fixture allocates the single Pod above. Preserve
+        # that synthetic placement in the launcher evidence too.
+        (cell_dir / "fpm_env.sh").write_text("#!/bin/sh\nexport FPM_NODE_COUNT=1\n")
 
     class FakeResource:
         def __init__(self, _manifest, cell_dir):
@@ -3280,6 +3286,34 @@ def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, monkeypatc
     assert recovered is not None and recovered["status"] == "passed"
 
 
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+@pytest.mark.parametrize("placement", ["missing", "invalid", "mismatched", "matching"])
+def test_legacy_recovery_requires_placement_for_reused_measurements(tmp_path, status, placement):
+    cell = _cell()
+    plan = _plan(cell)
+    plan.system_spec = {"node": {"num_gpus_per_node": 8}}
+    plan._execution_system_spec_json = json.dumps(plan.system_spec)
+    cell_dir = tmp_path / "cells" / cell.cell_id
+    raw = cell_dir / "raw" / "pod-0"
+    raw.mkdir(parents=True)
+    _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id)
+    (raw / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
+    manifest = cell_dir / "k8s_deploy.yaml"
+    if placement == "matching":
+        manifest.write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+    elif placement == "mismatched":
+        _multinode_manifest(manifest)
+    elif placement == "invalid":
+        manifest.write_text("not a workload\n")
+    entry = {"status": status, "attempt_id": "attempt"}
+    recovered = fpm_runner._recover_completed_attempt(plan, cell, tmp_path, entry)
+    if placement == "matching":
+        assert recovered is not None and recovered["status"] == "passed"
+    else:
+        assert recovered is None
+    assert entry["status"] == status
+
+
 @pytest.mark.parametrize("status", ["cleanup_failed", "running"])
 def test_legacy_kubernetes_resume_scrubs_diagnostics_even_if_recovery_is_ineligible(tmp_path, status):
     cell = _cell()
@@ -3636,7 +3670,7 @@ def test_render_uses_frozen_model_config_without_resolving_model_path(tmp_path, 
 
     from collector.fpm_forward import planner as planner_module
 
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
     from aisim.generator import naive as generator_naive
 
     monkeypatch.setattr(planner_module, "_git_revision", lambda: "test-revision")
@@ -6303,3 +6337,137 @@ def test_render_cell_rejects_an_empty_private_value_that_run_script_defaults(tmp
     else:
         with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
             _render_cell(_plan(_cell()), _cell(), tmp_path, overrides, worker_environment=worker_environment)
+
+
+@pytest.mark.parametrize("override_gpus", [8, 4])
+@pytest.mark.parametrize("sdk_override", [False, True])
+def test_profile_free_render_keeps_operation_hardware_lookup(
+    tmp_path, monkeypatch, override_gpus, sdk_override, hardware_profile
+):
+    import yaml
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    cell = _cell(dp=8)
+    plan = _plan(cell, model_path=hardware_profile["model"])
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    hardware["node"]["num_gpus_per_node"] = override_gpus
+    override = tmp_path / "hardware"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(hardware))
+    if sdk_override:
+        perf_database.set_systems_paths([str(override)])
+    before = plan.to_dict()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    _render_cell(plan, cell, rendered, {})
+    nodes = 8 // override_gpus if sdk_override else 1
+    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == nodes
+    assert f"export FPM_NODE_COUNT={nodes}" in (rendered / "fpm_env.sh").read_text()
+    assert plan.to_dict() == before
+
+
+@pytest.mark.parametrize("system", ["h20", "b200_sxm"])
+@pytest.mark.parametrize("sdk_override", [False, True])
+def test_profile_free_render_missing_hardware_uses_packaged_or_historical_defaults(
+    tmp_path, monkeypatch, system, sdk_override
+):
+    from collector.fpm_forward import cli as collector_cli
+    from collector.fpm_forward import entry
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim_core.sdk import perf_database
+
+    operations = tmp_path / "operation-tables-only"
+    operations.mkdir()
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(operations)] if sdk_override else None)
+    # Profile-free model admission may consult operation metadata. Keep that
+    # planning step local; the render below must never initialize that dataset.
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(operations))
+    # Profile-free rendering historically ignores this environment override,
+    # including when neither the SDK nor the package contains the selected SKU.
+    (operations / "h20.yaml").write_text("{}")
+    if sdk_override:
+        (operations / "h20.yaml").unlink()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(operations))
+    args = collector_cli._parser().parse_args(
+        [
+            "--backend",
+            "vllm",
+            "--model-path",
+            "Qwen/Qwen3-0.6B",
+            "--gpu",
+            system,
+            "--sm",
+            "90" if system == "h20" else "100",
+            "--fpm-backend-version",
+            "0.27.0",
+            "--fpm-max-gpus",
+            "1",
+        ]
+    )
+    cases = build_collection_case_plan(
+        backend=args.backend,
+        model_path=args.model_path,
+        model_architecture=args.model_architecture,
+        gpu_type=args.gpu,
+        sm_version=args.sm,
+        model_cases_path=args.model_cases,
+    )
+    plan, overrides = entry.resolve_run_inputs(args, cases)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    _render_cell(plan, plan.cells[0], rendered, overrides)
+    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == 1
+    assert "export FPM_NODE_COUNT=1" in (rendered / "fpm_env.sh").read_text()
+
+
+def test_profile_free_render_reads_edited_hardware_afresh(tmp_path, monkeypatch, hardware_profile):
+    from aisim_core.sdk import perf_database
+
+    cell = _cell(dp=8)
+    plan = _plan(cell, model_path=hardware_profile["model"])
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    hardware = tmp_path / "b200_sxm.yaml"
+    for gpus_per_node, nodes in ((8, 1), (4, 2)):
+        hardware.write_text(f"gpu: {{mem_capacity: 193273528320}}\nnode: {{num_gpus_per_node: {gpus_per_node}}}\n")
+        # Populate the prediction cache as well; it must not freeze render inputs.
+        perf_database.load_system_spec(plan.system, [str(tmp_path)])
+        rendered = tmp_path / str(nodes)
+        rendered.mkdir()
+        _render_cell(plan, cell, rendered, {})
+        assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == nodes
+        assert f"export FPM_NODE_COUNT={nodes}" in (rendered / "fpm_env.sh").read_text()
+
+
+@pytest.mark.parametrize(
+    "contents,error",
+    [
+        ("{}", "gpu.mem_capacity"),
+        ("null", "invalid hardware specification"),
+        ("gpu: {mem_capacity: 0}", "gpu.mem_capacity"),
+        ("gpu: {mem_capacity: 1000}\nnode: {num_gpus_per_node: 0}", "num_gpus_per_node"),
+        ("gpu: {mem_capacity: 1000, mem_capacity: 2000}", "duplicate YAML key.*mem_capacity"),
+        (
+            "gpu: {mem_capacity: 1000}\nnode: {num_gpus_per_node: 8, num_gpus_per_node: 4}",
+            "duplicate YAML key.*num_gpus_per_node",
+        ),
+    ],
+)
+def test_profile_free_render_rejects_selected_invalid_hardware(
+    tmp_path, monkeypatch, contents, error, hardware_profile
+):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    (tmp_path / "b200_sxm.yaml").write_text(contents)
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    with pytest.raises(ValueError, match=error):
+        _render_cell(_plan(_cell(), model_path=hardware_profile["model"]), _cell(), rendered, {})
+    assert not (rendered / "k8s_deploy.yaml").exists()

@@ -24,7 +24,7 @@ import pandas as pd
 
 from aisim_core.sdk import common
 from aisim_core.sdk.config import RuntimeConfig, has_video_input
-from aisim_core.sdk.errors import UnsupportedVisionFamilyError
+from aisim_core.sdk.errors import UnsupportedTensorParallelMemoryError, UnsupportedVisionFamilyError
 from aisim_core.sdk.inference_summary import InferenceSummary
 from aisim_core.sdk.models import BaseModel
 from aisim_core.sdk.perf_database import PerfDatabase
@@ -1570,7 +1570,7 @@ class BaseBackend:
     ) -> dict:
         """Fraction-based KV budget kwargs for the static path.
 
-        A user-configured ``free_gpu_memory_fraction`` (Task / estimate API)
+        A user-configured ``free_gpu_memory_fraction``
         always wins; the backend default — possibly version-dependent (vLLM
         0.14/0.19 ship 0.90, 0.22+ ship 0.92) or capacity-derived (SGLang) —
         is the fallback. Backends without any default return ``{}``, which
@@ -1767,9 +1767,8 @@ class BaseBackend:
 
         ``runtime_config.isl`` is the text-only isl; the visual context tokens
         implied by the config's image fields are added here, exactly as
-        ``run_static`` / ``run_agg`` do, so direct callers (e.g.
-        ``InferenceSession.run_mixed``) get the effective sequence length
-        without pre-adjusting the config.
+        ``run_static`` / ``run_agg`` do, so direct callers get the effective
+        sequence length without pre-adjusting the config.
         """
         isl = int(runtime_config.isl or 0)
         osl = int(runtime_config.osl or 0)
@@ -1978,8 +1977,7 @@ class BaseBackend:
         ctx_tokens = kwargs.get("ctx_tokens")
         assert ctx_tokens is not None, "ctx_tokens is required"
         # None (or an omitted kwarg) means the caller did not model speculative
-        # progress here; the summary then stays eligible for the upper-layer
-        # post-hoc projection (SpeculativeDecodingProfile.project_summary).
+        # progress here; the run then schedules one token per decode iteration.
         _explicit_progress = kwargs.pop("decode_tokens_per_iteration", None)
         speculative_scheduling = _explicit_progress is not None
         decode_tokens_per_iteration = float(_explicit_progress) if speculative_scheduling else 1.0
@@ -2375,9 +2373,8 @@ class BaseBackend:
         }
         if speculative_scheduling:
             # Recorded only when the caller explicitly supplied the progress:
-            # its presence tells SpeculativeDecodingProfile.project_summary
-            # that the scheduler already modeled it, so the post-hoc scalar
-            # projection must not be applied on top.
+            # its presence tells a reader of the summary that the scheduler
+            # already modeled it, so no scalar projection may be applied on top.
             per_ops_data["scheduling"]["decode_tokens_per_iteration"] = decode_tokens_per_iteration
         if encoder_latency_dict:
             per_ops_data["encoder"] = dict(encoder_latency_dict)
@@ -2411,8 +2408,8 @@ class BaseBackend:
 
         Note: this legacy sweep is not speculation-aware — it never forwards
         ``decode_tokens_per_iteration`` to :meth:`run_agg`, so its TPOT filter
-        compares unprojected values. Speculative workloads should use the
-        ``sweep.py`` path via ``predict_agg_worker``.
+        compares unprojected values. Speculative workloads should call
+        :meth:`run_agg` with ``decode_tokens_per_iteration`` instead.
 
         Args:
             model: the model to be tested
@@ -2584,8 +2581,14 @@ class BaseBackend:
 
         tp_clamped = min(model.config.tp_size, 8)
         family = model.model_family
+        is_trtllm_nemotron_shortcut = family == "NEMOTRONSHORTCUT" and getattr(model, "_backend_name", None) == "trtllm"
         coeffs_table = self.ACTIVATION_COEFFICIENTS
         coeffs = coeffs_table.get(family, coeffs_table.get("default", {1: 10, 2: 6, 4: 5, 8: 5}))
+        if tp_clamped not in coeffs:
+            raise UnsupportedTensorParallelMemoryError(
+                f"activation-memory estimate does not support tp_size={model.config.tp_size} "
+                f"for model_family={family!r}; coefficient widths={sorted(coeffs)} (TP clamped at 8)"
+            )
         activations = 2 * num_tokens * h * coeffs[tp_clamped]
 
         # MoE block-scale dispatch workspace (only for families that pay this cost).
@@ -2603,7 +2606,8 @@ class BaseBackend:
                 * 4
             )
 
-        activations += model.get_additional_activation_bytes(num_tokens)
+        if not is_trtllm_nemotron_shortcut:
+            activations += model.get_additional_activation_bytes(num_tokens)
         activations = max(activations, self.MIN_ACTIVATION_BYTES)
 
         # MTP correction: speculative decoding verifies nextn+1 tokens per decode step,
@@ -2629,11 +2633,23 @@ class BaseBackend:
                 # step is part of verification, so the full multiplier applies.
                 activations = activations * (effective_nextn + 1)
 
+        seq_tokens = max_seq_len if max_seq_len is not None else isl + beam_width * osl
+
+        if is_trtllm_nemotron_shortcut:
+            special_tokens = num_tokens
+            if mtp_activation_scaling and effective_nextn > 0:
+                special_tokens += effective_nextn * (
+                    min(max(mtp_scaled_tokens, 0), num_tokens) if mtp_scaled_tokens is not None else num_tokens
+                )
+            activations += model.get_additional_activation_bytes(special_tokens)
+            index_seq_len = model._context_length if model._context_length is not None else seq_tokens
+            activations += model.get_index_state_buffer_bytes(batch_size, index_seq_len)
+            activations += model.get_mtp_intermediate_scratch_bytes(batch_size)
+
         # Backend-level activation overhead (SGLang only by default).
         if self.ACTIVATION_OVERHEAD_FRAC > 0:
             activations *= 1.0 + self.ACTIVATION_OVERHEAD_FRAC
 
-        seq_tokens = max_seq_len if max_seq_len is not None else isl + beam_width * osl
         # Per-rank persistent KV: decode CP stripes the token-linear KV (prefill
         # CP's all-gather is a transient compute buffer, not steady-state footprint).
         kvcache = batch_size * model.get_kvcache_rank_bytes_per_sequence(seq_tokens)

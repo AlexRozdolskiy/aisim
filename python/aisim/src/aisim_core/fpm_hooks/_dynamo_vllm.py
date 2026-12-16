@@ -21,6 +21,21 @@ logger = logging.getLogger("aisim.fpm_hooks")
 _PATCHED = "_aisim_fpm_request_lists"
 
 
+def _speculative_step(scheduler) -> dict[str, int]:
+    config = getattr(scheduler, "vllm_config", None)
+    if not hasattr(config, "speculative_config"):
+        return {}
+    spec = config.speculative_config
+    if spec is None:
+        return {"spec_num_steps": 0, "spec_num_draft_tokens": 0}
+    if getattr(spec, "method", None) != "mtp" or getattr(spec, "num_speculative_tokens_per_batch_size", None):
+        return {}
+    depth = getattr(spec, "num_speculative_tokens", None)
+    if type(depth) is not int or depth <= 0:
+        return {}
+    return {"spec_num_steps": depth, "spec_num_draft_tokens": depth + 1}
+
+
 def request_pairs(scheduler, output) -> list[tuple[int, int]] | None:
     new_reqs = getattr(output, "scheduled_new_reqs", None)
     cached = getattr(output, "scheduled_cached_reqs", None)
@@ -56,16 +71,14 @@ def patch_dynamo_vllm_instrumented_scheduler(module: ModuleType) -> bool:
     if has_request_fields(base):
         logger.info("fpm_hooks: Dynamo already emits per-request FPM fields; nothing to do")
         return False
-    extended = extend_struct(base)
+    extended = extend_struct(base, vllm=True)
     fpm_mod.ScheduledRequestMetrics = extended
     module.ScheduledRequestMetrics = extended  # imported at module level there
 
     def wrapped(self, output):
         metrics = extract(self, output)
         pairs = request_pairs(self, output)
-        if pairs is None:
-            return metrics
-        return with_pairs(extended, metrics, pairs)
+        return with_pairs(extended, metrics, pairs, _speculative_step(self))
 
     setattr(wrapped, _PATCHED, True)
     wrapped.__wrapped__ = extract  # type: ignore[attr-defined]

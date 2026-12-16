@@ -19,12 +19,12 @@ import yaml
 from aisim_core.sdk import common
 from aisim_core.sdk.common import PerfDataFilename
 from aisim_core.sdk.errors import PerfDataNotAvailableError
-from aisim_core.sdk.system_spec import SystemSpec
+from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
 
-# ``None`` means "the default root", composed lazily from the pinned op-latency dataset on first use.
+# Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
 _SYSTEMS_PATHS: list[str] | None = None
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
@@ -119,6 +119,9 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     """
     Override the system search paths for the current process.
 
+    ``None`` clears the override without resolving default operation data.
+    Use ``"default"`` to select that data explicitly.
+
     Also evicts every Operation subclass's class-level CSV cache via
     ``clear_all_op_caches()`` — those caches are keyed by ``systems_root``
     among other things, so changing the path set could otherwise serve
@@ -126,6 +129,10 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     a previously-loaded key tuple.
     """
     global _SYSTEMS_PATHS
+    if raw_paths is None:
+        _SYSTEMS_PATHS = None
+        _drop_systems_caches()
+        return
     resolved_paths = _normalize_systems_paths(raw_paths)
     invalid_paths = [path for path in resolved_paths if not os.path.isdir(path)]
     if invalid_paths:
@@ -146,7 +153,7 @@ def _drop_systems_caches() -> None:
 
 
 def explicit_systems_paths() -> list[str] | None:
-    """The roots this process holds now (an override or an earlier lookup), or ``None``; never composes the default."""
+    """The roots set by ``set_systems_paths()``, or ``None``; never composes the default."""
     return None if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
 
 
@@ -173,10 +180,23 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 
 
 def get_systems_paths() -> list[str]:
-    global _SYSTEMS_PATHS
-    if _SYSTEMS_PATHS is None:
-        _SYSTEMS_PATHS = [_default_systems_path()]
-    return list(_SYSTEMS_PATHS)
+    # Resolving the default must not turn it into an override for later hardware-only lookups or staging.
+    return [_default_systems_path()] if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+
+
+def hardware_systems_paths() -> list[str]:
+    """SDK or environment hardware roots, then packaged definitions; never initializes the operation dataset."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    active = explicit_systems_paths()
+    if active is None:
+        env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+        active = [] if env_root is None else [env_root]
+    if any(not isinstance(p, str) or not p.strip() for p in active):
+        raise ValueError("systems_paths entries must be nonempty strings")
+    return list(
+        dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in [*active, os.fspath(PACKAGED_SYSTEMS_DIR)])
+    )
 
 
 def _version_sort_tuple(version_str: str) -> tuple:
@@ -394,7 +414,7 @@ def resolve_query_version(
     if version in slots.values() or allow_unlisted:
         return version
     # Transition escape for legacy test fixtures that pin data coordinates
-    # through user-level surfaces (Task/CLI) with no allow parameter. Not for
+    # through user-level surfaces with no allow parameter. Not for
     # production use; the fixture-discipline follow-up retires it.
     if os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS", "").lower() in ("1", "true", "yes"):
         return version
@@ -404,7 +424,7 @@ def resolve_query_version(
         f"Accepted versions for {system}/{backend}: {accepted}. "
         f"Fix: set the backend version to one of these or to an alias, "
         f"for example `backend_version: current` in an aisim config, or "
-        f"`--backend-version current` for aiconfigurator cli. "
+        f"`--backend-version current` for a tool that takes that flag. "
         f"Support-matrix rows at other versions record performance-data "
         f"coverage, not versions that predict or recommend accept. "
         f"To query {version!r} anyway (data outside these versions is not "
@@ -414,14 +434,30 @@ def resolve_query_version(
     )
 
 
-@functools.cache
-def _load_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
+def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
     for systems_root in systems_paths:
         spec_path = os.path.join(systems_root, f"{system_name}.yaml")
         if os.path.exists(spec_path):
             with open(spec_path, encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
+                try:
+                    return parse_system_spec_yaml(f.read())
+                except (ValueError, yaml.YAMLError) as exc:
+                    raise ValueError(f"invalid hardware YAML {spec_path}: {exc}") from exc
     return {}
+
+
+@functools.cache
+def _load_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
+    return _read_system_spec_from_paths(systems_paths, system_name)
+
+
+def load_hardware_spec(system_name: str) -> dict:
+    """Read selected hardware afresh for a new plan, without initializing operation data.
+
+    Hardware roots may be populated or edited between plans. Prediction queries
+    keep using the cached ``load_system_spec`` path; a plan freezes its own copy.
+    """
+    return _read_system_spec_from_paths(tuple(hardware_systems_paths()), system_name)
 
 
 def load_system_spec(

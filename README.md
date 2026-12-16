@@ -72,19 +72,14 @@ python3 -m pip install aisim
 aisim --help
 ```
 
-### Operation data is downloaded, not packaged
+### Default operation data
 
-> **Breaking change in AISim 0.15.0.** The `aisim` wheel no longer contains
-> operation-latency tables (earlier releases still do). AISim now downloads them on
-> first use from the
-> [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data)
-> Hugging Face dataset at the commit pinned in the release, hash-verifies them, and
-> caches them for later runs. Code that read `aisim_core/systems/data` inside the
-> installed package must use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a
-> composed root instead.
+Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 
-The first prediction downloads about 235 MB and needs network access; later runs
-reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
+
+The first prediction downloads about 241 MiB of operation data and needs network
+access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |
@@ -112,7 +107,7 @@ AISim downloads from Hugging Face in two places, and a token helps in both:
 | Download | Why a token helps |
 |---|---|
 | Operation data and other datasets from `ai-dynamo/aisim-data` | Anonymous downloads are rate limited (HTTP 429). A first download without a token can stall for minutes. |
-| `config.json` (and quantization JSON) of a model AISim does not bundle | A gated model needs a token whose account accepted the model's terms, and anonymous requests can be rate limited. |
+| `config.json` (and quantization JSON) of a model | A gated model needs a token whose account accepted the model's terms, and anonymous requests can be rate limited. |
 
 AISim uses the first token it finds and falls back to anonymous requests when there
 is none:
@@ -128,15 +123,25 @@ is none:
 input and saves it through Hugging Face's own login. AISim never writes the token to
 its own config, logs or output.
 
-**Models AISim does not bundle.** AISim reads their config from Hugging Face the first
-time a run needs it and keeps it in the data cache (`$AISIM_DATA_CACHE`, default
-`~/.cache/aisim/data/model-configs`). `main` is resolved to one commit that the cache
+**Model configs.** AISim distributes no model configuration file: the repository and the
+wheel hold none. AISim reads a model's config from the model's own Hugging Face repository,
+under that repository's license, the first time a run needs it and keeps it in the data cache
+(`$AISIM_DATA_CACHE`, default `~/.cache/aisim/data/model-configs`). `main` is resolved to one commit that the cache
 records, so later runs and offline runs (`AISIM_DATA_OFFLINE=1`) use the same file.
 A rate limit (HTTP 429) is retried with backoff, honoring `Retry-After`; a gated model
 that your token cannot read is skipped with a warning by `aisim init`. Any failure other
 than "no such file" while reading the optional `hf_quant_config.json` stops the run
 rather than dropping the quantization metadata. See
 [Hugging Face model configs](docs/reference/cli.md#model-configs).
+
+A local directory that you pass as the model path is read instead of Hugging Face.
+`aisim init --all` caches the configs of the [model manifest](docs/reference/cli.md#model-configs)
+for offline runs. A gated repository, such as `meta-llama/*`, needs a token for an account that
+accepted its license. Two supported IDs have no public Hugging Face repository,
+`Qwen/Qwen3-32B-FP8-Static-PerTensor` and `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8`: for
+these, pass a local directory that holds the checkpoint's `config.json`. For Nemotron Ultra FP8,
+the directory must also contain the checkpoint's `hf_quant_config.json`, which declares FP8 weights
+and KV cache. Omitting it can select BF16 defaults.
 
 ### Migrate an existing AISim environment
 
@@ -358,19 +363,17 @@ For serving prediction and configuration search, use `aisim predict` and
 [AIC migration guide](docs/aic-backward-compatibility/migration.md) maps supported
 workflows and inputs and identifies workflows without a unified replacement.
 
-These AIC workflows have no unified `aisim` command. They remain available
-through the legacy `aiconfigurator` command in the current AISim wheel:
+These AIC workflows have no `aisim` command:
 
 | AIC workflow | In AISim |
 |---|---|
 | Deployment files (`generate`, `--save-dir`) | Use `aisim.generator.api.generate_naive_config` for a starting deployment without a sweep, or follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md) for a selected recommendation. |
 | Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
 | Support queries (`support`) | No unified support-query command. |
-| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). The compatibility-only assumptions listed above have no unified equivalent. |
+| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). Static estimates, the fixed cached-token assumption, and support queries have no equivalent. |
 
-Static estimates, the fixed cached-token assumption, and support queries get
-no unified CLI replacement. These CLI workflows go away with the
-`aiconfigurator` command. The Python SDK still exposes fixed-batch prefill and
+Static estimates, the fixed cached-token assumption, and support queries have
+no CLI replacement. The Python SDK still exposes fixed-batch prefill and
 decode diagnostics through the
 [static phase diagnostics API](docs/perf-model/api/python.md#static-phase-diagnostics).
 Only prefill diagnostics accept a nonzero cached-prefix length; decode
@@ -384,13 +387,10 @@ artifacts and then be archived. AISim is the canonical home for ongoing
 development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
-The `aiconfigurator` compatibility command remains available from the
-current `aisim` wheel. It will be removed in a later AISim release, after the
-workflows retained in AISim have verified replacements in the unified `aisim`
-CLI or generator API. Unsupported workflows will be removed without replacements.
-The [migration guide](docs/aic-backward-compatibility/migration.md#command-mapping)
-names that release before it ships. Until then, the compatibility command remains
-available for the workflows identified in the migration guide.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the `aisim` wheel installs no `aiconfigurator` command; the
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
+AIC workflow to its replacement and lists the workflows that have none.
 
 ## Experimental status and validation boundary
 
@@ -490,7 +490,7 @@ This repository produces exactly two release artifacts:
 2. `aisim-core` Rust crate — the native estimator and simulation core for
    Rust consumers.
 
-It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The legacy `aiconfigurator` executable remains available; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
+It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The wheel installs no `aiconfigurator` executable; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
 
 `aisim` is the canonical command. The `aisimulate` executable and Python imports remain compatibility aliases for `aisim` and `aisim_core`; both names share the same entrypoint, module objects, classes, caches, and resources. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
 
@@ -498,15 +498,17 @@ The AISim wheel does not declare Dynamo as an installation dependency.
 Dynamo-owned Router, Planner, runtime, transport, and live-Mocker integrations
 consume AISim through optional adapters.
 
+### External materials notice and disclaimer
+
+Before the first remote model configuration or dataset request, the CLI and Python API write this notice to standard error once per process. Local reads and AISim cache hits do not trigger it.
+
+**NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials. Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.**
+
 ### Packaged legal-file copies
 
-The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-are the canonical repository legal files. Because the Python wheel build is
-rooted at `python/aisim/`, byte-identical copies are retained there so the
-wheel can declare and distribute them. These copies do not create a separate
-licensing boundary, and CI fails if either copy differs from its root original.
-See the [artifact contract](docs/ci/release.md#packaged-license-files) for
-the complete packaging contract.
+The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) are the canonical legal files. The wheel uses byte-identical copies in `python/aisim/` because its build starts there. The Rust crate uses links in `crates/core/` that Cargo packages as regular files. These copies do not create separate licensing boundaries.
+
+See the [artifact contract](docs/ci/release.md#packaged-license-files) for the packaging requirements.
 
 ## Develop from source
 
@@ -529,10 +531,10 @@ After pulling native Rust changes, rebuild the editable installation with
 `uv pip install --reinstall-package aisim -e ./python/aisim`.
 Run the command in the environment that owns your `aisim` executable.
 
-Current performance profiles are checked-in Parquet files, so normal builds
-and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only
-when working with retained legacy `*.txt` performance assets or their
-compatibility tests.
+Normal builds do not require Git LFS. AISim downloads operation tables
+from the pinned Hugging Face dataset on first use, including the
+[DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+for B300 and GB300. Select the matching profile for each prediction.
 
 ## Accuracy evidence
 

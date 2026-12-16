@@ -35,8 +35,8 @@ from pathlib import Path
 import pytest
 from tools.prediction_regression_gate import grid as _grid
 
-from aisim.sdk.operations.base import _version_dir_is_partial
-from aisim.sdk.perf_database import _version_dir_state
+from aisim_core.sdk.operations.base import _version_dir_is_partial
+from aisim_core.sdk.perf_database import _version_dir_state
 
 pytestmark = pytest.mark.unit
 

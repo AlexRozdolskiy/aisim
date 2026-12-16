@@ -580,9 +580,17 @@ class RustForwardPassPerfModel:
         """
         import aisim_core
 
+        # Capacity is supplied in the budget; Rust needs profile geometry and
+        # identity validation, not operation tables or their resolved roots.
+        payload = (
+            config.to_dict(resolve_systems_paths=False)
+            if isinstance(config, ForwardPassPerfModelConfig)
+            else dict(config)
+        )
+        payload["systems_paths"] = []
         return json.loads(
             aisim_core.RustForwardPassPerfModel.estimate_cache_budget(
-                _forward_pass_config_json(config), _json_dumps(dict(budget))
+                _forward_pass_config_json(payload, resolve_systems_paths=False), _json_dumps(dict(budget))
             )
         )
 
@@ -779,6 +787,15 @@ class RustForwardPassPerfModel:
         ``ready_buckets``. Gate on the stores a caller actually queries.
         """
         return json.loads(self._inner.readiness_report())
+
+    def gpu_sm_version(self) -> int | None:
+        """Return the GPU SM from the selected native estimator's hardware.
+
+        Reads the spec owned by the model, without reopening its systems root
+        or consulting Python's hardware cache. Returns ``None`` for non-native
+        estimators or hardware without an SM.
+        """
+        return self._inner.gpu_sm_version()
 
     def deployment_topology(self) -> dict[str, Any] | None:
         """Return the deployment topology of this model's canonical identity.
@@ -1110,12 +1127,17 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
 
 
 def _forward_pass_config_json(
-    config: ForwardPassPerfModelConfig | Mapping[str, Any], *, resolve_default_systems_paths: bool = True
+    config: ForwardPassPerfModelConfig | Mapping[str, Any],
+    *,
+    resolve_default_systems_paths: bool = True,
+    resolve_systems_paths: bool = True,
 ) -> str:
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+    if resolve_systems_paths and (
+        payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths")
+    ):
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(
@@ -1235,10 +1257,10 @@ def validate_engine_step_backend(value: Any) -> str | None:
     """Normalize + validate an ``engine_step_backend`` request.
 
     Returns the lowered token (``"rust"``) or ``None`` when nothing was
-    requested; any other value raises. Shared by the step routing gate AND
-    the task/config entry points (``Task.__post_init__``) so a programmatic
-    caller cannot smuggle the retired ``"python"`` token (or any typo) into
-    a path — like the AFD session — that never reaches the routing gate.
+    requested; any other value raises. The step routing gate uses it, and a
+    task/config entry point can call it too, so a programmatic caller cannot
+    smuggle the retired ``"python"`` token (or any typo) into a path — like
+    the AFD session — that never reaches the routing gate.
     """
     requested = None if value is None else str(value).lower()
     if requested is not None and requested != "rust":
@@ -1321,7 +1343,7 @@ def _scale_or_one(value: Any) -> float:
 # aic_to_py — the uniform-ValueError contract). But the perf-DB miss class
 # ("not collected" / out-of-domain / no cell match / interp miss) is
 # semantically Python's PerfDataNotAvailableError, and callers above this
-# layer branch on that TYPE: sweep.py marks such points unanswerable and
+# layer branch on that TYPE: a sweep marks such points unanswerable and
 # skips them, where a genuine ValueError aborts the parallel config. All
 # `AicError::PerfDatabase` messages carry this display prefix; re-raise them
 # as the class the Python route raises for the same conditions, so both
@@ -2067,7 +2089,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "transfer_policy": _transfer_policy_key(database),
         # Cache-identity widening. The dtype fields above collapse distinct
         # quant modes onto one wire string (`sq`/`int8_wo` -> "int8",
-        # `fp8_ootb` -> "fp8", four 4-bit modes -> "int4", the DSv4 MoE modes
+        # four 4-bit modes -> "int4", the DSv4 MoE modes
         # -> None), and several ModelConfig fields shape the compiled op list
         # without appearing in the identity at all. Two models differing only
         # in those would otherwise share one cached handle and silently return
@@ -2103,7 +2125,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
                         "attention_backend": getattr(model_config, "attention_backend", None),
                         "moe_kernel_source": getattr(model_config, "moe_kernel_source", None),
                         # enable_wideep is gone from the identity: the deprecated
-                        # flag is constant False on every Task-built ModelConfig;
+                        # flag is ignored (see ModelConfig.enable_wideep);
                         # moe_comm_backend + num_gpus_per_node below carry the
                         # large-EP regime.
                         "enable_eplb": bool(getattr(model_config, "enable_eplb", False)),
@@ -2151,7 +2173,7 @@ def _transfer_policy_key(database: Any) -> list[str] | None:
 
 def _raw_quant_name(value: Any) -> str | None:
     """Un-collapsed quant identity for the handle-cache key: the Python enum
-    member name (e.g. ``sq``, ``fp8_ootb``, ``w4afp8``) rather than the lossy
+    member name (e.g. ``sq``, ``int8_wo``, ``w4afp8``) rather than the lossy
     wire ``DataType`` string."""
     if value is None:
         return None
@@ -2179,7 +2201,7 @@ def _quant_to_dtype(value: Any) -> str | None:
         name = value_name.lower()
     if name in {"bfloat16", "half", "float16"}:
         return "bfloat16" if name == "bfloat16" else "float16"
-    if name in {"fp8", "fp8_ootb"}:
+    if name == "fp8":
         return "fp8"
     if name == "fp8_static":
         return "fp8_static"

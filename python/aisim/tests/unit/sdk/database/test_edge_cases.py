@@ -5,8 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import PerfDatabase, databases_cache, get_database
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import PerfDatabase, databases_cache, get_database
 
 pytestmark = pytest.mark.unit
 
@@ -80,7 +80,7 @@ class TestInitializationEdgeCases:
 
         # Initialize database, then trigger the lazy load explicitly so
         # extrapolation runs while loader patches are still active.
-        from aisim.sdk.operations.attention import ContextAttention
+        from aisim_core.sdk.operations.attention import ContextAttention
 
         db = PerfDatabase("test", "backend", "v1", str(tmp_path))
         ContextAttention.load_data(db)

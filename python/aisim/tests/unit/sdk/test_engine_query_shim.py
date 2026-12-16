@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import pytest
 
-from aisim.sdk.operations import KDAKernel
-from aisim.sdk.perf_database import get_database
+from aisim_core.sdk.operations import KDAKernel
+from aisim_core.sdk.perf_database import get_database
 
 pytestmark = pytest.mark.unit
 

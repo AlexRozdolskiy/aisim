@@ -14,8 +14,8 @@ The simulator carries two orthogonal per-worker knobs:
   ``-dcp``, SGLang ``--dcp-size``). Stripes the decode KV across ranks that
   already belong to the attention group; adds no GPUs.
 
-Both entry points into the generator (the SDK result bridge and the Sweeper
-candidate request) funnel through :func:`context_parallel_params` so a knob a
+The Sweeper candidate request funnels through :func:`context_parallel_params`,
+and a caller that builds worker parameters itself must do the same, so a knob a
 backend/version cannot launch fails here, loudly, instead of being dropped by
 a template that has no line for it (the "silently wrong deployment" pattern).
 

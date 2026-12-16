@@ -54,6 +54,13 @@ list itself: native models price each rank and take the maximum, correction
 uses the heaviest rank, and regression and learned models use joint cross-rank
 features. A rank is prefill work only when it schedules fresh prefill tokens
 (`sum_prefill_tokens > 0`) and decode work when it schedules decode requests.
+For an op-level iteration with multiple ranks and any fresh prefill, MoE
+compute uses the sum of fresh prefill and packed decode tokens across ranks
+when attention DP exceeds one. Pure decode within the largest configured
+CUDA-graph batch size keeps its configured padding and uniform-rank MoE
+sizing; multi-rank pure decode above the largest captured graph size runs
+eagerly and prices MoE on the cross-rank token sum. Single-rank queries
+keep their prior sizing.
 
 `estimate_forward_pass_detailed(metrics_by_rank)` returns the same latency with
 its composition. Native estimators record one `ranks` entry per input rank, with
@@ -141,7 +148,7 @@ The canonical configuration also carries quantization overrides and `attention_b
 
 `moe_perf.parquet` may include Boolean selection metadata `default_eligible`. Without the column, automatic selection includes legacy kernels and excludes the two Kimi K3.1 native SiTU graph kernels by name. An explicit `true` opts a native row into automatic selection. Every value in the column must be a non-null Boolean. A `false` row requires a nonblank string `kernel_source`, preserved exactly, and is available only through that named source. It cannot enter automatic standard or low-latency grids, including empirical cross-shape and cross-quant reference selection. Among eligible rows, existing source priority and first-row precedence remain unchanged. Default table views, coverage, and readiness use those same eligible grids; raw Parquet enumeration retains all measured rows. Malformed eligibility metadata is an invalid-data error, never a missing-data fallback. The flag is not a measurement identity dimension. Collector finalization preserves it during merges, including existing annotations when a legacy recollection omits the column. New keys use the same selection defaults.
 
-An explicit source is rejected for dense graphs, MegaMoE modules, large-EP expert-compute graphs, and any non-AFD timing phase with no compatible fused MoE operator. In AFD, the A pool retains the selector in its canonical configuration but emits no routed MoE operation; the F pool applies it to routed MoE operations. It is also incompatible with whole-forward FPM, including the legacy Task `forward_model='fpm'` rewrite. Invalid graph/source combinations fail as invalid configuration rather than triggering estimator fallback. An untrained `fpm_regression` model remains not-ready; retaining a source in its configuration is not evidence of source-specific prediction support.
+An explicit source is rejected for dense graphs, MegaMoE modules, large-EP expert-compute graphs, and any non-AFD timing phase with no compatible fused MoE operator. In AFD, the A pool retains the selector in its canonical configuration but emits no routed MoE operation; the F pool applies it to routed MoE operations. It is also incompatible with whole-forward FPM, including the legacy `forward_model='fpm'` rewrite. Invalid graph/source combinations fail as invalid configuration rather than triggering estimator fallback. An untrained `fpm_regression` model remains not-ready; retaining a source in its configuration is not evidence of source-specific prediction support.
 
 Ordinary prefill/decode companions of AFD roles use the canonical timing provider
 and preserve exact-source requests under the same eligibility rules. Fixed or
@@ -200,6 +207,12 @@ config pins the selected mode with deny so saved replay input repeats that
 selection.
 
 ### Diagnostic source values
+
+`model.gpu_sm_version()` returns the SM from the hardware specification owned by
+the selected native estimator. It does not reread hardware files or consult the
+Python hardware cache. It returns `None` for non-native estimators or hardware
+without an SM. Saved Sweeper candidates retain this value so deployment kernel
+selection uses the hardware that scored the candidate.
 
 `model.diagnostics()["source"]` identifies the selected model and its current
 calibration state. The Rust API serializes the same values that the Python SDK
@@ -343,7 +356,7 @@ layer, not this cost configuration. The returned model continues to estimate
 iteration latency; the existing calls remain supported. For
 prediction and AgentX, the [registered-scheme Replay input](../replay/engine/speculation.md#registered-schemes)
 adds acceptance and a seed while retaining this cost identity. That path uses
-the existing linear 1–5-token executor and requires fixed KV capacity; broader
+the linear executor (up to seven MTP tokens, or five for other schemes) and requires fixed KV capacity; broader
 cost-model support does not imply broader scheduler support.
 
 ### Estimator controls
@@ -357,6 +370,26 @@ fields report their nested paths. The supported namespaces are:
   an absolute `path` and lowercase `sha256`. See
   [external execution profiles](methods/op-level.md#external-execution-profiles)
   for admission, data isolation and query limits.
+- `op_level.cuda_graph_batch_sizes`: optional list of strictly ascending
+  positive integers specifying captured decode CUDA-graph logical batch sizes
+  (default `[]`, disabled). TensorRT-LLM only: non-empty values are rejected
+  for non-TensorRT-LLM backends, for explicit FPM modes (`fpm_interpolation`,
+  `fpm_regression`, `fpm_learned`), and when any capture multiplied by
+  `nextn + 1` overflows `u32`. Applies only when the `op_level` estimator is
+  selected (under `estimation_mode: auto`, fallback to an FPM estimator does
+  not apply op-level padding). Decode-only steps at or below the largest
+  captured size pad to the smallest captured size (lockstep across
+  attention-DP ranks, shared across static, diagnostic, and iteration decode
+  queries); prefill/mixed steps and batches above the largest captured size
+  stay eager.
+- `op_level.sparse_kv_offload`: optional TensorRT-LLM Nemotron Shortcut active
+  sparse-KV model, with `miss_rate` and `fetch_overlap` both finite in `[0, 1]`.
+  The GPU token cache contains index keys while selected KV misses are priced
+  as host-to-device transfers. Speculative decoding is not supported.
+- `op_level.spec_state_mode`: optional TensorRT-LLM Nemotron Shortcut state
+  mode, `intermediate_promotion` or `state_replay`. The latter omits GDP verify
+  intermediate writes and promotion scratch. These controls require op-level
+  timing and do not fall back to a whole-forward estimator.
 - `features`: `attention_kv_weight`, `prefill_attention_pair_weight`, and
   `ffn_token_weight`, each defaulting to 1.0. These currently affect regression
   only; positive finite values are required when regression is constructed.
@@ -1618,8 +1651,11 @@ searched. Scheduler limits are not capped at the snapshot's correction grid:
 outside the observed region a fixed correction applies factor 1.0 and a
 dynamic or hybrid correction a constant recent ratio. The engine-wide values
 also apply to roles without a snapshot, and two snapshot roles must agree on
-them. A snapshot with `nextn > 0` needs `engine.nextn` set to the saved depth
-and `engine.nextn_accepted`, which a snapshot does not record.
+them. A snapshot pins the draft depth but does not record acceptance.
+For a fitted vLLM snapshot, set `engine.speculation.depth.choices` to the
+single saved depth and supply the [conditional acceptance rates](../replay/engine/speculation.md).
+Use `[0]` and an empty list of rates for an autoregressive snapshot.
+The legacy `engine.nextn` form still requires `engine.nextn_accepted` for a positive depth.
 
 The role takes every estimator control from the snapshot, so `timing` may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,
@@ -1690,7 +1726,7 @@ handled as follows:
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |
 | `deployment_limits.max_num_batched_tokens`, `max_num_seqs` | Required. The role's `max_batched_tokens` and `max_sequences` domains keep only values at most the recorded limit; an empty domain is an error. |
-| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Replay accepts only 1–5 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation uses `engine.nextn` and requires `engine.nextn_accepted`; prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
+| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation accepts `engine.speculation.depth.choices: [N]` with N conditional rates for depths 1–7, or `engine.nextn` with `engine.nextn_accepted` for depths 1–5. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
 
 A snapshot whose `backend_version` is unset (`null`) is rejected: save the
 deployed version or `"unknown"`. `deployment_limits.num_gpus` and

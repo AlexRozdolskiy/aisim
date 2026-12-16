@@ -1,5 +1,6 @@
-# SPDX-FileCopyrightText: Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by NVIDIA. See THIRD_PARTY_NOTICES.md for upstream sources.
 """GLM-5.3-Flash text geometry, adapted from the pinned Z.AI MIT configuration.
 
 Source: zai-org/GLM-5.3-Flash@eb9eb208eb0d988989d07a6a12d0fdeb5f52574a,

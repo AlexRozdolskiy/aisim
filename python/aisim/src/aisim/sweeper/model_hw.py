@@ -24,7 +24,7 @@ or infer another topology's resources from its GPU count.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
@@ -38,6 +38,7 @@ from .kv_estimate import (
     DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_NUM_TOKENS,
     DEFAULT_MEMORY_FRACTION,
+    ShapeTokenEstimates,
     feasible_shape_tokens,
 )
 from .parallel_enum import (
@@ -52,6 +53,10 @@ from .parallel_enum import (
 # GQA+MoE architectures. Pure expert-TP is no longer gated on this list; it is
 # scanned for every MoE model and then filtered by backend/KV feasibility.
 _GQA_MOE_ARCHITECTURES = frozenset({"Qwen3MoeForCausalLM"})
+
+# Backend, public worker role, topology -> rank-local token capacity upper bound.
+# None uses the standard estimate; infinity defers pruning to candidate compilation.
+FixedCapacityResolver = Callable[[str, str, ParallelShape], int | float | None]
 
 
 class NoViableParallelConfig(ValueError):
@@ -152,6 +157,10 @@ def parallel_configs_for(
     decode_enable_prefix_caching: bool = False,
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
+    pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
+    config_filter: Callable[[ReplicaParallelConfig | DisaggParallelConfig], bool] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
     the GPU budget and can hold a ``max_seq_len``-token sequence.
@@ -171,6 +180,17 @@ def parallel_configs_for(
     :class:`NoViableParallelConfig` when no shape can hold the sequence within the
     budget. Grouped P/D defaults to prefix caching on prefill and cold decode. A role that requests
     prefix caching requires captured warm geometry.
+
+    ``candidate_configs`` restricts the candidate pool and treats every shape as
+    authored by default. ``pinned_shapes_by_role``, when supplied, overrides that
+    default with the authored shapes in a mixed preset/automatic search, keyed by
+    ``agg``, ``prefill`` or ``decode``. Builder refusals of authored shapes propagate
+    even when other shapes can be estimated; generated budget probes retain only
+    their authored role pins.
+
+    ``config_filter`` restricts the caller's topology domain before KV sizing.
+    ``shape_estimates_by_role`` shares raw KV results across budget probes with
+    otherwise identical role settings; it never caches a group's refusal policy.
     """
 
     def runtime_for(role):
@@ -248,6 +268,9 @@ def parallel_configs_for(
         else:
             raise ValueError(f"deployment_mode must be 'agg' or 'disagg', got {deployment_mode!r}")
 
+    if config_filter is not None:
+        configs = [config for config in configs if config_filter(config)]
+
     if profile is None and candidate_configs is not None:
         # Preserve authored pin order while preparing memory only for reachable shapes.
         # The enumeration remains the source of truth for backend/GPU legality.
@@ -317,10 +340,25 @@ def parallel_configs_for(
                 ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
+        if fixed_capacity_resolver is not None:
+            capacities = {
+                shape: fixed_capacity_resolver(backend, profile_role, shape) for shape in dict.fromkeys(shapes)
+            }
+            if any(value is not None for value in capacities.values()):
+                if any(value is None for value in capacities.values()):
+                    raise ValueError("fixed capacity must resolve every topology of a worker role")
+                return {shape for shape, value in capacities.items() if value > role_seq_len}
         if fixed_tokens is not None:
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
             shapes,
+            pinned_shapes=(
+                pinned_shapes_by_role.get(role, ())
+                if pinned_shapes_by_role is not None
+                else set(shapes)
+                if candidate_configs is not None
+                else ()
+            ),
             model_name=model_name,
             hardware_sku=hardware_sku,
             backend=backend,
@@ -333,6 +371,11 @@ def parallel_configs_for(
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),
+            **(
+                {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
+                if shape_estimates_by_role is not None
+                else {}
+            ),
         )
         return set(linear_feasible) | grouped_feasible
 

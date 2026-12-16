@@ -4,7 +4,7 @@
 """Public Python API for the AISim estimator core.
 
 The unified :mod:`aisim` distribution owns these implementations.
-Application orchestration lives in ``aisim.sdk``.
+Application orchestration lives in :mod:`aisim`.
 
 The names in :data:`__all__` are the deliberately small, supported facade for
 performance-model consumers. They are resolved lazily so importing

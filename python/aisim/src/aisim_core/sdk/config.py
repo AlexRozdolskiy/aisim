@@ -85,7 +85,8 @@ class ModelConfig:
     # Internal provenance carried through dataclasses.replace() during sweeps.
     # None preserves the legacy direct-caller rule (non-None mode is explicit).
     _gemm_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
-    # Set by the Task when its data-driven FMHA fallback chose this fmha_quant_mode because the
+    _moe_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
+    # Set when a data-driven FMHA fallback chose this fmha_quant_mode because the
     # reachable context table has no fp8 slice; the runtime resolvers then leave it alone.
     _fmha_quant_mode_from_data: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
     moe_quant_mode: common.MoEQuantMode | None = None
@@ -154,6 +155,8 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    sparse_kv_offload: dict[str, float] | None = field(default=None, kw_only=True)
+    spec_state_mode: str | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks

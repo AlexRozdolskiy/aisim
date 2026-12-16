@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Extra dependencies used by the pinned Dynamo offline replay adapter.
 # AISim's existing locked requirements supply the shared dependencies.
 # Dynamo's replay simulation imports the planner, which imports the Kubernetes client.

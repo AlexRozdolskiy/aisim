@@ -29,8 +29,8 @@ synthetic in-memory tables; this file is the real-data-grounded companion.
 
 import pytest
 
-from aisim.sdk.perf_database import get_database
 from aisim_core.sdk.operations.mamba import GDNKernel
+from aisim_core.sdk.perf_database import get_database
 
 pytestmark = pytest.mark.unit
 

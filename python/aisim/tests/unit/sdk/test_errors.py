@@ -17,7 +17,7 @@ two contracts verified here:
 
 import pytest
 
-from aisim.sdk.errors import (
+from aisim_core.sdk.errors import (
     EmpiricalNotImplementedError,
     InsufficientMemoryError,
     KVCacheCapacityError,
@@ -28,7 +28,7 @@ from aisim.sdk.errors import (
     is_expected_no_result_cause,
     is_gpu_retriable,
 )
-from aisim.sdk.perf_database import PerfDataNotAvailableError
+from aisim_core.sdk.perf_database import PerfDataNotAvailableError
 
 pytestmark = pytest.mark.unit
 

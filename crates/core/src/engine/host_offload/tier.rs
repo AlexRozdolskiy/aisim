@@ -710,7 +710,8 @@ impl HostTier {
         kind: Kind,
     ) -> StoreOutcome {
         let now_ms = self.prepare_mutation(now_ms);
-        let mut protected = FxHashSet::default();
+        let mut protected =
+            FxHashSet::with_capacity_and_hasher(blocks.len() + weighted.len(), Default::default());
         let mut missing = Vec::new();
         for (index, key) in blocks.iter().copied().enumerate() {
             if protected.insert(key) && !self.entries.contains_key(&key) {

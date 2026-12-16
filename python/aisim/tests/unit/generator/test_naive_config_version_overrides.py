@@ -94,7 +94,7 @@ def test_generate_naive_config_uses_perf_database_without_overrides(monkeypatch)
         assert backend == "vllm"
         return "0.19.0"
 
-    monkeypatch.setattr("aisim.sdk.perf_database.get_latest_database_version", fake_latest_version)
+    monkeypatch.setattr("aisim_core.sdk.perf_database.get_latest_database_version", fake_latest_version)
 
     result = api.generate_naive_config(
         model_path="Qwen/Qwen3-32B",
@@ -109,7 +109,7 @@ def test_generate_naive_config_uses_perf_database_without_overrides(monkeypatch)
 
 def test_generate_naive_config_renders_valid_dgd_without_database_version(monkeypatch):
     latest_version = Mock(return_value=None)
-    monkeypatch.setattr("aisim.sdk.perf_database.get_latest_database_version", latest_version)
+    monkeypatch.setattr("aisim_core.sdk.perf_database.get_latest_database_version", latest_version)
     monkeypatch.setattr(
         naive,
         "_get_system_config",

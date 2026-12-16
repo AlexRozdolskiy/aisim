@@ -54,8 +54,9 @@ an internal nightly automatically.
 
 When replacing standalone AIConfigurator, first follow the
 [package migration instructions](../../README.md#upgrade-from-standalone-aiconfigurator)
-in the environment you intend to use. The `aisim` wheel owns both console
-commands. Python imports use `aisim` and `aisim_core`; see
+in the environment you intend to use. The `aisim` wheel installs the `aisim`
+and `aisimulate` commands and no `aiconfigurator` command. Python imports use
+`aisim` and `aisim_core`; see
 [Python source migration](../aic-backward-compatibility/migration.md#python-imports-and-resources) for the breaking import change.
 
 ## Platform matrix
@@ -154,7 +155,12 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 [build action](../../.github/actions/build-platform-wheel/action.yml) for CI's
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
-Current performance data is checked-in Parquet. Git LFS is needed only for
+AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
+from the pinned Hugging Face dataset on first use. After an upgrade,
+`aisim init --all` can reuse a previously saved dataset revision. To cache
+the current release's DeepSeek V4.1 profiles before going offline, follow the
+[profile warm-up instructions](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+while connected. Git LFS is needed only for
 retained legacy text assets and tests that use them. Re-run `uv sync` after
 changes to Rust or packaging, and verify the imported paths shown above point
 to the intended environment.

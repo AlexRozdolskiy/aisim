@@ -1,7 +1,7 @@
 # Forward-prediction performance gate
 
 This tool measures the CPU time for
-`InferenceSession.run_static_latency_only`. It compares a pull request head
+`BaseBackend.run_static_latency_only`. It compares a pull request head
 with its merge base on the same worker. The check is advisory: regressions make
 the check red, but repository rules do not require it.
 

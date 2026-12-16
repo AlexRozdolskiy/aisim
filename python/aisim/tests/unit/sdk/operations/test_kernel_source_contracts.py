@@ -12,7 +12,7 @@ calib v1/v2 phase split), D2 (GDN decode-recurrence aliases).
 
 import pytest
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
@@ -36,7 +36,7 @@ def _dsa_bucket_database(tmp_path, rows, phase):
     import pyarrow.parquet as pq
     import yaml
 
-    from aisim.sdk.perf_database import PerfDatabase
+    from aisim_core.sdk.perf_database import PerfDatabase
 
     root = tmp_path / "systems"
     root.mkdir(exist_ok=True)
@@ -180,8 +180,8 @@ def test_k31_measured_rows_require_one_native_fp8_cache_layout(tmp_path, phase, 
 @pytest.mark.parametrize("phase", ["context", "generation"])
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_k31_fallback_propagates_corrupt_metadata_but_allows_missing_coverage(tmp_path, phase, corrupt):
-    from aisim.sdk.operations import ContextDSAModule, FallbackOp, GenerationDSAModule, OverlapOp
     from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.operations import ContextDSAModule, FallbackOp, GenerationDSAModule, OverlapOp
 
     source = "sglang_dsa_kv_raw_fp8_kv_flashmla_packed_eager" if corrupt else "default"
     row = _dsa_bucket_row(source, "fp8", 1024)
@@ -224,7 +224,7 @@ def test_k31_fallback_propagates_corrupt_metadata_but_allows_missing_coverage(tm
 
 
 def test_dsv4_native_checkpoints_remap_by_system_family():
-    from aisim.sdk.models.helpers import resolve_dsv4_moe_arch_mode
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch_mode
 
     for path in ("deepseek-ai/DeepSeek-V4-Pro", "deepseek-ai/DeepSeek-V4-Flash"):
         assert resolve_dsv4_moe_arch_mode(path, "b200_sxm", "sglang") is common.MoEQuantMode.w4a8_mxfp4_mxfp8_trtllm
@@ -238,7 +238,7 @@ def test_dsv4_native_checkpoints_remap_by_system_family():
 
 
 def test_kimi_k3_moe_remaps_to_w4a8_on_blackwell_only():
-    from aisim.sdk.models.helpers import resolve_kimi_k3_moe_arch_mode
+    from aisim_core.sdk.models.helpers import resolve_kimi_k3_moe_arch_mode
 
     # Blackwell serving quantizes activations to mxfp8 (kimi-k3 branch
     # Mxfp4MoEMethod default precision); Hopper keeps the checkpoint's plain
@@ -253,7 +253,7 @@ def test_kimi_k3_moe_remaps_to_w4a8_on_blackwell_only():
 
 
 def test_dsv4_arch_remap_never_overrides_explicit_mode():
-    from aisim.sdk.models.helpers import resolve_dsv4_moe_arch
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch
 
     class _Cfg:
         moe_quant_mode = common.MoEQuantMode.fp8_block

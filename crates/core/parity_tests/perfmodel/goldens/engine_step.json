@@ -505,70 +505,70 @@
       },
       "mixed": {
         "values": {
-          "mixed_step": 123.05143856107777
+          "mixed_step": 119.65578322183396
         }
       },
       "static": {
         "values": {
-          "static_ctx": 124.622,
-          "static_gen": 17.555,
-          "static_total": 142.177
+          "static_ctx": 121.228,
+          "static_gen": 17.141,
+          "static_total": 138.369
         }
       }
     },
     "kimi-k3-b300-sglang-next-dspark-nextn7": {
       "agg": {
         "values": {
-          "agg_request": 286.08197921443366,
-          "agg_tpot": 96.97694210658769,
-          "agg_ttft": 189.105037107846
+          "agg_request": 279.3651988966544,
+          "agg_tpot": 94.70006742259473,
+          "agg_ttft": 184.6651314740597
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 208.101,
-          "disagg_tpot": 16.045,
-          "disagg_ttft": 192.056
+          "disagg_request": 203.102,
+          "disagg_tpot": 15.547,
+          "disagg_ttft": 187.555
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 104.98826779429248
+          "mixed_step": 101.68026519573206
         }
       },
       "static": {
         "values": {
-          "static_ctx": 96.998,
-          "static_gen": 12.854,
-          "static_total": 109.852
+          "static_ctx": 94.725,
+          "static_gen": 12.442,
+          "static_total": 107.167
         }
       }
     },
     "kimi-k3-b300-sglang-next-nospec": {
       "agg": {
         "values": {
-          "agg_request": 286.08197921443366,
-          "agg_tpot": 96.97694210658769,
-          "agg_ttft": 189.105037107846
+          "agg_request": 279.3651988966544,
+          "agg_tpot": 94.70006742259473,
+          "agg_ttft": 184.6651314740597
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 208.101,
-          "disagg_tpot": 16.045,
-          "disagg_ttft": 192.056
+          "disagg_request": 203.102,
+          "disagg_tpot": 15.547,
+          "disagg_ttft": 187.555
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 104.42426235501726
+          "mixed_step": 101.12027875220765
         }
       },
       "static": {
         "values": {
-          "static_ctx": 96.998,
-          "static_gen": 12.854,
-          "static_total": 109.852
+          "static_ctx": 94.725,
+          "static_gen": 12.442,
+          "static_total": 107.167
         }
       }
     },
@@ -2170,51 +2170,51 @@
     },
     "kimi-k3-b200-vllm-nospec::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b200-vllm-nospec::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b200-vllm-nospec::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b200-vllm-nospec::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-dspark-nextn7::agg": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-dspark-nextn7::disagg": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-dspark-nextn7::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-dspark-nextn7::static": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-nospec::agg": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-nospec::disagg": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-nospec::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "kimi-k3-b300-sglang-next-nospec::static": {
       "engine": "rust",
-      "git_head": "11101aa793cda419c87b94f737353dd17951ad78"
+      "git_head": "08f2e7372b8ef40e62259abdd102f87cc095260f"
     },
     "llama31-8b-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",

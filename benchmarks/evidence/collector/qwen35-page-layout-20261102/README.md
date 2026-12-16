@@ -21,10 +21,10 @@ This is a fresh single-GPU operation comparison using the exact TP8-local geomet
 
 - Collector revision: `2579763d1882b3259843c7d2ee4084b8b95d1ef5` (#664 head checked at collection).
 - Runtime: vLLM `0.31.0`, source `db9527a46873454610df6dbedf79a36d6bf1a7f6`.
-- Existing pinned image: `vllm-0310-cu130-a4a4c043.sqsh`; exact squashfs hash is in `1001566/image.sha256`.
+- The [image checksum](image-sha256.txt) identifies the pinned SquashFS image `vllm-0310-cu130-a4a4c043.sqsh`. The original job wrote it to `1001566/image.sha256`.
 - Raw timing records: `results.json` includes all 30 native CSV rows, per-call wall times and observed GPU state; `summary.json` contains the paired summary. `mapping-records.json` records the virtual page mappings.
 - Prior actual eight-rank serving receipt: `cache-receipt.json`, from job 946660. This is geometry evidence, not a new serving run.
-- Measurement harness: `compare.py`; runtime and selected-source identity: `identity.json`; executed image hash: `image.sha256`. The identity stores a hash of the runtime selection source instead of copying that upstream implementation.
+- `compare.py` runs the measurement. `identity.json` records the runtime and a hash of the upstream block size selection code. It omits the upstream implementation.
 - Remote result root: `/lustre/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/simonec/results/pr664-gpu-review-20261102/qwen-page/1001566`.
 - Reproduce inside the pinned vLLM 0.31.0 image on one B300: check out collector commit `2579763d1882b3259843c7d2ee4084b8b95d1ef5`, create an empty writable output directory, and run the following with the absolute checkout path. Runtime/geometry assertions run before measurements. The harness writes only validation results to the working directory; never import these diagnostic rows into packaged tables.
 

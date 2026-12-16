@@ -31,10 +31,10 @@ from pathlib import Path
 
 import pytest
 
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.operations.mamba import KDAKernel
+from aisim_core.sdk.perf_database import (
     PerfDatabase,
 )
-from aisim_core.sdk.operations.mamba import KDAKernel
 
 pytestmark = pytest.mark.unit
 

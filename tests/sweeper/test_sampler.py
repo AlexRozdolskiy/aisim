@@ -714,6 +714,128 @@ def test_pareto_study_sweeps_kv_load_and_returns_front(monkeypatch):
         assert "throughput_per_gpu" in metrics and "throughput_per_user" in metrics
 
 
+def test_bayesian_batch_exhausts_all_nine_points_once():
+    branch = replace(
+        _branch(),
+        knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    sampler = make_branch_sampler(branch, study_id="small", algorithm="bayesian", first_batch_size=16)
+    suggestions = sampler.suggest(16)
+    assert len({(s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions}) == len(suggestions) == 9
+    assert sampler.exhausted
+    assert sampler.suggest(16) == []
+
+
+def test_finite_bayesian_retry_limit_is_per_complete_configuration():
+    branch = replace(
+        _branch(),
+        knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    sampler = make_branch_sampler(branch, study_id="bounded-retries", algorithm="bayesian", first_batch_size=16)
+    suggestions = sampler.suggest(16)
+    expected = {(s.parallel_config, canonical_json(s.selection)) for s in suggestions}
+    assert len(expected) == 9
+    for suggestion in suggestions:
+        sampler.retry(suggestion)
+    retried = sampler.suggest(16)
+    assert len(retried) == 9
+    assert {(s.parallel_config, canonical_json(s.selection)) for s in retried} == expected
+    for suggestion in retried:
+        sampler.retry(suggestion)
+    assert sampler.exhausted
+    assert sampler.suggest(16) == []
+
+
+@pytest.mark.parametrize("first_batch_size", [12, 16])
+def test_finite_bayesian_batch_refills_skewed_conditional_arms(first_batch_size):
+    branch = replace(
+        _replica_branch(1, prefer_smallest=False),
+        knob_choices={"backend": ["vllm"], "mode": ["small", "large"]},
+        conditional_dimensions=(
+            ConditionalDimensionSpace(selector="mode", values=("small",), knob_choices={"small": [0, 1]}),
+            ConditionalDimensionSpace(selector="mode", values=("large",), knob_choices={"large": list(range(10))}),
+        ),
+    )
+    sampler = make_branch_sampler(
+        branch, study_id="skewed", algorithm="bayesian", first_batch_size=first_batch_size, seed=17
+    )
+    suggestions = sampler.suggest(first_batch_size)
+    expected = {
+        canonical_json({"deployment_mode": "agg", "backend": "vllm", "mode": mode, mode: value})
+        for mode, size in [("small", 2), ("large", 10)]
+        for value in range(size)
+    }
+    assert len(suggestions) == 12
+    assert {canonical_json(s.selection) for s in suggestions} == expected
+    assert sampler.exhausted
+    assert sampler.suggest(1) == []
+    # A retry reopens its producing arm and keeps the conditional handle valid.
+    failed = suggestions[-1]
+    sampler.observe_infeasible(failed, "temporary host pressure")
+    sampler.retry(failed)
+    assert not sampler.exhausted
+    (retried,) = sampler.suggest(2)
+    assert retried.selection == failed.selection
+    sampler.observe(retried, {"objective": 1.0})
+    assert sampler.exhausted
+
+
+@pytest.mark.parametrize("first_batch_size", [11, 12, 16])
+def test_bayesian_batch_counts_only_supported_backend_topology_pairs(monkeypatch, first_batch_size):
+    branch = _branch()
+    first, second, third = branch.parallel_configs
+    branch = replace(
+        branch,
+        supported_backends={
+            first: frozenset({"vllm"}),
+            second: frozenset({"vllm"}),
+            third: frozenset({"vllm", "trtllm"}),
+        },
+        knob_choices={"backend": ["vllm", "trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    marker = object()
+    monkeypatch.setattr("aisim.sweeper.sampler.SeededBayesianBranchSampler", lambda *args, **kwargs: marker)
+    sampler = make_branch_sampler(
+        branch, study_id="mixed_backends", algorithm="bayesian", first_batch_size=first_batch_size
+    )
+    if first_batch_size < 12:
+        assert sampler is marker
+        return
+
+    assert sampler is not marker
+    suggestions = sampler.suggest(first_batch_size)
+    # Four legal pairs times three sequence limits: the full 2 x 3 product
+    # would incorrectly count 18 points instead of 12.
+    expected = {
+        (backend, config, seqs)
+        for backend, config in [("vllm", first), ("vllm", second), ("vllm", third), ("trtllm", third)]
+        for seqs in (32, 64, 128)
+    }
+    assert {
+        (s.selection["backend"], s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions
+    } == expected
+    assert len(suggestions) == 12
+    assert sampler.exhausted
+    assert sampler.suggest(first_batch_size) == []
+
+
+def test_bayesian_keeps_adaptive_search_for_larger_or_continuous_spaces(monkeypatch):
+    marker = object()
+    monkeypatch.setattr(
+        "aisim.sweeper.sampler.SeededBayesianBranchSampler",
+        lambda *args, **kwargs: marker,
+    )
+    branch = replace(
+        _branch(),
+        knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    for space, size in [
+        (branch, 8),
+        (replace(branch, float_ranges={"kv_load_ratio": (0.1, 0.9)}), 16),
+    ]:
+        assert make_branch_sampler(space, study_id="adaptive", algorithm="bayesian", first_batch_size=size) is marker
+
+
 def test_random_covers_topologies_and_exhausts_complete_configurations():
     from aisim.sweeper.sampler import RandomBranchSampler
 
@@ -765,6 +887,10 @@ def test_conditional_random_tries_other_scheduler_domains_before_returning_empty
     suggestions = [sampler.suggest(1) for _ in range(6)]
     assert all(len(batch) == 1 for batch in suggestions)
     assert len({canonical_json(batch[0].selection) for batch in suggestions}) == 6
+    remaining = sampler.suggest(100)
+    assert len(remaining) == 2
+    assert len({canonical_json(item.selection) for batch in suggestions + [remaining] for item in batch}) == 8
+    assert sampler.suggest(1) == []
 
 
 def test_conditional_random_skips_exhausted_arms():
@@ -996,3 +1122,71 @@ def test_conditional_min_gpus_arms_share_the_qualifying_bound():
         later.extend(sampler.suggest(2))
     assert any(suggestion.selection["adapter::router::mode"] == "kv_router" for suggestion in later)
     assert all(suggestion.parallel_config.total_gpus == 1 for suggestion in later)
+
+
+def _interval_min_gpus_branch(*, continuous: bool = False) -> BranchSpace:
+    # Deliberately put the interval-eligible topologies ahead of the DP1 preset.
+    shapes = tuple(
+        ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=1, moe_ep=tp * dp), replicas=1)
+        for tp, dp in ((4, 2), (2, 2), (1, 2), (1, 1))
+    )
+    return BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=shapes,
+        supported_backends={shape: frozenset({"vllm"}) for shape in shapes},
+        knob_choices={"backend": ["vllm"], "agg_max_num_seqs": [128, 256]},
+        prefill_interval_choices={"prefill_schedule_interval": [1, 8]},
+        float_ranges={"kv_load_ratio": (0.1, 0.9)} if continuous else {},
+        prefer_smallest=True,
+    )
+
+
+@pytest.mark.parametrize("algorithm", [None, "bayesian", "random"])
+@pytest.mark.parametrize("batch_size", [1, 2, 7])
+@pytest.mark.parametrize("continuous", [False, True])
+def test_min_gpus_orders_topology_coverage_across_interval_arms(algorithm, batch_size, continuous):
+    sampler = make_branch_sampler(
+        _interval_min_gpus_branch(continuous=continuous), study_id="s", algorithm=algorithm, seed=11
+    )
+    for _ in range(2):
+        suggestions = []
+        while len(suggestions) < 7:
+            batch = sampler.suggest(min(batch_size, 7 - len(suggestions)))
+            assert batch
+            suggestions.extend(batch)
+        assert [item.parallel_config.total_gpus for item in suggestions] == [1, 2, 2, 4, 4, 8, 8]
+        assert {
+            (item.parallel_config.total_gpus, item.selection.get("prefill_schedule_interval")) for item in suggestions
+        } == {(1, None), (2, 1), (2, 8), (4, 1), (4, 8), (8, 1), (8, 8)}
+    if not continuous:
+        assert sampler.exhausted
+        assert sampler.suggest(1) == []
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualification(qualify):
+    sampler = make_branch_sampler(_interval_min_gpus_branch(continuous=True), study_id="s", seed=11)
+    first = sampler.suggest(7)
+    for item in first:
+        sampler.observe_infeasible(item, "sla")
+    one = next(item for item in first if item.parallel_config.total_gpus == 1)
+    eight = next(item for item in first if item.parallel_config.total_gpus == 8)
+    sampler.retry(eight)
+    # A pending large retry must not move ahead of another arm's smaller shape.
+    assert sampler.suggest(1)[0].parallel_config.total_gpus == 1
+    retry_arm = sampler._samplers[eight.handle.arm_index]
+    assert len(retry_arm._retries) == 1
+    assert retry_arm._retries[0].selection == eight.selection
+    if qualify:
+        sampler.observe(one, {"objective": -1.0})
+        sampler.retry(eight)  # A late timeout cannot reintroduce an over-bound shape.
+        later = sampler.suggest(8)
+        assert len(later) == 8
+        assert {item.parallel_config.total_gpus for item in later} == {1}
+    else:
+        later = sampler.suggest(6)
+        # The other arm's smaller shapes precede the retry, which then yields
+        # its arm's slot back to fresh exploration under the retry protocol.
+        assert [item.parallel_config.total_gpus for item in later] == [2, 4, 8, 2, 4, 8]
+        assert later[2].selection == eight.selection
+    assert not retry_arm._retries

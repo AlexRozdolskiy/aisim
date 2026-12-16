@@ -5,7 +5,7 @@
 
 //! Attention operators: context, generation, encoder.
 //!
-//! Mirrors `aisim.sdk.operations.attention.{ContextAttention,
+//! Mirrors `aisim_core.sdk.operations.attention.{ContextAttention,
 //! GenerationAttention, EncoderAttention}`. Each holds its config-time
 //! attention shape (n, n_kv, head_size, window_size, quant modes) and
 //! wraps the raw `AttentionTable` query with:

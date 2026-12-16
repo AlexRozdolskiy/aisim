@@ -107,7 +107,7 @@ from its mutable tag alone.
 
 ### DSA operations
 
-The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9/data/op-latency)
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/314ce55a65a9a6ed4a2e08f6d902bd1d31a57b24/data/op-latency)
 provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
 B300 SXM, GB200 and GB300. Each system covers the original 11 decode
 coordinates at TP1/2/4/8. GB300 and B300 SXM also include TP8 at batch 1 and 4
@@ -145,6 +145,10 @@ Recompiling without this optional card logs its absence and uses the components.
 The paired `kimi_k31_fused_moe_graph.json` card uses native MXFP4 expert timings.
 The packaged 0.5.21 profile reads these timings from the shared data layer.
 Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/blob/dbefe703be8b380798515e3358a1f4aa7ca68220/benchmarks/evidence/collector/kimi-k31-moe-gb300-tp8/gb300-tp8-graph-refresh.json)
+
+AISim #436 stopped charging a duplicate attention all-reduce before MoE dispatch.
+The correction changed the compiled inventory hash. Both profiles still use
+the six measured shapes from CUDA Graph collection job 2576267.
 
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
 measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32

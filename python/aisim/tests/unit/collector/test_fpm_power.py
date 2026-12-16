@@ -12,18 +12,25 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import collector.fpm_forward
 import pytest
 from collector.fpm_forward.config import FPMCollectionOptions, add_fpm_arguments, reject_fpm_arguments_without_fpm
 from collector.fpm_forward.database import (
     POWER_WINDOW_MEASUREMENT_POLICY,
     SINGLE_SAMPLE_MEASUREMENT_POLICY,
+    TRTLLM_POWER_MEASUREMENT_POLICY,
     aggregate_cell,
     validate_formal_database_commit,
     write_formal_database,
 )
-from collector.fpm_forward.native_artifact import select_native_measurements, validate_native_collection
+from collector.fpm_forward.native_artifact import (
+    COLLECTOR_PROVENANCE_FILENAME,
+    select_native_measurements,
+    validate_native_collection,
+)
 from collector.fpm_forward.planner import BackendPolicy, FPMCell
-from collector.fpm_forward.runtime_memory import saved_plan_identity
+from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+from collector.fpm_forward.runtime_memory import saved_plan_identity, saved_plan_sha256
 from collector.fpm_forward.types import ParallelTopology
 
 from aisim.fpm_contract import FPM_POWER_WINDOW_REL_TOL
@@ -577,6 +584,328 @@ def test_latency_gated_power_round_trips_through_the_power_window_publication(tm
     assert published["latency_ms"] == pytest.approx(4.0)
     assert published["measurement_policy"] == POWER_WINDOW_MEASUREMENT_POLICY
     assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
+
+
+_TRTLLM_VERSION = "1.3.0rc29"
+_TRTLLM_IMAGE_SHA256 = "c" * 64
+
+
+def _trtllm_bundle(root, *, framework="trtllm"):
+    """A verified observer bundle in the shape of runtime/trtllm/manifest.json."""
+    root.mkdir(parents=True, exist_ok=True)
+    if framework == "vllm":
+        return load_instrumentation(Path(collector.fpm_forward.__file__).parent / "runtime" / "vllm-0.27.0.json")
+    names = ["sitecustomize.py", "observer.py", "runtime-source-sha256.json"]
+    for name in names:
+        (root / name).write_text(f"# {name}\n")
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "aisim-trtllm-fpm-observer/v1",
+                "runtime": {"framework": "trtllm", "version": _TRTLLM_VERSION, "source_revision": "v1.3.0rc29"},
+                "files": names,
+            }
+        )
+    )
+    return load_instrumentation(root / "manifest.json", framework="trtllm")
+
+
+def _seal_trtllm_attempt(cell_dir, **fields):
+    """Record the attempt in the pod's Collector provenance, as the TRT-LLM observer writes it."""
+    for provenance in sorted((cell_dir / "raw").glob(f"*/{COLLECTOR_PROVENANCE_FILENAME}")):
+        record = json.loads(provenance.read_text())
+        record.setdefault("run_id", "run")
+        record.setdefault("grid_digest", "grid")
+        record["runtime"] = {
+            "backend": "trtllm",
+            "backend_version": _TRTLLM_VERSION,
+            "image_digest": f"sha256:{_TRTLLM_IMAGE_SHA256}",
+        }
+        record["rank_artifacts"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(provenance.parent.glob("benchmark*.json"))
+        }
+        record.update(fields)
+        provenance.write_text(json.dumps(record))
+
+
+def _trtllm_fixture(tmp_path, *, bundle=None, run_id="run", grid_digest="grid", energy=(600_000.0, 640_000.0)):
+    bundle = bundle or _trtllm_bundle(tmp_path / "bundle")
+    points = [
+        _point("decode", 1, total_kv=32768),
+        _point("decode", 2, total_kv=32896),
+    ]
+    plan, cell, cell_dir = _write_cell(
+        tmp_path,
+        tp=2,
+        points=points,
+        powers={
+            1: {0: _power([("GPU-a", energy[0]), ("GPU-b", energy[1])], window_s=2.0, iterations=100, drift=400)},
+            2: {0: _unavailable("rank_boundary_mismatch")},
+        },
+    )
+    plan.backend = "trtllm"
+    plan.runtime_backend_version = _TRTLLM_VERSION
+    plan.runtime_instrumentation = bundle
+    plan.container_sha256 = _TRTLLM_IMAGE_SHA256
+    plan.options.benchmark_points_sha256 = "grid"
+
+    def edit(payload):
+        payload.update(
+            run_id=run_id,
+            grid_digest=grid_digest,
+            timing_boundary="trtllm_pyexecutor_completion_interval",
+            producer={"trtllm_package_version": _TRTLLM_VERSION, "bundle_sha256": bundle.sha256},
+            serving_config={
+                "enable_iter_perf_stats": True,
+                "disable_overlap_scheduler": True,
+                "cuda_graph_config": None,
+                "enable_block_reuse": False,
+                "enable_chunked_prefill": False,
+                "max_num_tokens": 8192,
+                "max_batch_size": 4,
+                "beam_width": 1,
+                "speculation_enabled": False,
+            },
+        )
+
+    _edit_ranks(cell_dir, edit)
+    _seal_trtllm_attempt(cell_dir, run_id=run_id, grid_digest=grid_digest)
+    return plan, cell, cell_dir
+
+
+def test_trtllm_power_fixture_publishes_schema_eight(tmp_path):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    parquet, metadata, _ = write_formal_database(plan, rows, systems_root=tmp_path / "systems")
+    commit = json.loads(metadata.read_text())
+    assert (commit["schema_version"], commit["backend"], commit["measurement_policy"]) == (
+        8,
+        "trtllm",
+        TRTLLM_POWER_MEASUREMENT_POLICY,
+    )
+    assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
+    published = pq.read_table(parquet).to_pylist()
+    assert [row["power_w"] for row in published] == [310.0, None]
+    assert [row["latency_ms"] for row in published] == [4.0, 4.0]
+    assert {row["measurement_policy"] for row in published} == {TRTLLM_POWER_MEASUREMENT_POLICY}
+    assert write_formal_database(plan, rows, systems_root=tmp_path / "systems")[:2] == (parquet, metadata)
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement", "message"),
+    [
+        ("schema_version", 2, "schema-2 artifacts are not admitted for backend 'trtllm'"),
+        ("timing_boundary", "different_boundary", "timing boundary"),
+        ("producer", {"trtllm_package_version": "1.3.0rc29", "bundle_sha256": "b" * 64}, "frozen runtime bundle"),
+        ("serving_config", {"enable_iter_perf_stats": True}, "pinned serving settings"),
+    ],
+)
+def test_trtllm_power_fixture_rejects_wrong_producer_evidence(tmp_path, field, replacement, message):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    _edit_ranks(cell_dir, lambda payload: payload.update({field: replacement}))
+    # The observer records the digest of the file that it wrote, so only the field under test differs.
+    _seal_trtllm_attempt(cell_dir)
+    with pytest.raises(ValueError, match=message):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+def test_trtllm_rank_file_from_an_older_attempt_is_rejected_before_publication(tmp_path):
+    systems_root = tmp_path / "systems"
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path / "new")
+    _old_plan, _old_cell, old_dir = _trtllm_fixture(
+        tmp_path / "old",
+        bundle=plan.runtime_instrumentation,
+        run_id="slurm-22-old-attempt",
+        grid_digest="old-grid",
+        energy=(1_200_000.0, 1_280_000.0),
+    )
+    # The current plan, attempt and provenance stay; only the rank file comes from the older attempt.
+    rank = cell_dir / "raw" / "pod-0" / "benchmark.json"
+    rank.write_bytes((old_dir / "raw" / "pod-0" / "benchmark.json").read_bytes())
+    with pytest.raises(ValueError, match="not the file its attempt recorded"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+    # Even with its digest recorded, the older run cannot stand in for this attempt's run and grid.
+    provenance = cell_dir / "raw" / "pod-0" / COLLECTOR_PROVENANCE_FILENAME
+    record = json.loads(provenance.read_text())
+    record["rank_artifacts"] = {"benchmark.json": hashlib.sha256(rank.read_bytes()).hexdigest()}
+    provenance.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="rank run identity differs from its attempt"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    assert not systems_root.exists()
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (lambda record: record["runtime"].pop("image_digest"), "image digest differs from the plan's container pin"),
+        (
+            lambda record: record["runtime"].update(image_digest="sha256:" + "d" * 64),
+            "image digest differs from the plan's container pin",
+        ),
+        (lambda record: record.pop("rank_artifacts"), "rank_artifacts must name exactly the published rank files"),
+        (
+            lambda record: record.update(rank_artifacts={"benchmark.json": "0" * 64, "benchmark_dp1.json": "0" * 64}),
+            "rank_artifacts must name exactly the published rank files",
+        ),
+        (lambda record: record.pop("run_id"), "does not record this attempt's run and grid"),
+        (lambda record: record.update(grid_digest="old-grid"), "does not record this attempt's run and grid"),
+    ],
+)
+def test_trtllm_collector_provenance_must_bind_the_attempt(tmp_path, edit, message):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    provenance = cell_dir / "raw" / "pod-0" / COLLECTOR_PROVENANCE_FILENAME
+    record = json.loads(provenance.read_text())
+    edit(record)
+    provenance.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match=message):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+@pytest.mark.parametrize("pin", [None, "C" * 64, "sha256:" + "c" * 64])
+def test_trtllm_plan_requires_a_pinned_container_digest(tmp_path, pin):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    plan.container_sha256 = pin
+    with pytest.raises(ValueError, match="pinned container SHA-256"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+def test_trtllm_plan_requires_its_frozen_grid_digest(tmp_path):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    plan.options.benchmark_points_sha256 = "other-grid"
+    with pytest.raises(ValueError, match="does not record this attempt's run and grid"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+def test_trtllm_plan_rejects_a_vllm_bundle_with_a_matching_digest(tmp_path):
+    # The rank and plan agree on the digest of a vLLM bundle; the producer is still not the TRT-LLM observer.
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=_trtllm_bundle(tmp_path / "bundle", framework="vllm"))
+    assert json.loads(_rank_paths(cell_dir)[0].read_text())["producer"]["bundle_sha256"] == (
+        plan.runtime_instrumentation.sha256
+    )
+    with pytest.raises(ValueError, match=r"runtime \('vllm', '0.27.0'\) does not match the plan backend"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    assert not (tmp_path / "systems").exists()
+
+
+def test_trtllm_plan_requires_a_verified_bundle_not_a_digest(tmp_path):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    plan.runtime_instrumentation = SimpleNamespace(sha256=plan.runtime_instrumentation.sha256)
+    with pytest.raises(ValueError, match="verified instrumentation bundle"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"runtime": {"framework": "trtllm", "version": "1.3.0rc30", "source_revision": "v1.3.0rc30"}},
+        {"files": ["sitecustomize.py", "observer.py"]},
+        {"extra": True},
+    ],
+)
+def test_trtllm_manifest_must_match_the_pinned_observer(tmp_path, manifest):
+    bundle = _trtllm_bundle(tmp_path / "bundle")
+    path = bundle.manifest_path
+    path.write_text(json.dumps({**json.loads(path.read_text()), **manifest}))
+    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
+        load_instrumentation(path, framework="trtllm")
+    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
+        load_instrumentation(
+            _trtllm_bundle(tmp_path / "good").manifest_path, expected_version="0.27.0", framework="trtllm"
+        )
+
+
+def _trtllm_collection_plan(cell, bundle):
+    """A hash-verified TRT-LLM FPMCollectionPlan whose runtime observation references ``bundle``, and its saved form."""
+    base = _plan(_profile())
+    live = replace(
+        base,
+        backend="trtllm",
+        cells=(cell,),
+        _fpm_profile_json=None,
+        runtime_backend_version=_TRTLLM_VERSION,
+        _runtime_observation_json=json.dumps(
+            {
+                "manifest": str(bundle.manifest_path),
+                "bundle_sha256": bundle.sha256,
+                "launch": {},
+                "configuration": "trtllm-pilot",
+            },
+            sort_keys=True,
+        ),
+        options=replace(
+            base.options,
+            slurm_container_image=f"nvcr.io/nvidia/tensorrt-llm/release@sha256:{_TRTLLM_IMAGE_SHA256}",
+            benchmark_points_json=json.dumps({"decode": [], "prefill": []}),
+            benchmark_points_sha256="grid",
+        ),
+    )
+    payload = live.to_dict()
+    live = replace(live, sha256=saved_plan_sha256(payload))
+    payload["sha256"] = live.sha256
+    return live, json.loads(json.dumps(payload))
+
+
+@pytest.mark.usefixtures("no_models_or_timing_data")
+def test_trtllm_bundle_binding_survives_the_saved_plan_round_trip(tmp_path):
+    bundle = _trtllm_bundle(tmp_path / "bundle")
+    _fixture_plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=bundle)
+    live, payload = _trtllm_collection_plan(cell, bundle)
+    _seal_trtllm_attempt(cell_dir, plan_sha256=live.sha256)
+
+    frozen = saved_plan_identity(payload)
+    assert frozen.runtime_instrumentation.sha256 == bundle.sha256
+    assert frozen.container_sha256 == _TRTLLM_IMAGE_SHA256
+    for plan in (live, frozen):
+        rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+        assert [row["power_w"] for row in rows] == [310.0, None]
+        assert {row["measurement_policy"] for row in rows} == {TRTLLM_POWER_MEASUREMENT_POLICY}
+
+    # A changed bundle no longer matches the digest that the saved plan froze.
+    (bundle.root / "observer.py").write_text("# changed\n")
+    with pytest.raises(ValueError, match="instrumentation changed after planning"):
+        aggregate_cell(frozen, cell, cell_dir, expected_attempt_id="attempt")
+
+
+@pytest.mark.usefixtures("no_models_or_timing_data")
+def test_trtllm_plan_referencing_a_vllm_manifest_fails_to_load_its_bundle(tmp_path):
+    # The reverse of a vLLM probe given the TRT-LLM manifest: the plan backend selects the framework to load.
+    vllm = _trtllm_bundle(tmp_path / "bundle", framework="vllm")
+    _fixture_plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=vllm)
+    live, payload = _trtllm_collection_plan(cell, vllm)
+    _seal_trtllm_attempt(cell_dir, plan_sha256=live.sha256)
+    for plan in (live, saved_plan_identity(payload)):
+        with pytest.raises(ValueError, match="declares framework 'vllm'; expected 'trtllm'"):
+            aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    assert not (tmp_path / "systems").exists()
+
+
+def test_trtllm_manifest_loads_only_for_the_trtllm_framework(tmp_path):
+    manifest = _trtllm_bundle(tmp_path / "bundle").manifest_path
+    with pytest.raises(ValueError, match="declares framework 'trtllm'; expected 'vllm'"):
+        load_instrumentation(manifest)
+    with pytest.raises(ValueError, match="declares framework 'vllm'; expected 'trtllm'"):
+        load_instrumentation(
+            Path(collector.fpm_forward.__file__).parent / "runtime" / "vllm-0.27.0.json", framework="trtllm"
+        )
+
+
+def test_schema_two_without_a_native_producer_is_not_admitted_for_publication(tmp_path):
+    # A direct collector caller cannot route a backend without a trusted native producer into schema 7.
+    plan, cell, cell_dir = _write_cell(tmp_path, phase="prefill", dp=2, schema_version=2)
+    plan.backend = "unregistered"
+    for provenance in (cell_dir / "raw").glob(f"*/{COLLECTOR_PROVENANCE_FILENAME}"):
+        record = json.loads(provenance.read_text())
+        record["runtime"] = {"backend": "unregistered", "backend_version": "0.5.9"}
+        provenance.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'unregistered'"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'unregistered'"):
+        validate_native_collection(
+            cell, cell_dir / "raw", expected_backend="unregistered", expected_attempt_id="attempt"
+        )
+    assert not (tmp_path / "systems").exists()
 
 
 def test_local_power_must_match_the_synchronized_group_copy(tmp_path):

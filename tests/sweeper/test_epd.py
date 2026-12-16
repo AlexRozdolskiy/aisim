@@ -672,11 +672,10 @@ def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
     assert all(point.power_w is None for point in catalog.values())
 
 
-def test_encoder_pool_pricing_loads_neither_the_aic_sweep_nor_the_legacy_command():
-    # Exercise analytical overlay and native pool resolution. Only a fresh interpreter
-    # shows what they import: other tests may already have loaded the AIC SDK into this one.
+def test_encoder_pool_pricing_runs_in_a_fresh_interpreter():
+    # Exercise analytical overlay and native pool resolution. A fresh interpreter shows that
+    # they import what they need themselves: other tests may already have loaded it into this one.
     probe = """
-import sys
 from aisim.sweeper import BackendDeploymentSpec, EncoderSearch, ReplayReport, ReplaySpec, Workload
 from aisim.sweeper.epd import apply_encoder_overlay, resolve_encoder_pools
 
@@ -735,12 +734,6 @@ from aisim.config.engine import FrontendMeasurementConfig
     workload=Workload.model_validate(workload),
 ).values()
 assert native_pool.native is not None and native_pool.latency_ms > 0
-legacy = sorted(
-    name
-    for name in sys.modules
-    if name.split(".")[:2] == ["aisim", "legacy_cli"] or name in ("aisim.sdk.sweep", "aisim.sdk.task_v2")
-)
-assert not legacy, legacy
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

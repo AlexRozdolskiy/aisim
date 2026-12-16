@@ -79,13 +79,17 @@ class FakeEngine:
                 raise ValueError(f"request {entry['id']}: computed {entry['computed']} does not continue the last step")
             request.computed += entry["scheduled"]
             self._step.append((entry["id"], request))
+        self.step_transfers = bool(loaded) or any(self._save_end(request) > request.saved for _, request in self._step)
         return 0.0, loaded
+
+    def _save_end(self, request: _Request) -> int:
+        # Like LMCache, only chunks of prompt tokens are saved.
+        return min(request.computed, request.prompt_len) // self._chunk * self._chunk
 
     def wait_for_save(self) -> tuple[float, dict[str, int]]:
         saved = {}
         for request_id, request in self._step:
-            # Like LMCache, only chunks of prompt tokens are saved.
-            end = min(request.computed, request.prompt_len) // self._chunk * self._chunk
+            end = self._save_end(request)
             if end <= request.saved:
                 continue
             self._store.update(request.keys[request.saved // self._chunk : end // self._chunk])

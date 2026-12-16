@@ -16,11 +16,11 @@ import json
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk.models import _architecture_to_model_family
-from aisim.sdk.models.base import _MODEL_REGISTRY
-from aisim.sdk.models.step3p7 import Step3p7Model
-from aisim.sdk.utils import _parse_hf_config_json
+from aisim_core.sdk import common, config
+from aisim_core.sdk.models import _architecture_to_model_family
+from aisim_core.sdk.models.base import _MODEL_REGISTRY
+from aisim_core.sdk.models.step3p7 import Step3p7Model
+from aisim_core.sdk.utils import _parse_hf_config_json
 
 pytestmark = pytest.mark.unit
 

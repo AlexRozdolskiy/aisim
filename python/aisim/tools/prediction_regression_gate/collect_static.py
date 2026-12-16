@@ -5,7 +5,7 @@
 
 For every (system, backend, version) combo with real local data, runs the
 fixed grid from ``grid.py`` — model x parallelism x quant x shape — through
-``InferenceSession.run_static_latency_only`` in SILICON mode with the shared
+``BaseBackend.run_static_latency_only`` in SILICON mode with the shared
 layer OFF, and writes one CSV per combo into ``--output-dir``.
 
 Every grid row always produces exactly one output row with a three-state
@@ -85,13 +85,12 @@ def _row_key(row: dict) -> tuple:
 
 def collect_combo(combo: grid.Combo) -> tuple[grid.Combo, list[dict], float]:
     """Run the full grid for one combo. Runs inside a worker process."""
-    from aisim.sdk import config as sdk_config
-    from aisim.sdk.backends.factory import get_backend
-    from aisim.sdk.errors import PerfDataNotAvailableError
-    from aisim.sdk.inference_session import InferenceSession
-    from aisim.sdk.models import _get_model_info, get_model
-    from aisim.sdk.perf_database import get_database_view
+    from aisim_core.sdk import config as sdk_config
+    from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.config_builders import build_model_config
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+    from aisim_core.sdk.models import _get_model_info, get_model
+    from aisim_core.sdk.perf_database import get_database_view
 
     t0 = time.perf_counter()
     database = get_database_view(
@@ -128,20 +127,19 @@ def collect_combo(combo: grid.Combo) -> tuple[grid.Combo, list[dict], float]:
                     ("gen", bs, isl) for bs, isl in grid.DECODE_POINTS
                 ]
 
-                session = None
+                model = None
                 build_err: Exception | None = None
                 try:
                     model_config = build_model_config(
                         tp, pp, adp, moe_tp, moe_ep, gemm_quant, None, None, moe_quant if is_moe else None, None
                     )
                     model = get_model(model_name, model_config, combo.backend, database.version)
-                    session = InferenceSession(model, database, backend)
                 except Exception as e:  # config invalid for this model/backend: whole block INVALID
                     build_err = e
 
                 for phase, bs, isl in points:
                     row = dict(base, phase=phase, bs=bs, isl=isl, status="", value_ms="", err="")
-                    if session is None:
+                    if model is None:
                         row["status"] = "INVALID"
                         row["err"] = type(build_err).__name__
                         rows.append(row)
@@ -155,8 +153,8 @@ def collect_combo(combo: grid.Combo) -> tuple[grid.Combo, list[dict], float]:
                     mode = "static_ctx" if phase == "ctx" else "static_gen"
                     try:
                         with redirect_stdout(io.StringIO()):
-                            latency = session.run_static_latency_only(
-                                runtime_config=runtime_config, mode=mode, stride=grid.STRIDE
+                            latency = backend.run_static_latency_only(
+                                model, database, runtime_config, mode, stride=grid.STRIDE
                             )
                         row["status"] = "OK"
                         row["value_ms"] = f"{latency:.6f}"

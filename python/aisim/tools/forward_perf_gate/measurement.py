@@ -11,11 +11,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from aisim.sdk import config, perf_database
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.errors import PerfDataNotAvailableError
-from aisim.sdk.inference_session import InferenceSession
-from aisim.sdk.models import get_model
+from aisim_core.sdk import config, perf_database
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.errors import PerfDataNotAvailableError
+from aisim_core.sdk.models import BaseModel, get_model
 
 _perf_counter_ns = time.perf_counter_ns
 
@@ -37,6 +37,15 @@ class BenchmarkCase:
     moe_ep_size: int = 8
 
 
+@dataclass(frozen=True)
+class PredictionSession:
+    """The model, database view and backend that one case group predicts on."""
+
+    model: BaseModel
+    database: perf_database.PerfDatabase
+    backend: BaseBackend
+
+
 @contextlib.contextmanager
 def redirect_output():
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -47,7 +56,7 @@ def build_session(
     case: BenchmarkCase,
     *,
     database_mode: str,
-) -> tuple[InferenceSession, config.RuntimeConfig]:
+) -> tuple[PredictionSession, config.RuntimeConfig]:
     with redirect_output():
         database = perf_database.get_database_view(
             case.system_name,
@@ -76,7 +85,7 @@ def build_session(
         osl=case.osl,
         prefix=case.prefix,
     )
-    return InferenceSession(model, database, backend), runtime_config
+    return PredictionSession(model, database, backend), runtime_config
 
 
 def clear_caches(case: BenchmarkCase) -> None:
@@ -157,7 +166,7 @@ def priming_runtime_config(
 
 
 def phase_call(
-    session: InferenceSession,
+    session: PredictionSession,
     runtime_config: config.RuntimeConfig,
     *,
     phase: str,
@@ -167,7 +176,7 @@ def phase_call(
     runtime = replace(runtime_config, engine_step_backend="rust")
 
     def call() -> float:
-        return session.run_static_latency_only(runtime, mode=mode, stride=stride)
+        return session.backend.run_static_latency_only(session.model, session.database, runtime, mode, stride)
 
     return call
 
@@ -176,7 +185,7 @@ def measure_session_setup_ms(
     case: BenchmarkCase,
     *,
     database_mode: str,
-) -> tuple[float, InferenceSession, config.RuntimeConfig]:
+) -> tuple[float, PredictionSession, config.RuntimeConfig]:
     start = _perf_counter_ns()
     session, runtime_config = build_session(case, database_mode=database_mode)
     return (_perf_counter_ns() - start) / 1_000_000.0, session, runtime_config

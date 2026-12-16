@@ -4,7 +4,7 @@
 //! MLA family perf tables: op-level context/generation, MLA BMM (pre/post),
 //! and module-level context/generation.
 //!
-//! Mirrors the SILICON paths of `aisim.sdk.operations.mla.{ContextMLA,
+//! Mirrors the SILICON paths of `aisim_core.sdk.operations.mla.{ContextMLA,
 //! GenerationMLA, MLABmm, MLAModule}._query_*_table` on the perf_interp v2
 //! engine: context-type tables ([num_heads][seq][batch], latency ~ seq^2) use
 //! a Grid resolver with SQRT blending on the seq axis; generation-type tables

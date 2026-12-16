@@ -28,8 +28,8 @@ import os
 from pathlib import Path
 
 import pytest
+from tools.support_matrix.support_matrix import a2a_covers_parallel
 
-from aisim.sdk.moe_comm_resolver import a2a_covers_parallel
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import common
 from aisim_core.sdk.operations.base import resolve_op_data_path

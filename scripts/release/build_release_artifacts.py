@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -24,6 +25,9 @@ VERSION = "0.16.0"
 PYTHON_PACKAGE = "aisim"
 CRATE_PACKAGE = "aisim-core"
 REQUIRE_CLI_ALIAS = True
+# AISim 0.15.0 is the last release that ships the `aiconfigurator` command. A
+# historical release root still declares it; `main()` reads that from its manifest.
+REQUIRE_LEGACY_COMMAND = False
 PYTHON_NAMESPACE = "aisim"
 # Nightly CI stamps a dev suffix via scripts/release/apply_dev_version.py:
 # PEP 440 `0.16.0.devYYYYMMDD` in the wheel, SemVer `0.16.0-dev.YYYYMMDD` in
@@ -54,10 +58,9 @@ def _project_root() -> Path:
 
 
 def _expected_scripts() -> dict[str, str]:
-    scripts = {
-        "aiconfigurator": f"{PYTHON_NAMESPACE}.legacy_cli.entrypoint:main",
-        "aisimulate": f"{PYTHON_NAMESPACE}.supervision:main",
-    }
+    scripts = {"aisimulate": f"{PYTHON_NAMESPACE}.supervision:main"}
+    if REQUIRE_LEGACY_COMMAND:
+        scripts["aiconfigurator"] = f"{PYTHON_NAMESPACE}.legacy_cli.entrypoint:main"
     if REQUIRE_CLI_ALIAS:
         scripts["aisim"] = f"{PYTHON_NAMESPACE}.supervision:main"
     return scripts
@@ -182,6 +185,19 @@ def build(output: Path, py_version: str, crate_version: str, prebuilt_wheel: Pat
     verify_output(output, py_version, crate_version)
 
 
+def _verify_crate_legal_files(archive: Path) -> None:
+    """Require regular files so crate consumers need no repository checkout."""
+    with tarfile.open(archive, "r:gz") as crate:
+        for name in LEGAL_FILES:
+            path = f"{archive.stem}/{name}"
+            matches = [entry for entry in crate if entry.name == path]
+            if len(matches) != 1 or not matches[0].isfile():
+                raise ValueError(f"expected one regular file at {path}")
+            with crate.extractfile(matches[0]) as stream:
+                if stream.read() != (ROOT / name).read_bytes():
+                    raise ValueError(f"{path} differs from the root original")
+
+
 def verify_output(output: Path, py_version: str, crate_version: str) -> None:
     names = sorted(path.name for path in output.iterdir() if path.is_file())
     expected_crate = f"{CRATE_PACKAGE}-{crate_version}.crate"
@@ -216,6 +232,9 @@ def verify_output(output: Path, py_version: str, crate_version: str) -> None:
             assert wheel.read(matches[0]) == (ROOT / legal_file).read_bytes(), (
                 f"packaged {legal_file} differs from the root original"
             )
+    # The same tooling also qualifies historical releases that predate crate-local notices.
+    if tuple(map(int, crate_version.partition("-")[0].split("."))) >= (0, 16, 0):
+        _verify_crate_legal_files(output / expected_crate)
     print("verified release artifacts:")
     for name in names:
         print(f"- {name}")
@@ -223,7 +242,7 @@ def verify_output(output: Path, py_version: str, crate_version: str) -> None:
 
 def main() -> None:
     global ROOT, VERSION, EXPECTED_PYTHON_PROJECTS, EXPECTED_CRATE
-    global PYTHON_PACKAGE, CRATE_PACKAGE, REQUIRE_CLI_ALIAS, PYTHON_NAMESPACE
+    global PYTHON_PACKAGE, CRATE_PACKAGE, REQUIRE_CLI_ALIAS, REQUIRE_LEGACY_COMMAND, PYTHON_NAMESPACE
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, help="Release source checkout")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
@@ -251,6 +270,7 @@ def main() -> None:
             raise ValueError(f"unsupported source distribution: {PYTHON_PACKAGE}")
         CRATE_PACKAGE = f"{PYTHON_PACKAGE}-core"
         REQUIRE_CLI_ALIAS = "aisim" in committed_project["scripts"]
+        REQUIRE_LEGACY_COMMAND = "aiconfigurator" in committed_project["scripts"]
         PYTHON_NAMESPACE = committed_project["scripts"]["aisimulate"].split(".", 1)[0]
     EXPECTED_PYTHON_PROJECTS = {_project_root() / "pyproject.toml": PYTHON_PACKAGE}
     EXPECTED_CRATE = ROOT / "crates" / "core" / "Cargo.toml"

@@ -354,19 +354,12 @@ for name in ("h100_sxm", "h200_sxm", "b200_sxm", "gb200"):
     (overlay / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
 ```
 
-Pass `systems_paths=[str(overlay)]` to the SDK or `--systems-paths dsv41-systems` to the
-legacy `aiconfigurator cli estimate` command, along with the explicit backend version
-and `SILICON` mode. For example:
-
-```bash
-aiconfigurator cli estimate --estimate-mode static \
-  --model-path deepseek-ai/DeepSeek-V4.1-Flash --system gb200 --backend sglang \
-  --perf-db-version dev-1aa0e962b206102b7c439a4a0c4981cfec6e87bc \
-  --systems-paths dsv41-systems --database-mode SILICON \
-  --tp-size 4 --moe-tp-size 4 --moe-ep-size 1 \
-  --gemm-quant-mode fp8_block --moe-quant-mode w4a8_mxfp4_mxfp8_trtllm \
-  --fmha-quant-mode fp8 --isl 128 --osl 2 --batch-size 1
-```
+Pass `systems_paths=[str(overlay)]` to the SDK, along with the explicit backend version
+and `SILICON` mode. For example, a static estimate of `deepseek-ai/DeepSeek-V4.1-Flash` on
+`gb200` with SGLang uses backend version `dev-1aa0e962b206102b7c439a4a0c4981cfec6e87bc`,
+TP 4, MoE TP 4, MoE EP 1, GEMM `fp8_block`, MoE `w4a8_mxfp4_mxfp8_trtllm`, FMHA `fp8`,
+128 input tokens, 2 output tokens and batch size 1. AISim has no command for static
+estimates.
 
 All eight hardware/TP cells pass strict prediction checks for both profiles: full
 covers 145 calibration geometries (108 prefill and 37 decode, batches 1/2/3), and bounded

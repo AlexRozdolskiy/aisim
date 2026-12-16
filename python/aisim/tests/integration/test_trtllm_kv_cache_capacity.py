@@ -24,16 +24,16 @@ All tests use the real production pipeline with no mocks.
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.backends.trtllm_backend import (
+from aisim_core.sdk import common
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.backends.trtllm_backend import (
     KV_CACHE_MEMORY_RESERVED_FRACTION,
     KV_CACHE_MEMORY_TOLERANCE,
 )
-from aisim.sdk.config import ModelConfig, RuntimeConfig
-from aisim.sdk.inference_summary import InferenceSummary
-from aisim.sdk.models import get_model
-from aisim.sdk.perf_database import get_database, get_latest_database_version
+from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+from aisim_core.sdk.inference_summary import InferenceSummary
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.perf_database import get_database, get_latest_database_version
 
 pytestmark = pytest.mark.integration
 

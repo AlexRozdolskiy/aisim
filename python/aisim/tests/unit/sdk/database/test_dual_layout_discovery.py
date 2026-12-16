@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aisim.sdk.operations.base import resolve_op_data_path
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.operations.base import resolve_op_data_path
+from aisim_core.sdk.perf_database import (
     _declared_versions,
     _iter_database_refs_for_system,
     get_latest_database_version,

@@ -40,7 +40,7 @@ A query outside coverage fails or falls back, labelled.
    the rows cover the query's phase and shape: rows measured at one token per request do not price
    multi-token prefill, and version priority can select such a lane.
 3. **Find the channel.** Load the database with
-   `aisim.sdk.perf_database.get_database(system, backend, version, shared_layer=False)` (the
+   `aisim_core.sdk.perf_database.get_database(system, backend, version, shared_layer=False)` (the
    primary rows alone) and with the default shared layer. A query that a donor or an earlier
    version answers is not proof that the kernel matches.
 4. **Read the collector behind the row** (`python/aisim/collector/<framework>/`): its compute

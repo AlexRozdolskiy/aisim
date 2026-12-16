@@ -138,7 +138,15 @@ def resolve_backend_version_for_dynamo(
     return str(backend_version)
 
 
-def msa_sparse_implementation(backend_name: str, model_path: str, system_name: str) -> str | None:
+def msa_sparse_implementation(
+    backend_name: str,
+    model_path: str,
+    system_name: str,
+    *,
+    system_spec: dict[str, Any] | None = None,
+    systems_paths: list[str] | None = None,
+    missing_hardware_implementation: str | None = None,
+) -> str | None:
     """MiniMax-M3 x TRT-LLM on the SM100 family: prescribe the msa
     (fmha_sm100) sparse-attention implementation.
 
@@ -146,16 +154,18 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     shipped SM100/103 MSA perf tables are collected with
     ``implementation="msa"`` (the performance path the config field exists
     for, hard-gated to those SMs by ``ensure_msa_available``). Emitting the
-    knob makes generated deployments — BOTH the optimized (module_bridge)
-    and the naive entry points — run exactly the configuration the perf
+    knob makes generated deployments — from BOTH the Sweeper request and
+    the naive entry points — run exactly the configuration the perf
     data represents (PR #1507 review 4969690316). Keyed on the checkpoint
     ARCHITECTURE (never model-name patterns) and the system's sm_version
     fact; returns None everywhere else so the field is dropped.
+    Legacy candidates without retained hardware can supply their explicit
+    implementation override when the selected hardware file is no longer available.
     """
     if backend_name != "trtllm":
         return None
-    from aisim.sdk.perf_database import load_system_spec
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.perf_database import load_hardware_spec, load_system_spec
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         parsed = get_model_config_from_model_path(model_path)
@@ -169,8 +179,34 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     # text-backbone architecture, the NVFP4 bundle the raw hub VL wrapper.
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
-    spec = load_system_spec(system_name)
-    if int(spec.get("gpu", {}).get("sm_version", -1)) in (100, 103):
+    if system_spec is not None:
+        spec = system_spec
+    elif systems_paths is not None:
+        # These roots belong to the evaluated candidate. Even a previously
+        # composed default root must keep its identity after ambient changes.
+        paths = [
+            path if path.lower() == "default" else os.path.abspath(os.path.expanduser(path)) for path in systems_paths
+        ]
+        spec = load_system_spec(system_name, systems_paths=paths)
+    else:
+        spec = load_hardware_spec(system_name)
+    if (
+        not spec
+        and system_spec is None
+        and systems_paths
+        and missing_hardware_implementation is not None
+        and all(
+            path.lower() != "default" and not os.path.lexists(os.path.join(path, f"{system_name}.yaml"))
+            for path in paths
+        )
+    ):
+        # Only recover absent files from a legacy candidate's explicit roots. An
+        # empty or malformed file, or retained but incomplete facts, still fails.
+        return missing_hardware_implementation
+    sm_version = spec.get("gpu", {}).get("sm_version")
+    if sm_version is None:
+        raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")
+    if int(sm_version) in (100, 103):
         return "msa"
     return None
 
@@ -191,7 +227,7 @@ def msa_sparse_algorithm(backend_name: str, model_path: str) -> str | None:
     """
     if backend_name != "trtllm":
         return None
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         architecture = get_model_config_from_model_path(model_path).get("architecture")
@@ -208,7 +244,7 @@ def _model_architecture(model_path: str, model_config: dict | None = None) -> st
     Indirection so tests can stub the SDK lookup."""
     if isinstance(model_config, dict):
         return model_config.get("architecture")
-    from aisim.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
         return get_model_config_from_model_path(model_path).get("architecture")
@@ -274,15 +310,15 @@ def vllm_dsa_kv_cache_dtype(
     says what ``auto`` means for these artifacts.
 
     Keyed on the checkpoint ARCHITECTURE (DSA) plus an artifact fact — never
-    a model-name pattern: the task's ``nvfp4`` GEMM quant mode on the
-    optimized path, or the bundled config's fp8 KV scheme on the naive
-    ``cli generate`` path (which has no perf task). Bundled configs without a
+    a model-name pattern: the ``nvfp4`` GEMM quant mode when the caller
+    passes one, or the bundled config's fp8 KV scheme on the naive
+    path (which has no quant mode). Bundled configs without a
     ``quantization_config`` (the Hub config of DeepSeek-V3.2-NVFP4 keeps its
     quantization only in hf_quant_config.json) get no prescription until the
     SDK bundles that fact — a known gap, recorded in the opharness findings.
     Evidence: findings ``vllm_fp8kv`` (0.29 addendum),
     ``glm53_onboarding_2026_09_24``; owner decision 2026-09-24. Returns None
-    everywhere else so the task's own kv mode stands.
+    everywhere else so the caller's own kv mode stands.
     """
     if backend_name != "vllm":
         return None
@@ -306,7 +342,7 @@ def model_has_kda(model_path: str, model_config: dict | None = None) -> bool:
         raw = model_config.get("raw_config") or {}
     else:
         try:
-            from aisim.sdk.utils import get_model_config_from_model_path
+            from aisim_core.sdk.utils import get_model_config_from_model_path
 
             raw = get_model_config_from_model_path(model_path).get("raw_config") or {}
         except Exception:  # unresolvable checkpoint: no fact, no override

@@ -3,6 +3,7 @@
 
 """Integration tests for adapter search-space and ReplaySpec materialization."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ from aisim.sweeper.provider import (
     RuntimeHookSpec,
     SearchSpaceFragment,
 )
-from aisim.sweeper.replay import HookCapability, ReplayReport, RunnerCapabilities
+from aisim.sweeper.replay import HookCapability, ReplayReport, RunnerCapabilities, canonical_json
 from aisim.sweeper.result import ReasonCategory
 from aisim.sweeper.sampler import Suggestion
 from aisim.sweeper.search_space import BranchSpace
@@ -251,6 +252,162 @@ def _stub_branch(monkeypatch) -> None:
         "resolve_backend_version",
         lambda hardware, backend, systems_paths=None: "0.11.0",
     )
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        ["auto"],
+        ["auto", "manual"],
+        [True, False],
+        [{"mode": "auto"}, None],
+        [64],
+        [1, 4, 16],
+        [0],
+        [0, 0.0],
+        [-1, -1.0],
+    ],
+)
+def test_budgeted_bayesian_preserves_log_flagged_adapter_choices(monkeypatch, choices):
+    _stub_branch(monkeypatch)
+
+    class Adapter(_Adapter):
+        def generate_search_space(self, search_spec, context):
+            return AdapterSearchPlan(
+                fragment=SearchSpaceFragment(
+                    choices_by_branch={"agg": {"window": choices, "mode": ["fast", "slow"]}},
+                    log_discrete_choices_by_branch={"agg": ["window"]},
+                ),
+            )
+
+        def materialize_replay(self, plan, selection, context):
+            return AdapterReplaySpec(config=dict(selection))
+
+    config = _config()
+    config.sweep.max_trials = config.sweep.candidates_per_round = 2 * len(choices)
+    config.sweep.algorithm = "bayesian"
+    config.sweep.max_eval_seconds = None
+    factory = _RunnerFactory()
+    result = search_module.Sweeper(
+        runner_factory=factory, providers={"test.feature": Adapter()}, show_progress=False
+    ).run(config, top_n=None)
+
+    actual = [spec.adapters["test.feature"].config for spec in factory.runner.specs]
+    assert len(actual) == result.counts.feasible == 2 * len(choices)
+    assert result.counts.cache_hits == 0
+    assert {canonical_json(selection) for selection in actual} == {
+        canonical_json({"window": window, "mode": mode}) for window in choices for mode in ("fast", "slow")
+    }
+    assert factory.runner.closed
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        ["auto", "auto", "manual"],
+        [{"a": 1, "b": 2}, {"b": 2, "a": 1}, ["manual"], ["manual"]],
+        [True, 1, 1.0, True, 1, 1.0],
+        [None, None, "manual"],
+    ],
+)
+def test_finite_bayesian_deduplicates_adapter_selectors_by_json_identity(monkeypatch, choices):
+    _stub_branch(monkeypatch)
+
+    class Adapter(_Adapter):
+        def generate_search_space(self, search_spec, context):
+            return AdapterSearchPlan(
+                fragment=SearchSpaceFragment(
+                    choices_by_branch={"agg": {"mode": choices, "window": [64, 128]}},
+                    conditional_by_branch={
+                        "agg": [
+                            ConditionalSearchSpace(selector="mode", values=[choices[0]], choices={"policy": ["fast"]})
+                        ]
+                    },
+                ),
+            )
+
+        def materialize_replay(self, plan, selection, context):
+            return AdapterReplaySpec(config=dict(selection))
+
+    config = _config()
+    config.sweep.max_trials = config.sweep.candidates_per_round = 2 * len(choices)
+    config.sweep.algorithm = "bayesian"
+    config.sweep.max_eval_seconds = None
+    factory = _RunnerFactory()
+    result = search_module.Sweeper(
+        runner_factory=factory, providers={"test.feature": Adapter()}, show_progress=False
+    ).run(config, top_n=None)
+
+    actual = [canonical_json(spec.adapters["test.feature"].config) for spec in factory.runner.specs]
+    expected = {
+        canonical_json({"mode": mode, "window": window, **({"policy": "fast"} if mode in [choices[0]] else {})})
+        for mode in choices
+        for window in (64, 128)
+    }
+    assert len(actual) == result.counts.feasible == len(expected)
+    assert set(actual) == expected
+    assert result.counts.cache_hits == 0
+    assert factory.runner.closed
+
+
+def test_finite_bayesian_skewed_arms_cover_all_points_before_transient_retry(monkeypatch):
+    _stub_branch(monkeypatch)
+
+    class Adapter(_Adapter):
+        def generate_search_space(self, search_spec, context):
+            return AdapterSearchPlan(
+                fragment=SearchSpaceFragment(
+                    choices_by_branch={"agg": {"mode": ["small", "large"]}},
+                    conditional_by_branch={
+                        "agg": [
+                            ConditionalSearchSpace(selector="mode", values=["small"], choices={"small": [0, 1]}),
+                            ConditionalSearchSpace(
+                                selector="mode", values=["large"], choices={"large": list(range(10))}
+                            ),
+                        ]
+                    },
+                ),
+            )
+
+        def materialize_replay(self, plan, selection, context):
+            return AdapterReplaySpec(config=dict(selection))
+
+    factory = _RunnerFactory()
+    score = search_module._score_prepared
+    refused = False
+
+    def refuse_first(*args, **kwargs):
+        nonlocal refused
+        result = score(*args, **kwargs)
+        if not refused:
+            refused = True
+            return replace(
+                result,
+                candidate=None,
+                observe_metrics=None,
+                outcome="resource_limited",
+                reason="temporary host pressure",
+                reason_category=ReasonCategory.RESOURCE_LIMIT,
+            )
+        return result
+
+    monkeypatch.setattr(search_module, "_score_prepared", refuse_first)
+    config = _config()
+    config.sweep.max_trials = config.sweep.candidates_per_round = 12
+    config.sweep.algorithm = "bayesian"
+    config.sweep.max_eval_seconds = None
+    result = search_module.Sweeper(
+        runner_factory=factory, providers={"test.feature": Adapter()}, show_progress=False
+    ).run(config, top_n=None)
+
+    actual = [spec.adapters["test.feature"].config for spec in factory.runner.specs]
+    expected = [{"mode": "small", "small": i} for i in range(2)] + [{"mode": "large", "large": i} for i in range(10)]
+    assert len(actual) == 12
+    assert all(selection in actual for selection in expected)
+    assert result.counts.feasible == 11
+    assert result.counts.resource_limited == 1
+    assert result.counts.cache_hits == 0
+    assert factory.runner.closed
 
 
 def test_conditional_adapter_fragment_is_validated_namespaced_and_merged() -> None:

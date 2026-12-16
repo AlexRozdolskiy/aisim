@@ -13,14 +13,14 @@ actually-allocatable KV was selected as top1).
 
 import pytest
 
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.backends.vllm_backend import (
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.vllm_backend import (
     VLLM_DEFAULT_GPU_MEMORY_UTILIZATION,
     VLLMBackend,
 )
-from aisim.sdk.config import RuntimeConfig
-from aisim.sdk.inference_summary import InferenceSummary
-from aisim.sdk.memory import kv_cache_budget_bytes
+from aisim_core.sdk.config import RuntimeConfig
+from aisim_core.sdk.inference_summary import InferenceSummary
+from aisim_core.sdk.memory import kv_cache_budget_bytes
 
 pytestmark = pytest.mark.unit
 
@@ -78,7 +78,7 @@ def test_base_backend_static_check_defaults_off():
 
 def test_sglang_backend_derives_capacity_tiered_fraction():
     """SGLang's mem_fraction_static follows the framework's capacity-tiered derivation."""
-    from aisim.sdk.backends.sglang_backend import (
+    from aisim_core.sdk.backends.sglang_backend import (
         SGLANG_FALLBACK_MEM_FRACTION_STATIC,
         SGLANGBackend,
         derive_sglang_mem_fraction_static,
@@ -159,7 +159,7 @@ def test_vllm_agg_resolver_carries_version_aware_fraction():
 def test_sglang_agg_resolver_honors_explicit_fraction():
     """SGLang agg keeps its 0.88 fallback when unset but must honor an
     explicit user fraction (it was previously discarded the same way)."""
-    from aisim.sdk.backends.sglang_backend import (
+    from aisim_core.sdk.backends.sglang_backend import (
         SGLANG_FALLBACK_MEM_FRACTION_STATIC,
         SGLANGBackend,
     )

@@ -3,17 +3,17 @@
 
 """Muse Glimmer dense hybrid sliding-window/global-attention contracts."""
 
+import json
 from collections import Counter
 
 import pytest
 
-import aisim.sdk.operations as ops
-from aisim.sdk import common, config
-from aisim.sdk.models import get_model
-from aisim.sdk.models.base import _MODEL_REGISTRY
-from aisim.sdk.models.muse_glimmer import MuseGlimmerModel
-from aisim.sdk.task_v2 import Task
-from aisim.sdk.utils import _parse_hf_config_json
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk import common, config
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.base import _MODEL_REGISTRY
+from aisim_core.sdk.models.muse_glimmer import MuseGlimmerModel
+from aisim_core.sdk.utils import _parse_hf_config_json
 
 pytestmark = pytest.mark.unit
 
@@ -102,6 +102,29 @@ def test_muse_config_parses_and_registers_dedicated_family():
     assert (parsed["hidden_size"], parsed["inter_size"], parsed["vocab"]) == (6656, 19968, 202048)
     assert (parsed["topk"], parsed["num_experts"]) == (0, 0)
     assert parsed["extra_params"] == common.MuseGlimmerConfig(LAYER_TYPES, 2048)
+
+
+@pytest.mark.parametrize("field", ["model_max_length", "max_sequence_length", "seq_length", "n_positions"])
+@pytest.mark.parametrize("primary", [{}, {"max_position_embeddings": None}])
+@pytest.mark.parametrize("location", ["decoder", "parent"])
+def test_saturated_kv_capacity_resolves_context_alias(tmp_path, field, primary, location):
+    document = _hf_config(layer_types=("sliding_attention",) * 2)
+    text = document["text_config"]
+    text.pop("max_position_embeddings")
+    text.update(primary)
+    (text if location == "decoder" else document)[field] = 131072
+    if location == "decoder":
+        # Decoder aliases take precedence over a parent's primary field.
+        document["max_position_embeddings"] = 262144
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    model = get_model(str(tmp_path), _model_config(), "sglang")
+
+    # Two layers * two KV heads * 128 elements * K/V * BF16 * 2048 positions.
+    saturated_bytes = 2 * 2 * 128 * 2 * 2 * 2048
+    assert model.get_kvcache_bytes_per_sequence(8192) == saturated_bytes
+    assert model.get_kvcache_max_tokens(saturated_bytes - 2048) == 2047
+    assert model.get_kvcache_max_tokens(saturated_bytes) == 131072
+    assert model.get_kvcache_max_tokens(saturated_bytes * 1000) == 131072
 
 
 @pytest.mark.parametrize(
@@ -221,26 +244,10 @@ def test_context_parallelism_emits_one_uniform_gather_and_splits_allreduces():
     assert all(op._seq_split == 2 for op in allreduces)
 
 
-def test_sglang_default_sweep_keeps_tensor_and_context_parallelism_separate():
-    task = Task(
-        serving_mode="agg",
-        model_path="meta-models/Muse-Glimmer-30B",
-        system_name="b300_sxm",
-        backend_name="sglang",
-        backend_version="0.5.14",
-        total_gpus=32,
-    )
-
-    parallel = list(task.iter_parallel("agg"))
-    assert [8, 1, 1, 1, 1, 1] in parallel
-    assert [1, 1, 1, 1, 1, 8] in parallel
-    assert all(cp == 1 or (tp == 1 and dp == 1) for tp, _pp, dp, _moe_tp, _moe_ep, cp in parallel)
-
-
 def test_muse_uses_dense_activation_tier_on_every_backend():
-    from aisim.sdk.backends.sglang_backend import SGLANGBackend
-    from aisim.sdk.backends.trtllm_backend import TRTLLMBackend
-    from aisim.sdk.backends.vllm_backend import VLLMBackend
+    from aisim_core.sdk.backends.sglang_backend import SGLANGBackend
+    from aisim_core.sdk.backends.trtllm_backend import TRTLLMBackend
+    from aisim_core.sdk.backends.vllm_backend import VLLMBackend
 
     assert TRTLLMBackend.ACTIVATION_COEFFICIENTS["MUSEGLIMMER"] == TRTLLMBackend.ACTIVATION_COEFFICIENTS["LLAMA"]
     assert SGLANGBackend.ACTIVATION_COEFFICIENTS["MUSEGLIMMER"] == SGLANGBackend.ACTIVATION_COEFFICIENTS["LLAMA"]

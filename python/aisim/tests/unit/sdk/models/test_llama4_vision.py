@@ -1,21 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib.resources as pkg_resources
 import json
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk import utils as utils_module
-from aisim.sdk.backends import base_backend as base_backend_module
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.backends.trtllm_backend import TRTLLMBackend
-from aisim.sdk.config import RuntimeConfig
-from aisim.sdk.models import HybridMoEModel, get_model
-from aisim.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
+from aisim_core.sdk import common, config
+from aisim_core.sdk import utils as utils_module
+from aisim_core.sdk.backends import base_backend as base_backend_module
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.trtllm_backend import TRTLLMBackend
+from aisim_core.sdk.config import RuntimeConfig
+from aisim_core.sdk.models import HybridMoEModel, get_model
+from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -302,7 +301,7 @@ def test_checkpoint_configs_preserve_text_and_exact_vision_shapes(model_id, num_
 
 @pytest.mark.parametrize("model_id", LLAMA4_MODEL_IDS)
 def test_bundled_checkpoint_json_preserves_llama4_special_tokens_and_vision_metadata(model_id):
-    config_path = pkg_resources.files("aisim_core") / "model_configs" / (f"{model_id.replace('/', '--')}_config.json")
+    config_path = utils_module._get_model_config_path() / f"{model_id.replace('/', '--')}_config.json"
     checkpoint = json.loads(config_path.read_text())
 
     assert checkpoint["boi_token_index"] == 200080
@@ -430,7 +429,7 @@ def test_single_tile_image_produces_nonzero_engine_and_text_tokens():
 
 @pytest.mark.parametrize("encoder_dp", [False, True])
 def test_llama4_parallel_operation_dimensions_reach_compiled_specs(encoder_dp):
-    from aisim.sdk.engine import build_ops_json
+    from aisim_core.sdk.engine import build_ops_json
 
     model = get_model(
         LLAMA4_MODEL_IDS[0],

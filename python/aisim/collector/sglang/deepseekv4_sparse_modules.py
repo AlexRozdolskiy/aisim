@@ -50,10 +50,16 @@ from types import SimpleNamespace
 import torch
 
 try:
-    from collector.sglang.helper import benchmark_with_power, get_sm_version, log_perf
+    from collector.sglang.helper import (
+        MODEL_CONFIG_FETCH_HINT,
+        benchmark_with_power,
+        get_sm_version,
+        log_perf,
+        model_config_path,
+    )
 except ModuleNotFoundError:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 
 try:
     from collector.case_generator import _DSV4_DEFAULT_MODELS
@@ -91,15 +97,16 @@ def _dsv4_model_config(model_path: str) -> dict:
     """Load a DSV4 model config json — the single source of model shapes.
 
     Accepts a local model directory (``<dir>/config.json``) or an HF-style id
-    resolved under ``MODEL_CONFIGS_DIR``. Hard error if absent; these values
-    MUST NOT be guessed/defaulted.
+    resolved under ``MODEL_CONFIGS_DIR`` (a restored copy) or in the download
+    of ``aisim data fetch``. Hard error if absent; these values MUST NOT be
+    guessed/defaulted.
     """
     if model_path and os.path.isdir(model_path):
         path = Path(model_path) / "config.json"
     else:
-        path = MODEL_CONFIGS_DIR / ((model_path or "").replace("/", "--") + "_config.json")
+        path = Path(model_config_path(model_path or "", directory=MODEL_CONFIGS_DIR))
     if not path.is_file():
-        raise FileNotFoundError(f"DSV4 model config not found at {path} for {model_path!r}")
+        raise FileNotFoundError(f"DSV4 model config not found at {path} for {model_path!r}. {MODEL_CONFIG_FETCH_HINT}")
     return json.loads(path.read_text())
 
 

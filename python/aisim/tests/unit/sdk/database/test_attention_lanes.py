@@ -34,7 +34,7 @@ import pickle
 
 import pytest
 
-from aisim.sdk.common import FMHAQuantMode, KVCacheQuantMode
+from aisim_core.sdk.common import FMHAQuantMode, KVCacheQuantMode
 
 pytestmark = pytest.mark.unit
 
@@ -243,11 +243,13 @@ def _route_lane_density_through_the_stub(monkeypatch):
     monkeypatch.setattr(_etv, "fetch_attention_lane_density", _fetch)
 
 
-def test_engine_spec_schema_version_includes_kda_recurrent_dtype():
-    """KDA recurrent dtype extends the positional op payload (schema 32)."""
-    from aisim.sdk import engine
+def test_engine_spec_schema_version_includes_kda_recurrent_dtype_and_the_msa_architecture():
+    """KDA recurrent dtype extends the positional op payload (schema 32);
+    schema 33 adds the MSA module's per-checkpoint architecture between
+    ``scale_factor`` and ``num_heads``."""
+    from aisim_core.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():
@@ -890,7 +892,7 @@ def test_lane_order_cache_distinguishes_architectures(arch_lane_systems_root):
 
 
 def _context_op_with_lane_order(order):
-    from aisim.sdk import common
+    from aisim_core.sdk import common
     from aisim_core.sdk.operations.attention import ContextAttention
 
     op = ContextAttention(
@@ -911,7 +913,7 @@ def _context_op_with_lane_order(order):
 
 
 def _generation_op_with_lane_order(order):
-    from aisim.sdk import common
+    from aisim_core.sdk import common
     from aisim_core.sdk.operations.attention import GenerationAttention
 
     op = GenerationAttention("gen_attn", 1.0, 32, 8, common.KVCacheQuantMode.fp8, 0, 128, True)
@@ -970,7 +972,7 @@ def test_generation_qk_norm_is_present_in_rust_wire_spec():
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_generation_qk_norm_contributes_latency_through_python_query():
-    from aisim.sdk import common
+    from aisim_core.sdk import common
     from aisim_core.sdk.operations.attention import GenerationAttention
     from aisim_core.sdk.perf_database import get_database
 
@@ -1066,8 +1068,8 @@ def test_explicit_flashinfer_override_resolves_the_shipped_b200_generation_label
     the generation walk with the label the requested vLLM version collected
     (0.25.0 and 0.24.0 are outside the slots on this tree, hence the
     allow_unlisted_version load)."""
-    from aisim.sdk.perf_database import get_database
     from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import get_database
 
     db = get_database("b200_sxm", "vllm", version, allow_unlisted_version=True)
     walk = resolved_lane_order_for_op(db, "_generation_attention_data", "flashinfer")

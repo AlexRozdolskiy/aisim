@@ -949,7 +949,7 @@ def _write_training_checkpoint(
 _MAX_NEXTN = 2**32 - 1
 
 
-# Configuration validation accepts nextn (and MTP depth) 0..=5, so a deeper artifact could never be constructed.
+# Learned FPM training supports depths 0..=5. Operation-level MTP replay also supports 6 and 7.
 _MAX_TRAINED_NEXTN = 5
 
 
@@ -982,14 +982,16 @@ def training_nextn(
 ) -> int:
     """MTP draft depth of the training steps, recorded as artifact ``metadata.nextn``.
 
-    The SGLang step-capture hook records ``spec_num_steps`` (draft depth) and
-    ``spec_num_draft_tokens`` (verify width, ``spec_num_steps + 1`` for the
-    chain drafts replay prices) on every step; a step with only the width
-    records depth ``width - 1``. Steps must agree on one depth.
-    ``nextn`` declares the depth for telemetry without these fields and must
-    match a recorded depth. Without either, the steps ran without speculative
-    decoding (depth 0). With ``worker_type``, only iterations that role trains
-    on count, as :func:`train` skips the others.
+    The hooks record ``spec_num_steps`` (draft depth) and ``spec_num_draft_tokens``
+    (verify width). For chain drafts, the width is depth + 1. SGLang records
+    the exact width. For fixed MTP, vLLM sets ``spec_verify_width_is_limit``
+    to true to mark the width as an upper bound. It omits both counts when
+    the depth is dynamic or unavailable.
+
+    Active steps must agree on one depth. A width alone implies depth
+    ``max(width - 1, 0)``. An explicit ``nextn`` must match any recorded depth.
+    With neither recorded counts nor ``nextn``, the trainer defaults to zero.
+    With ``worker_type``, only iterations that role trains on count.
     """
     if worker_type is not None:
         iterations = [it for it in iterations if _role_eligible(it, worker_type)]
@@ -1028,7 +1030,7 @@ def training_nextn(
         depth = nextn or 0
     if depth > _MAX_TRAINED_NEXTN:
         raise ValueError(
-            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the depths a configuration accepts"
+            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the learned FPM training range"
         )
     _require_verify_widths(iterations, depth, full=bool(recorded))
     return depth
@@ -1038,18 +1040,15 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
     """Per-request decode widths must match the query replay sends at ``depth``.
 
     Replay queries each decode request at its verify width: ``depth + 1``, or 1 without speculation. Steps
-    that record the capture hook's depth fields (SGLang, ``full``) must list the full width. vLLM may schedule
+    that record an exact verify width (SGLang) must list the full width. vLLM may schedule
     a shorter width near token or context limits, so other MTP captures may list 1 to ``depth + 1`` but need at
     least one decode-only request wider than 1; the stock SGLang decode hook lists 1 for every request. A
     decode-only step's every listed width must be allowed. A mixed step's lists do not mark which requests
-    decode (vLLM sorts them by KV), so at least ``num_decode_requests`` of its widths must be allowed, and the
-    tokens beyond ``sum_prefill_tokens`` cannot exceed that many decode requests at the full width. Only this
-    upper bound is checked: SGLang's reporter can page-round ``sum_prefill_tokens`` above the logical lengths
-    the lists carry, which only lowers the remainder.
+    decode (vLLM sorts them by KV). For N decode requests, the list must contain at least N allowed widths.
+    The N largest allowed widths must cover the tokens beyond ``sum_prefill_tokens``.
+    SGLang can page-round ``sum_prefill_tokens`` above the logical lengths, so the remainder may be smaller.
     Aggregate-only captures carry no widths.
     """
-    low = depth + 1 if full else 1
-    expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
     widest = None
     for index, metrics_by_rank in enumerate(iterations):
         for fpm in metrics_by_rank:
@@ -1058,24 +1057,37 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             pairs = _request_pairs(sched)
             if not decodes or pairs is None:
                 continue
+            low = depth + 1 if full and sched.get("spec_verify_width_is_limit") is not True else 1
+            expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
             widths = [extend for extend, _ in pairs]
-            allowed = [width for width in widths if low <= width <= depth + 1]
             if int(sched.get("num_prefill_requests", 0)):
-                if len(allowed) < decodes:
+                # Count the few possible decode widths to select the largest without sorting the batch.
+                counts = [0] * (depth + 2)
+                for width in widths:
+                    if low <= width <= depth + 1:
+                        counts[width] += 1
+                allowed = sum(counts)
+                if allowed < decodes:
                     raise ValueError(
-                        f"iteration {index}: only {len(allowed)} of the extend lengths {widths} fit MTP depth "
+                        f"iteration {index}: only {allowed} of the extend lengths {widths} fit MTP depth "
                         f"{depth}'s verify width {expected}, but the step schedules {decodes} decode requests; "
                         "record or pass the depth the steps ran at"
                     )
+                remaining = decodes
+                max_decode_tokens = 0
+                for width in range(depth + 1, low - 1, -1):
+                    take = min(remaining, counts[width])
+                    max_decode_tokens += take * width
+                    remaining -= take
                 decode_tokens = sum(widths) - int(sched.get("sum_prefill_tokens", 0))
-                if decode_tokens > decodes * (depth + 1):
+                if decode_tokens > max_decode_tokens:
                     raise ValueError(
                         f"iteration {index}: the extend lengths {widths} leave {decode_tokens} tokens beyond "
-                        f"sum_prefill_tokens for {decodes} decode requests, but MTP depth {depth} verifies at most "
-                        f"{depth + 1} tokens per request; record or pass the depth the steps ran at"
+                        f"sum_prefill_tokens for {decodes} decode requests, but the listed widths at MTP depth "
+                        f"{depth} can cover at most {max_decode_tokens} tokens. Check the depth and request lengths."
                     )
                 continue
-            if bad := [width for width in widths if width not in allowed]:
+            if bad := [width for width in widths if not low <= width <= depth + 1]:
                 raise ValueError(
                     f"iteration {index}: decode request extend lengths {bad} contradict MTP depth {depth}, which "
                     f"replay queries at verify width {expected}; record or pass the depth the steps ran at"
@@ -1083,8 +1095,9 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             widest = max(widths) if widest is None else max(widest, *widths)
     if depth > 0 and widest == 1:
         raise ValueError(
-            f"MTP depth {depth}: every decode request in the per-request lists has extend length 1, but replay "
-            f"queries decode requests at verify width {depth + 1}; capture with a hook that records verify widths"
+            f"At MTP depth {depth}, every decode request in the per-request lists has extend length 1 "
+            "across all listed decode-only steps. For vLLM, capture decode-only steps that scheduled drafts. "
+            "For SGLang, use a hook that records verify widths."
         )
 
 

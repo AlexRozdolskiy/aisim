@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -32,7 +33,15 @@ from scripts.ci import check_python_licenses as python_licenses
 from scripts.ci import generate_license_evidence as license_evidence
 from scripts.ci import select_full_ci as full_ci_selector
 from scripts.ci.check_application_test_inventory import Inventory, assignment
-from scripts.ci.require_fast_ci import REQUIRED_JOBS, GateError, latest_run, require_fast_ci, verify_jobs
+from scripts.ci.require_fast_ci import (
+    REQUIRED_JOBS,
+    GateError,
+    TransientApiError,
+    github_api,
+    latest_run,
+    require_fast_ci,
+    verify_jobs,
+)
 from scripts.ci.select_full_ci import COMPONENTS, select_components
 from scripts.performance import select_forward_perf as forward_perf
 from scripts.release import build_manylinux_wheel as manylinux_builder
@@ -744,6 +753,129 @@ def test_fast_prerequisite_api_failure_never_becomes_success():
         _require_fast(api)
 
 
+@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["list-runs", "read-jobs", "recheck-run"])
+def test_fast_prerequisite_restarts_verification_after_a_transient_read(failed_read):
+    calls = []
+    sleeps = []
+
+    def api(endpoint):
+        kind = "jobs" if "/jobs?" in endpoint else "runs"
+        calls.append(kind)
+        if len(calls) == failed_read:
+            raise TransientApiError("HTTP 503")
+        return [{"jobs": _fast_jobs()}] if kind == "jobs" else [{"workflow_runs": [_fast_run()]}]
+
+    assert _require_fast(api, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append) == _fast_run()
+    probe = ["runs", "jobs", "runs"]
+    assert calls == probe[:failed_read] + probe
+    assert sleeps == [5]
+
+
+def test_fast_prerequisite_reports_the_last_transient_error_at_the_deadline():
+    sleeps = []
+
+    def api(_):
+        raise TransientApiError("HTTP 503")
+
+    with pytest.raises(GateError, match="HTTP 503") as error:
+        _require_fast(api, timeout=20, interval=15, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert "20s" in str(error.value)
+    assert sum(sleeps) == 20
+
+
+def test_fast_prerequisite_rejects_failed_rerun_after_transient_final_recheck():
+    responses = iter(
+        [
+            [{"workflow_runs": [_fast_run()]}],
+            [{"jobs": _fast_jobs()}],
+            TransientApiError("HTTP 503"),
+            [{"workflow_runs": [_fast_run(run_attempt=2, conclusion="failure")]}],
+        ]
+    )
+
+    def api(_):
+        response = next(responses)
+        if isinstance(response, TransientApiError):
+            raise response
+        return response
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    ("response", "transient"),
+    [
+        ("gh: Service Unavailable (HTTP 503)", True),
+        ("gh: Too Many Requests (HTTP 429)", True),
+        ("gh: API rate limit exceeded (HTTP 403)", True),
+        ("gh: unexpected EOF", True),
+        ("gh: read tcp: connection reset by peer", True),
+        (subprocess.TimeoutExpired("gh", 5), True),
+        ("gh: Resource not accessible by integration (HTTP 403)", False),
+        ("gh: Bad credentials (HTTP 401)", False),
+        ("gh: Not Found (HTTP 404)", False),
+        (
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout='HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"jobs":'
+            ),
+            False,
+        ),
+        (FileNotFoundError("gh"), False),
+    ],
+)
+def test_fast_prerequisite_classifies_github_api_errors(response, transient):
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        if isinstance(response, str):
+            raise subprocess.CalledProcessError(1, command, stderr=response)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with patch.object(subprocess, "run", run), pytest.raises(GateError) as error:
+        github_api("repos/ai-dynamo/aisim/actions/runs", timeout=5)
+    assert isinstance(error.value, TransientApiError) is transient
+
+
+def test_fast_prerequisite_reads_response_headers_and_json_for_each_page():
+    pages = [{"jobs": _fast_jobs()[:2]}, {"jobs": _fast_jobs()[2:]}]
+    output = "\n".join("HTTP/2.0 200 OK\nContent-Type: application/json\n\n" + json.dumps(page) for page in pages)
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, stdout=output)) as run:
+        endpoint = "repos/ai-dynamo/aisim/actions/runs/10/jobs"
+        assert github_api(endpoint) == pages
+    assert run.call_args.args[0] == ["gh", "api", "--paginate", "--include", endpoint]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "stderr"),
+    [
+        ("429 Too Many Requests", "Retry-After: 180", "gh: Too Many Requests (HTTP 429)"),
+        (
+            "403 Forbidden",
+            "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1180",
+            "gh: API rate limit exceeded (HTTP 403)",
+        ),
+    ],
+)
+def test_fast_prerequisite_observes_final_page_rate_limit_even_when_it_outlasts_the_gate(status, headers, stderr):
+    output = (
+        'HTTP/2.0 200 OK\nX-RateLimit-Remaining: 15\nX-RateLimit-Reset: 1050\n\n{"workflow_runs": []}\n'
+        f'HTTP/2.0 {status}\n{headers}\n\n{{"message": "rate limited"}}'
+    )
+    failed = subprocess.CalledProcessError(1, ["gh"], output=output, stderr=stderr)
+    sleeps = []
+    with patch("time.time", return_value=1000), patch.object(subprocess, "run", side_effect=failed) as run:
+        with pytest.raises(TransientApiError) as error:
+            github_api("repos/ai-dynamo/aisim/actions/workflows/fast-ci.yml/runs")
+        assert error.value.minimum_wait == 180
+        run.reset_mock()
+        with pytest.raises(GateError):
+            _require_fast(None, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append)
+        assert run.call_count == 1
+    assert sum(sleeps) <= 20
+
+
 def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     run = _fast_run(head_branch="codex/manual", event="workflow_dispatch")
     jobs = _fast_jobs()
@@ -755,12 +887,13 @@ def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     gh.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        "assert sys.argv[1:4] == ['api', '--paginate', '--slurp']\n"
+        "assert sys.argv[1:4] == ['api', '--paginate', '--include']\n"
         "if os.environ['TEST_API_FAILURE'] == 'true': sys.exit(1)\n"
         "data = json.loads(pathlib.Path(os.environ['TEST_API_FIXTURE']).read_text())\n"
         "with open(os.environ['TEST_API_CALLS'], 'a') as stream: stream.write(sys.argv[-1] + '\\n')\n"
-        "print(json.dumps([{'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
-        "else {'workflow_runs': [data['run']]}]))\n"
+        "print('HTTP/2.0 200 OK\\nContent-Type: application/json\\n')\n"
+        "print(json.dumps({'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
+        "else {'workflow_runs': [data['run']]}))\n"
     )
     gh.chmod(0o755)
     summary = tmp_path / "summary.md"
@@ -822,7 +955,6 @@ def test_fast_prerequisite_cli_errors_leave_success_summary_unwritten(tmp_path, 
         ("tests/golden/generator/test_contract.py", set(), "unit"),
         ("tests/integration/test_new.py", set(), "integration-build"),
         ("tests/cross_package/test_public_api.py", set(), "contracts"),
-        ("tests/e2e/cli/test_new.py", {"build"}, "cli-build"),
         ("tests/e2e/support_matrix/test_new.py", {"build"}, "integration-build"),
         ("tests/e2e/tools/test_new.py", {"build"}, "integration-build"),
     ],
@@ -835,7 +967,7 @@ def test_collected_inventory_assigns_cases_without_requiring_unit_markers(path, 
 
 
 def test_collected_inventory_requires_explicit_manual_exceptions():
-    path = "tests/e2e/cli/test_full_sweep.py"
+    path = "tests/e2e/tools/test_full_sweep.py"
     with pytest.raises(ValueError, match="unassigned collected test"):
         assignment(path, {"e2e", "sweep"}, {})
     assert assignment(path, {"e2e", "sweep"}, {path: "manual compatibility sweep"}) == (
@@ -1177,6 +1309,24 @@ def test_public_network_jobs_run_on_github_hosted_runners(workflow_name: str, jo
         assert targets == {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 
 
+def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> None:
+    # AISim distributes no model configuration and a hosted job receives no secret. The KV-cache
+    # round trip opens no connection, so without this download it has no configuration to read.
+    steps = _workflow("ci.yml")["jobs"]["rust-feature-modes"]["steps"]
+    names = [step.get("name") for step in steps]
+    fetch = names.index("Download the public model configurations the embedded tests read")
+    assert fetch < names.index("Test with Python embedding enabled")
+    command = steps[fetch]["run"].split()
+    assert command[:5] == ["aisim", "data", "fetch", "--category", "model-config"]
+    assert set(command[command.index("--model") + 1].split(",")) == {
+        "MiniMaxAI/MiniMax-M2.5",  # the engine round trips in py.rs and embedded_round_trip.rs
+        "Qwen/Qwen3-0.6B",  # the replay and op-level iteration tests in python.rs
+        "Qwen/Qwen3-32B",  # the KV-cache round trip
+        "Qwen/Qwen3.8-2.4T-A95B-FP8",  # the phase-evidence bridge in python.rs
+        "openai/gpt-oss-20b",  # the decoder that the nested-wrapper KV-cache case wraps
+    }
+
+
 def test_full_ci_owns_migrated_expensive_suites() -> None:
     jobs = _workflow("ci.yml")["jobs"]
 
@@ -1206,7 +1356,6 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
         "contracts",
         "unit",
         "integration-build",
-        "cli-build",
     }
     application_commands = _run_commands(jobs["application-tests"])
     compatibility_commands = _run_commands(jobs["python-compatibility"])
@@ -1224,7 +1373,6 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
     ]
     assert all(step["working-directory"] == "python/aisim" for step in integration_build_steps)
     assert "scripts/ci/check_application_test_inventory.py" in application_commands
-    assert "tests/e2e/cli" in application_commands
     assert "tests/e2e/support_matrix" in application_commands
     assert "tests/e2e/tools" in application_commands
     assert "test_core_public_api.py" not in application_commands
@@ -1240,24 +1388,13 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
     assert "--ignore=tests/fpm_accuracy" not in contract_command
     assert "--ignore=tests/test_ci_workflow_contracts.py" in contract_command
 
-    recommendation_path = "tests/e2e/cli/test_cli_recommend.py"
-    recommendation_steps = [
-        step for step in jobs["application-tests"]["steps"] if recommendation_path in step.get("run", "")
-    ]
-    assert len(recommendation_steps) == 2
-    assert "-n auto" not in recommendation_steps[0]["run"]
-    assert f"--ignore={recommendation_path}" in recommendation_steps[1]["run"]
-
     build_marker_files = {
         path.relative_to(REPOSITORY_ROOT / "python" / "aisim").as_posix()
         for path in (REPOSITORY_ROOT / "python" / "aisim" / "tests").rglob("test_*.py")
         if "pytest.mark.build" in path.read_text(encoding="utf-8")
     }
     assert build_marker_files
-    assert all(
-        path.startswith(("tests/e2e/cli/", "tests/e2e/support_matrix/", "tests/e2e/tools/"))
-        for path in build_marker_files
-    )
+    assert all(path.startswith(("tests/e2e/support_matrix/", "tests/e2e/tools/")) for path in build_marker_files)
 
     regression = jobs["engine-golden-regression"]
     regression_commands = _run_commands(regression)
@@ -1404,7 +1541,9 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
         if command[:2] == ("cargo", "package"):
             target = Path(command[command.index("--target-dir") + 1]) / "package"
             target.mkdir(parents=True)
-            (target / f"aisim-core-{version}.crate").write_bytes(b"crate output")
+            with tarfile.open(target / f"aisim-core-{version}.crate", "w:gz") as crate:
+                for name in release_artifacts.LEGAL_FILES:
+                    crate.add(REPOSITORY_ROOT / name, arcname=f"aisim-core-{version}/{name}")
         else:
             assert "build_manylinux_wheel.py" in command[1]
             shutil.copy2(wheel, Path(command[-1]) / wheel.name)
@@ -1417,6 +1556,26 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
     assert (output / f"aisim-core-{version}.crate").is_file()
     assert len(calls) == (1 if reuse else 2)
     assert calls[-1][:2] == ("cargo", "package")
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "symlink", "stale"])
+@pytest.mark.parametrize("name", release_artifacts.LEGAL_FILES)
+def test_crate_requires_one_self_contained_copy_of_each_legal_file(tmp_path, failure, name):
+    path = tmp_path / "aisim-core-0.16.0-dev.20261215.crate"
+    replacement = tmp_path / name
+    if failure == "symlink":
+        replacement.symlink_to(REPOSITORY_ROOT / name)
+    else:
+        replacement.write_text("stale")
+    with tarfile.open(path, "w:gz") as crate:
+        for member in release_artifacts.LEGAL_FILES:
+            target = f"{path.stem}/{member}"
+            if member != name or failure == "duplicate":
+                crate.add(REPOSITORY_ROOT / member, arcname=target)
+            if member == name and failure != "missing":
+                crate.add(replacement, arcname=target)
+    with pytest.raises(ValueError, match=name):
+        release_artifacts._verify_crate_legal_files(path)
 
 
 def test_release_contract_reuses_the_same_source_architecture_wheel():
@@ -1455,10 +1614,10 @@ def test_full_ci_aggregate_checks_every_declared_dependency() -> None:
 def test_fast_ci_owns_static_and_workflow_contract_checks() -> None:
     jobs = _workflow("fast-ci.yml")["jobs"]
 
-    policy_commands = _run_commands(jobs["policy"])
+    contract_step = next(s for s in jobs["policy"]["steps"] if s.get("name") == "Check active workflow contracts")
     static_commands = _run_commands(jobs["python-static"])
-    assert "tests/test_ci_workflow_contracts.py" in policy_commands
-    assert "test_cli_recommend.py" in static_commands
+    assert "tests/test_ci_workflow_contracts.py" in contract_step["env"]["WORKFLOW_CONTRACT_TESTS"].split()
+    assert "python/aisim/src" in static_commands
     assert "ruff format --check" in static_commands
     assert "python -m compileall" in static_commands
     assert set(jobs["readiness"]["needs"]) == {
@@ -1563,6 +1722,16 @@ def test_exact_target_checks_bind_expressions_through_step_environments() -> Non
                 assert expression not in step.get("run", "")
 
 
+def test_platform_dockerfile_local_copy_sources_exist() -> None:
+    """Check every stage, including the final test stage skipped by wheel-out."""
+    dockerfile = (REPOSITORY_ROOT / "python/aisim/docker/Dockerfile").read_text()
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY ") or "--from=" in line:
+            continue
+        for source in shlex.split(line)[1:-1]:
+            assert (REPOSITORY_ROOT / source).exists(), f"Docker build context is missing COPY source: {source}"
+
+
 def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
     dockerfile = (REPOSITORY_ROOT / "python" / "aisim" / "docker" / "Dockerfile").read_text()
     release_verifier = (REPOSITORY_ROOT / "python" / "aisim" / "tools" / "verify_release_wheels.py").read_text()
@@ -1572,7 +1741,9 @@ def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
 
     assert "COPY python/aisim/collector/ /workspace/python/aisim/collector/" in dockerfile
     assert "ln -s ../src" not in dockerfile
-    assert "test -d /workspace/python/aisim/src/aisim_core/model_configs" in dockerfile
+    assert "model_configs" not in dockerfile  # AISim distributes no model configuration
+    assert '"/model_configs/"' in installed_verifier
+    assert "model configuration files must not be packaged" in release_verifier
     assert "test -d /workspace/python/aisim/src/aisim_core/systems" in dockerfile
     assert '"cases/**/*.yaml"' in release_verifier
     assert '"fpm_forward/**/*.py"' in release_verifier
@@ -3593,10 +3764,7 @@ def test_parallel_test_matrix_has_no_missing_or_duplicate_partitions():
     }.issubset(jobs["readiness"]["needs"])
     assert set(jobs["stage-application-wheel"]["needs"]) == {"readiness", "application-wheel"}
     split_steps = [step for step in jobs["application-tests"]["steps"] if "--splits" in step.get("run", "")]
-    assert [re.findall(r"matrix\.shard\.suite == '([\w-]+)'", step["if"]) for step in split_steps] == [
-        ["unit"],
-        ["cli-build"],
-    ]
+    assert [re.findall(r"matrix\.shard\.suite == '([\w-]+)'", step["if"]) for step in split_steps] == [["unit"]]
     for step in split_steps:
         command = step["run"]
         assert command.count("--splits ") == 1
@@ -3657,7 +3825,6 @@ def test_application_test_legs_still_report_every_suite_after_an_earlier_failure
     suite_steps = {
         "contracts": ["Run repository and package contracts"],
         "unit": ["Run unit tests"],
-        "cli-build": ["Run recommendation E2E without parallel resource contention", "Run remaining CLI build tests"],
         "integration-build": [
             "Run migrated integration tests against the installed wheel",
             "Run support-matrix build tests",
@@ -3684,7 +3851,7 @@ def test_application_test_legs_still_report_every_suite_after_an_earlier_failure
             checkout["with"]["fetch-depth"], shard, outcomes={}, failed=False, cancelled=False
         )
     # Repository-root contracts read Git history; the application suites do not.
-    assert depths == {"contracts": 0, "unit": 1, "cli-build": 1, "integration-build": 1}
+    assert depths == {"contracts": 0, "unit": 1, "integration-build": 1}
 
 
 @pytest.mark.parametrize("failed", ["package", "rust", "neither"])
@@ -3931,6 +4098,63 @@ def test_release_smoke_checks_manifest_version(tmp_path, monkeypatch, manifest_v
     else:
         with pytest.raises(AssertionError):
             exec(command[2], {})
+
+
+@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("declares_legacy", [False, True], ids=["current", "historical"])
+@pytest.mark.parametrize("wrapper", ["missing", "working", "failing"])
+def test_nightly_smoke_requires_declared_legacy_console_script(tmp_path, package, declares_legacy, wrapper):
+    step = next(
+        step
+        for step in _workflow("nightly-ci.yml")["jobs"]["build-artifacts"]["steps"]
+        if step.get("name") == "Smoke-test the staged wheel on every supported Python"
+    )
+    smoke = step["run"].split("cat > \"${TOOLS_DIR}/smoke_asserts.py\" <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+    script = tmp_path / "smoke_asserts.py"
+    script.write_text(smoke)
+    # Real distribution metadata and an isolated interpreter path let the
+    # checked-in smoke script launch (or fail to find) an actual wrapper.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.symlink_to(sys.executable)
+    for module in ("aisim", "aisim_core"):
+        (tmp_path / f"{module}.py").write_text('__version__ = "0.15.0"\n')
+    dist_info = tmp_path / f"{package}-0.15.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {package}\nVersion: 0.15.0\n")
+    entry_points = "[console_scripts]\naisim = unused:main\n"
+    if declares_legacy:
+        entry_points += "aiconfigurator = unused:main\n"
+    (dist_info / "entry_points.txt").write_text(entry_points)
+    log = tmp_path / "legacy-command.log"
+    if wrapper != "missing":
+        command = bin_dir / "aiconfigurator"
+        command.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" > "$SMOKE_LOG"\n' + f"exit {23 if wrapper == 'failing' else 0}\n"
+        )
+        command.chmod(0o755)
+    result = subprocess.run(
+        [str(python), str(script)],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "WHEEL_PACKAGE": package,
+            "EXPECTED_VERSION": "0.15.0",
+            "SMOKE_LOG": str(log),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if declares_legacy and wrapper != "working":
+        assert result.returncode != 0
+        assert ("FileNotFoundError" if wrapper == "missing" else "CalledProcessError") in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+    if declares_legacy and wrapper != "missing":
+        assert log.read_text().strip() == "version"
+    else:
+        assert not log.exists()
 
 
 def _nightly_condition(job: str, *, cancelled: bool = False, **overrides) -> bool:
@@ -4374,11 +4598,8 @@ def test_nightly_license_baseline_accepts_identical_duplicates(tmp_path):
     assert _nightly_license_report(tmp_path, crates, prior * 2)[1] == []
 
 
-@pytest.mark.parametrize(
-    "bundled",
-    [[], [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]],
-)
-def test_nightly_license_inventory_rejects_empty_or_wrong_type_bundled_rows(tmp_path, bundled):
+def test_nightly_license_inventory_rejects_wrong_type_bundled_rows(tmp_path):
+    bundled = [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]
     with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
         _nightly_license_report(tmp_path, [], bundled=bundled)
     assert not (tmp_path / "deps-diff.csv").exists()
@@ -4623,9 +4844,10 @@ def test_nightly_osrb_reports_require_both_architecture_inventories(tmp_path, ar
         _nightly_license_report(tmp_path, [], bundled_arches=arches)
 
 
-def test_nightly_osrb_reports_reject_empty_bundled_inventory(tmp_path):
-    with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
-        _nightly_license_report(tmp_path, [], bundled=[])
+def test_nightly_osrb_reports_accept_a_wheel_without_bundled_configs(tmp_path):
+    # AISim distributes no model configuration: each architecture's report exists and has no row.
+    inventory, _ = _nightly_license_report(tmp_path, [], bundled=[])
+    assert not [row for row in inventory if row["dependency_type"] == "bundled_model_config"]
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])
@@ -5214,6 +5436,16 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
         text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
         core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
         assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
+        # Releases through 0.15.0 also declare the `aiconfigurator` command that main removed.
+        project = tmp_path / "python/aisim/pyproject.toml"
+        project.write_text(
+            project.read_text().replace(
+                "[project.scripts]\n",
+                '[project.scripts]\naiconfigurator = "aisim.legacy_cli.entrypoint:main"\n',
+                1,
+            )
+        )
+        assert "aiconfigurator" in tomllib.loads(project.read_text())["project"]["scripts"]
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -5793,7 +6025,10 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
         single_wheel(tmp_path)
 
 
-@pytest.mark.parametrize("package,alias", [("aisim", True), ("aisimulate", False), ("aisimulate", True)])
+@pytest.mark.parametrize(
+    "package,alias,legacy_command",
+    [("aisim", True, False), ("aisim", True, True), ("aisimulate", False, True), ("aisimulate", True, True)],
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -5808,16 +6043,20 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
         "wrong-entry-root",
         "missing-command",
         "alias",
+        "legacy-command",
         "wrong-target",
         "extra-script",
     ],
 )
-def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypatch, package, alias, failure):
+def test_release_output_checks_embedded_identity_and_scripts(
+    tmp_path, monkeypatch, package, alias, legacy_command, failure
+):
     version = "0.14.0" if package == "aisim" else "0.13.0"
     monkeypatch.setattr(release_artifacts, "ROOT", tmp_path)
     monkeypatch.setattr(release_artifacts, "PYTHON_PACKAGE", package)
     monkeypatch.setattr(release_artifacts, "CRATE_PACKAGE", f"{package}-core")
     monkeypatch.setattr(release_artifacts, "REQUIRE_CLI_ALIAS", alias)
+    monkeypatch.setattr(release_artifacts, "REQUIRE_LEGACY_COMMAND", legacy_command)
     output = tmp_path / "dist"
     output.mkdir()
     (output / f"{package}-core-{version}.crate").write_bytes(b"crate fixture")
@@ -5825,10 +6064,9 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
         (tmp_path / name).write_text(f"fixture legal text for {name}\n")
     namespace = "aisim" if package == "aisim" else "aisimulate"
     monkeypatch.setattr(release_artifacts, "PYTHON_NAMESPACE", namespace)
-    scripts = {
-        "aiconfigurator": f"{namespace}.legacy_cli.entrypoint:main",
-        "aisimulate": f"{namespace}.supervision:main",
-    }
+    scripts = {"aisimulate": f"{namespace}.supervision:main"}
+    if legacy_command:
+        scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
     if alias:
         scripts["aisim"] = f"{namespace}.supervision:main"
     if failure == "missing-command":
@@ -5838,6 +6076,12 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
             del scripts["aisim"]
         else:
             scripts["aisim"] = f"{namespace}.supervision:main"
+    elif failure == "legacy-command":
+        # A release ships the legacy command exactly when its committed manifest declares it.
+        if legacy_command:
+            del scripts["aiconfigurator"]
+        else:
+            scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
     elif failure == "wrong-target":
         scripts["aisimulate"] = "wrong.module:main"
     elif failure == "extra-script":
