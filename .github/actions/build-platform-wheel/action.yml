@@ -26,13 +26,28 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Isolate public wheel-builder Docker configuration
+      if: inputs.build_method == 'docker'
+      id: docker-config
+      shell: bash
+      run: |
+        # Both BuildKit and the wheel base are public. Do not inherit runner
+        # registry credentials, which can expire and prevent anonymous pulls.
+        docker_config="$(mktemp -d "${RUNNER_TEMP}/aisim-wheel-docker.XXXXXX")"
+        printf '{"auths":{}}\n' > "${docker_config}/config.json"
+        echo "path=${docker_config}" >> "${GITHUB_OUTPUT}"
+
     - name: Set up Docker Buildx
       if: inputs.build_method == 'docker'
       uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.path }}
 
     - name: Build Linux wheel
       if: inputs.build_method == 'docker'
       uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.path }}
       with:
         context: .
         file: python/aisim/docker/Dockerfile

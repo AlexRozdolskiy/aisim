@@ -264,8 +264,7 @@ has no assignment.
   wheel and one `aisim-core` crate unless the artifact contract is changed
   deliberately.
 - Only workflows under the repository-root `.github/workflows/` run for this
-  repository. Imported workflows below `python/aisim/` are provenance, not
-  hosted-CI evidence.
+  repository.
 
 ## High-value review paths
 

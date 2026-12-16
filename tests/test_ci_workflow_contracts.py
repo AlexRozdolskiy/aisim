@@ -2499,6 +2499,51 @@ def test_omitted_wheel_base_preserves_dockerfile_default() -> None:
     assert omitted_input_arguments == f"WHEEL_BUILD_BASE={docker_default}"
 
 
+@pytest.mark.parametrize("explicit_config", [False, True])
+def test_public_platform_wheels_isolate_runner_docker_credentials(tmp_path, explicit_config):
+    action = yaml.safe_load((ACTION_ROOT / "build-platform-wheel" / "action.yml").read_text())
+    steps = action["runs"]["steps"]
+    prepare = next(step for step in steps if step.get("id") == "docker-config")
+    runner_home = tmp_path / "runner-home"
+    inherited_config = runner_home / ("custom-docker" if explicit_config else ".docker")
+    inherited_config.mkdir(parents=True)
+    # Expired runner credentials must neither reach the public image pulls nor
+    # be deleted from the runner's own configuration.
+    stale_config = {"auths": {"https://index.docker.io/v1/": {"auth": "ZXhwaXJlZA=="}}}
+    config_file = inherited_config / "config.json"
+    config_file.write_text(json.dumps(stale_config))
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "HOME": str(runner_home),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(output),
+    }
+    env.pop("DOCKER_CONFIG", None)
+    if explicit_config:
+        env["DOCKER_CONFIG"] = str(inherited_config)
+    created = []
+    for _ in range(2):
+        output.write_text("")
+        result = subprocess.run(["bash", "-euc", prepare["run"]], env=env, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
+        key, directory = output.read_text().strip().split("=", 1)
+        assert key == "path"
+        fresh_config = Path(directory)
+        assert fresh_config.parent == runner_temp
+        assert json.loads((fresh_config / "config.json").read_text()) == {"auths": {}}
+        created.append(fresh_config)
+    assert created[0] != created[1]  # Repeated action invocations stay isolated.
+    assert json.loads(config_file.read_text()) == stale_config
+    for name in ("Set up Docker Buildx", "Build Linux wheel"):
+        consumer = next(step for step in steps if step.get("name") == name)
+        assert steps.index(prepare) < steps.index(consumer)
+        assert consumer["env"]["DOCKER_CONFIG"] == "${{ steps.docker-config.outputs.path }}"
+        assert consumer["if"] == prepare["if"] == "inputs.build_method == 'docker'"
+
+
 def test_containerized_workflows_do_not_require_git_lfs_during_checkout() -> None:
     jobs = (
         ("ci.yml", "engine-golden-regression"),
