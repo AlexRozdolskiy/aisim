@@ -2851,6 +2851,50 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert "op_latency_handoff.py pack" in _run_commands(producer)
 
 
+def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
+    """The archive of one dataset revision is the same in every run, so only the first run downloads it."""
+    steps = _workflow("ci.yml")["jobs"]["op-latency-data"]["steps"]
+    position = {
+        "restore": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/restore@")),
+        "download": next(i for i, s in enumerate(steps) if "op_latency_handoff.py pack" in s.get("run", "")),
+        "save": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/save@")),
+        "upload": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@")),
+    }
+    assert list(position.values()) == sorted(position.values())
+    assert position["restore"] > next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout@")
+    )
+    restore, download, save, upload = (steps[position[name]] for name in position)
+
+    # One file moves through all four steps.
+    archive = "${{ runner.temp }}/op-latency-data.tar"
+    assert restore["with"]["path"] == save["with"]["path"] == upload["with"]["path"] == archive
+    assert 'archive="${RUNNER_TEMP}/op-latency-data.tar"' in download["run"]
+
+    # The key changes with the pin and with the code that decides what a download holds, and with nothing else.
+    key = restore["with"]["key"]
+    (pattern,) = re.findall(r"hashFiles\(([^)]*)\)", key)
+    assert [part.strip().strip("'") for part in pattern.split(",")] == [
+        "python/aisim/src/aisim_core/data/**",
+        "scripts/ci/op_latency_handoff.py",
+    ]
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/op_latency_pin.json").is_file()
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/default_systems.py").is_file()
+    assert "restore-keys" not in restore["with"]  # an archive of another revision is never a substitute
+    assert save["with"]["key"] == f"${{{{ steps.{restore['id']}.outputs.cache-primary-key }}}}"
+
+    # A hit skips the download and the save; the artifact is uploaded either way, because the readers need it.
+    miss = f"steps.{restore['id']}.outputs.cache-hit != 'true'"
+    assert download["if"] == save["if"] == miss
+    assert "if" not in upload
+    # The cache is an optimization: when it is unavailable the job downloads, and a failed save loses nothing.
+    assert restore["continue-on-error"] == save["continue-on-error"] == "true"
+    assert "continue-on-error" not in download
+    for step in (restore, save):
+        assert re.search(r"@[0-9a-f]{40}$", step["uses"]), step["uses"]
+    assert restore["uses"].rsplit("@", 1)[1] == save["uses"].rsplit("@", 1)[1]
+
+
 def test_full_ci_aggregate_rejects_missing_selection_output() -> None:
     plan = dict.fromkeys(COMPONENTS, "false")
     del plan["collector_data"]

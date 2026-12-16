@@ -276,7 +276,12 @@ Operation tables are not packaged; they come from the dataset revision pinned in
 Full CI job gets the runners rate limited by Hugging Face (HTTP 429) and the jobs time out,
 so one `Op-latency data` job downloads it once, with the read token in
 `HF_READ_AISIM_INFX_CACHE` and an anonymous retry, and uploads it as the `op-latency-data`
-artifact. It runs exactly when a job that reads operation tables is selected, and those jobs
+artifact. The job keeps the archive in the Actions cache, so it downloads only when the cache
+has no archive for its key. The key is a hash of the data library
+(`python/aisim/src/aisim_core/data/`, which holds the pin) and of the handoff script: a new
+pin, or a change to the code that downloads, fetches once more. A branch restores its own
+caches and those of `main`, never another branch's, and a cache failure only costs the
+download. It runs exactly when a job that reads operation tables is selected, and those jobs
 (`rust`, `rust-feature-modes`, `public-api-rust`, `application-tests`,
 `python-compatibility`, `engine-golden-regression`, `collector-data`, `readme-commands`) wait
 for it. The [prefetch action](../../.github/actions/prefetch-op-latency-data/action.yml)
