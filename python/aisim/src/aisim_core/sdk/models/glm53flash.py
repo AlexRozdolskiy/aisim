@@ -1,10 +1,11 @@
-# SPDX-FileCopyrightText: Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by NVIDIA. See THIRD_PARTY_NOTICES.md for upstream sources.
 """GLM-5.3-Flash text-only graph: TP attention, TP or EP routed experts.
 
 Architecture adapted from Z.AI MIT configuration eb9eb208eb0d988989d07a6a12d0fdeb5f52574a.
 Execution grouping follows the pinned vLLM/SGLang files listed in
-model_configs/GLM53FLASH_PROVENANCE.md and THIRD_PARTY_NOTICES.md.
+GLM53FLASH_PROVENANCE.md in this directory and THIRD_PARTY_NOTICES.md.
 """
 
 from __future__ import annotations

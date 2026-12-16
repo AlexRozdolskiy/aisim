@@ -221,6 +221,8 @@ def test_canonical_mtp_host_config_takes_attention_dp_and_either_scope(scope) ->
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_canonical_mtp_host_config_takes_prefill_and_decode_workers_without_kvcr() -> None:
     engine = _mtp_host_engine(mode="disaggregated")
+    # This checks wire fields and validation through a recording runtime, not op timings.
+    engine["database_mode"] = "SOL"
     # These workers take either pool scope too.
     engine["workers"]["prefill"]["kv_cache"]["host_offload"]["scope"] = "cluster_shared"
     runtime = _RecordingRuntime()

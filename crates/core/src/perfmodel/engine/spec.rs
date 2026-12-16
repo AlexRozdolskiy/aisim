@@ -523,6 +523,7 @@ pub(crate) mod tests {
         crate::operators::MsaModuleOp {
             name: "context_attention".into(),
             scale_factor: 62.0,
+            architecture: "MiniMaxM3ForCausalLM".into(),
             num_heads: 8,
             num_kv_heads: 1,
             hidden_size: 7168,
@@ -532,6 +533,8 @@ pub(crate) mod tests {
             index_head_dim: 128,
             index_topk: 2048,
             block_size: 64,
+            output_gate_dim: 0,
+            indexer_k_dim: 0,
             kv_cache_dtype: KvCacheQuantMode::Bfloat16,
             fmha_quant_mode: FmhaQuantMode::Bfloat16,
             gemm_quant_mode: GemmQuantMode::Fp8Block,
@@ -781,6 +784,24 @@ pub(crate) mod tests {
     /// `Vec` build forces the compiler to flag any newly added variant that
     /// this round-trip suite forgot to cover.
     pub(crate) fn all_op_variants() -> Vec<OpSpec> {
+        let nvsa = || crate::operators::NvsaModuleOp {
+            name: "nvsa".into(),
+            scale_factor: 1.0,
+            architecture: "test".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 4,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: crate::common::enums::KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: crate::common::enums::FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: false,
+            sparse_kv_miss_rate: 0.0,
+            sparse_kv_fetch_overlap: 0.0,
+        };
         let ops = vec![
             OpSpec::Gemm(gemm()),
             OpSpec::Embedding(embedding()),
@@ -1017,6 +1038,29 @@ pub(crate) mod tests {
                     shared_exposed_ms: 0.0,
                 }],
             }),
+            OpSpec::HostEmbedding(crate::operators::HostEmbeddingOp::new(
+                "ple_host_embed",
+                20_000_000,
+                2560,
+                GemmQuantMode::Fp8Static,
+            )),
+            OpSpec::Gdp(crate::operators::GdpOp {
+                name: "gdp".into(),
+                scale_factor: 1.0,
+                kernel_source: "gdp_decode".into(),
+                phase: "generation".into(),
+                d_model: 5632,
+                d_conv: 4,
+                num_heads: 40,
+                num_groups: 40,
+                head_v_dim: 64,
+                head_k_dim: 128,
+                num_householder: 3,
+                verify_width: 1,
+                write_intermediate_state: false,
+            }),
+            OpSpec::NvsaContext(nvsa()),
+            OpSpec::NvsaGeneration(nvsa()),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1075,6 +1119,10 @@ pub(crate) mod tests {
                 | OpSpec::AfdFAllGather(_)
                 | OpSpec::AfdFReduceScatter(_)
                 | OpSpec::AfdCombine(_)
+                | OpSpec::HostEmbedding(_)
+                | OpSpec::Gdp(_)
+                | OpSpec::NvsaContext(_)
+                | OpSpec::NvsaGeneration(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1116,6 +1164,9 @@ pub(crate) mod tests {
             database_mode: Default::default(),
             tolerate_dirless_version: false,
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
         }
     }
@@ -1221,33 +1272,68 @@ pub(crate) mod tests {
             "Kimi fused MoE index moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[53]),
             53,
+            "HostEmbedding index moved"
+        );
+        assert_eq!(index_of(&all_op_variants()[54]), 54, "GDP index moved");
+        assert_eq!(
+            index_of(&all_op_variants()[55]),
+            55,
+            "NVSA context index moved"
+        );
+        assert_eq!(
+            index_of(&all_op_variants()[56]),
+            56,
+            "NVSA generation index moved"
+        );
+        assert_eq!(
+            57,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
     }
 
     #[test]
-    fn legacy_v32_engine_spec_matches_frozen_bytes() {
+    fn v33_engine_spec_matches_frozen_bytes() {
         use sha2::{Digest, Sha256};
 
-        let spec: EngineSpec = serde_json::from_value(serde_json::json!({
-            "schema_version": 32,
-            "engine": {
-                "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
-                "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
-            },
-            "context_ops": [],
-            "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
-        }))
-        .unwrap();
-        // SHA-256 of this complete EngineSpec written by the v32 reader/writer at 9d743d1af.
-        let bytes = spec.to_bincode().unwrap();
+        let spec = |schema_version: u32| -> EngineSpec {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": schema_version,
+                "engine": {
+                    "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                    "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
+                },
+                "context_ops": [],
+                "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
+            }))
+            .unwrap()
+        };
+        // SHA-256 of this complete EngineSpec written by the v33 reader/writer.
+        // Until v33 this test pinned the v32 encoding (written at 9d743d1af);
+        // v33 refuses that version before decoding its ops.
+        let bytes = spec(33).to_bincode().unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(&bytes)),
+            "e0ead84e9aeb43a9fb4c01be2e875437e9724f620e286084444ea6554ec5f0e8"
+        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(33));
+        // This spec holds no MSA op, so its v32 stamp still encodes to the
+        // bytes main froze; only the version gate turns it away.
+        let legacy = spec(32).to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&legacy)),
             "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
         );
-        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
+        assert!(matches!(
+            EngineSpec::from_bincode(&legacy),
+            Err(AicError::UnsupportedSchemaVersion {
+                got: 32,
+                expected: 33,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1344,6 +1430,30 @@ pub(crate) mod tests {
             ],
         );
 
+        assert_eq!(spec.schema_version, ENGINE_SPEC_SCHEMA_VERSION);
+
+        let bytes = spec.to_bincode().expect("to_bincode");
+        let decoded = EngineSpec::from_bincode(&bytes).expect("from_bincode");
+        assert_eq!(spec, decoded);
+    }
+
+    #[test]
+    fn qwen_msa_fields_round_trip_through_bincode() {
+        // The Qwen QSA row is why `architecture`, `output_gate_dim` and
+        // `indexer_k_dim` exist on MsaModuleOp. Exercise non-default values so
+        // a dropped or reordered positional field cannot pass on the
+        // MiniMax-M3 fixture, which keeps all three at their defaults.
+        let mut context = msa_module();
+        context.architecture = "Qwen4ExpForConditionalGeneration".into();
+        context.output_gate_dim = 96;
+        context.indexer_k_dim = 128;
+        let mut generation = context.clone();
+        generation.name = "generation_attention".into();
+        let spec = EngineSpec::new(
+            sample_engine_config(),
+            vec![OpSpec::MsaContext(context)],
+            vec![OpSpec::MsaGeneration(generation)],
+        );
         assert_eq!(spec.schema_version, ENGINE_SPEC_SCHEMA_VERSION);
 
         let bytes = spec.to_bincode().expect("to_bincode");
@@ -1946,7 +2056,7 @@ pub(crate) mod tests {
         let start = bytes.windows(op.len()).position(|x| x == op).unwrap();
         // The baseline v27 P2P op has neither span Option tag nor force-scale-out bool.
         bytes.drain(start + op.len() - 2..start + op.len());
-        for version in [27_u32, 28, 29, 30, 31, ENGINE_SPEC_SCHEMA_VERSION + 1] {
+        for version in [27_u32, 28, 29, 30, 31, 32, ENGINE_SPEC_SCHEMA_VERSION + 1] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
             assert!(matches!(
                 EngineSpec::from_bincode(&bytes),

@@ -8,6 +8,18 @@ on:
       ARTIFACTORY_TOKEN:
         description: Required caller mapping; each job resolves its protected environment's token
         required: true
+      AISIM_PRIVATE_TEST_CONFIGS:
+        description: Model configurations AISim tests with but does not distribute (part 1 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_2:
+        description: Model configurations AISim tests with but does not distribute (part 2 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_3:
+        description: Model configurations AISim tests with but does not distribute (part 3 of the payload)
+        required: false
+      AISIM_PRIVATE_TEST_CONFIGS_4:
+        description: Model configurations AISim tests with but does not distribute (part 4 of the payload)
+        required: false
     inputs:
       sha:
         required: true
@@ -169,6 +181,23 @@ jobs:
           /tmp/fpm-accuracy-venv/bin/python -m pip install "${RUNNER_TEMP}"/accuracy-wheel/*.whl
           /tmp/fpm-accuracy-venv/bin/python -m pip install --require-hashes -r scripts/fpm_accuracy/requirements.txt
           /tmp/fpm-accuracy-venv/bin/python -m pip check
+      - name: Add model configurations that the wheel does not distribute
+        # A wheel holds no model configuration file. The reviewed copies go into the installed package, where a
+        # file that an older wheel ships is never replaced, so that the predictors do not read them from
+        # Hugging Face. The evaluated interpreter does not run in this step.
+        env:
+          AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+          AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+          AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+          AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
+        run: |
+          package=/tmp/fpm-accuracy-venv/lib/python3.12/site-packages/aisim_core
+          if [ ! -d "${package}" ]; then
+            echo "::notice::the evaluated wheel has no aisim_core package"
+            exit 0
+          fi
+          /opt/python/cp312-cp312/bin/python -I scripts/ci/private_test_configs.py restore \
+            --keep-existing --directory "${package}/model_configs"
       - name: Evaluate the pinned ai-dynamo/aisim-data revision and qualify the complete campaign
         env:
           EXPECTED_SHA: ${{ inputs.sha }}

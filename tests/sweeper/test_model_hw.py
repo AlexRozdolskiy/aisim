@@ -14,13 +14,16 @@ from aisim.sweeper.model_hw import (
     parallel_configs_for,
     resolve_model_hardware,
 )
-from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+from aisim_core.sdk.errors import ModelBuildRefusal
 
 DEEPSEEK = "deepseek-ai/DeepSeek-V3"
 QWEN = "Qwen/Qwen3-32B"
 # The bundled Qwen3-VL MoE config lets the KV sizing tests run offline.
 QWEN3_VL_MOE = "Qwen/Qwen3-VL-30B-A3B-Instruct"
 MAVERICK = "meta-llama/Llama-4-Maverick-17B-128E-Instruct"  # 40 attention heads
+DEEPSEEK_V41 = "deepseek-ai/DeepSeek-V4.1-Flash"  # no data-parallel attention contract
+GLM53_FLASH = "zai-org/GLM-5.3-Flash"  # attention TP 1/2/4/8 only, no data-parallel attention
 
 
 @pytest.mark.model(DEEPSEEK)
@@ -310,6 +313,119 @@ def test_tp_that_does_not_split_heads_is_skipped_not_fatal(caplog):
     assert {c.shape.tp for c in cfgs} <= {1, 2, 4, 8}
     assert "num_heads 40 should be divisible by tp_size 16" in caplog.text
     assert "tp=16 dp=1 moe_tp=1 moe_ep=16" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model", "reason", "attention_tp"),
+    [
+        pytest.param(
+            DEEPSEEK_V41,
+            "DeepSeek-V4.1 text baseline requires attention_dp_size=1, pp_size=1 and cp_size=1",
+            {2, 4, 8},
+            marks=pytest.mark.model(DEEPSEEK_V41),
+            id="deepseek-v41-flash",
+        ),
+        pytest.param(
+            GLM53_FLASH,
+            "GLM-5.3-Flash requires TP1/2/4/8 attention with DP=PP=CP=1",
+            {2, 4, 8},
+            marks=pytest.mark.model(GLM53_FLASH),
+            id="glm-53-flash",
+        ),
+    ],
+)
+def test_shape_the_model_builder_refuses_is_skipped_not_fatal(caplog, model, reason, attention_tp):
+    # A 16-GPU budget enumerates data-parallel shapes and tp=16; the model builder refuses both.
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+    cfgs = parallel_configs_for(
+        model,
+        "gb300",
+        gpu_budget=16,
+        deployment_mode="agg",
+        backend="sglang",
+        max_seq_len=4096,
+    )
+    assert {c.shape.dp for c in cfgs} == {1}
+    assert {c.shape.tp for c in cfgs} == attention_tp
+    assert reason in caplog.text
+    assert "tp=1 dp=2 moe_tp=1 moe_ep=2" in caplog.text
+    assert "tp=16 dp=1 moe_tp=1 moe_ep=16" in caplog.text
+
+
+@pytest.mark.model(DEEPSEEK_V41)
+def test_pin_the_model_builder_refuses_keeps_its_own_error():
+    # An explicit pin is reported, not skipped.
+    pin = ReplicaParallelConfig(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), replicas=1)
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 text baseline requires attention_dp_size=1") as excinfo:
+        parallel_configs_for(
+            DEEPSEEK_V41,
+            "gb300",
+            gpu_budget=4,
+            deployment_mode="agg",
+            backend="sglang",
+            max_seq_len=4096,
+            candidate_configs=[pin],
+        )
+    assert not isinstance(excinfo.value, NoViableParallelConfig)
+
+
+@pytest.mark.parametrize("refused_first", [True, False])
+@pytest.mark.parametrize("refused_role", ["agg", "prefill", "decode"])
+def test_refused_pin_raises_even_with_estimable_sibling(monkeypatch, refused_first, refused_role):
+    # Exercise real enumeration and refusal classification without a private model config.
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="sglang",
+            is_moe=True,
+            mla=True,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=4096,
+        ),
+    )
+    cause = NotImplementedError("model requires attention_dp_size=1")
+    refusal = ModelBuildRefusal(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
+    estimated = []
+
+    def estimate(model, hardware, backend, *, attention_dp_size, **kwargs):
+        if attention_dp_size != 1:
+            raise refusal from cause
+        estimated.append(attention_dp_size)
+        return {"total_kv_size_tokens": 10000}
+
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_cache", estimate)
+    refused = ReplicaParallelConfig(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), replicas=1)
+    estimable = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=1)
+    if refused_role == "agg":
+        bad, good = refused, estimable
+    else:
+        bad = DisaggParallelConfig(
+            prefill=refused if refused_role == "prefill" else estimable,
+            decode=refused if refused_role == "decode" else estimable,
+        )
+        good = DisaggParallelConfig(prefill=estimable, decode=estimable)
+
+    with pytest.raises(ValueError, match="requires attention_dp_size=1") as excinfo:
+        parallel_configs_for(
+            "model",
+            "hardware",
+            gpu_budget=8,
+            deployment_mode="agg" if refused_role == "agg" else "disagg",
+            backend="sglang",
+            backend_version="v",
+            max_seq_len=4096,
+            candidate_configs=[bad, good] if refused_first else [good, bad],
+        )
+    assert excinfo.value is refusal
+    assert excinfo.value.__cause__ is cause
+    if not refused_first:
+        assert estimated  # A sibling really succeeded before the refusal.
 
 
 @pytest.mark.parametrize("tp", [0, 1])

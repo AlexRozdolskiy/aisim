@@ -11,7 +11,8 @@ SPDX-License-Identifier: Apache-2.0
 {%- set served_name = service_config.served_model_name | default(model_name.split('/')[-1], true) -%}
 {%- set is_agg = dyn_config.mode | default('disagg') == 'agg' -%}
 {%- set role_workers = 0 if is_agg else prefill_workers | default(1) -%}
-{%- set role_gpu = (prefill_tensor_parallel_size | default(1) | int) * (prefill_pipeline_parallel_size | default(1) | int) -%}
+{%- set fallback_gpu = (prefill_tensor_parallel_size | default(1) | int) * (prefill_pipeline_parallel_size | default(1) | int) * (prefill_data_parallel_size | default(1) | int) * (prefill_context_parallel_size | default(1) | int) -%}
+{%- set role_gpu = [prefill_gpu | default(1, true) | int, fallback_gpu] | max -%}
 {%- set role_cli_args = [] if is_agg else prefill_cli_args_list | default([]) -%}
 {%- set default_accelerator_type = 'xpu' if node_config.system_name | default('') == 'b60' else 'nvidia' -%}
 {%- set accelerator_type = llmd_config.accelerator_type | default(default_accelerator_type, true) -%}

@@ -40,6 +40,7 @@ from .schema import (
     SearchProfile,
     SupportIdentity,
     SupportRequest,
+    normalize_system_spec,
 )
 
 LEGACY_PROVENANCE_SCHEMA = "aisimulate-onboarding-runtime-probe/v1"
@@ -246,9 +247,23 @@ def checkpoint_launch(
         raise ValueError("resolved collection max_num_tokens must be at least max_batch_size")
     if private_environment is not None:
         private_environment[name] = deepcopy(environment)
+    hardware = {}
+    if payload.get("system_spec") is not None:
+        if not isinstance(payload["system_spec"], str):
+            raise ValueError("draft_request.system_spec must be a hardware YAML string")
+        try:
+            hardware["system_spec"] = normalize_system_spec(payload["system_spec"], identity)
+            identity = identity.model_copy(update={"sm": hardware["system_spec"]["gpu"]["sm_version"]})
+        except yaml.YAMLError as exc:
+            raise ValueError("draft_request.system_spec contains invalid hardware YAML") from exc
+        except ValueError as exc:
+            if isinstance(exc.__cause__, yaml.YAMLError):
+                raise ValueError("draft_request.system_spec contains invalid hardware YAML") from exc
+            raise
     launch = normalize_probe_launch(
         {
             **({"worker_type": payload["worker_type"]} if payload.get("worker_type") is not None else {}),
+            **hardware,
             "identity": identity.model_dump(mode="json", exclude_none=True),
             "topology": topology,
             "precision": precision,
@@ -748,6 +763,13 @@ def _request_launch(request: SupportRequest, launch: dict[str, Any]) -> dict[str
     else:
         result["worker_type"] = request.worker_type
     result["identity"] = request.identity.model_dump(mode="json", exclude_none=True)
+    if request.system_spec is None:
+        result.pop("system_spec", None)
+    else:
+        # Probe launches are frozen through JSON, which stringifies numeric YAML mapping keys.
+        result["system_spec"] = json.loads(
+            json.dumps(normalize_system_spec(request.system_spec, request.identity), allow_nan=False)
+        )
     parallel = request.parallelism()
     result["topology"].update(
         tp=parallel["tensor"],
@@ -871,7 +893,68 @@ def _matches_finalized_resources(
     return False
 
 
-def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
+def _matches_saved_launch(
+    request: SupportRequest, expected: dict[str, Any], saved: dict[str, Any], *, _finalized_source: bool = False
+) -> bool:
+    """Bind a legacy launch to accepted collection inputs, including retained finalized sources."""
+    if expected == saved:
+        return True
+    if "system_spec" not in expected or "system_spec" in saved:
+        return False
+    legacy = {key: value for key, value in expected.items() if key != "system_spec"}
+    if legacy != saved:
+        return False
+    manifest = runtime_probe_manifest(request)
+    if manifest is None:
+        return False
+    from .checkpoint import Checkpoint, Configuration, _context, _load, _resolve, _target
+    from .plan import request_id
+
+    try:
+        checkpoint = _target(manifest["checkpoint"])
+        state = _load(checkpoint)
+        config = state.configurations[manifest["configuration"]]
+
+        def candidates():
+            yield state, config
+            if _finalized_source:
+                # Registration replaces the draft and clears acceptance. Only
+                # finalized provenance verification may use retained acceptance.
+                for item in reversed(config.history):
+                    if item.get("acceptance") is not None:
+                        yield (
+                            Checkpoint(inputs=item["shared_inputs"], artifacts=item["shared_artifacts"]),
+                            Configuration(
+                                inputs=item["inputs"],
+                                artifacts=item["artifacts"],
+                                draft_request=item["draft_request"],
+                                acceptance=item["acceptance"],
+                            ),
+                        )
+
+        for accepted_state, accepted_config in candidates():
+            if (
+                accepted_config.acceptance is None
+                or accepted_config.acceptance.sha256 != _context(accepted_state, accepted_config, "acceptance")
+                or request_id(SupportRequest.model_validate(accepted_config.draft_request)) != request_id(request)
+            ):
+                continue
+            # Check bytes without recursively verifying request/profile artifacts
+            # through this same compatibility path. Validation-only edits do not
+            # change collection identity or the accepted source snapshot.
+            refs = (*accepted_state.artifacts.values(), *accepted_config.artifacts.values())
+            if all(
+                (path := _resolve(checkpoint.parent, ref.path)).is_file() and _hash(path) == ref.sha256
+                for ref in refs
+                if ref.scope == "input" and not ref.archived
+            ):
+                return True
+    except (OSError, ValueError, KeyError):
+        return False
+    return False
+
+
+def verify_runtime_profile(request: SupportRequest, *, _finalized_source: bool = False) -> dict[str, Any] | None:
     """Revalidate source files and the exact runtime binding of an imported draft."""
     manifest = runtime_probe_manifest(request)
     if manifest is None:
@@ -897,20 +980,20 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             original = SupportRequest.from_yaml(root / "request.yaml")
             if request_id(original) != finalized.get("source_request_id"):
                 raise ValueError("finalized runtime source request changed")
-            source = verify_runtime_profile(original)
+            source = verify_runtime_profile(original, _finalized_source=True)
             if source is None or _ordered_runtime_evidence(finalized["runtime_probe"]) != _ordered_runtime_evidence(
                 runtime_probe_manifest(original)
             ):
                 raise ValueError("finalized runtime probe provenance changed")
             observations, evidence, _, _ = _verify_collection(
-                original, root, memory_revision=finalized.get("memory_revision")
+                original, root, memory_revision=finalized.get("memory_revision"), _finalized_source=True
             )
             if quality is not None:
                 evidence["collection_quality"] = quality
             if not _matches_finalized_resources(request, original, observations, evidence, finalized):
                 raise ValueError("finalized runtime resources differ from verified formal observations")
             launch = source["provenance"]["launch"]
-            if _request_launch(request, launch) != launch:
+            if _request_launch(request, launch) != _request_launch(original, launch):
                 raise ValueError("finalized runtime settings changed; a compatible fresh probe is required")
             metadata = {
                 key: getattr(request.fpm_profile, key) for key in ("architecture", "context_length", "num_experts")
@@ -944,7 +1027,9 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     result = validate_observations(index, {name: launch})[name]
     if result["status"] != "complete":
         raise ValueError("runtime probe evidence is incomplete: " + "; ".join(result["diagnostics"]))
-    if _request_launch(request, launch) != launch:
+    if not _matches_saved_launch(
+        request, _request_launch(request, launch), launch, _finalized_source=_finalized_source
+    ):
         raise ValueError("runtime-affecting draft edits require a compatible fresh probe")
     expected = as_saved_resources(manifest["observed_resources"], _resource_values(result["resources"]))
     if manifest["observed_resources"] != expected:
@@ -1108,21 +1193,38 @@ def verify_checkpoint_runtime(state: Any, name: str, checkpoint: Path) -> None:
 
     _, launch, _ = checkpoint_launch(state, name, checkpoint)
     saved = read_json(Path(manifest["observations_index"]))["configurations"][name]["launch"]
-    if launch != saved:
+    if not _matches_saved_launch(request, launch, saved):
         raise ValueError("checkpoint runtime inputs changed; a compatible fresh probe is required")
 
 
 def runtime_collection_inputs(
-    request: SupportRequest, deployment: FPMDeployment | None
+    request: SupportRequest,
+    deployment: FPMDeployment | None,
+    *,
+    system_spec: dict[str, Any] | None = None,
+    _finalized_source: bool = False,
 ) -> tuple[list[str], FPMDeployment | None]:
     """Supply the collector's explicit opt-in flags from verified source evidence."""
     manifest = runtime_probe_manifest(request)
     if manifest is None:
         return [], deployment
-    result = verify_runtime_profile(request)
+    result = (
+        verify_runtime_profile(request, _finalized_source=True)
+        if _finalized_source
+        else verify_runtime_profile(request)
+    )
     if result is None:
         return [], deployment
     root = Path(manifest["observations_index"]).parent
+    launch_path = root / "launch.json"
+    if system_spec is not None:
+        from collector.fpm_forward.runtime_instrumentation import read_json
+        from collector.fpm_forward.runtime_probe import validate_probe_node_layout
+
+        validate_probe_node_layout(result["provenance"], root, system_spec, request.worker_gpus)
+        context_path = root / result["provenance"]["launch_artifacts"][0]["path"]
+        if "node_layout" in read_json(context_path):
+            launch_path = context_path
     from collector.fpm_forward.config import archive_generator_overrides, generator_environment_identity
 
     observed = deepcopy(result["provenance"]["launch"]["deployment"])
@@ -1146,7 +1248,7 @@ def runtime_collection_inputs(
         "--fpm-runtime-instrumentation",
         str(root / result["provenance"]["instrumentation"]["manifest"]),
         "--fpm-runtime-launch",
-        str(root / "launch.json"),
+        str(launch_path),
         "--fpm-runtime-configuration",
         manifest["configuration"],
     ], observed_deployment
@@ -1177,11 +1279,17 @@ def verify_collection_runtime(
     *,
     collection_checkpoint: dict[str, Any] | None = None,
     memory_request: SupportRequest | None = None,
+    _finalized_source: bool = False,
 ) -> dict[str, Any]:
     """Validate new raw observations before asserting conservative compatibility."""
     from collector.fpm_forward.runtime_observations import validate_observations
+    from collector.fpm_forward.runtime_probe import probe_node_layout
 
-    source = verify_runtime_profile(request)
+    source = (
+        verify_runtime_profile(request, _finalized_source=True)
+        if _finalized_source
+        else verify_runtime_profile(request)
+    )
     if source is None:
         raise ValueError("formal runtime comparison requires imported probe evidence")
     manifest = runtime_probe_manifest(request)
@@ -1189,6 +1297,11 @@ def verify_collection_runtime(
     result = validate_observations(observations, {name: source["provenance"]["launch"]})[name]
     if result["status"] != "complete":
         raise ValueError("formal runtime observations are incomplete: " + "; ".join(result["diagnostics"]))
+    source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+    if probe_node_layout(result["provenance"], observations.parent, request.worker_gpus) != probe_node_layout(
+        source["provenance"], source_root, request.worker_gpus
+    ):
+        raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
     if collection_checkpoint is not None:
         from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
 
@@ -1264,7 +1377,7 @@ def verify_collection_runtime(
     if memory_request is not None:
         if collection_checkpoint is None:
             raise ValueError("memory revision requires complete formal collection attempt bindings")
-        _verify_memory_revision(request, memory_request, result)
+        _verify_memory_revision(request, memory_request, result, _finalized_source=_finalized_source)
         bound = memory_request.profile_deployment().resources.runtime_memory.kv_cache_bytes
     if capacity < bound:
         raise ValueError(
@@ -1282,7 +1395,13 @@ def verify_collection_runtime(
     return result
 
 
-def _verify_memory_revision(original: SupportRequest, revised: SupportRequest, observed: dict[str, Any]) -> None:
+def _verify_memory_revision(
+    original: SupportRequest,
+    revised: SupportRequest,
+    observed: dict[str, Any],
+    *,
+    _finalized_source: bool = False,
+) -> None:
     """Allow only a smaller capacity measured by these exact formal attempts."""
     selected = original.profile_deployment()
     position = original.fpm_profile.deployments.index(selected)
@@ -1313,7 +1432,11 @@ def _verify_memory_revision(original: SupportRequest, revised: SupportRequest, o
         or revision["user_overrides"]
     ):
         raise ValueError("memory revision requires imported formal observations without capacity overrides")
-    verified = verify_runtime_profile(revised)
+    verified = (
+        verify_runtime_profile(revised, _finalized_source=True)
+        if _finalized_source
+        else verify_runtime_profile(revised)
+    )
     if verified is None or capacity != observed["resources"]["runtime_memory"]["kv_cache_bytes"]:
         raise ValueError("memory revision capacity must equal the verified formal observed minimum")
 

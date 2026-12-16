@@ -54,8 +54,7 @@ COPY python/aisim/tools/verify_release_wheels.py /workspace/python/aisim/tools/v
 COPY python/aisim/tools/verify_installed_package_layers.py /workspace/python/aisim/tools/verify_installed_package_layers.py
 COPY python/aisim/tools/build_legacy_monolith_fixture.py /workspace/python/aisim/tools/build_legacy_monolith_fixture.py
 # Validate canonical packaged resources before the expensive Rust build.
-RUN test -d /workspace/python/aisim/src/aisim_core/model_configs \
-    && test -d /workspace/python/aisim/src/aisim_core/systems
+RUN test -d /workspace/python/aisim/src/aisim_core/systems
 # Fail fast if Git LFS content wasn't materialized before the build — otherwise
 # the wheel ships pointer stubs in place of perf data (see DYN-2725).
 RUN set -e; \

@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import sys
 
 import pyarrow as pa
@@ -13,7 +14,7 @@ import pytest
 from aisim import data_cli
 from aisim.cli_args import build_parser
 from aisim.main import main
-from aisim_core.data import Identity, configuration_id
+from aisim_core.data import Identity, _external_materials, configuration_id
 from aisim_core.data.config import InitConfig, config_path, load_config, resolve_source, save_config, shipped_pin
 from aisim_core.data.ensure import DataPin, _command, pin_from_environment
 from aisim_core.data.fetch import Selection
@@ -178,7 +179,7 @@ def env(monkeypatch, tmp_path):
 
 
 ALPHA, BETA, GATED, LIMITED = "acme/Alpha", "acme/Beta", "acme/Gated", "acme/Limited"
-BUNDLED = "meta-llama/Meta-Llama-3.1-8B"  # a model AISim bundles: nothing to fetch
+BUNDLED = "Qwen/Qwen3-8B"  # a model whose file the configuration directory holds: nothing to fetch
 MODEL_SHA = "d" * 40
 
 
@@ -229,6 +230,11 @@ def run(monkeypatch, tmp_path, capsys, env):
     manifest.write_text(json.dumps({"version": 1, "models": [ALPHA, BETA, GATED, LIMITED, BUNDLED]}))
     monkeypatch.setattr(hf_model_files, "make_transport", lambda: hub)
     monkeypatch.setattr(hf_model_files, "MANIFEST_PATH", manifest)
+    # AISim distributes no model configuration, so the directory is the test's own: it holds one file.
+    configs = tmp_path / "model_configs"
+    configs.mkdir()
+    (configs / f"{BUNDLED.replace('/', '--')}_config.json").write_bytes(MODEL_CONFIG)
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(configs))
 
     def _run(*argv):
         status = main(list(argv))
@@ -268,6 +274,45 @@ def test_aliases_share_the_fetch_parser(run):
         status, out, _ = run(*argv)
         payload = json.loads(out)
         assert status == 0 and payload["repo"] == "ai-dynamo/aisim-data" and payload["requested_revision"] == "main"
+
+
+def test_dataset_fetch_honors_offline_env_before_creating_a_transport(run, monkeypatch):
+    argv = ("fetch", "--revision", SHA)
+    flag_plan = run(*argv, "--offline", "--dry-run")
+    flag_fetch = run(*argv, "--offline")
+    assert run(*argv)[0] == 0
+    monkeypatch.setattr(data_cli, "make_transport", lambda: pytest.fail("constructed an offline transport"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    status, out, _ = run(*argv)
+    assert status == 0 and json.loads(out)["downloaded_bytes"] == 0
+    cold = ("--cache-dir", str(run.cache / "cold"))
+    assert run(*argv, *cold, "--dry-run") == flag_plan
+    assert run(*argv, *cold)[0] == flag_fetch[0] != 0
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_fetch_routes_native_diagnostics_to_stderr(monkeypatch, capfd, fails):
+    def download(*_args):
+        os.write(1, b"native diagnostic\n")
+        if fails:
+            raise ValueError("transfer failed")
+        return {"downloaded_bytes": 42}
+
+    monkeypatch.setattr(data_cli, "_download", download)
+    args = build_parser().parse_args(["data", "fetch", "--revision", SHA])
+    if fails:
+        with pytest.raises(ValueError, match="transfer failed"):
+            data_cli.run_fetch(args)
+    else:
+        assert data_cli.run_fetch(args) == 0
+    os.write(1, b"restored\n")
+    out, err = capfd.readouterr()
+    assert err == "native diagnostic\n"
+    assert out.endswith("restored\n")
+    if fails:
+        assert out == "restored\n"
+    else:
+        assert json.loads(out.removesuffix("restored\n")) == {"downloaded_bytes": 42}
 
 
 def test_no_arguments_downloads_whole_op_database(run):
@@ -936,7 +981,7 @@ def test_init_all_caches_the_manifest_models_and_warns_about_the_ones_it_cannot_
     assert _cached_models(run.cache) == ["Alpha", "Beta"]
     assert f"warning: model config {GATED} skipped" in err and f"warning: model config {LIMITED} failed" in err
     assert "1 model config(s) are not cached" in err and "aisim data fetch --category model-config" in err
-    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # AISim ships it: no request
+    assert not any(call[1] == BUNDLED for call in run.hub.calls)  # the directory holds it: no request
 
 
 def test_init_hardware_also_caches_the_model_configs(run):
@@ -963,6 +1008,34 @@ def test_init_all_offline_reads_the_model_cache_and_makes_no_request(run):
 def test_init_without_a_terminal_prints_warnings_on_stderr_and_one_json_object_on_stdout(run):
     status, out, err = run("init", "--all", "--revision", SHA)
     assert status == 0 and json.loads(out)["mode"] == "all" and "warning" in err and "warning" not in out
+
+
+def test_model_download_notice_precedes_requests_and_keeps_json_clean(run, monkeypatch):
+    monkeypatch.setattr(_external_materials, "_shown", False)
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    calls = []
+
+    def download(request, **kwargs):
+        assert stderr.getvalue().count(_external_materials.NOTICE) == 1
+        calls.append(request.full_url)
+        if "/revision/" in request.full_url:
+            return io.BytesIO(json.dumps({"sha": MODEL_SHA}).encode())
+        return io.BytesIO(MODEL_CONFIG if request.full_url.endswith("/config.json") else b"{}")
+
+    transport = hf_model_files.UrllibTransport(urlopen=download, headers=dict)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: transport)
+    status, out, _ = run("data", "fetch", "--category", "model-config", "--model", ALPHA)
+    assert status == 0 and json.loads(out)["counts"] == {"fetched": 1}
+    assert len(calls) >= 2 and "/revision/" in calls[0]
+    assert stderr.getvalue().count(_external_materials.NOTICE) == 1
+
+    # Simulate a fresh process that finds the pinned configuration in the cache.
+    monkeypatch.setattr(_external_materials, "_shown", False)
+    calls.clear()
+    status, out, _ = run("data", "fetch", "--category", "model-config", "--model", ALPHA)
+    assert status == 0 and json.loads(out)["counts"] == {"cached": 1}
+    assert not calls and stderr.getvalue().count(_external_materials.NOTICE) == 1
 
 
 def test_fetch_model_config_defaults_to_the_manifest_and_fails_only_for_unreachable_models(run):

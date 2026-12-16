@@ -170,6 +170,9 @@ _FPM_VLLM_PREFILL_ARGS = ("--no-async-scheduling",)
 #     KV through prefix caching in every strategy, and readiness and
 #     finalization compare each phase's prefix-caching evidence with the
 #     accepted probe.
+#   * Dense Qwen3.5 on vLLM 0.33.0 keeps prefix caching ON for aggregated
+#     workers so both phases share the native Mamba cache layout. Standalone
+#     roles retain the strategy policy of their accepted single-phase probe.
 _FPM_VLLM_DECODE_FAKE_KV_ARGS = ("--no-enable-prefix-caching",)
 # Must stay in sync with the engine's _kvwarm_warm_eligible strategy set.
 # pure_tp added the "moe_tp balanced by construction" immunity
@@ -466,8 +469,8 @@ def terminate_active_commands() -> int:
     return len(processes)
 
 
-def _manifest_documents(manifest: Path) -> list[dict[str, Any]]:
-    documents = list(yaml.safe_load_all(manifest.read_text()))
+def _manifest_documents(manifest: Path, *, raw: bytes | None = None) -> list[dict[str, Any]]:
+    documents = list(yaml.safe_load_all(manifest.read_bytes() if raw is None else raw))
     if not documents or any(not isinstance(document, dict) for document in documents):
         raise TypeError("generated k8s_deploy.yaml must contain only YAML mappings")
     unsupported = {
@@ -1792,6 +1795,8 @@ def _cell_generator_overrides(
     policy_args = ((policy.get("params") or {}).get("agg") or {}).get("extra_cli_args") or []
     # vLLM's FlexibleArgumentParser accepts underscores in option names too.
     policy_flags = {str(argument).split("=", 1)[0].split(" ", 1)[0].replace("_", "-") for argument in policy_args}
+    if _qwen_native_cache_layout(plan) and "--no-enable-prefix-caching" in policy_flags:
+        raise ValueError(f"{architecture} requires prefix caching in both phases to keep the native cache layout")
     if k31_native_state and policy_flags & {
         "--mamba-cache-mode",
         "--mamba-ssm-cache-dtype",
@@ -1840,7 +1845,6 @@ def _cell_generator_overrides(
                 raise ValueError(
                     f"FPM decode strategy {cell.parallel_strategy!r} requires prefix caching for KV warm-up"
                 )
-            # Outside the KV warm-up strategies, only the GLM-5.3-Flash rule keeps prefix caching.
             raise ValueError(
                 "GLM-5.3-Flash decode requires prefix caching in every strategy. The producer seeds real KV through it"
             )
@@ -1900,13 +1904,25 @@ def _require_k31_execution_inputs(plan: FPMCollectionPlan) -> None:
         raise ValueError("K3.1 execution requires an audited instrumentation bundle and accepted runtime launch")
 
 
+def _qwen_native_cache_layout(plan: FPMCollectionPlan) -> bool:
+    architecture = getattr(getattr(plan, "capability", None), "architecture", None)
+    return (
+        architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(plan, "runtime_backend_version", None) == "0.33.0"
+        and getattr(plan.options, "worker_type", None) in (None, "aggregated")
+    )
+
+
 def _decode_prefix_caching_mode(
     plan: FPMCollectionPlan, cell: FPMCell, *, bundle=_UNRESOLVED_BUNDLE, native_state: bool | None = None
 ) -> str:
     """Return the rendering/checkpoint policy for one decode cell of a probe or collection plan.
 
-    A GLM-5.3-Flash plan keeps prefix caching in every strategy, because its producer seeds real KV through it. Other
-    models follow the strategy rule.
+    A GLM-5.3-Flash plan keeps prefix caching in every strategy, because its producer seeds real KV through it.
+    Aggregated dense Qwen3.5 on the audited vLLM 0.33 runtime uses native
+    exact-context warm-up for its recurrent layers. The same prefix policy in
+    both phases keeps the Mamba mode and physical cache layout compatible.
+    Standalone roles retain their single-phase strategy policy.
     """
 
     if native_state is None:
@@ -1914,6 +1930,8 @@ def _decode_prefix_caching_mode(
     if native_state:
         return "disabled"
     architecture = getattr(getattr(plan, "capability", None), "architecture", None)
+    if _qwen_native_cache_layout(plan):
+        return "enabled"
     if architecture == GLM_ARCHITECTURE or cell.parallel_strategy in KVWARM_STRATEGIES:
         return "enabled"
     return "disabled"
@@ -2092,6 +2110,26 @@ def _public_startup_overrides(plan, cell, cell_dir, *, expected_environment, dec
     return {"K8sConfig": {"extra_env": exports}}
 
 
+def _profile_free_system_spec(system: str) -> dict:
+    from aisim.generator.naive import _DEFAULT_GPUS_PER_NODE, _DEFAULT_VRAM_BYTES
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    # Historical profile-free renders used SDK roots, ignoring the environment
+    # hardware override. Fall back to packaged hardware for operation-only roots,
+    # and read afresh: these plans do not freeze hardware between attempts.
+    for root in [*(explicit_systems_paths() or []), PACKAGED_SYSTEMS_DIR]:
+        path = Path(root) / f"{system}.yaml"
+        if path.is_file():
+            spec = parse_system_spec_yaml(path.read_bytes())
+            if not isinstance(spec, dict) or not spec:
+                raise ValueError(f"invalid hardware specification for system {system!r}: gpu.mem_capacity is required")
+            return spec
+    # Only a genuinely absent file retains the Generator's historical defaults.
+    return {"gpu": {"mem_capacity": _DEFAULT_VRAM_BYTES}, "node": {"num_gpus_per_node": _DEFAULT_GPUS_PER_NODE}}
+
+
 def _render_cell(
     plan: FPMCollectionPlan,
     cell: FPMCell,
@@ -2102,6 +2140,7 @@ def _render_cell(
     resolve_environment: bool = True,
     worker_environment: dict[str, str] | None = None,
     check_worker_environment: bool = True,
+    system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if getattr(plan, "backend", "vllm") == "sglang":
         # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
@@ -2121,6 +2160,7 @@ def _render_cell(
                 resolve_environment=resolve_environment,
                 worker_environment=delivered,
                 check_worker_environment=False,
+                system_spec=system_spec,
             ),
         )
         if worker_environment is not None:
@@ -2171,6 +2211,10 @@ def _render_cell(
     # A Dynamo release is provenance, not collection compatibility or template
     # intent. Strip it before schema defaults can derive an image/backend from it.
     overrides.pop("generator_dynamo_version", None)
+    if system_spec is None:
+        system_spec = getattr(plan, "system_spec", None)
+    if system_spec is None and getattr(plan, "fpm_profile", None) is None:
+        system_spec = _profile_free_system_spec(plan.system)
     # The Generator owns deployment rendering, but its naive serving defaults
     # intentionally synthesize max batch/token/sequence limits from an SLA.
     # Native self-benchmarking must instead observe the limits resolved by the
@@ -2191,6 +2235,7 @@ def _render_cell(
         # plan.model_path — which may identify a checkpoint reachable only
         # inside the cluster (--fpm-model-config campaigns).
         model_config=plan.capability.model_config.parsed_payload(),
+        system_spec=system_spec,
     )
     request = from_legacy_params(params, plan.backend)
     request = replace(
@@ -2298,6 +2343,148 @@ def _runtime_collection_summary(
     if cell.workload_kind == "prefill":
         summary["measured_new_token_axis_count"] = len({int(point["total_prefill_tokens"]) for point in points})
     return summary
+
+
+def _validated_terminal_database(plan: FPMCollectionPlan, checkpoint: dict[str, Any]) -> bool:
+    """A validated publication can outlive all raw cell artifacts."""
+    database_entry = checkpoint.get("database")
+    if (
+        isinstance(database_entry, dict)
+        and database_entry.get("status") == "passed"
+        and database_entry.get("plan_cells") == len(plan.cells)
+        and database_entry.get("missing_cells") == []
+    ):
+        try:
+            from .database import validate_formal_database_commit
+
+            validate_formal_database_commit(
+                Path(str(database_entry.get("parquet", ""))).expanduser(),
+                Path(str(database_entry.get("metadata", ""))).expanduser(),
+                plan,
+                expected_attempt_ids={
+                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
+                    for cell in plan.cells
+                },
+                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
+                expected_cell_rows=database_entry.get("cell_rows"),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
+        else:
+            logger.info("Validated completed FPM database; resume has no publication work")
+            return True
+
+    return False
+
+
+def _validate_legacy_cell_placement(cell: FPMCell, manifest: Path, system_spec: dict[str, Any]) -> None:
+    from .runtime_probe import _node_layout, _rendered_node_layout
+
+    try:
+        layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise ValueError(
+            f"legacy retained cell {cell.cell_id!r} node layout cannot be verified; use a fresh collection directory"
+        ) from error
+    if layout != _node_layout(cell.topology.total_gpus, system_spec):
+        raise ValueError(
+            f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
+            " use a fresh collection directory"
+        )
+
+
+def resume_legacy_profile_plan(
+    plan: FPMCollectionPlan,
+    checkpoint_path: Path,
+    artifact_root: str | Path,
+    *,
+    smoke: bool,
+    generator_overrides: dict[str, Any],
+    publish_database: bool = False,
+    publish_partial: bool = False,
+    placement_cell_ids: set[str] | None = None,
+) -> FPMCollectionPlan:
+    """Keep historical identity while binding the newly verified hardware and probe evidence."""
+    if checkpoint_path.is_file():
+        previous = json.loads(checkpoint_path.read_text())
+        digest = previous.get("plan_sha256")
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and digest != plan.sha256:
+            # Only additive hardware and probe-context fields may differ. Verify
+            # the original plan, keeping its hash, completed cells and artifact root.
+            archived = Path(artifact_root).expanduser().resolve() / digest[:16]
+            if smoke:
+                archived /= "smoke"
+            source = archived / "collection-plan.json"
+            if source.is_file() and plan.fpm_profile is not None:
+                from .repeatability import load_repeatability_source
+
+                saved = json.loads(source.read_text())
+                if "system_spec" not in saved and saved.get("sha256") == digest:
+                    historical = load_repeatability_source(archived, saved_plan=saved)
+                    candidate = plan.to_dict()
+                    candidate.pop("system_spec", None)
+                    observation = candidate.get("runtime_observation")
+                    if isinstance(observation, dict) and "probe_context" not in saved.get("runtime_observation", {}):
+                        from .runtime_probe import validate_collection_probe_launch
+
+                        # The old plan did not serialize probe placement. Verify
+                        # the additive context against its unchanged collection
+                        # inputs before excluding it from the legacy comparison.
+                        validate_collection_probe_launch(
+                            plan.runtime_launch,
+                            plan.runtime_instrumentation,
+                            model_path=plan.model_path,
+                            system=plan.system,
+                            backend=plan.backend,
+                            backend_version=plan.capability.aic_database_version,
+                            cells=plan.cells,
+                            options=plan.options,
+                            profile=plan.fpm_profile,
+                            generator_overrides=generator_overrides,
+                            system_spec=plan.system_spec,
+                            probe_context=observation.pop("probe_context", None),
+                        )
+                    candidate["sha256"] = digest
+                    if candidate == saved:
+                        if publish_database and not smoke and _validated_terminal_database(historical, previous):
+                            # The committed database binds identity and attempts;
+                            # pruning cell manifests does not reopen collection.
+                            return replace(
+                                historical,
+                                _execution_system_spec_json=json.dumps(plan.system_spec),
+                                _resume_comparison_plan=plan,
+                            )
+                        # The legacy hash did not bind hardware. Retained cells
+                        # may have run with a different node count even when
+                        # memory admission and every other plan input match.
+                        for cell in historical.cells:
+                            reused_for_publication = (
+                                publish_database
+                                and publish_partial
+                                and not smoke
+                                and previous.get("cells", {}).get(cell.cell_id, {}).get("status") == "passed"
+                            )
+                            if (
+                                placement_cell_ids is not None
+                                and cell.cell_id not in placement_cell_ids
+                                and not reused_for_publication
+                            ):
+                                continue
+                            if cell.cell_id not in previous.get("cells", {}):
+                                continue
+                            manifest = archived / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+                            if previous["cells"][cell.cell_id].get("status") != "passed" and not manifest.exists():
+                                # A checkpoint is written before rendering. An
+                                # unrendered attempt can retry; recovery below
+                                # still requires placement proof to reuse data.
+                                continue
+                            _validate_legacy_cell_placement(cell, manifest, plan.system_spec)
+                        return replace(
+                            historical,
+                            _execution_system_spec_json=json.dumps(plan.system_spec),
+                            _resume_comparison_plan=plan,
+                        )
+    return plan
 
 
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
@@ -2511,6 +2698,13 @@ def _recover_completed_attempt(
     ):
         return None
     try:
+        if getattr(plan, "_execution_system_spec_json", None) is not None:
+            from .runtime_probe import _node_layout, _rendered_node_layout
+
+            if _rendered_node_layout(cell.topology.total_gpus, cell_dir / FPM_MANIFEST_FILENAME) != _node_layout(
+                cell.topology.total_gpus, plan.system_spec
+            ):
+                raise ValueError("legacy recovery node layout differs from selected hardware")
         attempt_id = _required_attempt_id(entry, cell.cell_id)
         _validate_points_receipts(plan, cell, cell_dir / "raw", attempt_id, smoke=smoke)
         _runtime_collection_summary(
@@ -2523,7 +2717,7 @@ def _recover_completed_attempt(
             is_moe=plan_is_moe(plan),
             points_source=plan_points_source(plan),
         )
-    except (OSError, TypeError, ValueError) as error:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
         logger.info(
             "FPM cell %s (status=%s) is not recoverable from local artifacts: %s",
             cell.cell_id,
@@ -2702,6 +2896,18 @@ def run_collection(
         )
 
 
+def _target_cells(plan: FPMCollectionPlan, *, smoke: bool, cell_limit: int | None) -> tuple[FPMCell, ...]:
+    """Select the same execution and retained-placement scope at every entry point."""
+    if cell_limit:
+        return plan.cells[:cell_limit]
+    if smoke:
+        first_cells: dict[str, FPMCell] = {}
+        for cell in plan.cells:
+            first_cells.setdefault(cell.workload_kind, cell)
+        return tuple(first_cells.values())
+    return plan.cells
+
+
 def _run_collection_impl(
     plan: FPMCollectionPlan,
     *,
@@ -2738,6 +2944,20 @@ def _run_collection_impl(
         root /= "smoke"
     checkpoint_name = "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
     checkpoint_path = Path(checkpoint_dir).expanduser().resolve() / checkpoint_name
+    if resume:
+        plan = resume_legacy_profile_plan(
+            plan,
+            checkpoint_path,
+            artifact_root,
+            smoke=smoke,
+            generator_overrides=generator_overrides,
+            publish_database=publish_database,
+            publish_partial=publish_partial,
+            placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=smoke, cell_limit=cell_limit)},
+        )
+        root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
+        if smoke:
+            root /= "smoke"
     checkpoint = _load_checkpoint(checkpoint_path, plan, resume)
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "collection-plan.json", plan.to_dict())
@@ -2830,17 +3050,7 @@ def _run_collection_impl(
     sglang_plan = getattr(plan, "backend", "vllm") == "sglang"
     sglang_runtime = sorted(runtime_exec.parent.glob(_SGLANG_RUNTIME_GLOB)) if sglang_plan else []
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
-    # A limit of 0 is no limit.
-    if cell_limit:
-        target_cells = plan.cells[:cell_limit]
-    elif smoke:
-        # The first cell of each phase that the plan collects.
-        first_cells: dict[str, FPMCell] = {}
-        for cell in plan.cells:
-            first_cells.setdefault(cell.workload_kind, cell)
-        target_cells = tuple(first_cells.values())
-    else:
-        target_cells = plan.cells
+    target_cells = _target_cells(plan, smoke=smoke, cell_limit=cell_limit)
 
     def all_target_cells_passed() -> bool:
         return all(checkpoint["cells"].get(cell.cell_id, {}).get("status") == "passed" for cell in target_cells)
@@ -2889,36 +3099,9 @@ def _run_collection_impl(
                 observation_archive_failed.add(cell.cell_id)
                 _atomic_json(checkpoint_path, checkpoint)
 
-    formal_database_terminal = False
-    database_entry = checkpoint.get("database")
-    if (
-        publish_database
-        and resume
-        and not smoke
-        and isinstance(database_entry, dict)
-        and database_entry.get("status") == "passed"
-        and database_entry.get("plan_cells") == len(plan.cells)
-        and database_entry.get("missing_cells") == []
-    ):
-        try:
-            from .database import validate_formal_database_commit
-
-            validate_formal_database_commit(
-                Path(str(database_entry.get("parquet", ""))).expanduser(),
-                Path(str(database_entry.get("metadata", ""))).expanduser(),
-                plan,
-                expected_attempt_ids={
-                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
-                    for cell in plan.cells
-                },
-                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
-                expected_cell_rows=database_entry.get("cell_rows"),
-            )
-        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
-            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
-        else:
-            formal_database_terminal = True
-            logger.info("Validated completed FPM database; resume has no publication work")
+    formal_database_terminal = (
+        publish_database and resume and not smoke and _validated_terminal_database(plan, checkpoint)
+    )
 
     checkpoint_changed = False
     # Recovery starts no workload, so it runs on every resume: it acknowledges
@@ -3133,9 +3316,22 @@ def _run_collection_impl(
         try:
             base_record.update(_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation))
             _atomic_json(checkpoint_path, checkpoint)
+            # Public evidence and private delivery belong to one allocation.
+            # Profile-free plans resolve afresh per attempt without changing their hash.
+            system_spec = getattr(plan, "system_spec", None)
+            if system_spec is None and getattr(plan, "fpm_profile", None) is None:
+                system_spec = _profile_free_system_spec(plan.system)
             worker_dir = cell_dir
             if private_delivery:
-                _render_cell(plan, cell, cell_dir, generator_overrides, smoke=smoke, resolve_environment=False)
+                _render_cell(
+                    plan,
+                    cell,
+                    cell_dir,
+                    generator_overrides,
+                    smoke=smoke,
+                    resolve_environment=False,
+                    system_spec=system_spec,
+                )
                 # Retain only digest references. Pyxis staging must share the
                 # campaign filesystem, while the directory remains private.
                 delivery_directory = new_delivery_directory(
@@ -3150,6 +3346,7 @@ def _run_collection_impl(
                     worker_dir,
                     generator_overrides,
                     smoke=smoke,
+                    system_spec=system_spec,
                     **({"worker_environment": worker_environment} if private_delivery else {}),
                 )
             manifest = worker_dir / FPM_MANIFEST_FILENAME
@@ -3198,7 +3395,11 @@ def _run_collection_impl(
                 from .runtime_probe import launch_context, stage_runtime_instrumentation
 
                 context = launch_context(
-                    plan, cell, configuration=plan.runtime_configuration, attempt_id=observation_attempt_id
+                    plan,
+                    cell,
+                    configuration=plan.runtime_configuration,
+                    attempt_id=observation_attempt_id,
+                    resource_manifest=manifest,
                 )
                 context["collector_attempt_id"] = attempt_id
                 context["cell_id"] = cell.cell_id
@@ -3468,6 +3669,14 @@ def _run_collection_impl(
         try:
             if partial and not publish_partial:
                 raise ValueError("internal: partial publication reached without --fpm-publish-partial")
+            if getattr(plan, "_execution_system_spec_json", None) is not None:
+                # Entry-point validation may have accepted a terminal database
+                # that failed the runner's second read. Its legacy hash never
+                # bound placement: check every reused cell before rebuilding.
+                for cell in publishable_cells:
+                    _validate_legacy_cell_placement(
+                        cell, root / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME, plan.system_spec
+                    )
             formal_rows = []
             for cell in publishable_cells:
                 entry = checkpoint["cells"].get(cell.cell_id)

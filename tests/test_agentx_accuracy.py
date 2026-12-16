@@ -573,7 +573,7 @@ def synthetic_host_cost(tmp_path, monkeypatch):
     return cpu, model
 
 
-@pytest.mark.parametrize("case", ["matched", "unmatched_cpu", "explicit"])
+@pytest.mark.parametrize("case", ["matched", "unmatched_cpu", "explicit", "jitter_only"])
 def test_predict_compiles_and_reports_real_sglang_host_cost(tmp_path, monkeypatch, synthetic_host_cost, case):
     import aisim
     from aisim.replay import dashboard
@@ -588,6 +588,8 @@ def test_predict_compiles_and_reports_real_sglang_host_cost(tmp_path, monkeypatc
     }
     if case == "explicit":
         engine["tokenization"] = {"workers": 2, "base_ms": 3, "per_input_token_us": 4}
+    if case == "jitter_only":
+        engine["extra_cpu_overhead"] = {"jitter_ms": 2.0}
     if case == "unmatched_cpu":
         cpu = "another CPU"
     config = tmp_path / "config.json"
@@ -616,14 +618,15 @@ def test_predict_compiles_and_reports_real_sglang_host_cost(tmp_path, monkeypatc
         assert "host_cost" not in result
     else:
         expected_tokenization = (
-            TOKENIZATION if case == "matched" else {"workers": 2, "base_ms": 3, "per_input_token_ms": 0.004}
+            {"workers": 2, "base_ms": 3, "per_input_token_ms": 0.004} if case == "explicit" else TOKENIZATION
         )
+        expected_extra = {**EXTRA, "jitter_ms": 2.0} if case == "jitter_only" else EXTRA
         assert result["outcome"] == "completed"
         assert compiled["tokenization"] == pytest.approx(expected_tokenization)
-        assert compiled["extra_cpu_overhead"] == pytest.approx(EXTRA)
+        assert compiled["extra_cpu_overhead"] == pytest.approx(expected_extra)
         assert result["host_cost"] == {
             "serving_host_cpu": cpu,
-            "from_lookup": ["tokenization", "extra_cpu_overhead"] if case == "matched" else ["extra_cpu_overhead"],
+            "from_lookup": ["extra_cpu_overhead"] if case == "explicit" else ["tokenization", "extra_cpu_overhead"],
             "tokenization": compiled["tokenization"],
             "extra_cpu_overhead": compiled["extra_cpu_overhead"],
         }

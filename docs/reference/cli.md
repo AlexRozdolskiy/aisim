@@ -101,8 +101,8 @@ Anonymous downloads are rate limited (HTTP 429), and the op-latency database is 
 download without a token can stall for minutes. AISim retries a rate limit with backoff, but a token avoids it. When no token is found, `init` says so on stderr and, in a
 terminal, offers a hidden prompt: paste a free read-only token from <https://huggingface.co/settings/tokens>, or
 press Enter to continue anonymously. A pasted token is validated and saved by Hugging Face's own login, so every
-Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model it does not
-bundle; it is never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
+Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model; it is
+never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
 `HUGGING_FACE_HUB_TOKEN`, then the saved login (`$HF_HOME/token`), then anonymous requests;
 `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` skips all three. Without a
 terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` skips the step, and so does
@@ -120,13 +120,19 @@ init config after asking for confirmation. The next prediction downloads the dat
 
 ### Hugging Face model configs
 
-AISim bundles the `config.json` of a fixed set of models. For any other model ID, such as `Qwen/Qwen3-32B` when it
-is not bundled, AISim reads the model's small JSON files from its Hugging Face repository: `config.json`, the
-optional `hf_quant_config.json`, and the processor files (`preprocessor_config.json`,
+AISim distributes no model configuration file: the repository and the wheel hold none. For a model ID, such as
+`Qwen/Qwen3-32B`, AISim reads the model's small JSON files from its Hugging Face repository:
+`config.json`, the optional `hf_quant_config.json`, and the processor files (`preprocessor_config.json`,
 `video_preprocessor_config.json`) of the multimodal families that use them (Llama 4, Kimi and Qwen3-VL). They are
 cached on your machine under `model-configs/` in the data cache (`$AISIM_DATA_CACHE`, default
 `~/.cache/aisim/data`). AISim never ships or copies these files; each user downloads them from Hugging Face with
 their own token.
+
+A local model directory is read instead of Hugging Face and must contain the checkpoint's `config.json`.
+The supported IDs `Qwen/Qwen3-32B-FP8-Static-PerTensor` and
+`nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8` have no public Hugging Face repository, so pass a local
+directory for them. For Nemotron Ultra FP8, also include the checkpoint's `hf_quant_config.json`:
+it declares FP8 weights and KV cache, and omitting it can select BF16 defaults.
 
 | Behavior | Detail |
 |---|---|
@@ -158,7 +164,7 @@ AISIM_DATA_OFFLINE=1 aisim predict ...                    # later, with no netwo
 
 | Status | Meaning | Effect on exit status |
 |---|---|---|
-| `bundled` | AISim ships this model's config; nothing to fetch. | none |
+| `bundled` | A file for this model was placed in the package's `model_configs` directory (CI restores reviewed copies there); nothing to fetch. | none |
 | `cached` | Everything AISim reads for the model is already cached. | none |
 | `fetched` | Downloaded now. | none |
 | `skipped` | Gated, denied (HTTP 401 or 403) or missing `config.json` (HTTP 404). A warning on stderr names the model and the fix. | none |
@@ -329,6 +335,38 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 | Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
+Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
+`set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
+Missing YAML files fall through to the packaged definition; malformed selected YAML or a missing/invalid
+`gpu.mem_capacity` fails rather than using generic GPU memory defaults. This lookup never composes the operation
+dataset, even after an earlier `get_systems_paths()` call. Profile-based collection freezes its selected hardware in
+the plan for admission and rendering. The low-level collector accepts `--fpm-system-spec PATH` to select that YAML
+explicitly; guided onboarding supplies its saved campaign spec, keeping later SDK/environment overrides from
+changing its memory budget or node layout.
+Launch-only runtime probes use the packaged hardware that guided onboarding
+saves, so their Slurm node count also agrees with formal collection in the
+presence of SDK or environment overrides.
+Collection checks the accepted probe's SHA-bound node-layout evidence. Older
+probes use their retained deployment manifests; missing evidence or a different
+node allocation requires a fresh probe before collection. Legacy plans that
+verify against their original SDK hardware keep that hardware source for
+collection admission.
+When historical capacity-only plans match both hardware sources but their node
+layouts differ, verified accepted probe placement selects the source. Without
+that evidence, use a newly planned campaign with an explicit hardware choice.
+The low-level collector's `--fpm-runtime-launch` accepts the saved runtime
+probe context bound to its completed active attempt and retained observations;
+a preview context cannot admit formal collection. A historical plain launch file needs its adjacent immutable
+`observations.json` and retained placement artifacts; launch settings alone
+cannot qualify the node layout.
+
+An FPM-only dataset pin also avoids composing the default operation dataset, online or offline. Staging overlays
+explicit `systems_paths`, then SDK or environment roots, and finally packaged hardware and lookup policies. Operation
+tables and dataset-derived policies are retained only when those roots supply them. To preserve op-level selection
+or fallback, include `op-latency` in the pin or explicitly name an operation-data root (`systems_paths: [default]`
+requests the default dataset). Without operation tables, `auto` can select FPM instead; an explicit FPM mode with
+fallback denied needs no operation tables. Joint FPM/op-latency pins keep the pinned operation root isolated.
+
 <a id="common-options"></a>
 
 ## Common Options
@@ -348,7 +386,7 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 |---|---|---:|---|
 | `--capture-per-request` | flag | `false` | Write per-request prediction records to `requests.jsonl`. |
 | `--detail` | comma-separated selectors | omitted | Add `summary`, `memory`, `time`, `energy`, `source`, or `all`. See [prediction details](#prediction-details). |
-| `--online` | flag | `false` | Pace prediction against the real wall clock instead of virtual time. The selected stack must advertise online support. |
+| `--online` | flag | `false` | Pace prediction against the real wall clock instead of virtual time, so the run takes as long as the workload. The selected stack must advertise online support; `--stack engine` does. |
 
 The CLI deliberately does not expose field-specific flags such as `--request-per-second` or
 `--num-workers`. The [configuration schema](configuration.md) is the authoritative semantic surface for YAML and JSON.
@@ -415,7 +453,9 @@ that stack's recommendation run. See the complete [Dynamo prediction](../replay/
 and [recommendation](../replay/dynamo.md#dynamo-scalar-recommendation-example) examples.
 
 `predict --online` requests wall-clock-paced execution from a stack that supports it.
-The built-in `engine` stack supports offline execution only; `recommend` is always offline.
+The built-in `engine` stack runs the same replay online as offline and reports the same times
+unless the configuration does real work, as an [external KV manager](../replay/engine/README.md#kv-connector)
+does. A feature that requires offline execution still rejects `--online`. `recommend` is always offline.
 Online execution paces the simulation and does not launch a real serving endpoint.
 
 If Dynamo is unavailable, the error includes the installed stack names. For example, when only
@@ -477,8 +517,8 @@ state that reason. Native AFD exports operation-energy evidence; numeric power
 depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 `power_coverage` in native Replay and unified prediction and publish `power_w`
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
-numeric. The SDK applies the same coverage gate to supported static, aggregate,
-and disaggregated schema-8 FPM results. `aisim predict` does not
+numeric. The SDK applies the same coverage gate to supported static and aggregate
+schema-8 FPM results. `aisim predict` does not
 support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 
@@ -1016,7 +1056,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | `host cost table ... does not exist yet` (or a missing-row message) | A native SGLang VL prediction reads the frontend stage from a host cost table row measured on the serving host; the message prints the `collect` command that adds the row. | Run the printed `python -m aisim.vl.collect ...` with `--sglang-python` pointing at the serving venv, then rerun `predict`; see [SGLang VL host loop](../replay/engine/sglang-vl-host-loop.md). |
 | `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | Create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
 | `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
-| `--online` is rejected | The selected stack must advertise online support. | Use offline execution with `--stack engine`, or an integration that supports online execution. |
+| `--online` is rejected | The selected stack must advertise online support, or the configuration uses a feature that requires offline execution. | Use `--stack engine`, an integration that supports online execution, or offline execution. |
 
 For automation, check the exit code as well as standard output. `--format json` changes successful
 summary output; validation and execution errors are reported on standard error. A completed recommendation

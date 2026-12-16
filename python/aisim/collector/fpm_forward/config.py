@@ -966,6 +966,12 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help="JSON or YAML FPM model profile with exact deployment identities and rank-local resource bounds.",
     )
     group.add_argument(
+        "--fpm-system-spec",
+        default=None,
+        metavar="PATH",
+        help="Hardware YAML to freeze with --fpm-model-profile; onboard uses its saved campaign spec.",
+    )
+    group.add_argument(
         "--fpm-runtime-instrumentation",
         default=None,
         metavar="PATH",
@@ -1294,6 +1300,7 @@ def reject_fpm_arguments_without_fpm(args: argparse.Namespace) -> None:
         "fpm_kv_cache_dtypes",
         "fpm_model_config",
         "fpm_model_profile",
+        "fpm_system_spec",
         "fpm_runtime_instrumentation",
         "fpm_runtime_launch",
         "fpm_runtime_configuration",

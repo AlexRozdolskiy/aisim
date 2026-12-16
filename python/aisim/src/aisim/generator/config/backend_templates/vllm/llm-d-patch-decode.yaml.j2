@@ -14,7 +14,12 @@ SPDX-License-Identifier: Apache-2.0
 {%- set role_workers = agg_workers | default(1) if is_agg else decode_workers | default(1) -%}
 {%- set role_tp = agg_tensor_parallel_size | default(1) if is_agg else decode_tensor_parallel_size | default(1) -%}
 {%- set role_pp = agg_pipeline_parallel_size | default(1) if is_agg else decode_pipeline_parallel_size | default(1) -%}
-{%- set role_gpu = (role_tp | int) * (role_pp | int) -%}
+{%- set role_dp = agg_data_parallel_size | default(1) if is_agg else decode_data_parallel_size | default(1) -%}
+{#- The bare decode_context_parallel_size can mean DCP, which adds no GPUs. -#}
+{%- set role_cp = agg_context_parallel_size | default(1) if is_agg else decode_params.context_parallel_size | default(1) -%}
+{%- set fallback_gpu = (role_tp | int) * (role_pp | int) * (role_dp | int) * (role_cp | int) -%}
+{%- set resolved_gpu = agg_gpu if is_agg else decode_gpu -%}
+{%- set role_gpu = [resolved_gpu | default(1, true) | int, fallback_gpu] | max -%}
 {%- set role_cli_args = agg_cli_args_list | default([]) if is_agg else decode_cli_args_list | default([]) -%}
 {%- set default_accelerator_type = 'xpu' if node_config.system_name | default('') == 'b60' else 'nvidia' -%}
 {%- set accelerator_type = llmd_config.accelerator_type | default(default_accelerator_type, true) -%}

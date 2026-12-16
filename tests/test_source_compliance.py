@@ -39,12 +39,31 @@ def checker():
     return module
 
 
-@pytest.mark.parametrize("name", ["app.js", "runtime.pyi"])
-def test_source_suffixes_cover_javascript_and_python_stubs(checker, tmp_path, name):
+@pytest.mark.parametrize(
+    "name",
+    [
+        "app.js",
+        "runtime.pyi",
+        "index.html",
+        "page.htm",
+        "styles.css",
+        "theme.scss",
+        "requirements.in",
+        "simulation_dynamo_requirements.in",
+    ],
+)
+def test_header_policy_covers_scripts_web_assets_and_requirements(checker, tmp_path, name):
     path = tmp_path / name
     path.write_text("source\n")
 
     assert checker.is_source(path)
+
+
+@pytest.mark.parametrize("name", ["image.sha256", "benchmark.log", "fixture.in"])
+def test_header_policy_leaves_data_files_out_of_scope(checker, tmp_path, name):
+    path = tmp_path / name
+    path.write_text("sample data\n")
+    assert not checker.is_source(path)
 
 
 def test_source_detection_covers_extensionless_shebang_script(checker, tmp_path):
@@ -98,16 +117,59 @@ def test_apache_spdx_identifier_rejects_malformed_or_wrong_expressions(checker, 
     assert not checker.has_required_license_identifier(f"{line}\n")
 
 
+COPYRIGHT = "SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved."
+LICENSE = "SPDX-License-Identifier: Apache-2.0"
+
+
+@pytest.mark.parametrize(("prefix", "name"), [("#", "file.py"), ("//", "file.rs")])
+def test_modified_file_preserves_upstream_and_uses_standard_nvidia_header(checker, prefix, name):
+    head = (
+        f"{prefix} SPDX-FileCopyrightText: Copyright upstream contributors\n"
+        f"{prefix} {COPYRIGHT}\n{prefix} {LICENSE}\n"
+        f"{prefix} Modified by NVIDIA.\n"
+    )
+    assert checker.has_required_header(Path(name), head)
+    assert not checker.has_required_header(Path(name), head.replace(": Copyright (c)", ": Modifications Copyright (c)"))
+
+
+@pytest.mark.parametrize("years", ["2026", "2025-2026"])
+def test_copyright_requires_complete_tag(checker, years):
+    line = COPYRIGHT.replace("2025-2026", years)
+    assert checker.COPYRIGHT_MARKER.search(f"# {line}\n")
+    assert not checker.COPYRIGHT_MARKER.search(f"# {line} extra\n")
+    assert not checker.COPYRIGHT_MARKER.search(f"# Example: {line}\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "header"),
+    [
+        ("page.html", f"<!DOCTYPE html>\n<!--\n{COPYRIGHT}\n{LICENSE}\n-->"),
+        ("section.htm", f"<!-- {COPYRIGHT}\n    {LICENSE} -->"),
+        ("page.css", f"/* {COPYRIGHT} */\n/* {LICENSE} */"),
+        ("theme.scss", f"/* {COPYRIGHT}\n * {LICENSE} */"),
+    ],
+)
+def test_web_headers_must_be_in_leading_comments(checker, name, header):
+    path = Path(name)
+    assert checker.has_required_header(path, header)
+    assert not checker.has_required_header(path, header.replace(COPYRIGHT, ""))
+    assert not checker.has_required_header(path, header.replace(LICENSE, ""))
+    assert not checker.has_required_header(path, f"{COPYRIGHT}\n{LICENSE}\n")
+    assert not checker.has_required_header(path, "body {}\n" + header)
+    assert not checker.has_required_header(path, header[:-1])
+
+
 @pytest.mark.parametrize("name", ROOT_ONLY_GOVERNANCE_FILES)
 def test_repository_governance_file_lives_only_at_root(name):
     assert (ROOT / name).is_file()
     assert not (PACKAGE_ROOT / name).exists()
 
 
+@pytest.mark.parametrize("package", [PACKAGE_ROOT, ROOT / "crates" / "core"])
 @pytest.mark.parametrize("name", PACKAGED_LEGAL_FILES)
-def test_wheel_local_legal_file_matches_root(name):
+def test_packaged_legal_file_matches_root(package, name):
     canonical = ROOT / name
-    packaged = PACKAGE_ROOT / name
+    packaged = package / name
 
     assert canonical.is_file()
     assert packaged.is_file()

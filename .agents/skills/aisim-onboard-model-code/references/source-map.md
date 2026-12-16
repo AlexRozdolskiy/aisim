@@ -17,7 +17,7 @@ Edit the canonical modules under `python/aisim/src/aisim_core/`.
 | Path under `python/aisim/src/aisim_core/` | What it holds |
 | --- | --- |
 | `sdk/common.py` | `ARCHITECTURE_TO_MODEL_FAMILY`, `ModelFamily`, `DefaultHFModels`, and the config dataclasses of families with extra parameters |
-| `sdk/utils.py` | Config loading (bundled, local directory, Hugging Face cache) and `_parse_hf_config_json` with its per-family branches |
+| `sdk/utils.py` | Config loading (local directory, Hugging Face cache) and `_parse_hf_config_json` with its per-family branches |
 | `sdk/hf_model_files.py` | The Hugging Face config cache and the commit it pins for each model |
 | `sdk/models/` | `base.py` (`BaseModel`, `register_model`), `__init__.py` (`get_model`), `helpers.py` (family resolution, quantization defaults, MTP scaling), one module per family; see its [README](../../../../python/aisim/src/aisim_core/sdk/models/README.md) |
 | `sdk/models/blocks/moe.py` | The shared MoE block builder, its variant registry and `LARGE_EP_READY_FAMILIES` |
@@ -32,32 +32,28 @@ Edit the canonical modules under `python/aisim/src/aisim_core/`.
 | `model` value | AISim reads |
 | --- | --- |
 | An absolute path, a path that starts with `./`, `../` or `~`, or a relative path that names an existing directory (relative paths start at the working directory) | `config.json` and, when present, `hf_quant_config.json` in that directory. Any other value is a Hub ID |
-| A Hub ID listed in `DefaultHFModels` | The bundled copy in `model_configs/` |
-| Any other Hub ID | The files at the commit pinned for `main` in the user's data cache, fetched once ([model configs](../../../../docs/reference/cli.md#model-configs)) |
+| A Hub ID | The files at the commit pinned for `main` in the user's data cache, fetched once ([model configs](../../../../docs/reference/cli.md#model-configs)). AISim distributes no config file |
 
 To parse the exact revision you onboard, use a local directory that holds that revision's files.
 In Python, `get_model(..., model_revision=<full commit SHA>)` reads that commit instead.
 
-## Bundled configs
+## Model config files
 
-Bundle a config only when the repository's conventions call for it; follow what the nearest
-supported model does. A bundled config is third-party content: its provenance and notices are
-required before the commit
-([attribution rules](../../../../AGENTS.md#required-third-party-attribution)).
+AISim distributes no model configuration. Never add a checkpoint's `config.json` or
+`hf_quant_config.json` to the repository or the wheel
+([model configurations are not distributed](../../../../docs/ci/release.md#model-configurations-are-not-distributed)).
+A new supported model touches these instead:
 
 | Piece | Path |
 | --- | --- |
-| The config, and its quantization config when the checkpoint has one | `python/aisim/src/aisim_core/model_configs/<owner>--<name>_config.json` and `..._hf_quant_config.json` |
-| The IDs read from their bundled copy | `DefaultHFModels` in `python/aisim/src/aisim_core/sdk/common.py` |
-| Provenance inventory | `scripts/ci/bundled_configs.json` ([bundled model configuration provenance](../../../../docs/ci/release.md#bundled-model-configuration-provenance)) |
-| Notices | `THIRD_PARTY_NOTICES.md` and its byte-identical copy `python/aisim/THIRD_PARTY_NOTICES.md` |
+| The supported IDs | `DefaultHFModels` in `python/aisim/src/aisim_core/sdk/common.py` |
 | IDs that `aisim init` prefetches (IDs only, no metadata) | `python/aisim/src/aisim_core/data/hf_model_manifest.json` |
+| The copy that Full CI tests read | Not in the repository: a maintainer adds it to the Actions secrets, and `scripts/ci/private_test_configs.json` lists its name, size and SHA-256 ([tests read a private copy](../../../../docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret)) |
 
-Check them from the repository root:
+Check from the repository root that no configuration file was added:
 
 ```bash
 python3 scripts/ci/check_bundled_configs.py check --output-dir <new empty directory>
-python3 scripts/ci/check_packaged_legal_files.py
 ```
 
 ## A new op

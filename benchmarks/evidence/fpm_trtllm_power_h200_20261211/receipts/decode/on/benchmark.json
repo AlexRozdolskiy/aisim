@@ -1,0 +1,246 @@
+{
+  "artifact_type": "rank",
+  "config": {
+    "mode": "decode",
+    "power_window_s": 2.0
+  },
+  "coverage": {
+    "completed_points": 1,
+    "expected_points": 1,
+    "skipped_points": 0
+  },
+  "dp": {
+    "rank": 0,
+    "size": 1
+  },
+  "error": null,
+  "grid_digest": "6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20",
+  "iteration_groups": [
+    {
+      "benchmark_id": 1,
+      "complete": true,
+      "expected_dp_ranks": [
+        0
+      ],
+      "point": {
+        "batch_size": 4,
+        "benchmark_id": 1,
+        "point_type": "decode",
+        "sample_reasons": [],
+        "total_kv_read_tokens": 32642,
+        "total_prefill_tokens": 0
+      },
+      "rank_results": [
+        {
+          "dp_rank": 0,
+          "fpms": [
+            {
+              "counter_id": 1,
+              "dp_rank": 0,
+              "power": {
+                "gpu_energy": [
+                  {
+                    "energy_wms": 501944,
+                    "gpu_uuid": "gpu-0"
+                  },
+                  {
+                    "energy_wms": 517332,
+                    "gpu_uuid": "gpu-1"
+                  }
+                ],
+                "kv_drift_tokens": 196,
+                "status": "measured",
+                "step_wall_times_s": [
+                  0.06670300700352527,
+                  0.04139280600065831,
+                  0.04165573499631137,
+                  0.04172223499335814,
+                  0.041723946007550694,
+                  0.04113866700208746,
+                  0.0416032159992028,
+                  0.04098342799989041,
+                  0.04166308398998808,
+                  0.04113808101101313,
+                  0.041965381999034435,
+                  0.04168758599553257,
+                  0.04239456300274469,
+                  0.0413583949994063,
+                  0.041562568992958404,
+                  0.04176289100723807,
+                  0.04172922999714501,
+                  0.041631505999248475,
+                  0.04163918099948205,
+                  0.041265052001108415,
+                  0.04196060300455429,
+                  0.04176523399655707,
+                  0.04156996299570892,
+                  0.041523478997987695,
+                  0.042251050006598234,
+                  0.0412789679976413,
+                  0.045043727004667744,
+                  0.04279267600213643,
+                  0.04161993299203459,
+                  0.04112501700001303,
+                  0.041358112008310854,
+                  0.04117647898965515,
+                  0.04149430899997242,
+                  0.041699723005876876,
+                  0.04132991700316779,
+                  0.04158511899004225,
+                  0.04241482001089025,
+                  0.04137016899767332,
+                  0.04154770499735605,
+                  0.041375789005542174,
+                  0.041836604999843985,
+                  0.041328911000164226,
+                  0.04175794598995708,
+                  0.04148964400519617,
+                  0.04177459600032307,
+                  0.04250249400502071,
+                  0.041945455988752656,
+                  0.04110623001179192,
+                  0.04621552099706605
+                ],
+                "unavailable_reason": null,
+                "window_iterations": 49,
+                "window_s": 2.0761013610026566
+              },
+              "scheduled_requests": {
+                "num_decode_requests": 4,
+                "num_prefill_requests": 0,
+                "sum_decode_kv_tokens": 32642,
+                "sum_prefill_kv_tokens": 0,
+                "sum_prefill_tokens": 0
+              },
+              "wall_time": 0.041650164988823235
+            }
+          ]
+        }
+      ],
+      "wall_time": 0.041650164988823235
+    }
+  ],
+  "missing_phases": [],
+  "producer": {
+    "bundle_sha256": "5dbc10aaf054f67898b8d84037211405b0c0b432756bb57ea6aa82b48f4388a0",
+    "trtllm_package_version": "1.3.0rc29"
+  },
+  "results": [
+    {
+      "fpms": [
+        {
+          "counter_id": 1,
+          "dp_rank": 0,
+          "power": {
+            "gpu_energy": [
+              {
+                "energy_wms": 501944,
+                "gpu_uuid": "gpu-0"
+              },
+              {
+                "energy_wms": 517332,
+                "gpu_uuid": "gpu-1"
+              }
+            ],
+            "kv_drift_tokens": 196,
+            "status": "measured",
+            "step_wall_times_s": [
+              0.06670300700352527,
+              0.04139280600065831,
+              0.04165573499631137,
+              0.04172223499335814,
+              0.041723946007550694,
+              0.04113866700208746,
+              0.0416032159992028,
+              0.04098342799989041,
+              0.04166308398998808,
+              0.04113808101101313,
+              0.041965381999034435,
+              0.04168758599553257,
+              0.04239456300274469,
+              0.0413583949994063,
+              0.041562568992958404,
+              0.04176289100723807,
+              0.04172922999714501,
+              0.041631505999248475,
+              0.04163918099948205,
+              0.041265052001108415,
+              0.04196060300455429,
+              0.04176523399655707,
+              0.04156996299570892,
+              0.041523478997987695,
+              0.042251050006598234,
+              0.0412789679976413,
+              0.045043727004667744,
+              0.04279267600213643,
+              0.04161993299203459,
+              0.04112501700001303,
+              0.041358112008310854,
+              0.04117647898965515,
+              0.04149430899997242,
+              0.041699723005876876,
+              0.04132991700316779,
+              0.04158511899004225,
+              0.04241482001089025,
+              0.04137016899767332,
+              0.04154770499735605,
+              0.041375789005542174,
+              0.041836604999843985,
+              0.041328911000164226,
+              0.04175794598995708,
+              0.04148964400519617,
+              0.04177459600032307,
+              0.04250249400502071,
+              0.041945455988752656,
+              0.04110623001179192,
+              0.04621552099706605
+            ],
+            "unavailable_reason": null,
+            "window_iterations": 49,
+            "window_s": 2.0761013610026566
+          },
+          "scheduled_requests": {
+            "num_decode_requests": 4,
+            "num_prefill_requests": 0,
+            "sum_decode_kv_tokens": 32642,
+            "sum_prefill_kv_tokens": 0,
+            "sum_prefill_tokens": 0
+          },
+          "wall_time": 0.041650164988823235
+        }
+      ],
+      "point": {
+        "batch_size": 4,
+        "benchmark_id": 1,
+        "point_type": "decode",
+        "sample_reasons": [],
+        "total_kv_read_tokens": 32642,
+        "total_prefill_tokens": 0
+      }
+    }
+  ],
+  "run_id": "slurm-7333135-5d803b1f799e40549a08da222d2dd991",
+  "schema_version": 3,
+  "serving_config": {
+    "beam_width": 1,
+    "cuda_graph_config": null,
+    "disable_overlap_scheduler": true,
+    "enable_block_reuse": false,
+    "enable_chunked_prefill": false,
+    "enable_iter_perf_stats": true,
+    "max_batch_size": 4,
+    "max_num_tokens": 8192,
+    "speculation_enabled": false
+  },
+  "skipped_points": [],
+  "status": "complete",
+  "stop_reason": null,
+  "timing": {
+    "benchmark_elapsed_seconds": 2.1880060929979663,
+    "measured_iteration_seconds": 0.041650164988823235
+  },
+  "timing_boundary": "trtllm_pyexecutor_completion_interval",
+  "timing_valid": true,
+  "usable": true,
+  "valid": true
+}

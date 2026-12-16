@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib.resources as pkg_resources
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -302,7 +301,7 @@ def test_checkpoint_configs_preserve_text_and_exact_vision_shapes(model_id, num_
 
 @pytest.mark.parametrize("model_id", LLAMA4_MODEL_IDS)
 def test_bundled_checkpoint_json_preserves_llama4_special_tokens_and_vision_metadata(model_id):
-    config_path = pkg_resources.files("aisim_core") / "model_configs" / (f"{model_id.replace('/', '--')}_config.json")
+    config_path = utils_module._get_model_config_path() / f"{model_id.replace('/', '--')}_config.json"
     checkpoint = json.loads(config_path.read_text())
 
     assert checkpoint["boi_token_index"] == 200080

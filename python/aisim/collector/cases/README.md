@@ -169,10 +169,11 @@ separate model rows even when all geometry fields are identical.
 vllm_xpu's own policy). A mode an SM or one backend cannot run is an entry in
 `collector/skips.py`.
 
-Artifact-keyed vLLM MoE rows also require a checked-in
-`src/aisim_core/model_configs/<org>--<model>_config.json`. The collector
-uses that local structural config to reproduce serving routing without a Hub
-download.
+Artifact-keyed vLLM MoE rows also require the model's `config.json`: the copy
+restored to `src/aisim_core/model_configs/<org>--<model>_config.json`, or the
+one `aisim data fetch --category model-config` downloaded. The collector uses
+that local structural config to reproduce serving routing without a Hub
+download of its own.
 
 When frameworks invoke different routed-expert geometry for the same artifact
 (vLLM routes Nemotron-H experts through a latent width), declare one row per

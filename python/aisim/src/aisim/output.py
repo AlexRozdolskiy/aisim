@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import fcntl
 import json
@@ -414,27 +415,39 @@ def _open_result(path: Path, *, exclusive: bool):
         raise ValueError(f"{path} appeared after the output directory was prepared; refusing to replace it") from error
 
 
-def write_prediction_report(root: Path, report: dict[str, Any], *, exclusive: bool = False) -> Path:
+def write_prediction_report(
+    root: Path, report: dict[str, Any], *, exclusive: bool = False, with_requests: bool = False
+) -> Path:
+    """Write prediction.json and, if ``with_requests``, the report's ``per_request`` rows as requests.jsonl."""
+
     path = root / "prediction.json"
+    requests_path = root / "requests.jsonl"
     # The report is written in pieces, so a large per-request
-    # report is never held as one string. A failed encoding leaves no report, as before.
-    output = _open_result(path, exclusive=exclusive)
-    identity = _file_identity(output)
+    # report is never held as one string. A failed encoding leaves neither file.
+    created: list[tuple[Path, tuple[int, int]]] = []
     try:
-        with output:
-            _write_with_compact_rows(output, report, "\n")
+        with contextlib.ExitStack() as files:
+            output = files.enter_context(_open_result(path, exclusive=exclusive))
+            created.append((path, _file_identity(output)))
+            requests_file = None
+            if with_requests:
+                requests_file = files.enter_context(_open_result(requests_path, exclusive=exclusive))
+                created.append((requests_path, _file_identity(requests_file)))
+            _write_with_compact_rows(output, report, "\n", requests_file)
             output.write("\n")
     except BaseException:
-        _unlink_if_same(path, identity)
+        for created_path, identity in created:
+            _unlink_if_same(created_path, identity)
         raise
     return path
 
 
-def _write_with_compact_rows(output: TextIO, value: Any, newline: str) -> None:
+def _write_with_compact_rows(output: TextIO, value: Any, newline: str, requests_file: TextIO | None = None) -> None:
     """Write ``value`` as json.dump does with indent=2 and sorted keys, but each per-request row on one line.
 
     json.dump encodes an indented document in Python, a chunk per token. A row goes through the C
     encoder instead, as in requests.jsonl. ``newline`` is the line break at the depth of ``value``.
+    ``requests_file``, when given, also gets each row of ``value``'s own ``per_request`` as a line.
     """
 
     if not (isinstance(value, dict) and value and all(isinstance(key, str) for key in value)):
@@ -448,8 +461,12 @@ def _write_with_compact_rows(output: TextIO, value: Any, newline: str) -> None:
         item = value[key]
         if key == "per_request" and isinstance(item, list) and item:
             for position, row in enumerate(item):
+                text = _COMPACT_JSON.encode(row)
                 output.write(("," if position else "[") + inner + "  ")
-                output.write(_COMPACT_JSON.encode(row))
+                output.write(text)
+                if requests_file is not None:
+                    requests_file.write(text)
+                    requests_file.write("\n")
             output.write(inner + "]")
         else:
             _write_with_compact_rows(output, item, inner)
@@ -461,15 +478,6 @@ def write_fpm_coverage(root: Path, coverage: dict[str, Any]) -> Path:
 
     path = root / "fpm-coverage.json"
     path.write_text(json.dumps(coverage, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
-
-
-def write_requests(root: Path, records: list[dict[str, Any]], *, exclusive: bool = False) -> Path:
-    path = root / "requests.jsonl"
-    with _open_result(path, exclusive=exclusive) as output:
-        for record in records:
-            output.write(json.dumps(record, sort_keys=True, separators=(",", ":")))
-            output.write("\n")
     return path
 
 

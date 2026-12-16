@@ -13,7 +13,9 @@
 //! The same stage also carries an unqueued extra CPU overhead (HTTP receive,
 //! first-chunk work): `extra_base_ms + extra_per_input_token_ms * input_tokens`
 //! added to the release time without occupying a tokenizer server, so it never
-//! queues behind other requests.
+//! queues behind other requests. An optional `extra_jitter_ms` adds a uniform
+//! per-request spread in `[0, extra_jitter_ms)` to that overhead, drawn from a
+//! fixed-seed SplitMix64 stream in entry order.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -21,12 +23,18 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
+use crate::splitmix64_at;
+
 /// Unqueued extra CPU overhead ahead of the engine, per request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ExtraCpuOverhead {
     pub(crate) base_ms: f64,
     pub(crate) per_input_token_ms: f64,
+    pub(crate) jitter_ms: f64,
 }
+
+/// Seed of the request-path jitter stream; fixed so replays are reproducible.
+const EXTRA_JITTER_SEED: u64 = 0x5EED_0E8A_C0DE_7A11;
 
 /// Tokenization cost and concurrency for every worker of the entry role, plus
 /// an unqueued extra overhead.
@@ -37,6 +45,7 @@ pub struct TokenizationLatency {
     per_input_token_ms: f64,
     extra_base_ms: f64,
     extra_per_input_token_ms: f64,
+    extra_jitter_ms: f64,
 }
 
 impl TokenizationLatency {
@@ -51,17 +60,20 @@ impl TokenizationLatency {
         let extra = extra.unwrap_or(ExtraCpuOverhead {
             base_ms: 0.0,
             per_input_token_ms: 0.0,
+            jitter_ms: 0.0,
         });
         let active = base_ms > 0.0
             || per_input_token_ms > 0.0
             || extra.base_ms > 0.0
-            || extra.per_input_token_ms > 0.0;
+            || extra.per_input_token_ms > 0.0
+            || extra.jitter_ms > 0.0;
         active.then_some(Self {
             workers,
             base_ms,
             per_input_token_ms,
             extra_base_ms: extra.base_ms,
             extra_per_input_token_ms: extra.per_input_token_ms,
+            extra_jitter_ms: extra.jitter_ms,
         })
     }
 
@@ -69,8 +81,16 @@ impl TokenizationLatency {
         self.base_ms + self.per_input_token_ms * input_tokens as f64
     }
 
-    fn extra_ms(self, input_tokens: usize) -> f64 {
-        self.extra_base_ms + self.extra_per_input_token_ms * input_tokens as f64
+    /// Extra overhead of entry number `entry`: the fixed and per-token parts,
+    /// plus its draw of the uniform request-path jitter.
+    fn extra_ms(self, input_tokens: usize, entry: u64) -> f64 {
+        let fixed = self.extra_base_ms + self.extra_per_input_token_ms * input_tokens as f64;
+        if self.extra_jitter_ms == 0.0 {
+            return fixed;
+        }
+        let bits = splitmix64_at(EXTRA_JITTER_SEED, entry);
+        let uniform = (bits >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        fixed + self.extra_jitter_ms * uniform
     }
 }
 
@@ -136,7 +156,7 @@ impl<T> TokenizationStage<T> {
             _ => now_ms,
         };
         let free_at_ms = start_ms + self.latency.service_ms(input_tokens);
-        let release_at_ms = free_at_ms + self.latency.extra_ms(input_tokens);
+        let release_at_ms = free_at_ms + self.latency.extra_ms(input_tokens, self.next_entry);
         ensure!(
             release_at_ms.is_finite(),
             "tokenization of {input_tokens} input tokens does not finish in finite time"
@@ -362,6 +382,7 @@ mod tests {
         let extra = ExtraCpuOverhead {
             base_ms: 10.0,
             per_input_token_ms: 0.25,
+            jitter_ms: 0.0,
         };
         let mut stage = TokenizationStage::new(
             TokenizationLatency::new(Some((1, 1.0, 0.5)), Some(extra)).unwrap(),
@@ -387,6 +408,7 @@ mod tests {
         let extra = ExtraCpuOverhead {
             base_ms: 5.0,
             per_input_token_ms: 0.0,
+            jitter_ms: 0.0,
         };
         let mut stage =
             TokenizationStage::new(TokenizationLatency::new(None, Some(extra)).unwrap());
@@ -396,5 +418,27 @@ mod tests {
                 5.0
             );
         }
+    }
+
+    #[test]
+    fn extra_overhead_jitter_spreads_release_within_its_width() {
+        let extra = ExtraCpuOverhead {
+            base_ms: 2.0,
+            per_input_token_ms: 0.0,
+            jitter_ms: 10.0,
+        };
+        let latency = TokenizationLatency::new(None, Some(extra)).unwrap();
+        let mut stage = TokenizationStage::new(latency);
+        let releases: Vec<f64> = (0..64)
+            .map(|id| stage.enter(0.0, 0, 100, Uuid::from_u128(id), ()).unwrap())
+            .collect();
+        assert!(releases.iter().all(|r| (2.0..12.0).contains(r)));
+        assert!(releases.iter().any(|r| *r < 4.0) && releases.iter().any(|r| *r > 10.0));
+        // Same entries, same draws: replays are reproducible.
+        let mut again = TokenizationStage::new(latency);
+        let repeat: Vec<f64> = (0..64)
+            .map(|id| again.enter(0.0, 0, 100, Uuid::from_u128(id), ()).unwrap())
+            .collect();
+        assert_eq!(releases, repeat);
     }
 }

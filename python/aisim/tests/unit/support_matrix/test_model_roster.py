@@ -36,9 +36,10 @@ def test_default_qwen3_vl_variants_have_encoder_implementations(model):
 
 def test_retired_models_are_excluded_only_from_default_matrix_generation():
     assert common.RetiredSupportMatrixHFModels
-    assert common.RetiredSupportMatrixHFModels <= common.DefaultHFModels
+    supported = common.DefaultHFModels
+    assert common.RetiredSupportMatrixHFModels <= supported
     assert common.RetiredSupportMatrixHFModels.isdisjoint(common.SupportMatrixHFModels)
-    assert common.SupportMatrixHFModels | common.RetiredSupportMatrixHFModels == common.DefaultHFModels
+    assert common.SupportMatrixHFModels | common.RetiredSupportMatrixHFModels == supported
 
     matrix = SupportMatrix.__new__(SupportMatrix)
     assert matrix.get_models() == common.SupportMatrixHFModels

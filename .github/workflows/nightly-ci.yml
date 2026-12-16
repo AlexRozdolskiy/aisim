@@ -311,7 +311,7 @@ jobs:
           ref: ${{ needs.changes-guard.outputs.target-sha }}
           path: source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check Python dependency licenses
@@ -900,6 +900,10 @@ jobs:
     uses: ./.github/workflows/fpe-support-matrix.yml
     secrets:
       ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
+      AISIM_PRIVATE_TEST_CONFIGS: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS }}
+      AISIM_PRIVATE_TEST_CONFIGS_2: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_2 }}
+      AISIM_PRIVATE_TEST_CONFIGS_3: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_3 }}
+      AISIM_PRIVATE_TEST_CONFIGS_4: ${{ secrets.AISIM_PRIVATE_TEST_CONFIGS_4 }}
     with:
       expected_sha: ${{ needs.changes-guard.outputs.target-sha }}
       source_branch: ${{ needs.changes-guard.outputs.target-ref }}

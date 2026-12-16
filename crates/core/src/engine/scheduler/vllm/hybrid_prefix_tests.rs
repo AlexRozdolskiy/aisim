@@ -30,6 +30,7 @@ fn args(prefill_checkpoint: bool, junction_checkpoints: bool) -> MockEngineArgs 
         .kv_cache_bytes_per_token(Some(16))
         .state_cache(Some(StateCacheConfig {
             bytes_per_request: 64,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: None,
             prefill_checkpoint,

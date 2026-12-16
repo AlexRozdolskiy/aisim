@@ -65,12 +65,14 @@ TEXT_CONFIG_WRAPPERS = frozenset(
         "Llama4ForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
         "MuseGlimmerForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
         "Qwen3VLMoeForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "Mistral3ForConditionalGeneration",
+        "Nemotron4ForConditionalGeneration",
     }
 )
 
@@ -162,6 +164,44 @@ def wrapper_key_problem(document: Mapping[str, Any]) -> str | None:
     if own in document or decoder_config_key(document) != other:
         return None
     return f"{wrapper} keeps its text decoder under {own}, but this config holds {other} and no {own}"
+
+
+def resolve_model_context_length_from_config(
+    config: dict[str, Any], model_name: str, *, required: bool = True
+) -> int | None:
+    """Resolve decoder context aliases without reloading the checkpoint.
+
+    SDK models may leave the context unknown; replay with ``context_length: max``
+    requires a declared bound. Both use the same precedence and validation.
+    """
+    if not isinstance(config, dict):
+        raise ValueError(f"could not load Hugging Face config for {model_name!r}")
+    if (problem := wrapper_key_problem(config)) is not None:
+        raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
+    key = decoder_config_key(config)
+    decoder = config.get(key)
+    if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
+        raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
+    mappings = [decoder, config] if decoder is not None else [config]
+    for mapping in mappings:
+        primary = mapping.get("max_position_embeddings")
+        if primary is not None and (not isinstance(primary, int) or isinstance(primary, bool) or primary <= 0):
+            raise ValueError(
+                f"Hugging Face config for {model_name!r}: max_position_embeddings must be a positive integer"
+            )
+        for name in (
+            "max_position_embeddings",
+            "model_max_length",
+            "max_sequence_length",
+            "seq_length",
+            "n_positions",
+        ):
+            value = mapping.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    if required:
+        raise ValueError(f"Hugging Face config for {model_name!r} does not declare a maximum context length")
+    return None
 
 
 def layout_integer(value: Any, field: str, *, minimum: int = 1, maximum: int | None = None) -> int:

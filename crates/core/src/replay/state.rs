@@ -25,6 +25,8 @@ pub(crate) struct AggRequestState {
     pub(crate) prefill_completed: bool,
     pub(crate) input_tokens: usize,
     pub(crate) output_tokens: usize,
+    /// Detokenizer server of the request's worker that returns its outputs.
+    pub(crate) detokenizer: u32,
 }
 
 impl AggRequestState {
@@ -39,6 +41,7 @@ impl AggRequestState {
             prefill_completed: false,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
         }
     }
 
@@ -55,6 +58,7 @@ impl AggRequestState {
             prefill_completed: false,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
         }
     }
 
@@ -97,6 +101,8 @@ pub(crate) struct DisaggRequestState {
     order: HandoffOrder,
     pub(crate) input_tokens: usize,
     pub(crate) output_tokens: usize,
+    /// Detokenizer server of the request's decode worker that returns its outputs.
+    pub(crate) detokenizer: u32,
     session_id: Option<String>,
     #[cfg(test)]
     arrival_ms: f64,
@@ -151,6 +157,7 @@ impl DisaggRequestState {
             order,
             input_tokens,
             output_tokens,
+            detokenizer: 0,
             session_id,
             #[cfg(test)]
             arrival_ms,

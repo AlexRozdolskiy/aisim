@@ -7,15 +7,13 @@ import contextlib
 import copy
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 
-import aisim_core
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.operations import OverlapOp
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -307,8 +305,7 @@ def test_qwen35_nvfp4_exclusions_keep_attention_and_shared_experts_bf16():
 
 
 QWEN35_NVFP4_V2 = "nvidia/Qwen3.5-397B-A17B-NVFP4-V2"
-# nvidia/Qwen3.5-397B-A17B-NVFP4-V2@8f590eae8f10bf55d9a46f79ea0280bde435c9f8, byte for byte
-# (model_configs/QWEN35_397B_NVFP4_V2_PROVENANCE.md).
+# nvidia/Qwen3.5-397B-A17B-NVFP4-V2@8f590eae8f10bf55d9a46f79ea0280bde435c9f8, byte for byte.
 QWEN35_NVFP4_V2_SHA256 = {
     "config": "9408a9e559cc2f05f0b357738213666353e6651160ce8ff477b1c26982bc4f63",
     "hf_quant_config": "2be0a371edb1983ace9b776b12ff3a19e2b4841efc15c69df8d9f4aa5ec1c56c",
@@ -317,8 +314,7 @@ QWEN35_NVFP4_V2_SHA256 = {
 
 @pytest.mark.parametrize("suffix", list(QWEN35_NVFP4_V2_SHA256))
 def test_qwen35_nvfp4_v2_bundle_is_the_pinned_upstream_bytes(suffix):
-    configs = Path(aisim_core.__file__).parent / "model_configs"
-    data = (configs / f"nvidia--Qwen3.5-397B-A17B-NVFP4-V2_{suffix}.json").read_bytes()
+    data = (_get_model_config_path() / f"nvidia--Qwen3.5-397B-A17B-NVFP4-V2_{suffix}.json").read_bytes()
     assert hashlib.sha256(data).hexdigest() == QWEN35_NVFP4_V2_SHA256[suffix]
 
 
@@ -811,7 +807,7 @@ def test_nvfp4_kv_cache_is_rejected_for_latent_caches(model_path):
 @pytest.mark.parametrize("model_path", ["deepseek-ai/DeepSeek-V4-Flash", "deepseek-ai/DeepSeek-V4.1-Flash"])
 def test_nvfp4_kv_metadata_is_rejected_for_compressed_caches(model_path, tmp_path):
     # The DeepSeek V4 FP8 KV default must not hide a checkpoint's nvfp4 declaration.
-    bundled = Path(aisim_core.__file__).parent / "model_configs" / f"{model_path.replace('/', '--')}_config.json"
+    bundled = _get_model_config_path() / f"{model_path.replace('/', '--')}_config.json"
     raw = json.loads(bundled.read_text())
     raw["quantization_config"]["kv_cache_quant_algo"] = "NVFP4"
     (tmp_path / "config.json").write_text(json.dumps(raw))

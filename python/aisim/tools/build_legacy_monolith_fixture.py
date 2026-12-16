@@ -28,11 +28,11 @@ PAYLOAD_SOURCES = {
     "aiconfigurator/__init__.py": "src/aisim/__init__.py",
     "aiconfigurator/sdk/common.py": "src/aisim_core/sdk/common.py",
     "aiconfigurator/systems/h100_sxm.yaml": "src/aisim_core/systems/h100_sxm.yaml",
-    "aiconfigurator/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json": (
-        "src/aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json"
-    ),
     "aiconfigurator_core/__init__.py": "src/aisim_core/__init__.py",
 }
+
+# The historical monolith packaged model configurations. AISim distributes none, so the fixture holds an invented one.
+PAYLOAD_DATA = {"aiconfigurator/model_configs/example--model_config.json": b'{"hidden_size": 8}\n'}
 
 METADATA = f"""Metadata-Version: 2.4
 Name: aiconfigurator
@@ -66,6 +66,7 @@ def build_fixture(repo_root: Path, output_dir: Path) -> Path:
     members = {
         wheel_name: (repo_root / source_name).read_bytes() for wheel_name, source_name in PAYLOAD_SOURCES.items()
     }
+    members.update(PAYLOAD_DATA)
     members[f"{DIST_INFO}/METADATA"] = METADATA.encode()
     members[f"{DIST_INFO}/WHEEL"] = WHEEL.encode()
 

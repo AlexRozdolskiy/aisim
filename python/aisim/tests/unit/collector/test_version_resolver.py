@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from packaging.version import Version
+
 from collector.registry_types import OpEntry, PerfFile, VersionRoute
 from collector.version_resolver import (
     _check_compat,
@@ -16,7 +18,6 @@ from collector.version_resolver import (
     build_collections,
     resolve_module,
 )
-from packaging.version import Version
 
 
 # ---------------------------------------------------------------------------
@@ -632,10 +633,19 @@ class TestRegistryIntegrity:
     _VN_SUFFIX_RE = re.compile(r"_v(\d+)$")
 
     def test_versioned_modules_use_vn_suffix(self, registry):
-        """All module paths inside a 'versions' tuple must end with _vN."""
+        """Version forks use _vN; model-scoped, single-route modules keep their requested names."""
         reg, backend = registry
+        native = {
+            "gdp": "collector.trtllm.collect_gdp",
+            "nvsa_context_module": "collector.trtllm.collect_nvsa_module",
+            "nvsa_generation_module": "collector.trtllm.collect_nvsa_module",
+            "nemotron_shortcut_moe": "collector.trtllm.collect_nemotron_shortcut_moe",
+        }
         for entry in reg:
             if not entry.versions:
+                continue
+            if backend == "trtllm" and entry.op in native:
+                assert entry.versions == (VersionRoute("1.4.0rc7.dev202612120007", native[entry.op]),)
                 continue
             for route in entry.versions:
                 assert self._VN_SUFFIX_RE.search(route.module), (

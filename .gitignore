@@ -23,3 +23,8 @@ htmlcov/
 
 # Rust build output
 target/
+
+# AISim distributes no model configuration, so this directory holds no tracked file.
+# scripts/ci/private_test_configs.py restores reviewed copies here for a test run; they must never be committed
+# (scripts/ci/private_test_configs.json lists them).
+/python/aisim/src/aisim_core/model_configs/

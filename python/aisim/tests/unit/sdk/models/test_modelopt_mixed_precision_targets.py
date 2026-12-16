@@ -13,11 +13,10 @@ linear module without an entry unquantized. An ancestor key quantizes nothing.
 nvidia/GLM-5.3-NVFP4 lists only its three dense FP8 MLP layers and the NVFP4
 routed experts, so its attention, indexer and shared experts run BF16.
 
-Synthetic fixtures use the packaged GLM-5.2-NVFP4 / DeepSeek-V3 geometry
-with a generated ModelOpt header shaped like that export. The packaged
-nvidia/GLM-5.3-NVFP4 itself is an unmodified copy of the upstream export at
-e3b8f9f2 (model_configs/GLM53_NVFP4_PROVENANCE.md); the graph and SILICON
-tests run on both.
+Synthetic fixtures use the GLM-5.2-NVFP4 / DeepSeek-V3 geometry with a
+generated ModelOpt header shaped like that export. The nvidia/GLM-5.3-NVFP4
+configuration the tests read is an unmodified copy of the upstream export at
+e3b8f9f2; the graph and SILICON tests run on both.
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ from pathlib import Path
 import pytest
 from tools.support_matrix.support_matrix import MatrixTask
 
-import aisim_core
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine, perf_database
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.config import ModelConfig
@@ -37,11 +35,13 @@ from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.models import deepseek_v32, get_model
 from aisim_core.sdk.models import helpers as H
 from aisim_core.sdk.models.deepseek_v32 import _dense_mlp_groups
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
+from tests.private_configs import available_models
 
 pytestmark = pytest.mark.unit
 
-_CONFIGS = Path(aisim_core.__file__).parent / "model_configs"
+# The directory the loader reads: Full CI restores there the configurations AISim does not distribute.
+_CONFIGS = Path(str(_get_model_config_path()))
 _GLM_BASE = "nvidia--GLM-5.2-NVFP4"
 _DSV3_BASE = "deepseek-ai--DeepSeek-V3"
 _PACKAGED = "nvidia/GLM-5.3-NVFP4"
@@ -591,12 +591,7 @@ def test_packaged_targets_only_checkpoints_are_reviewed():
     scope, so the other predictions here do not move. A new member needs the
     same review.
     """
-    in_scope = {}
-    for path in sorted(DefaultHFModels):
-        info = get_model_config_from_model_path(path)
-        if H.modelopt_mixed_precision_targets(info["raw_config"]) is not None:
-            in_scope[path] = H._architecture_to_model_family(info["architecture"])
-    assert in_scope == {
+    reviewed = {
         _PACKAGED: "DEEPSEEKV32",
         "nvidia/MiniMax-M3-NVFP4": "MINIMAXM3",
         "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4": "NEMOTRONH",
@@ -605,6 +600,13 @@ def test_packaged_targets_only_checkpoints_are_reviewed():
         "nvidia/Qwen3.6-27B-NVFP4": "QWEN35",
         "nvidia/Qwen3.6-35B-A3B-NVFP4": "QWEN35",
     }
+    in_scope = {}
+    # AISim distributes no model configuration: a supported model counts where its file was restored.
+    for path in sorted(available_models(DefaultHFModels)):
+        info = get_model_config_from_model_path(path)
+        if H.modelopt_mixed_precision_targets(info["raw_config"]) is not None:
+            in_scope[path] = H._architecture_to_model_family(info["architecture"])
+    assert in_scope == {path: reviewed[path] for path in available_models(reviewed)}
 
 
 _SILICON_SYSTEMS = ("b200_sxm", "b300_sxm", "gb200", "gb300")

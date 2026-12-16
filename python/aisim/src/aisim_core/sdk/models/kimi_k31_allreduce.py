@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 _NATIVE_VERSION = "0.0.0.dev1+ge79de62d2.d20261104"
 _PROFILE_NAME = "kimi_k31_fused_allreduce_graph.json"
 _CONFIG_SHA256 = "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202"
+# The measured graph predates #436. The second inventory differs only in
+# generation_moe_pre_dispatch.attn_ar_modeled, which controls component pricing.
+_COMPATIBLE_INVENTORY_HASHES = (
+    "b15f5c2fbdcd316e796f23bfa24576e3673de02b66835250d3530deecf305ff3",
+    "fab8a5c8ee1c9a0f359bff094715aba96179d8e1f9ebb040edd09864682c6c84",
+)
 _KERNEL_COUNTS = {
     "all_reduce_1shot_push_kernel": 2,
     "all_reduce_pull_res_kernel": 92,
@@ -131,7 +137,8 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
     ):
         raise InvalidEngineConfigurationError(invalid_card)
     digest = generation_inventory_digest(generation_ops)
-    if digest != card["generation_inventory_sha256"].lower():
+    calibrated_digest = card["generation_inventory_sha256"].lower()
+    if digest != calibrated_digest and (calibrated_digest, digest) != _COMPATIBLE_INVENTORY_HASHES:
         logger.warning(
             "Using component all-reduce estimates for Kimi because the generation inventory SHA-256 is %s "
             "and the calibration in %s requires %s",

@@ -222,8 +222,8 @@ Test each piece as you add it ([step 6](#6-tests)).
   inside a multimodal config), the per-layer type pattern of a hybrid model, and quantization
   metadata with its excluded modules. Never flatten them into the nearest family's defaults.
   Malformed or unexpected values fail loudly.
-- **Config files.** Where AISim bundles checkpoint configs, add the new one as the repository's
-  conventions say ([bundled configs](references/source-map.md#bundled-configs)). Never point a new
+- **Config files.** AISim distributes no checkpoint config: never add one to the repository
+  ([model config files](references/source-map.md#model-config-files)). Never point a new
   model at another model's config, and never add an alias in place of parsing.
 - **Match the framework.** Price what the framework runs at the pinned version and at real token
   counts: fused projections, kernel paths per phase, and where it communicates. Two projections
@@ -377,7 +377,7 @@ These rules hold for every AISim code change made while onboarding, collector co
    List the known limits: unsupported configurations, analytic-only memory, missing data and
    approximations.
 8. **Public text.** The repository is public. Before the first push, scrub every commit: its
-   files (code, comments, test fixtures, bundled configs, docs) and its message. Scrub the PR
+   files (code, comments, test fixtures, docs) and its message. Scrub the PR
    text and each comment before you post it. Follow the
    [scrub rule](../aisim-dev-publish-aisim-data/SKILL.md#rules) of
    `aisim-dev-publish-aisim-data`. A later commit or a squash does not remove a string from refs

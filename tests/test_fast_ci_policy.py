@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,9 @@ import yaml
 from scripts.ci.select_fast_ci_checks import main, select_locks
 
 ROOT = Path(__file__).resolve().parents[1]
-FAST = ROOT / ".github/workflows/fast-ci.yml"
+FAST_PATH = ".github/workflows/fast-ci.yml"
+FAST = ROOT / FAST_PATH
+CONTRACT_STEP = "Check active workflow contracts"
 
 
 def git(root, *args):
@@ -167,9 +170,90 @@ def test_codeowners_is_provided_once_and_fast_ci_keeps_its_other_checks():
         "Check source and packaged legal files",
         "Check bundled configuration provenance",
         "Check documentation destinations",
-        "Check active workflow contracts",
+        CONTRACT_STEP,
     ]:
         assert "if" not in steps[name]
+
+
+def run_contract_tests(root):
+    step = next(
+        item
+        for item in yaml.safe_load(FAST.read_text())["jobs"]["policy"]["steps"]
+        if item.get("name") == CONTRACT_STEP
+    )
+    assert not any((root / path).exists() for path in step["env"]["WORKFLOW_CONTRACT_TESTS"].split())
+    executable_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    # Keep the fixture's pytest module visible when the parent sets PYTHONSAFEPATH.
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=root,
+        env={**os.environ, **step["env"], "PATH": executable_path, "PYTHONSAFEPATH": ""},
+        capture_output=True,
+        text=True,
+    )
+
+
+def workflow_with_contract_step(**fields):
+    step = {"name": CONTRACT_STEP, **fields}
+    return yaml.safe_dump({"jobs": {"policy": {"steps": [step]}}})
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["path-list", "legacy-command"])
+@pytest.mark.parametrize("missing", [False, True], ids=["head-suite", "missing-listed-file"])
+def test_workflow_contracts_use_the_checked_out_test_list(repository, legacy, missing):
+    root, _ = repository
+    test_path = "tests/test_head_contract.py"
+    commit(root, test_path, "def test_contract():\n    assert True\n")
+    tests = test_path + (" tests/test_missing_contract.py" if missing else "")
+    if legacy:
+        workflow = workflow_with_contract_step(
+            run=f"python -m pytest -c /dev/null {tests} -q \\\n"
+            '  -p no:cacheprovider \\\n  --override-ini="addopts=" \\\n  --override-ini="filterwarnings=error"\n'
+        )
+    else:
+        workflow = workflow_with_contract_step(env={"WORKFLOW_CONTRACT_TESTS": tests})
+    commit(root, FAST_PATH, workflow)
+    result = run_contract_tests(root)
+    if missing:
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "file or directory not found: tests/test_missing_contract.py" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 passed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "workflow,diagnostic",
+    [
+        pytest.param(
+            workflow_with_contract_step(env={"WORKFLOW_CONTRACT_TESTS": " \t "}),
+            "lists no contract tests",
+            id="empty-list",
+        ),
+        pytest.param(
+            workflow_with_contract_step(run="python -m pytest -c /dev/null    -q \\\n"),
+            "lists no contract tests",
+            id="empty-legacy",
+        ),
+        pytest.param(
+            workflow_with_contract_step(run="python -m pytest"),
+            "Cannot read contract test paths",
+            id="malformed-legacy",
+        ),
+        pytest.param("jobs: {policy: {steps: []}}", "has no contract test step", id="missing-step"),
+        pytest.param("jobs: [", "yaml.parser.ParserError", id="malformed-workflow"),
+        pytest.param(None, "subprocess.CalledProcessError", id="missing-workflow"),
+    ],
+)
+def test_workflow_contracts_reject_unusable_workflow_data_before_pytest(repository, workflow, diagnostic):
+    root, _ = repository
+    if workflow is not None:
+        commit(root, FAST_PATH, workflow)
+    (root / "pytest.py").write_text('raise SystemExit("pytest started")\n')
+    result = run_contract_tests(root)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert diagnostic in result.stderr
+    assert "pytest started" not in result.stderr
 
 
 @pytest.mark.parametrize("same_tree,fail", [(True, False), (False, False), (False, True)])

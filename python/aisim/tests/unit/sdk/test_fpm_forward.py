@@ -1467,14 +1467,16 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
                 # Independent hand ledger, in ms on H200 (HBM=4.8e12 B/s,
                 # link=450e9 B/s), summed from this fixture's graph geometry:
                 # batch        other ops          KDA       DSA FlashMLA / TRT
-                #   1       5.236040377777778    .02362560    .50655744 / .50573824
-                #   3       6.543375746666666    .07087680    .51336310 / .51172510
-                #   4       7.197043431111110    .09450240    .51341312 / .51177472
+                #   1       5.233475826666667    .02362560    .50655744 / .50573824
+                #   3       6.535682093333333    .07087680    .51336310 / .51172510
+                #   4       7.186785226666665    .09450240    .51341312 / .51177472
                 # Other ops sum memory-bound GEMMs (2*(b*n+b*k+n*k) bytes),
                 # routed MoE (0.5*(16*b*3584*2+16*b*3072*3/8
                 # +3584*3072*3/8*16*b) bytes per MoE layer), embedding/norm
                 # byte counts and ring allreduces (4*b*hidden*7/8/link seconds),
                 # with the model's layer multiplicities; PP1 costs zero.
+                # The attention output already pays for its all-reduce. The
+                # 92 MoE layers exclude the pre-dispatch proxy at hidden=3584.
                 # KDA: 69 layers * b*(10*1536+2*12*128*128*4+3*1536*6*2) bytes / HBM.
                 # The last term is the fused four-tap BF16 convolution update.
                 # DSA: 24*(96272384+3145728+132*b*s+entry*b*min(s,2048)+9216*b)
@@ -1490,8 +1492,8 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
                 # A plain latency interpolation, omitted KDA roofline, or a
                 # shared DSA cache layout cannot satisfy these values.
                 expected_transfer = {
-                    "flashmla": 15.949110703911963,
-                    "trtllm_mla": 15.948693797344529,
+                    "flashmla": 15.951584378851997,
+                    "trtllm_mla": 15.951167461500372,
                 }
                 assert transferred == pytest.approx(expected_transfer[attention_backend], rel=1e-10)
             # Direct interpolation never asks for a KDA roofline, even with
