@@ -419,6 +419,8 @@ def apply_encoder_overlay(report: ReplayReport, spec: ReplaySpec) -> ReplayRepor
     return ReplayReport(
         metrics=metrics,
         metadata={
+            # Cache geometry still describes the language ranks after timing composition.
+            **({"state_cache": report.metadata["state_cache"]} if "state_cache" in report.metadata else {}),
             "metric_semantics": "analytical_epd_overlay",
             "encoder": asdict(encoder),
             "language_gpus": language,

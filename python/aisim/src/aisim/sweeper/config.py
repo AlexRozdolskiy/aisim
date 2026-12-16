@@ -46,6 +46,7 @@ from ..config.engine import (
     PositiveInt,
     PrefillIntervalSearch,
     ReplayEstimationMode,
+    TokenizationConfig,
     grouped_prefix_caching_requirements,
 )
 from .ais_perf_model import lower_search_space
@@ -656,6 +657,7 @@ class SearchSpace(BaseModel):
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
+    tokenization: TokenizationConfig | None = None
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     encoder: EncoderSearch | None = None
 
@@ -801,6 +803,19 @@ class SearchSpace(BaseModel):
             if self.systems_paths is not None and self.systems_paths != [self.systems_path]:
                 raise ValueError("systems_path conflicts with systems_paths")
             self.systems_paths = [self.systems_path]
+        if self.tokenization is not None:
+            if self.afd_roles or self.encoder is not None or not set(self.deployment_mode) <= {"agg", "disagg"}:
+                raise ValueError("engine.tokenization requires token replay without AFD or encoder pools")
+            if any(
+                stages is not None
+                for stages in (
+                    self.agg_frontend,
+                    self.agg_frontend_by_transport,
+                    self.prefill_frontend,
+                    self.prefill_frontend_by_transport,
+                )
+            ):
+                raise ValueError("engine.tokenization cannot be combined with SGLang frontend stages")
         if self.speculation is not None:
             if self.aic_nextn is not None:
                 raise ValueError("speculation cannot be combined with aic_nextn")

@@ -50,6 +50,7 @@ def _qwen35_mixed_precision_gemm_modes(
     gdn_ba_modes: set[common.GEMMQuantMode] = set()
     algo_modes = {
         "fp8": common.GEMMQuantMode.fp8_static,
+        "fp8_block": common.GEMMQuantMode.fp8_block,
         "mxfp8": common.GEMMQuantMode.fp8,
         "nvfp4": common.GEMMQuantMode.nvfp4,
         "w4a16_nvfp4": common.GEMMQuantMode.w4a16_nvfp4,

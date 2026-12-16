@@ -23,7 +23,7 @@ import pytest
 
 from aisim_core.sdk import common, config, models
 from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
-from aisim_core.sdk.operations.embedding import Embedding
+from aisim_core.sdk.operations.embedding import Embedding, HostEmbedding
 from aisim_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
 
 pytestmark = pytest.mark.unit
@@ -717,3 +717,473 @@ def test_the_checkpoint_architecture_maps_to_its_own_family():
     family-list membership untestable, so pin the mapping itself.
     """
     assert common.ARCHITECTURE_TO_MODEL_FAMILY["Qwen4ExpForConditionalGeneration"] == "QWEN4EXP"
+
+
+# ---------------------------------------------------------------------------
+# TensorRT-LLM (modeling_v2) decomposition, pinned-host PLE, NVFP4 mixed quant
+# ---------------------------------------------------------------------------
+
+
+def _write_nvfp4_checkpoint(tmp_path, *, ple_offload_embedding=None, ple_offload_backend=None):
+    """Create a minimal local NVFP4 ModelOpt MIXED_PRECISION Qwen4-Exp checkpoint."""
+    from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+    base = json.loads(json.dumps(_load_model_config_from_model_path(BF16)))
+    text_cfg = base["text_config"]
+    if ple_offload_embedding is not None:
+        text_cfg["ple_offload_embedding"] = ple_offload_embedding
+    if ple_offload_backend is not None:
+        text_cfg["ple_offload_backend"] = ple_offload_backend
+    cfg_layers = {
+        f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+        for i in range(text_cfg["num_hidden_layers"])
+    }
+    cfg_layers["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"] = {"quant_algo": "FP8"}
+    cfg_layers["mtp.layers.0.mlp.experts"] = {"quant_algo": "FP8_PB_WO", "group_size": 128}
+    base["quantization_config"] = {
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "quantized_layers": cfg_layers,
+    }
+    hf_layers = dict(cfg_layers)
+    hf_layers["mtp.layers.0.mlp.experts"] = {"quant_algo": "FP8_BLOCK_SCALES", "group_size": 128}
+    (tmp_path / "config.json").write_text(json.dumps(base))
+    (tmp_path / "hf_quant_config.json").write_text(
+        json.dumps({"quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": hf_layers}})
+    )
+    return str(tmp_path)
+
+
+def test_trtllm_uses_qwen4exp_model_with_pinned_host_ple_and_nvfp4_partition(tmp_path):
+    ckpt = _write_nvfp4_checkpoint(tmp_path)
+    mc = config.ModelConfig(
+        tp_size=4, moe_tp_size=1, moe_ep_size=4, nextn=3, kvcache_quant_mode=common.KVCacheQuantMode.fp8
+    )
+    model = models.get_model(ckpt, mc, "trtllm")
+
+    assert type(model) is Qwen4ExpModel
+    assert model.model_family == "QWEN4EXP"
+    assert model.config.gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    assert model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert model.config.kvcache_quant_mode == common.KVCacheQuantMode.fp8
+    assert model.config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
+    assert model._ple_placement == "pinned"
+    assert model._ple_table_gemm_quant_mode == common.GEMMQuantMode.fp8_static
+    assert model._mtp_moe_quant_mode == common.MoEQuantMode.fp8_block
+
+    ctx = _by_name(model.context_ops)
+    gen = _by_name(model.generation_ops)
+
+    # Pinned-host PLE table emits HostEmbedding (0 GPU weights), not GPU Embedding.
+    assert isinstance(ctx["context_ple_ngram_embedding"], HostEmbedding)
+    assert ctx["context_ple_ngram_embedding"].get_weights() == 0.0
+    assert isinstance(gen["generation_ple_ngram_embedding"], HostEmbedding)
+
+    # Embedding is replicated (no embedding_ar), hc_final has no inject, and lm_head adds vocab all-gather.
+    assert ctx["context_embedding"]._row_size == model._vocab_size
+    assert "context_embedding_ar" not in ctx
+    assert "context_hc_final_hc_down_gemm" in ctx
+    assert "context_hc_final_hc_inject_gemm" not in ctx
+    assert "context_logits_ag" in ctx
+    assert "generation_logits_ag" in gen
+    assert gen["generation_embedding"]._scale_factor == 1.0
+    assert gen["generation_logits_gemm"]._scale_factor == 1.0
+
+    # Trunk MoE overlaps routed + collective with replicated shared expert; no pre_dispatch under attn_dp=1.
+    assert "context_gdn_moe_pre_dispatch" not in ctx
+    assert "generation_gdn_moe_pre_dispatch" not in gen
+    assert any(op._name == "context_gdn_moe_overlap" for op in model.context_ops)
+    assert any(op._name == "generation_gdn_moe_overlap" for op in model.generation_ops)
+    assert ctx["context_gdn_shared_gate_up_gemm"]._n == 2 * model.extra_params.shared_expert_inter_size
+
+    # MTP draft pass 0 runs at full verify width; passes 1..nextn and shared_head narrow to (1, nextn + 1).
+    # fc_embedding / fc_hidden are replicated; MTP experts use EP-only sharding and fp8_block precision.
+    assert "draft_0_moe" in ctx
+    assert "draft_0_moe" in gen
+    assert "draft_step_moe" in gen
+    assert gen["draft_0_fc_embedding_gemm"]._n == model._hidden_size
+    assert gen["draft_0_fc_hidden_gemm"]._n == model._hidden_size
+    assert gen["draft_0_fc_hidden_gemm"]._draft_token_width == (4, 1)
+    assert gen["draft_step_fc_hidden_gemm"]._draft_token_width == (4, 4)
+    assert gen["draft_0_fc_hidden_gemm"].get_weights() == model._hidden_size * model._hidden_size * 2
+    assert "draft_fhc_hc_down_gemm" in gen
+    assert "draft_fhc_hc_inject_gemm" not in gen
+    assert gen["draft_fhc_hc_down_gemm"]._draft_token_width == (1, 4)
+    assert getattr(gen["draft_0_moe"], "_draft_token_width", None) is None
+    assert gen["draft_step_moe"]._draft_token_width == (1, 4)
+    assert gen["draft_0_moe"]._quant_mode == common.MoEQuantMode.fp8_block
+    assert gen["draft_0_moe"]._moe_tp_size == 1
+    assert gen["draft_0_moe"]._moe_ep_size == 4
+    assert gen["draft_logits_gemm"]._draft_token_width == (1, 4)
+
+    # Pinned-host PLE table (51.2 GB FP8) must NOT enter GPU resident weights.
+    resident_dir = tmp_path / "resident"
+    resident_dir.mkdir()
+    resident_ckpt = _write_nvfp4_checkpoint(resident_dir, ple_offload_embedding=False)
+    resident_model = models.get_model(
+        resident_ckpt,
+        config.ModelConfig(
+            tp_size=4, moe_tp_size=1, moe_ep_size=4, nextn=3, kvcache_quant_mode=common.KVCacheQuantMode.fp8
+        ),
+        "trtllm",
+    )
+    assert resident_model._ple_placement == "resident"
+    table_shard_bytes = (model.extra_params.ngram_vocab_size_base // 4) * model.extra_params.ple_embed_dim * 1.0
+    assert resident_model.get_resident_weights_bytes() - model.get_resident_weights_bytes() == pytest.approx(
+        table_shard_bytes
+    )
+
+
+def test_trtllm_attention_dp_emits_pre_and_post_dispatch_and_skips_vocab_ag(tmp_path):
+    ckpt = _write_nvfp4_checkpoint(tmp_path)
+    mc = config.ModelConfig(
+        tp_size=1,
+        attention_dp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        nextn=3,
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
+    )
+    model = models.get_model(ckpt, mc, "trtllm")
+    ctx = _by_name(model.context_ops)
+    gen = _by_name(model.generation_ops)
+
+    assert "context_gdn_moe_pre_dispatch" in ctx
+    assert "context_gdn_moe_post_dispatch" in ctx
+    assert "generation_gdn_moe_pre_dispatch" in gen
+    assert "generation_gdn_moe_post_dispatch" in gen
+    assert "context_logits_ag" not in ctx
+    assert "generation_logits_ag" not in gen
+    assert model.get_additional_activation_bytes(16) == 16 * 4 * 2560 * 2
+
+
+def test_trtllm_ple_parser_and_placement_validation(tmp_path):
+    from aisim_core.sdk.utils import _load_model_config_from_model_path, _parse_hf_config_json
+
+    base = json.loads(json.dumps(_load_model_config_from_model_path(BF16)))
+    bad_ids = json.loads(json.dumps(base))
+    bad_ids["text_config"]["ple_layer_ids"] = [True]
+    with pytest.raises(ValueError, match="integer layer ids"):
+        _parse_hf_config_json(bad_ids)
+
+    bad_offload = json.loads(json.dumps(base))
+    bad_offload["text_config"]["ple_offload_embedding"] = "yes"
+    with pytest.raises(ValueError, match="ple_offload_embedding must be a boolean"):
+        _parse_hf_config_json(bad_offload)
+
+    for bad_backend in ("file", False, 0, "", []):
+        for offload_flag in (True, None):
+            bad_offload_backend = json.loads(json.dumps(base))
+            if offload_flag is not None:
+                bad_offload_backend["text_config"]["ple_offload_embedding"] = offload_flag
+            bad_offload_backend["text_config"]["ple_offload_backend"] = bad_backend
+            with pytest.raises(ValueError, match="ple_offload_backend only supports 'pinned'"):
+                _parse_hf_config_json(bad_offload_backend)
+
+    # Positional Qwen4ExpConfig construction keeps vision_config/image/video_token_id order intact.
+    parsed_cfg = _parse_hf_config_json(base)["extra_params"]
+    positional = common.Qwen4ExpConfig(
+        parsed_cfg.layer_types,
+        parsed_cfg.linear_conv_kernel_dim,
+        parsed_cfg.linear_key_head_dim,
+        parsed_cfg.linear_value_head_dim,
+        parsed_cfg.linear_num_key_heads,
+        parsed_cfg.linear_num_value_heads,
+        parsed_cfg.indexer_head_dim,
+        parsed_cfg.indexer_n_heads,
+        parsed_cfg.indexer_kv_heads,
+        parsed_cfg.indexer_budget,
+        parsed_cfg.indexer_compress_ratio,
+        parsed_cfg.hc_count,
+        parsed_cfg.hc_lowrank,
+        parsed_cfg.ple_layer_ids,
+        parsed_cfg.ple_embed_dim,
+        parsed_cfg.ple_conv_kernel_size,
+        parsed_cfg.ngram_size,
+        parsed_cfg.heads_per_ngram,
+        parsed_cfg.ngram_vocab_size_base,
+        parsed_cfg.split_ngram_parts,
+        parsed_cfg.topk,
+        parsed_cfg.num_experts,
+        parsed_cfg.moe_inter_size,
+        parsed_cfg.shared_expert_inter_size,
+        parsed_cfg.mtp_num_hidden_layers,
+        parsed_cfg.vision_config,
+        parsed_cfg.image_token_id,
+        parsed_cfg.video_token_id,
+    )
+    assert positional.vision_config == parsed_cfg.vision_config
+    assert positional.ple_placement is None
+
+    # Absent or null ple_offload_backend defaults to "pinned" when offload is enabled.
+    default_pinned = json.loads(json.dumps(base))
+    default_pinned["text_config"]["ple_offload_embedding"] = True
+    assert _parse_hf_config_json(default_pinned)["extra_params"].ple_placement == "pinned"
+    default_pinned["text_config"]["ple_offload_backend"] = None
+    assert _parse_hf_config_json(default_pinned)["extra_params"].ple_placement == "pinned"
+
+    # Direct config validation rejects unsupported placements on every backend, and rejects pp_size > 1
+    # for pinned PLE as well as resident PLE.
+    parsed = _parse_hf_config_json(base)
+    for backend in ("vllm", "sglang", "trtllm"):
+        for invalid_placement in ("file", "bogus"):
+            bad_cfg = dataclasses.replace(parsed["extra_params"], ple_placement=invalid_placement)
+            with pytest.raises(ValueError, match="ple_placement only supports 'resident' or 'pinned'"):
+                Qwen4ExpModel(
+                    BF16,
+                    "QWEN4EXP",
+                    parsed["architecture"],
+                    parsed["layers"],
+                    parsed["n"],
+                    parsed["n_kv"],
+                    parsed["d"],
+                    parsed["hidden_size"],
+                    parsed["inter_size"],
+                    parsed["vocab"],
+                    parsed["context"],
+                    config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1),
+                    bad_cfg,
+                    raw_config=base,
+                    backend_name=backend,
+                )
+        pinned_cfg = dataclasses.replace(parsed["extra_params"], ple_placement="pinned")
+        with pytest.raises(ValueError, match="pp_size .* above 1 is unsupported"):
+            Qwen4ExpModel(
+                BF16,
+                "QWEN4EXP",
+                parsed["architecture"],
+                parsed["layers"],
+                parsed["n"],
+                parsed["n_kv"],
+                parsed["d"],
+                parsed["hidden_size"],
+                parsed["inter_size"],
+                parsed["vocab"],
+                parsed["context"],
+                config.ModelConfig(tp_size=1, pp_size=2, moe_tp_size=1, moe_ep_size=1),
+                pinned_cfg,
+                raw_config=base,
+                backend_name=backend,
+            )
+
+    # Explicit pinned placement works on vLLM and SGLang too, emitting HostEmbedding with zero table bytes.
+    pinned_dir = tmp_path / "pinned_vllm"
+    pinned_dir.mkdir()
+    pinned_ckpt = _write_nvfp4_checkpoint(pinned_dir, ple_offload_embedding=True)
+    for backend in ("vllm", "sglang"):
+        pinned_model = models.get_model(
+            pinned_ckpt,
+            config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1),
+            backend,
+        )
+        assert pinned_model._ple_placement == "pinned"
+        ctx = _by_name(pinned_model.context_ops)
+        assert isinstance(ctx["context_ple_ngram_embedding"], HostEmbedding)
+        assert ctx["context_ple_ngram_embedding"].get_weights() == 0.0
+
+
+def test_mtp_moe_and_ple_table_quant_overrides_and_exclusions(tmp_path):
+    # 1. Explicit moe_quant_mode overrides checkpoint MTP expert split; explicit gemm_quant_mode does not.
+    ckpt = _write_nvfp4_checkpoint(tmp_path)
+    moe_override = models.get_model(
+        ckpt,
+        config.ModelConfig(
+            tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3, moe_quant_mode=common.MoEQuantMode.bfloat16
+        ),
+        "trtllm",
+    )
+    assert moe_override.config.moe_quant_mode == common.MoEQuantMode.bfloat16
+    assert moe_override._mtp_moe_quant_mode == common.MoEQuantMode.bfloat16
+    assert _by_name(moe_override.generation_ops)["draft_0_moe"]._quant_mode == common.MoEQuantMode.bfloat16
+
+    gemm_override = models.get_model(
+        ckpt,
+        config.ModelConfig(
+            tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3, gemm_quant_mode=common.GEMMQuantMode.bfloat16
+        ),
+        "trtllm",
+    )
+    assert gemm_override.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert gemm_override._mtp_moe_quant_mode == common.MoEQuantMode.fp8_block
+    assert _by_name(gemm_override.generation_ops)["draft_0_moe"]._quant_mode == common.MoEQuantMode.fp8_block
+
+    # 2. Excluded FP8 ngram_embedding target must remain BF16 (doubling resident table bytes).
+    excl_dir = tmp_path / "excl_ngram"
+    excl_dir.mkdir()
+    excl_ckpt = _write_nvfp4_checkpoint(excl_dir, ple_offload_embedding=False)
+    cfg_json = json.loads((excl_dir / "config.json").read_text())
+    cfg_json["quantization_config"]["exclude_modules"] = ["*ngram_embedding*"]
+    (excl_dir / "config.json").write_text(json.dumps(cfg_json))
+    excl_model = models.get_model(excl_ckpt, config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1), "trtllm")
+    assert excl_model._ple_table_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    expected_bf16 = excl_model.extra_params.ngram_vocab_size_base * excl_model.extra_params.ple_embed_dim * 2
+    assert _by_name(excl_model.context_ops)["context_ple_ngram_embedding"].get_weights() == expected_bf16
+
+    # 3. Excluded MTP expert target must resolve to BF16 (not fall back to trunk NVFP4).
+    excl_mtp_dir = tmp_path / "excl_mtp"
+    excl_mtp_dir.mkdir()
+    excl_mtp_ckpt = _write_nvfp4_checkpoint(excl_mtp_dir)
+    mtp_cfg = json.loads((excl_mtp_dir / "config.json").read_text())
+    mtp_cfg["quantization_config"]["exclude_modules"] = ["mtp.layers.0.mlp.experts"]
+    (excl_mtp_dir / "config.json").write_text(json.dumps(mtp_cfg))
+    excl_mtp_model = models.get_model(
+        excl_mtp_ckpt, config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3), "trtllm"
+    )
+    assert excl_mtp_model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert excl_mtp_model._mtp_moe_quant_mode == common.MoEQuantMode.bfloat16
+
+    # 3b. "mtp.*" exclusion applies even when quantized_layers omits any MTP target; explicit moe_quant_mode still wins.
+    omitted_mtp_dir = tmp_path / "omitted_mtp"
+    omitted_mtp_dir.mkdir()
+    omitted_mtp_ckpt = _write_nvfp4_checkpoint(omitted_mtp_dir)
+    for fname, section in (("config.json", "quantization_config"), ("hf_quant_config.json", "quantization")):
+        doc = json.loads((omitted_mtp_dir / fname).read_text())
+        doc[section]["quantized_layers"].pop("mtp.layers.0.mlp.experts", None)
+        if fname == "config.json":
+            doc[section]["exclude_modules"] = ["mtp.*"]
+        (omitted_mtp_dir / fname).write_text(json.dumps(doc))
+    omitted_model = models.get_model(
+        omitted_mtp_ckpt, config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3), "trtllm"
+    )
+    assert omitted_model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert omitted_model._mtp_moe_quant_mode == common.MoEQuantMode.bfloat16
+    assert _by_name(omitted_model.generation_ops)["draft_0_moe"]._quant_mode == common.MoEQuantMode.bfloat16
+    omitted_override = models.get_model(
+        omitted_mtp_ckpt,
+        config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3, moe_quant_mode=common.MoEQuantMode.fp8),
+        "trtllm",
+    )
+    assert omitted_override._mtp_moe_quant_mode == common.MoEQuantMode.fp8
+
+    # 4. Reusing a ModelConfig across consecutive get_model() calls preserves initial explicitness.
+    reused_unset = config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3)
+    m1 = models.get_model(ckpt, reused_unset, "trtllm")
+    m2 = models.get_model(ckpt, reused_unset, "trtllm")
+    assert reused_unset._moe_quant_mode_is_explicit is False
+    assert reused_unset._gemm_quant_mode_is_explicit is False
+    assert m1._mtp_moe_quant_mode == common.MoEQuantMode.fp8_block
+    assert m2._mtp_moe_quant_mode == common.MoEQuantMode.fp8_block
+
+    reused_explicit = config.ModelConfig(
+        tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3, moe_quant_mode=common.MoEQuantMode.bfloat16
+    )
+    m3 = models.get_model(ckpt, reused_explicit, "trtllm")
+    m4 = models.get_model(ckpt, reused_explicit, "trtllm")
+    assert reused_explicit._moe_quant_mode_is_explicit is True
+    assert m3._mtp_moe_quant_mode == common.MoEQuantMode.bfloat16
+    assert m4._mtp_moe_quant_mode == common.MoEQuantMode.bfloat16
+
+
+def test_host_embedding_python_wrapper_properties_and_pickle():
+    op = HostEmbedding("ple_host", 2.0, 20_000_000, 2560, quant_mode=common.GEMMQuantMode.fp8_static)
+    assert op._name == "ple_host"
+    assert op._scale_factor == 2.0
+    assert op._row_size == 20_000_000
+    assert op._column_size == 2560
+    assert op._seq_split == 1
+    assert op.get_weights() == 0.0
+    restored = pickle.loads(pickle.dumps(op))
+    assert restored._name == op._name
+    assert restored._row_size == op._row_size
+    assert restored._column_size == op._column_size
+    assert restored.get_weights() == 0.0
+
+
+def test_fpm_rejects_pinned_ple_placement(tmp_path):
+    from aisim_core.sdk.fpm_config import FpmCompileConfig
+
+    ckpt = _write_nvfp4_checkpoint(tmp_path)
+    fpm_cfg = FpmCompileConfig(options={"text_only": True})
+    with pytest.raises(NotImplementedError, match="pinned-host PLE placement"):
+        models.get_model(
+            ckpt,
+            config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, forward_model="fpm", fpm_config=fpm_cfg),
+            "trtllm",
+        )
+
+    resident_dir = tmp_path / "resident_fpm"
+    resident_dir.mkdir()
+    resident_ckpt = _write_nvfp4_checkpoint(resident_dir, ple_offload_embedding=False)
+    resident_fpm = models.get_model(
+        resident_ckpt,
+        config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, forward_model="fpm", fpm_config=fpm_cfg),
+        "trtllm",
+    )
+    assert resident_fpm.forward_model == "fpm"
+
+
+def test_mixed_precision_mtp_and_vision_exclusion_isolation():
+    from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+    from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+    # MTP FP8_BLOCK_SCALES experts must not turn an FP8 trunk into fp8_block.
+    base = json.loads(json.dumps(_load_model_config_from_model_path(BF16)))
+    raw_mtp = json.loads(json.dumps(base))
+    raw_mtp["quant_algo"] = "mixed_precision"
+    raw_mtp["quantization_config"] = {
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "quantized_layers": {
+            "model.language_model.layers.0.mlp.experts": {"quant_algo": "FP8"},
+            "mtp.layers.0.mlp.experts": {"quant_algo": "FP8_BLOCK_SCALES", "group_size": 128},
+        },
+    }
+    inferred = _infer_quant_modes_from_raw_config(raw_mtp, architecture="Qwen4ExpForConditionalGeneration")
+    assert inferred["moe_quant_mode"] == common.MoEQuantMode.fp8
+
+    # Vision-only q_proj exclusion on an FP8-block Qwen4Exp checkpoint keeps decoder KV/FMHA at FP8.
+    raw_vision = json.loads(json.dumps(base))
+    raw_vision["quant_algo"] = "fp8_block"
+    raw_vision["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["vision_tower.blocks.0.attn.q_proj"],
+    }
+    vis_inferred = _infer_quant_modes_from_raw_config(raw_vision, architecture="Qwen4ExpForConditionalGeneration")
+    assert vis_inferred["kvcache_quant_mode"] == common.KVCacheQuantMode.fp8
+    assert vis_inferred["fmha_quant_mode"] == common.FMHAQuantMode.fp8
+
+    # Genuine decoder self_attn exclusion still falls back to BF16 KV/FMHA.
+    raw_decoder = json.loads(json.dumps(raw_vision))
+    raw_decoder["quantization_config"]["modules_to_not_convert"] = ["model.layers.3.self_attn.q_proj"]
+    dec_inferred = _infer_quant_modes_from_raw_config(raw_decoder, architecture="Qwen4ExpForConditionalGeneration")
+    assert dec_inferred["kvcache_quant_mode"] == common.KVCacheQuantMode.bfloat16
+    assert dec_inferred["fmha_quant_mode"] == common.FMHAQuantMode.bfloat16
+
+
+def test_trtllm_qwen4_exp_sol_and_cuda_graph_padding(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    ckpt = _write_nvfp4_checkpoint(tmp_path)
+    base_kwargs = dict(
+        model=ckpt,
+        system="gb300",
+        backend="trtllm",
+        worker_type="aggregated",
+        tp=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        nextn=3,
+        kvcache_quant_mode="fp8",
+        database_mode="SOL",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    padded_model = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            **base_kwargs,
+            estimator_config={"op_level": {"cuda_graph_batch_sizes": [1, 2, 4, 8, 16]}},
+        )
+    )
+    try:
+        # Logical batch 5 (20 packed verify tokens) pads to captured graph batch 8 (32 packed).
+        b5 = padded_model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 20, "sum_decode_kv_tokens": 20 * 1024}}]
+        )
+        b8 = padded_model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 32, "sum_decode_kv_tokens": 32 * 1024}}]
+        )
+        assert b5 > 0
+        assert b5 == pytest.approx(b8)
+    finally:
+        padded_model.close()

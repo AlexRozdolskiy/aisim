@@ -77,7 +77,7 @@ the current SA convention.
 | `traffic.load.agentic_snapshot.initial_selections` | unset | `x` | `-` | Exact initial `{source_play_id, t_star_ms}` selections in lane order, one per lane, in the loaded graph's clock (Weka: per-play relative milliseconds). Requires `corpus_cursor`. Unset retains the original seed-based sampler. |
 | `traffic.load.agentic_snapshot.corpus_cursor` | unset | `x` | `-` | Unsigned 64-bit next sequential corpus draw, including any skipped initial draws. Requires `initial_selections` and must be at least the lane count. Recycled plays start at turn zero. |
 | `traffic.load.agentic_warmup` | `false` | `x` | `-` | Optional boolean; `true` requires `agentic_snapshot` and positive `agentic_lanes`. Primes caches before measurement; see [warmup](#agentic-warmup). |
-| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` repeats saved prefixes without advancing the plays; `live_trajectory_v1` advances the live dependency graph during ten additional one-token requests per lane; `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require offline execution on a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`. |
+| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` repeats saved prefixes without advancing the plays; `live_trajectory_v1` advances the live dependency graph during ten additional one-token requests per lane; `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`, which runs them offline and with `predict --online`. |
 | `traffic.load.agentic_profile` | `null` (unset) | `x` | `-` | Optional object; `{}` enables continuous lane replenishment with the defaults below and releases requests that depend on others in their play from dependency events alone, as AIPerf does. Requires `trace_timestamps`, positive `agentic_lanes`, and `agentic_snapshot`; cannot be combined with `traffic.stop.max_virtual_time_seconds`. Unset preserves finite replay. See [continuous profile](#agentic-profile). |
 | `traffic.load.agentic_profile.duration_seconds` | `3600` when enabled | `x` | `-` | Positive finite admission duration, starting at the preparation barrier or simulation start without warmup. No new workload requests or replacement plays are issued after the deadline. |
 | `traffic.load.agentic_profile.response_grace_seconds` | `30` when enabled | `x` | `-` | Nonnegative finite time for already submitted requests to respond after the admission deadline; remaining client requests are then canceled. |
@@ -273,6 +273,15 @@ AgentX traces are absolute. Set `traffic.source.nested_timestamp_basis` to
 default), AISim picks `relative` for the whole corpus if any child request
 is earlier than its subagent marker, and `absolute` otherwise. The chosen basis
 is reported as `weka_nested_timestamp_basis`.
+
+The delay between consecutive requests of a conversation is the recorded idle
+gap: the later request's `t` minus the earlier request's `t + api_time`, never
+below zero. A missing or null `api_time` counts as zero, so that gap is the
+whole distance between the two starts. The recorded `think_time` is not used.
+This is the default of AIPerf and the AgentX client
+([`_end_to_start_delay_ms`](https://github.com/SemiAnalysisAI/aiperf/blob/754356e9a39acc6cc6afb242d123bb57c3fb6f75/src/aiperf/dataset/loader/weka_trace.py#L131)),
+which read `think_time` only under `--use-think-time-only`; AISim has no
+equivalent option.
 
 <a id="weka-chat-template"></a>
 

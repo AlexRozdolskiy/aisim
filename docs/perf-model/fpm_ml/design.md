@@ -88,8 +88,11 @@ the same `sum_prefill_tokens`. The attention work Σ eᵢ·pᵢ, the extremes an
 are not recoverable from sums and variances. The learned model therefore needs, per
 scheduled request, the pair
 
-- `extend_lengths[i]`: tokens computed for request *i* in this step (chunk size for a
-  prefill request, 1 for a plain decode request, `1 + k` with speculative drafts);
+- `extend_lengths[i]` counts the tokens computed for request *i* in this step.
+  A prefill request uses its chunk size and a plain decode request uses 1 token.
+  At speculative depth `k`, SGLang NEXTN uses exactly `k + 1` tokens per decode
+  request and steady-state vLLM MTP verification uses 1 through `k + 1` tokens
+  inclusive.
 - `past_kv_lengths[i]`: KV tokens already present for request *i* before this step
   (prefix-cache hit plus earlier chunks for prefill; the context so far for decode).
 
@@ -129,8 +132,8 @@ base, the two lists are added at runtime inside the engine process by
      per decode request in its consistency bound), and the trees see the same
      convention at training and inference time;
    - speculative decode batches: `(spec_num_draft_tokens, batch.seq_lens_cpu[i])`, so
-     the extend is the verify width `1 + k`, as on the vLLM path. The width is uniform,
-     which is exact for NEXTN. A DSPARK forward with compact verification can verify
+     the extend is the uniform verify width `1 + k` for SGLang NEXTN.
+     A DSPARK forward with compact verification can verify
      fewer tokens in some rows than the padded width; when the result carries per-row
      verify lengths (`cap_lens`) already on the CPU the hook uses them, otherwise the
      padded width overstates extend-based features for those rows.
@@ -141,7 +144,12 @@ base, the two lists are added at runtime inside the engine process by
    is wrapped; the pairs come from the `SchedulerOutput` the scheduler just produced:
    `num_scheduled_tokens[req_id]` is the extend, the request's `num_computed_tokens`
    the past (for newly scheduled requests from the request object, for cached
-   requests from `scheduled_cached_reqs.num_computed_tokens`).
+   requests from `scheduled_cached_reqs.num_computed_tokens`). For fixed MTP depth
+   `k`, steady-state verification uses 1 through `k + 1` tokens per decode request.
+   After preemption, vLLM can recompute a larger chunk of the KV cache. If a
+   resumed request already has output tokens and appears in `scheduled_cached_reqs`,
+   Dynamo counts the chunk as decode. The hook records the full chunk size in
+   `extend_lengths`. In decode-only steps the trainer rejects widths above `k + 1`.
 5. **Reaching every process.** Engines fork scheduler subprocesses that do not run the
    parent's Python code. `fpm_hooks/sitecustomize.py` calls `install()` at interpreter
    start, so putting the package directory on `PYTHONPATH`
@@ -185,14 +193,29 @@ is still written with `"complete": false` and the error, and the command exits n
 drops on publisher queue overflow leave no gap: zero gaps does not prove that no record
 was lost.
 
+### Step diagnostics (Dynamo vLLM)
+
+The Dynamo vLLM hook always sets `spec_verify_width_is_limit` to `true` in
+`scheduled_requests`. This vLLM-only flag qualifies the recorded counts.
+For fixed MTP depth `k`, `spec_num_steps` is `k` and `spec_num_draft_tokens`
+is the maximum verify width `k + 1`. Each request's scheduled width is in
+`extend_lengths`. Disabled speculation records two zeros. When the fixed depth
+is unavailable, including for batch-dependent MTP, the hook omits both counts.
+The flag remains present but conveys no depth or width limit on its own.
+
+If the scheduler lacks per-request details, the vLLM hook omits both
+`extend_lengths` and `past_kv_lengths` and keeps the aggregate counts and
+available depth fields. The SGLang-only scorer
+`scripts/fpm_accuracy/score_sglang_steps.py` expects an exact verify width.
+Use the learned FPM trainer for vLLM captures with a width limit.
+
 ### Step diagnostics (SGLang)
 
 The SGLang hook also writes these optional fields into `scheduled_requests`. They are
 not model features. They describe what a step contained under speculative decoding
 and where its time went, which the measured-SD-round and SD-approximation comparison
 in [whole-forward.md](../methods/whole-forward.md) needs. Records without the source
-data keep the defaults (zero or empty); the Dynamo vLLM hook leaves them at the
-defaults.
+data keep the SGLang defaults (zero or empty).
 
 | Field | Meaning |
 | --- | --- |

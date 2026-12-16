@@ -417,7 +417,11 @@ def _finalized_resources(
 
 
 def _verify_collection(
-    request: SupportRequest, root: Path, *, memory_revision: dict[str, Any] | None = None
+    request: SupportRequest,
+    root: Path,
+    *,
+    memory_revision: dict[str, Any] | None = None,
+    _finalized_source: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[Path, bytes], dict[Path, str]]:
     from collector.fpm_forward.cli import _parser
     from collector.fpm_forward.config import FPMCollectionOptions, collection_phases
@@ -504,6 +508,7 @@ def _verify_collection(
                 plan_only=True,
                 resume=True,
                 deployment=collection_deployment,
+                _finalized_source=_finalized_source,
             )[3:]
         )
     )
@@ -624,7 +629,11 @@ def _verify_collection(
             raise ValueError("formal collection is missing its runtime observation index")
         index = _inside(Path(checkpoint["runtime_observations"]), root)
         observed = verify_collection_runtime(
-            request, index, collection_checkpoint=checkpoint, memory_request=memory_request
+            request,
+            index,
+            collection_checkpoint=checkpoint,
+            memory_request=memory_request,
+            _finalized_source=_finalized_source,
         )
         observations.append(observed["resources"])
         runtime_compatibility = observed["compatibility"]

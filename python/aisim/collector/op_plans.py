@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 import json
 import logging
 from collections import Counter, defaultdict
@@ -908,6 +909,183 @@ def _expand_kda() -> list[KdaCase]:
         )
         for case in get_common_kda_test_cases()
     ]
+
+
+class GdpCase(NamedTuple):
+    phase: str
+    batch_size: int
+    seq_len: int
+    verify_width: int
+    write_intermediate_state: bool
+    d_model: int
+    d_conv: int
+    num_heads: int
+    num_groups: int
+    head_v_dim: int
+    head_k_dim: int
+    num_householder: int
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_gdp() -> list[GdpCase]:
+    sweep = get_base_common_case_values("gdp")
+    cases = []
+    for model in _model_case_values("gdp"):
+        for tp in model["tensor_parallel_sizes"]:
+            geometry = (
+                model["d_model"],
+                model["d_conv"],
+                model["num_heads"] // tp,
+                model["num_groups"] // tp,
+                model["head_v_dim"],
+                model["head_k_dim"],
+                model["num_householder"],
+                model["model_path"],
+            )
+            for batch, seq in itertools.product(sweep["context_batch_sizes"], sweep["context_sequence_lengths"]):
+                cases.append(GdpCase("context", batch, seq, 0, False, *geometry))
+            for batch in sweep["generation_batch_sizes"]:
+                cases.append(GdpCase("generation", batch, 1, 1, False, *geometry))
+            for batch, width, write in itertools.product(
+                sweep["verify_batch_sizes"], sweep["verify_widths"], sweep["write_intermediate_states"]
+            ):
+                if write is not True:
+                    raise ValueError("GDP verify requires intermediate-state writes in TensorRT-LLM")
+                cases.append(GdpCase("verify", batch, width, width, write, *geometry))
+    return cases
+
+
+def _gdp_dispatch(case: GdpCase, _sm: int | None) -> tuple[str, str]:
+    if case.phase == "context":
+        return "causal_conv1d_fwd", "gdp_recurrent"
+    return "causal_conv1d_update", "gdp_decode"
+
+
+def _append_runner(case, _sm: int | None, runner: str | None) -> list[list]:
+    return [[*case, runner]]
+
+
+class NvsaCase(NamedTuple):
+    phase: str
+    architecture: str
+    kv_cache_dtype: str
+    fmha_quant_mode: str
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    index_n_heads: int
+    index_kv_heads: int
+    index_head_dim: int
+    index_topk: int
+    verify_width: int
+    batch_size: int
+    seq_len: int
+    prefix: int
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_nvsa(phase: str) -> list[NvsaCase]:
+    sweep = get_base_common_case_values("nvsa")
+    cases = []
+    for model in _model_case_values("nvsa"):
+        for tp, kv_dtype, fmha, width in itertools.product(
+            model["tensor_parallel_sizes"],
+            model["kv_cache_dtypes"],
+            model["fmha_quant_modes"],
+            model["context_verify_widths"] if phase == "context" else model["verify_widths"],
+        ):
+            shape = (
+                phase,
+                model["architecture"],
+                kv_dtype,
+                fmha,
+                model["num_heads"] // tp,
+                model["num_kv_heads"],
+                model["head_dim"],
+                model["index_n_heads"],
+                model["index_kv_heads"],
+                model["index_head_dim"],
+                model["index_topk"],
+                width,
+            )
+            batches = sweep[f"{phase}_batch_sizes"]
+            prefixes = sweep["prefixes"] if phase == "context" else [0]
+            for batch, seq, prefix in itertools.product(batches, sweep["seq_lens"], prefixes):
+                if phase == "context" and batch * seq > sweep["max_context_tokens"]:
+                    continue
+                cases.append(NvsaCase(*shape, batch, seq, prefix, model["model_path"]))
+    return cases
+
+
+class ShortcutMoeCase(NamedTuple):
+    moe_dtype: str
+    num_tokens: int
+    hidden_size: int
+    inter_size: int
+    topk: int
+    num_experts: int
+    moe_tp_size: int
+    moe_ep_size: int
+    distribution: str
+    power_law_alpha: float
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_shortcut_moe() -> list[ShortcutMoeCase]:
+    sweep = get_base_common_case_values("moe")
+    cases = []
+    for model in _model_case_values("nemotron_shortcut_moe"):
+        for dtype, tp, ep, dist, tokens in itertools.product(
+            model["quantization_modes"],
+            sweep["tensor_parallel_sizes"],
+            sweep["expert_parallel_sizes"],
+            sweep["token_expert_distributions"],
+            sweep["token_counts"],
+        ):
+            if tp * ep not in sweep["gpu_counts"] or model["num_experts"] % ep or model["inter_size"] % tp:
+                continue
+            cases.append(
+                ShortcutMoeCase(
+                    dtype,
+                    tokens,
+                    model["hidden_size"],
+                    model["inter_size"],
+                    model["topk"],
+                    model["num_experts"],
+                    tp,
+                    ep,
+                    dist["name"],
+                    dist.get("power_law_alpha", 0.0),
+                    model["model_path"],
+                )
+            )
+    return cases
+
+
+def _shortcut_moe_dispatch(case: ShortcutMoeCase, _sm: int | None) -> str | tuple[str, str]:
+    if case.moe_dtype == "nvfp4":
+        # TODO(trtllm-tolist-fix): once TRT-LLM merges fused variable-M NVFP4 MoE, emit the single fused kernel_source
+        # (or version-gate it) instead of splitting eager/graph masked lanes.
+        return "flashinfer_masked_nvfp4_eager", "flashinfer_masked_nvfp4_graph"
+    return "torch_grouped_mm_bf16"
+
+
+def _shortcut_moe_batch_rows(runs: list[_Run], _sm: int | None) -> list[tuple[object, tuple]]:
+    groups = defaultdict(list)
+    for run in runs:
+        groups[(run.case._replace(num_tokens=0), run.dispatch)].append(run)
+    result = []
+    for (shape, dispatch), members in groups.items():
+        tokens = sorted((run.case.num_tokens for run in members), reverse=True)
+        row = [shape.moe_dtype, tokens, *shape[2:], dispatch]
+        result.append((row, tuple(members)))
+    return result
 
 
 class Mamba2Case(NamedTuple):
@@ -2484,6 +2662,34 @@ def _attention_plan(phase: str) -> OpPlan:
 
 
 OP_PLANS: dict[str, OpPlan] = {
+    "gdp": OpPlan(
+        GdpCase,
+        _expand_gdp,
+        dtype_field=(),
+        group_fields=GdpCase._fields,
+        dispatch={"trtllm": _gdp_dispatch},
+        rows={"trtllm": _append_runner},
+    ),
+    "nvsa_context_module": OpPlan(
+        NvsaCase,
+        lambda: _expand_nvsa("context"),
+        dtype_field=("kv_cache_dtype", "fmha_quant_mode"),
+        group_fields=NvsaCase._fields,
+    ),
+    "nvsa_generation_module": OpPlan(
+        NvsaCase,
+        lambda: _expand_nvsa("generation"),
+        dtype_field=("kv_cache_dtype", "fmha_quant_mode"),
+        group_fields=NvsaCase._fields,
+    ),
+    "nemotron_shortcut_moe": OpPlan(
+        ShortcutMoeCase,
+        _expand_shortcut_moe,
+        dtype_field="moe_dtype",
+        group_fields=ShortcutMoeCase._fields,
+        dispatch={"trtllm": _shortcut_moe_dispatch},
+        batch_rows={"trtllm": _shortcut_moe_batch_rows},
+    ),
     "gemm": OpPlan(GemmCase, _expand_gemm, dtype_field="gemm_type", group_fields=("gemm_type", "n", "k")),
     "attention_context": _attention_plan("context"),
     "attention_generation": _attention_plan("generation"),

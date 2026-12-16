@@ -92,6 +92,7 @@ from aisim_core.sdk.common import (
 )
 from aisim_core.sdk.config import validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
@@ -769,8 +770,12 @@ def _config_only_backend_version(
         return None
 
 
-def _config_only_system_spec(system: str | None, systems_path: str | list[str] | None) -> dict:
+def _config_only_system_spec(
+    system: str | None, systems_path: str | list[str] | None, system_spec: dict | None = None
+) -> dict:
     """Load the named platform offline, including non-CUDA targets without an SM version."""
+    if system_spec is not None:
+        return system_spec
     try:
         return (
             perf_database.load_system_spec(system, perf_database.resolve_deployment_systems_paths(systems_path))
@@ -1396,6 +1401,8 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        sparse_kv_offload: dict[str, float] | None = None,
+        spec_state_mode: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1466,6 +1473,8 @@ class KVCacheEstimator:
             dcp_size=dcp_size,
             **encoder_layout,
         )
+        model_config.sparse_kv_offload = sparse_kv_offload
+        model_config.spec_state_mode = spec_state_mode
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
         # the capacity activation by (nextn+1); that multiplier is suppressed below
@@ -1763,7 +1772,7 @@ class NaiveKVCacheEstimator:
         self._transformers_wrapper = False
         self._vllm_check_model_dtype = False
         self._vllm_model_dtype: str | None = None
-        self._vllm_dtype_target: tuple[str | None, str | list[str] | None] = (None, None)
+        self._vllm_dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None)
         self._checkpoint_dir: Path | None = None
         self._vllm_sparse_auto_precision: tuple[float, bool] | None = None
         self._vllm_packed_sparse = False
@@ -1782,6 +1791,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
     ) -> NaiveKVCacheEstimator:
         """Build from an HF ``config.json`` (local dir / pre-cached / optional download).
 
@@ -1789,7 +1799,8 @@ class NaiveKVCacheEstimator:
         also unwraps registered wrappers; a config that the parse refuses is refused
         here with its message. A config of an unsupported architecture, the target of
         this fallback, is read from its raw keys, through its text decoder when it
-        nests one. Raises ``ValueError`` when no config can be obtained offline.
+        nests one. ``system_spec`` freezes dtype selection independently of ambient
+        hardware roots. Raises ``ValueError`` when no config can be obtained offline.
         """
         hf_config, files = cls._load_config(model_path, allow_hf_config_download)
         if hf_config is None:
@@ -1835,7 +1846,11 @@ class NaiveKVCacheEstimator:
             backend=backend,
             backend_version=backend_version,
             checkpoint_dir=Path(model_path) if os.path.isdir(model_path) else None,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
         )
 
         if backend == "vllm" and gemma4 and estimator.architecture not in _VLLM_DENSE_DECODERS:
@@ -1875,6 +1890,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
         checkpoint_dir: Path | None = None,
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
@@ -1883,7 +1899,8 @@ class NaiveKVCacheEstimator:
         Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
         to retain sidecar/path-based evidence without loading vision metadata.
         ``include_vision=False`` is for token-only geometry; whole-rank memory
-        sizing keeps the full processor validation enabled.
+        sizing keeps the full processor validation enabled. ``system_spec`` freezes
+        dtype selection independently of ambient hardware roots.
         """
         # Match from_model_path: registered, release-independent geometry does
         # not need a timing catalog merely because a deployment names a GPU.
@@ -1906,7 +1923,11 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
             backend=backend,
             backend_version=backend_version,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
             checkpoint_dir=checkpoint_dir,
             include_vision=include_vision,
         )
@@ -1929,7 +1950,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None,
         resolve_bare: bool = True,
         checkpoint_dir: Path | None = None,
-        dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+        dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None),
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         architectures = hf_config.get("architectures") or ()
@@ -1961,6 +1982,11 @@ class NaiveKVCacheEstimator:
         if not isinstance(architectures, list) or not all(isinstance(name, str) for name in architectures):
             raise ValueError(f"HF config architectures must be a list of strings, got {architectures!r}")
         architecture = next(iter(architectures), None)
+        if any(ARCHITECTURE_TO_MODEL_FAMILY.get(name) == "NEMOTRONSHORTCUT" for name in architectures):
+            raise ValueError(
+                "naive KV-cache estimation does not support Nemotron shortcut GDP state and sparse-attention "
+                "indexer caches; use runtime cache reservations or qualified FPM resource geometry"
+            )
         # V4.1 shares a compressed representation with source-layer ownership and position-dependent growth.
         # The original V4 checkpoints, including sgl-project's deepseek_ref exports, have no such ownership.
         model_type = hf_config.get("model_type")
@@ -3850,6 +3876,8 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    sparse_kv_offload: dict[str, float] | None = None,
+    spec_state_mode: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -3974,6 +4002,8 @@ def estimate_kv_cache(
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.
@@ -4140,6 +4170,8 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            sparse_kv_offload=sparse_kv_offload,
+            spec_state_mode=spec_state_mode,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4153,6 +4185,8 @@ def estimate_kv_cache(
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("sparse_kv_offload and spec_state_mode require native memory estimation") from exc
         if isinstance(exc, NotImplementedError) and (int(cp_size) > 1 or int(dcp_size) > 1):
             # A context-parallel capability rejection must not degrade into the
             # naive estimator, which knows neither knob and would return an
@@ -4173,7 +4207,11 @@ def estimate_kv_cache(
             or reserved_bytes
             or encoder_parallel is not None
         ):
-            raise ValueError(
+            # Builders use plain ValueError for validation and NotImplementedError
+            # for capability refusals. Do not give unexpected faults or specialized
+            # errors (such as invalid caller controls) the skippable refusal type.
+            error_type = ModelBuildRefusal if type(exc) in (ValueError, NotImplementedError) else ValueError
+            raise error_type(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc

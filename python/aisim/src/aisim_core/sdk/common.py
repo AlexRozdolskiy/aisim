@@ -21,6 +21,7 @@ from aisim_core.quantization import QuantMapping as QuantMapping
 from aisim_core.sdk.deepseek_v41 import DeepSeekV41Config as DeepSeekV41Config
 from aisim_core.sdk.errors import MissingSystemFlopsError
 from aisim_core.sdk.glm53flash import Glm53FlashConfig as Glm53FlashConfig
+from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig as NemotronShortcutConfig
 
 
 def parse_support_matrix_version(version: str | None) -> Version | None:
@@ -438,6 +439,9 @@ class Qwen4ExpConfig:
     vision_config: VisionEncoderConfig | None = None
     image_token_id: int = 0
     video_token_id: int = 0
+    # Explicit PLE table placement ("resident" or "pinned") from config
+    # offload settings; None defers to each backend's default.
+    ple_placement: str | None = field(default=None, kw_only=True)
 
     @property
     def qsa_block_topk(self) -> int:
@@ -967,6 +971,7 @@ ModelFamily = {
     "KIMIK3",
     "NEMOTRONNAS",
     "NEMOTRONH",
+    "NEMOTRONSHORTCUT",
     "HYBRIDMOE",
     "QWEN35",
     "QWEN4EXP",
@@ -996,9 +1001,11 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     "KimiK3ForConditionalGeneration": "KIMIK3",
     "KimiK31ForConditionalGeneration": "KIMIK3",
     "NemotronForCausalLM": "NEMOTRONNAS",
+    "Nemotron4ForConditionalGeneration": "NEMOTRONSHORTCUT",
     "DeciLMForCausalLM": "NEMOTRONNAS",
     "NemotronHForCausalLM": "NEMOTRONH",
     "NemotronH_Omni_Reasoning_V3": "NEMOTRONH",
+    "NemotronShortcutForCausalLM": "NEMOTRONSHORTCUT",
     "MixtralForCausalLM": "MOE",
     "GptOssForCausalLM": "MOE",
     "Qwen2MoeForCausalLM": "MOE",
@@ -1380,6 +1387,9 @@ class PerfDataFilename(Enum):
     mamba2 = "mamba2_perf.parquet"
     gdn = "gdn_perf.parquet"
     kda = "kda_perf.parquet"
+    gdp = "gdp_perf.parquet"
+    nvsa_context_module = "nvsa_context_module_perf.parquet"
+    nvsa_generation_module = "nvsa_generation_module_perf.parquet"
     # Module-level attention profiling (complete self_attn forward)
     mla_context_module = "mla_context_module_perf.parquet"
     mla_generation_module = "mla_generation_module_perf.parquet"

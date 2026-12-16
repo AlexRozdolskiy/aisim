@@ -496,6 +496,126 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     assert model.predict_prefill_latency(1, 4) >= 7.0  # the published 7 ms attention measurement is consumed
 
 
+@pytest.mark.parametrize(
+    "source,named_roots", [("local", False), ("saved", False), ("local", True), ("environment", True)]
+)
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("fixed_role", [None, "prefill", "decode", "both", "both-default-size", "resolver"])
+@pytest.mark.parametrize("decode_timing", [None, "fpm_interpolation", "fpm_learned"])
+def test_mixed_recommendation_sizes_from_selected_dataset_offline(
+    native_dataset,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    source,
+    pinned_role,
+    named_roots,
+    fixed_role,
+    decode_timing,
+):
+    from aisim.config import CoreRecommendationConfig
+    from aisim.recommend import recommendation_to_sweeper
+    from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    published, systems, config = native_dataset
+    if source == "local":
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    else:
+        from aisim_core.data.config import InitConfig, save_config
+
+        save_config(InitConfig(repo=REPO, revision=SHA))
+        # Prime only the selected revision, using synthetic published tables.
+        request = {**config.to_dict(), "systems_paths": []}
+        ensure_mod.ensure_data(
+            request,
+            ensure_mod.pin_from_environment(),
+            transport=FakeTransport(_tree(published)),
+        )
+        if source == "environment":
+            monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA}")
+    roots = systems.parent / "named-systems"
+    if named_roots:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        roots.mkdir()
+        shutil.copyfile(PACKAGED_SYSTEMS_DIR / "h100_sxm.yaml", roots / "h100_sxm.yaml")
+        assert not perf_database.load_system_spec("h200_sxm", systems_paths=[str(roots)])
+    shutil.rmtree(systems / "data")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
+
+    def unused_default(*args, **kwargs):
+        pytest.fail("mixed recommendation must not compose the unrelated release-default dataset")
+
+    monkeypatch.setattr(default_systems, "_compose", unused_default)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", unused_default)
+    # The prefill role selects the dataset of both roles, as it does without a
+    # preset: decode timing that needs no operation data must not replace it.
+    timing = {"estimation_mode": decode_timing} if decode_timing else None
+    if decode_timing == "fpm_learned":
+        artifact = tmp_path / "decode.json"
+        # Synthetic constant timing: this covers dataset selection, not accuracy.
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema": "aic_fpm_learned_forward_perf",
+                    "schema_version": 1,
+                    "worker_type": "decode",
+                    "target": "ms",
+                    "features": ["num_decode_requests"],
+                    "stores": {"pure_decode": {"baseline": 2.0, "trees": []}},
+                    "metadata": {},
+                }
+            )
+        )
+        timing["estimator_config"] = {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}}
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": config.model,
+                "hardware": config.system,
+                "backend": config.backend,
+                "context_length": 16,
+                "systems_paths": [str(roots)] if named_roots else None,
+                "workers": {
+                    role: {
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": 1,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "moe_expert": 1,
+                                    "replicas": 1,
+                                }
+                            ]
+                            if role == pinned_role
+                            else "default"
+                        },
+                        **(
+                            {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}}
+                            if fixed_role in {role, "both"}
+                            else {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}}}
+                            if fixed_role == "both-default-size"
+                            else {}
+                        ),
+                        **({"timing": timing} if timing and role == "decode" else {}),
+                    }
+                    for role in ("prefill", "decode")
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 2}},
+        }
+    )
+    kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if fixed_role == "resolver" else {}
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public), **kwargs)
+    tp1 = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    assert branch.parallel_configs == (DisaggParallelConfig(prefill=tp1, decode=tp1),)
+
+
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
 def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, mode):
     """Native replay of a role that skips capacity materialization (an explicit state cache) builds from the

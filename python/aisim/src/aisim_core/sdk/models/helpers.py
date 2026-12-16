@@ -294,6 +294,27 @@ def modelopt_mixed_precision_targets(raw_config: dict) -> dict[str, str | None] 
     return targets or None
 
 
+def merged_mixed_precision_targets(raw_config: dict) -> tuple[dict[str, str | None], bool]:
+    """Return merged ModelOpt and ``config_groups`` targets plus whether ModelOpt targets existed."""
+    modelopt = modelopt_mixed_precision_targets(raw_config)
+    targets: dict[str, str | None] = dict(modelopt) if modelopt is not None else {}
+    quant_cfg = _get_language_quantization_config(raw_config) or {}
+    group_targets: dict[str, str | None] = {}
+    for group in (quant_cfg.get("config_groups") or {}).values():
+        if isinstance(group, dict):
+            algo = _infer_mixed_precision_group_algo(group)
+            for target in group.get("targets") or ():
+                key = str(target)
+                if key in group_targets and group_targets[key] != algo:
+                    raise ValueError(
+                        f"config_groups declare conflicting algorithms for {key!r}: {group_targets[key]!r} and {algo!r}"
+                    )
+                group_targets[key] = algo
+    for key, algo in group_targets.items():
+        targets.setdefault(key, algo)
+    return targets, modelopt is not None
+
+
 def _modelopt_key_excluded(key: str, patterns: list[str]) -> bool:
     """Whether an exclusion pattern covers the module a ``quantized_layers`` key names."""
     for pattern in patterns:
@@ -724,6 +745,10 @@ def _derive_num_moe_layers(info: dict) -> int:
     if not info.get("num_experts") or not info.get("topk"):
         return 0
     extra_params = info.get("extra_params")
+    if isinstance(extra_params, common.NemotronShortcutConfig):
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        return extra_params.count(MOE_LAYER_KINDS)
     if isinstance(extra_params, common.NemotronHConfig):
         return extra_params.hybrid_override_pattern.count("E")
     if isinstance(extra_params, common.HybridMoEConfig):
@@ -768,6 +793,11 @@ def _normalize_mixed_precision_layer_algo(value: object) -> str | None:
         "fp8": "fp8",
         "e4m3": "fp8",
         "e5m2": "fp8",
+        # Block-scaled FP8 (128x128): ModelOpt config.json spells it FP8_PB_WO
+        # while hf_quant_config.json spells the same layer FP8_BLOCK_SCALES.
+        "fp8_block": "fp8_block",
+        "fp8_pb_wo": "fp8_block",
+        "fp8_block_scales": "fp8_block",
         # Kept distinct from "fp8": MXFP8 is 32-element block-scaled FP8, so
         # it must land on the fp8_block SDK modes, not the per-tensor
         # fp8_static/fp8 pair the "fp8" branch resolves to.
@@ -828,6 +858,13 @@ def _collect_mixed_precision_layer_algos(raw_config: dict) -> tuple[set[str], se
         algo = _normalize_mixed_precision_layer_algo(algo_value)
         if algo is None:
             return
+        target_name = str(target).lower()
+        if "ngram_embedding" in target_name or ".ple_embedding." in target_name:
+            # Embedding tables are not linear GEMMs; leave model-wide GEMM quant unaffected.
+            return
+        if target_name.startswith("mtp.") or ".mtp." in target_name:
+            # MTP draft layers resolve their own precision and must not alter trunk defaults.
+            return
         if _is_routing_expert_target(target):
             moe_algos.add(algo)
         else:
@@ -865,12 +902,12 @@ def _collect_mixed_precision_layer_algos(raw_config: dict) -> tuple[set[str], se
 # Coarse GEMM-lane priority over the non-expert algorithms a mixed-precision
 # checkpoint lists (rationale at the use site in
 # _infer_mixed_precision_quant_modes).
-_MIXED_PRECISION_GEMM_ALGO_PRIORITY = ("mxfp8", "fp8", "w4a16_nvfp4", "nvfp4")
+_MIXED_PRECISION_GEMM_ALGO_PRIORITY = ("fp8_block", "mxfp8", "fp8", "w4a16_nvfp4", "nvfp4")
 
 
 def _mixed_precision_algo_gemm_mode(algo: str | None, quant_dynamic: bool | None) -> common.GEMMQuantMode | None:
     """SDK GEMM mode of one normalized non-expert mixed-precision algorithm."""
-    if algo == "mxfp8":
+    if algo in ("fp8_block", "mxfp8"):
         return common.GEMMQuantMode.fp8_block
     if algo == "fp8":
         return common.GEMMQuantMode.fp8 if quant_dynamic is True else common.GEMMQuantMode.fp8_static
@@ -926,7 +963,7 @@ def _infer_mixed_precision_quant_modes(raw_config: dict, quant_dynamic: bool | N
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_nvfp4
     elif "nvfp4" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.nvfp4
-    elif "mxfp8" in moe_algos:
+    elif "fp8_block" in moe_algos or "mxfp8" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8_block
     elif "fp8" in moe_algos:
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8
@@ -968,9 +1005,21 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["moe_quant_mode"] = common.MoEQuantMode.nvfp4
     elif quant_algo == "mixed_precision":
         overrides.update(_infer_mixed_precision_quant_modes(raw_config, quant_dynamic))
+        if architecture in {"Nemotron4ForConditionalGeneration", "NemotronShortcutForCausalLM"}:
+            targets, _ = merged_mixed_precision_targets(raw_config)
+            trunk_gdp = {
+                algo
+                for name, algo in targets.items()
+                if ".mixer.in_proj" in name and ".mtp." not in name and not name.startswith("mtp.")
+            }
+            if trunk_gdp == {"nvfp4"}:
+                overrides["gemm_quant_mode"] = common.GEMMQuantMode.nvfp4
     elif quant_algo == "mxfp4":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_mxfp4
+    elif quant_algo == "mxfp8" and architecture == "Nemotron4ForConditionalGeneration":
+        # Only routed experts are MXFP8; every other linear stays BF16.
+        overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
     elif quant_algo == "compressed-tensors":
         # Parse the quantization_config to find which layer categories are quantized.
         # Only set overrides for quantized categories; unset modes fall through to the
@@ -1039,10 +1088,20 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
     # when the checkpoint names no pool or names an unquantized one, so an
     # explicit ``bf16``/``none`` declaration is preserved and an explicit ``fp8``
     # still resolves to an FP8 pool.
+    qwen4_targets = modelopt_mixed_precision_targets(raw_config)
     if (
         architecture == "Qwen4ExpForConditionalGeneration"
         and kv_cache_algo in (None, "bfloat16", "none")
-        and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+        and (
+            any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+            or (
+                qwen4_targets is not None
+                and bool(
+                    frozenset(ATTENTION_PROJECTION_GROUPS)
+                    - _modelopt_listed_attention_groups(raw_config, qwen4_targets)
+                )
+            )
+        )
     ):
         overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
@@ -1577,6 +1636,11 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
             return False
         # 'E' in pattern means MoE layers are present
         return "E" in extra_params.hybrid_override_pattern
+    if family == "NEMOTRONSHORTCUT":
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.NemotronShortcutConfig) and extra_params.count(MOE_LAYER_KINDS) > 0
     return False
 
 
@@ -1590,3 +1654,6 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
     if nextn <= 0:
         return 1.0
     return (nextn + num_layers) / num_layers
+
+
+MXFP8_BLOCK_SIZE = 32

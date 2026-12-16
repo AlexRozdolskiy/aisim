@@ -38,8 +38,10 @@
 /python/aisimulate                                     @ai-dynamo/access-aisim-maintain
 /tests/conftest.py                                     @ai-dynamo/access-aisim-maintain
 /CODE_OF_CONDUCT.md                                    @ai-dynamo/access-aisim-maintain
+/crates/core/LICENSE                                   @ai-dynamo/access-aisim-maintain
 /THIRD_PARTY_NOTICES.md                                @ai-dynamo/access-aisim-maintain
 /tests/test_legacy_imports.py                          @ai-dynamo/access-aisim-maintain
+/crates/core/THIRD_PARTY_NOTICES.md                    @ai-dynamo/access-aisim-maintain
 
 # === forward-pass-engine  (@ai-dynamo/aisim-forward-pass-engine-codeowners) ===
 /python/aisim/                                         @ai-dynamo/aisim-forward-pass-engine-codeowners
@@ -118,7 +120,6 @@
 /crates/core/build.rs                                  @ai-dynamo/aisim-infra-codeowners
 /crates/core/deny.toml                                 @ai-dynamo/aisim-infra-codeowners
 /crates/core/Cargo.toml                                @ai-dynamo/aisim-infra-codeowners
-/tests/test_aic_sync.py                                @ai-dynamo/aisim-infra-codeowners
 /tests/test_pages_site.py                              @ai-dynamo/aisim-infra-codeowners
 /tests/test_release_fpe.py                             @ai-dynamo/aisim-infra-codeowners
 /tests/e2e_accuracy_source/                            @ai-dynamo/aisim-infra-codeowners
@@ -213,7 +214,6 @@
 /crates/core/Cargo.toml                                @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/perfmodel/                                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/lib.rs                                @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
-/tests/test_aic_sync.py                                @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/engine/                               @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/replay/                               @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/.gitignore                               @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
@@ -302,6 +302,7 @@
 /tests/test_fpm_accuracy_workflow.mjs                  @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_kimi_k31_replay_memory.py                  @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_output_adapter_context.py                  @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
+/tests/test_recommend_tokenization.py                  @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-onboard-validate                 @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/supervision.py                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /tests/fixtures/power-contract-v1.json                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain

@@ -120,6 +120,8 @@ def _run_recommendation(
         raise ValueError("encoder pools require --stack engine without adapters")
     if config.engine.speculation is not None and (stack != "engine" or adapter_configs):
         raise ValueError(f"{config.engine.speculation.kind} speculation requires --stack engine without adapters")
+    if config.engine.tokenization is not None and stack != "engine":
+        raise ValueError("engine.tokenization requires --stack engine")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
     if config.traffic is None:
         workload = smart.workload
@@ -328,6 +330,7 @@ def recommendation_to_sweeper(
         "estimation_mode",
         "fallback_policy",
         "estimator_config",
+        "tokenization",
     ):
         if name in engine:
             search_space[name] = deepcopy(engine[name])
@@ -1069,6 +1072,8 @@ def _candidate_prediction(
                 engine[name] = deepcopy(raw_engine[name])
     if sample.get("speculation") is not None:
         engine["speculation"] = deepcopy(sample["speculation"])
+    if sample.get("tokenization") is not None:
+        engine["tokenization"] = deepcopy(sample["tokenization"])
     if deployment.encoder is not None:
         from .config.epd import encoder_prediction_fields
 

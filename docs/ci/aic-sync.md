@@ -3,105 +3,72 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Synchronizing AIConfigurator
+# AIConfigurator import
 
-AISim records an immutable AIConfigurator synchronization boundary and
-explicit mappings from the pinned upstream layout into the
-two canonical Python packages:
+Parts of AISim were imported from AIConfigurator (AIC). AISim no longer
+synchronizes with AIC: the patch renderer and its ledger are retired, and the
+imported source is maintained here as AISim code. This page records where that
+source came from and where it lives now.
 
-| Upstream AIConfigurator path | Stable AISim mirror |
+## Source provenance
+
+The full application import originated at commit
+`13b5cf2697876692b0a52098266c81162add11fc` of
+[ai-dynamo/aiconfigurator](https://github.com/ai-dynamo/aiconfigurator). The
+recorded final synchronization boundary is
+`c8aee02f0887547a334c3d6cd192c42757e4b40e`. An upstream change after that
+boundary is in AISim only if an AISim commit ported it by hand. Earlier
+path-filtered history and authorship remain in Git. The Replay/engine source
+also retains the history imported from Dynamo's former `aisim/` tree.
+
+The canonical [third-party notices](../../THIRD_PARTY_NOTICES.md) describe the
+imported material. Preserve immutable source revisions, license notices,
+collector/runtime identities and performance-data hashes when changing it.
+
+## Where the imported source lives
+
+| Upstream AIConfigurator path | AISim location |
 | --- | --- |
-| `src/aiconfigurator/sdk/` | manual review only; the AIC SDK is retired |
 | `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
-| `src/aiconfigurator/generator/module_bridge.py` | manual review only; the Task bridge is retired |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
-| `tests/` (except retired tests listed in the ledger) | `python/aisim/tests/` |
+| `src/aiconfigurator/sdk/moe_comm_resolver.py` | MoE communication helpers now inlined in [python/aisim/tools/support_matrix/support_matrix.py](../../python/aisim/tools/support_matrix/support_matrix.py) |
+| `src/aiconfigurator/sdk/task_v2.py` | default parallel search-list logic retained in [python/aisim/src/aisim_core/sdk/parallel_lists.py](../../python/aisim/src/aisim_core/sdk/parallel_lists.py), used by the generator and support matrix |
+| `src/aiconfigurator/sdk/config_adapter/` | frozen released-wheel test fixture in [tests/fixtures/released_config_adapter/](../../tests/fixtures/released_config_adapter/), excluded from the package |
+| `tests/` | `python/aisim/tests/`, without the tests of removed APIs |
+| `tests/unit/cli/test_estimate_speculative.py` | [python/aisim/tests/unit/sdk/test_speculative_estimate.py](../../python/aisim/tests/unit/sdk/test_speculative_estimate.py) |
 | `collector/`, `tools/` (except `tools/support_matrix/support_matrix.py`) | matching folders under `python/aisim/` |
-| `tools/support_matrix/support_matrix.py` | manual adaptation to the retained inventory and FPE task factory; the legacy runner is retired |
-| `docs/` | manually adapted into the component documentation under `docs/` |
+| `tools/support_matrix/support_matrix.py` | adapt inventory and `MatrixTask` changes to the retained FPE support matrix in `python/aisim/tools/support_matrix/support_matrix.py`; the Task-based runner is retired |
+| `docs/` | adapted into the component documentation under `docs/` |
 | `aic-core/rust/aiconfigurator-core/src/` | `crates/core/src/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/tests/` | `crates/core/tests/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/parity_tests/` | `crates/core/parity_tests/perfmodel/` |
 
-The patch renderer maps directory paths, not Python imports. Each mirror's
-optional `exclude` list contains literal upstream paths relative to that mirror;
-excluded paths must also have a `[[manual]]` entry so their changes remain visible.
-The retired SDK (including `config_adapter/`) and `generator/module_bridge.py`
-never enter generated patches, including upstream additions. Review their
-changes in the manual report against surviving APIs, such as
-`generator.request.from_sweeper_candidate` and `generator.api.generate_from_request`.
-The released-adapter test fixture is frozen to the old wheel it represents; do not
-apply upstream changes to it. AISim also removed its aliases of the
-core SDK: core SDK changes arrive through the `aiconfigurator_core` mirror, and
-a change to `sdk/moe_comm_resolver.py` is adapted by hand into
-`python/aisim/tools/support_matrix/moe_comm_resolver.py`. Upstream
-`src/aiconfigurator/cli/`, root `main.py`
-and `deprecation.py` have no AISim target because AISim removed the
-`aiconfigurator` command; their changes appear only in that report. Removed
-resource and module aliases must not be restored. Update imported code to use
-`aisim` and `aisim_core` while preserving immutable upstream citations.
-Rust composition, Replay, and PyO3 integration remain outside the estimator
-source mirror.
+AISim retired the old AIC SDK API under `src/aiconfigurator/sdk/`, retaining
+the internal helpers and frozen test fixture mapped above. AISim also removed
+the Task bridge `generator/module_bridge.py`, the `aiconfigurator` command
+(`src/aiconfigurator/cli/`, root `main.py` and `deprecation.py`), and the
+tests of those APIs. The `aiconfigurator` and `aiconfigurator_core` import
+aliases that AISim once provided are gone as well. Their history remains in
+Git.
 
-Tests deleted or moved with the AIC SDK are also excluded from the test mirror.
-The ledger lists retired test directories and individual files explicitly;
-their edits and additions go to the manual report so they cannot block a
-maintained core or test update or recreate tests of removed APIs. Adapt useful
-coverage to the surviving tests named in that report: adapter coverage goes to
-`tests/test_e2e_accuracy_nightly.py` or the current AISim adapter tests, not to
-the frozen released-adapter fixture, and FPE coverage to the support-matrix tests.
+Rust composition and Replay sit outside those locations. The unified `_runtime`
+module registration lives in [crates/core/src/python.rs](../../crates/core/src/python.rs).
+The estimator PyO3 bindings remain inside the mapped `crates/core/src/perfmodel/`
+subtree in [py.rs](../../crates/core/src/perfmodel/py.rs) and
+[py_ops.rs](../../crates/core/src/perfmodel/py_ops.rs).
 
-The partially retired `tools/support_matrix/support_matrix.py` also goes only to
-the manual report. Adapt upstream inventory and `MatrixTask` changes to the
-retained FPE support matrix without restoring the Task-based runner.
+Adapt useful coverage of retired APIs to surviving AISim APIs and tests:
+generator changes go to `generator.request.from_sweeper_candidate` and
+`generator.api.generate_from_request`, adapter coverage to
+`tests/test_e2e_accuracy_nightly.py` or the current AISim adapter tests, and
+FPE coverage to the support-matrix tests. The released-adapter fixture remains
+frozen to the old wheel it represents; do not apply upstream changes to it.
 
-## Source provenance
+## Port an upstream change
 
-The machine-readable path mapping and current upstream boundary are in
-[scripts/aic_sync/aic_sync.toml](../../scripts/aic_sync/aic_sync.toml).
-The full application import originated at upstream commit
-`13b5cf2697876692b0a52098266c81162add11fc`; the recorded final synchronization
-boundary is `c8aee02f0887547a334c3d6cd192c42757e4b40e`. Earlier path-filtered
-history and authorship remain in Git. The Replay/engine source also retains
-the history imported from Dynamo's former `aisim/` tree.
-
-Preserve immutable source revisions, license notices, collector/runtime
-identities, performance-data hashes and deliberate adaptations. The canonical
-[third-party notices](../../THIRD_PARTY_NOTICES.md) describe imported material;
-the [synchronization ledger](../../scripts/aic_sync/aic_sync.toml) records
-mirrored subtrees and paths requiring manual adaptation. Use those current
-records when applying another upstream change; completed PR transfer logs are
-not a second synchronization procedure.
-
-Documentation is no longer a mirrored subtree: upstream prose must be adapted
-to the appropriate component rather than recreating `python/aisim/docs/`.
-
-## Apply an upstream change
-
-To generate a binary-safe patch from the recorded AIC boundary to a newer AIC
-commit:
-
-```bash
-python scripts/aic_sync/render_aic_sync_patch.py \
-  --source ../aiconfigurator \
-  --to-ref <new-aic-sha> \
-  --manual-report /tmp/aic-manual-changes.md \
-  --output /tmp/aic-sync.patch
-git apply --check /tmp/aic-sync.patch
-git apply /tmp/aic-sync.patch
-```
-
-Then review and test the result, update `upstream.last_synced` to the exact AIC
-commit, and commit the source changes and ledger update together. The renderer
-uses Git binary patches, so performance data is synchronized along with code.
-
-If any configured `[[manual]]` path changed, the renderer fails unless
-`--manual-report` is provided. Review and adapt every entry in that report
-before advancing `upstream.last_synced`; generating the mirror patch alone is
-not evidence that manifests, workflows, or ownership policy were synchronized.
-
-Packaging and repository policy are intentionally manual. Adapt upstream
-changes to `pyproject.toml`, Cargo manifests and lockfiles, release workflows,
-or CODEOWNERS into the combined AISim equivalents; never copy an upstream
-publishable manifest or active workflow into the repository. The ledger lists
-these manual paths and the reason for each exception.
+Adapt an upstream AIC change by hand to the AISim location in the table, using
+`aisim` and `aisim_core` imports. Follow the repository's
+[third-party attribution rule](../../AGENTS.md#required-third-party-attribution):
+cite the upstream commit and update the notices when the change adds derived
+material. Do not restore a removed module or resource alias, and never copy an
+upstream publishable manifest or active workflow into the repository.

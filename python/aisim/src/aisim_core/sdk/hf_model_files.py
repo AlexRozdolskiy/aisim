@@ -220,6 +220,9 @@ class UrllibTransport:
             raise
 
     def _get(self, url: str, what: str) -> bytes:
+        from aisim_core.data._external_materials import show_external_materials_notice
+
+        show_external_materials_notice()
         for attempt in range(1, self.retry.attempts + 1):
             try:
                 request = urllib.request.Request(url, headers=self._headers())

@@ -358,7 +358,7 @@ def test_compiler_applies_the_measured_overhead_only_when_asked(local):
     online = prediction_to_replay_spec(
         _prediction(), execution_mode="online", cpu_overhead_endpoint="chat", cpu_overhead_host_cpu=CPU
     ).backend_deployment
-    assert online.tokenization is None and online.extra_cpu_overhead is None
+    assert (online.tokenization, online.extra_cpu_overhead) == (on.tokenization, on.extra_cpu_overhead)
 
 
 def test_caller_set_fields_win_over_the_measured_overhead(local):

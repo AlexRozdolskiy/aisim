@@ -264,6 +264,10 @@ pub(crate) struct MockEngineArgs {
     #[builder(default = "None")]
     pub state_cache: Option<StateCacheConfig>,
     #[builder(default = "None")]
+    pub trtllm_hybrid_snapshots: Option<crate::engine::TrtllmHybridSnapshotConfig>,
+    #[builder(default = "None")]
+    pub trtllm_sparse_kv_offload: Option<crate::engine::SparseKvOffloadConfig>,
+    #[builder(default = "None")]
     pub prefix_match_unit: Option<usize>,
     #[builder(default = "None")]
     pub kv_transfer_bandwidth: Option<f64>,

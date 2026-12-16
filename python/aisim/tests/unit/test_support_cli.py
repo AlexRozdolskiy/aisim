@@ -1258,7 +1258,10 @@ def test_collector_failures_keep_public_cli_exit_codes(tmp_path, monkeypatch, ca
         "resolve_run_inputs",
         fail
         if stage == "input"
-        else lambda *args: (SimpleNamespace(cells=(), options=SimpleNamespace(benchmark_points_dropped_json=None)), {}),
+        else lambda *args, **kwargs: (
+            SimpleNamespace(cells=(), options=SimpleNamespace(benchmark_points_dropped_json=None)),
+            {},
+        ),
     )
     monkeypatch.setattr(entry, "run_resolved", fail)
     command = ["onboard", "collect-fpm", "-c", str(request_path), "--output-dir", str(root), "--execute"]

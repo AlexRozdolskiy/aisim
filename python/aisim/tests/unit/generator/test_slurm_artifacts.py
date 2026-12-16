@@ -428,7 +428,7 @@ def test_benchmark_request_matches_dynamo_protocol(backend, target, version, leg
 def test_naive_cli_input_preserves_benchmark_sizing_rule(monkeypatch):
     monkeypatch.setattr(
         "aisim.generator.naive._get_system_config",
-        lambda _: {"gpus_per_node": 8, "vram_per_gpu": 192 * 1024**3},
+        lambda _, **kwargs: {"gpus_per_node": 8, "vram_per_gpu": 192 * 1024**3},
     )
     monkeypatch.setattr("aisim.generator.naive._estimate_model_weight_bytes", lambda *a, **kw: 16 * 1024**3)
     monkeypatch.setattr(

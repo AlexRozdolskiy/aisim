@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: 1
+op: nvsa
+description: Token-sparse attention workloads; geometry comes from model cases.
+common_case_values:
+  nvsa:
+    seq_lens: [128, 512, 1024, 2048, 2049, 4096, 8192, 16384, 32768, 65536, 131072]
+    prefixes: [0, 1024, 2048, 4096, 16384, 65536, 131072]
+    context_batch_sizes: [1, 2, 4, 8, 16]
+    generation_batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    max_context_tokens: 131072

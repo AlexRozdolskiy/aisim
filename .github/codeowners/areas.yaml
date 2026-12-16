@@ -16,6 +16,8 @@ areas:
       - DEVELOPMENT.md
       - LICENSE
       - THIRD_PARTY_NOTICES.md
+      - crates/core/LICENSE
+      - crates/core/THIRD_PARTY_NOTICES.md
       - README.md
       - SECURITY.md
       - CONTRIBUTING.md
@@ -112,7 +114,6 @@ areas:
       - pytest.ini
       - scripts/
       - benchmarks/
-      - tests/test_aic_sync.py
       - tests/test_cloud_agent_install.py
       - tests/test_ci_workflow_contracts.py
       - tests/test_fast_ci_policy.py
@@ -258,8 +259,6 @@ shared:
     owners: [forward-pass-engine, maintainers]
   - glob: docs/ci/aic-sync.md
     owners: [forward-pass-engine, infra, maintainers]
-  - glob: tests/test_aic_sync.py
-    owners: [infra, maintainers]
   - glob: tests/test_ci_workflow_contracts.py
     owners: [infra, maintainers]
   - glob: tests/test_pages_api_retry.py
@@ -331,6 +330,8 @@ shared:
   - glob: tests/test_recommend_mtp.py
     owners: [sweeper, maintainers]
   - glob: tests/test_recommend_prefill_intervals.py
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_tokenization.py
     owners: [sweeper, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]

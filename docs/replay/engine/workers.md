@@ -627,8 +627,8 @@ independently of the next launch. `launch` keeps the same forward-time
 estimate for a given batch. It can change which pass admits an arrival or a
 CPU-tier restore, and a pass can wait for transfers before starting. With
 [response detokenization](README.md#detokenization), a pass's outputs start
-detokenizing when vLLM returns them. Only offline replay (`--stack engine`)
-releases the outputs a rank holds, so other runners reject `launch`. Behavior
+detokenizing when vLLM returns them. Only the `engine` stack, offline or
+online, releases the outputs a rank holds, so other runners reject `launch`. Behavior
 follows `EngineCore.step_with_batch_queue` in vLLM
 [v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/engine/core.py),
 its

@@ -77,6 +77,26 @@ PUBLIC = "nvidia/aisim-data-test"
 CLEAN = {"producer_id": None, "image": None, "raw_artifact_id": None, "log_artifact_id": None, "evidence_refs": []}
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _reuse_packaged_system_specs():
+    """Only the installed specifications are constant across these temporary mirrors."""
+    from aisim_core.data import catalog, mirror
+
+    load_specs = catalog.known_system_specs
+    packaged = load_specs()
+
+    def specs(systems_dir=catalog.PACKAGED_SYSTEMS_DIR):
+        if Path(systems_dir) == catalog.PACKAGED_SYSTEMS_DIR:
+            return packaged.copy()
+        return load_specs(systems_dir)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(catalog, "known_system_specs", specs)
+        patch.setattr(mirror, "known_system_specs", specs)
+        yield
+    assert load_specs() == packaged
+
+
 def _body(model="synthetic/model-a", source="developer"):
     return E2eManifestBody(
         origin="self-collected",

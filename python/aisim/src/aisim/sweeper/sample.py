@@ -218,4 +218,6 @@ def unroll_sample(
         speculation = speculation.at_depth(sample["mtp_depth"])
     if speculation is not None:
         sample["speculation"] = speculation.model_dump(mode="json", exclude_none=True)
+    if search_space.tokenization is not None:
+        sample["tokenization"] = search_space.tokenization.model_dump(mode="json")
     return sample
