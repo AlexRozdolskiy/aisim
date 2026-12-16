@@ -862,6 +862,56 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
         _space(raw)
 
 
+def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    hardware = tmp_path / "hardware-only"
+    hardware.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", hardware)
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.19.0, previous: 0.18.0}\n")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    assert get_version_slots(_SYSTEM, "vllm", str(hardware)) is None
+
+    raw = _planner_request(planner_snapshots["known"])
+    raw["engine"].update(backend_version="0.19.0", kv_transfer={"bandwidth_gb_per_second": 50})
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"estimator_config": {"state_snapshot": {"path": str(planner_snapshots["prefill-unknown-kv"])}}},
+    )
+    for worker in raw["engine"]["workers"].values():
+        worker["timing"]["systems_paths"] = [str(hardware)]
+    [literal] = _planner_run(raw).selected_candidates
+    prediction = deepcopy(literal.prediction_config)
+    prediction["engine"]["systems_paths"] = [str(hardware)]
+    for alias in ("current", "next"):
+        raw["engine"]["backend_version"] = alias
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "0.19.0"
+        prediction["engine"]["backend_version"] = alias
+        replay = _replay(prediction)
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert replay.metrics[metric] == literal.metrics[metric] == candidate.metrics[metric]
+
+    raw["engine"]["backend_version"] = "previous"
+    with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
+        _space(raw)
+    prediction["engine"]["backend_version"] = "previous"
+    with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
+def test_snapshot_alias_with_op_level_prefill(snapshots):
+    raw = _request(snapshots["decode"], mode="disaggregated", role="decode")
+    raw["engine"].update(backend="vllm", backend_version="current")
+    [candidate] = _planner_run(raw).selected_candidates
+    estimators = candidate.config["forward_pass_estimators"]
+    current = resolve_query_version(_SYSTEM, "vllm", "current")
+    assert estimators["prefill"]["config"]["backend_version"] == current
+    assert estimators["decode"]["config"]["backend_version"] == current
+
+
 def test_unknown_hardware_takes_the_engine_and_known_regression_identity_is_pinned(planner_snapshots):
     raw = _planner_request(planner_snapshots["decode"])
     raw["engine"]["hardware"] = "b200_sxm"

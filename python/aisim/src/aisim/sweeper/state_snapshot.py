@@ -33,6 +33,7 @@ from ..config.engine import MtpDepthSearch
 
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
+_VERSION_ALIASES = ("current", "previous", "next")
 # Correction stores replay applies for each worker role; replay times each rank
 # alone, so cross-rank stores never apply.
 _REPLAY_QUERIES = {"agg": {"prefill", "decode", "mixed"}, "prefill": {"prefill"}, "decode": {"decode"}}
@@ -161,7 +162,12 @@ class SnapshotRole:
         return f"the {self.role} role's state snapshot {self.path}"
 
     def saved_spellings(self, request: dict[str, Any]) -> dict[str, Any]:
-        return spell_as_saved(self.identity, request)
+        result = spell_as_saved(self.identity, request)
+        # _pin_engine_identity validated this alias. Only the other estimator
+        # still needs to resolve it independently.
+        if request.get("backend_version") in _VERSION_ALIASES:
+            result["backend_version"] = self.identity["backend_version"]
+        return result
 
 
 def spell_as_saved(saved: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
@@ -677,6 +683,31 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
+def resolve_snapshot_version(
+    alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
+) -> str:
+    """Validate a version alias against the concrete identity of one snapshot."""
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    from .forward_pass_estimator import resolve_systems_paths
+
+    if saved in (None, UNKNOWN, alias):
+        return alias
+    # Use the requested policy. A packed snapshot only contains one system
+    # and cannot establish the fleet-wide next version.
+    slots = get_version_slots(system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True) or {}
+    if alias not in slots:
+        raise ValueError(
+            f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
+        )
+    if slots[alias] != saved:
+        raise ValueError(
+            f"engine.backend_version={alias!r} resolves to {slots[alias]!r} for {system}/{backend}, "
+            f"but the {role} snapshot records {saved!r}"
+        )
+    return saved
+
+
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
@@ -692,7 +723,24 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
-        if current is not None and str(current).strip() != version:
+        if isinstance(current, str):
+            current = current.strip()
+        if current in _VERSION_ALIASES and current != version:
+            for snapshot in snapshots:
+                controls = value["role_estimator_controls"][snapshot.role]
+                resolve_snapshot_version(
+                    current,
+                    snapshot.identity["backend_version"],
+                    system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    role=snapshot.role,
+                )
+            # A non-snapshot estimator must resolve the alias under its own
+            # policy. resolve_candidate already checks that both releases agree.
+            if _active_roles(value) - {snapshot.role for snapshot in snapshots}:
+                version = current
+        elif current is not None and current != version:
             raise _conflict(owner, "engine.backend_version", current, version)
         value["backend_version"] = version
 

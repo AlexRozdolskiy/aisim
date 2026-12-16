@@ -284,7 +284,9 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
     return None
 
 
-def get_version_slots(system: str, backend: str, systems_paths: str | list[str] | None = None) -> dict[str, str] | None:
+def get_version_slots(
+    system: str, backend: str, systems_paths: str | list[str] | None = None, *, snapshot_backed: bool = False
+) -> dict[str, str] | None:
     """Resolved slots for (system, backend): {'current': v[, 'previous': v][, 'next': v]}.
 
     Defaults-governed systems always carry 'next': the fleet's highest
@@ -306,24 +308,23 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
     entry = override_entry if override_entry is not None else (doc.get("defaults") or {}).get(backend)
     if not entry or not entry.get("current"):
         return None
-    # Slots only govern systems that actually hold data for this backend:
-    # estimate-only spec yamls (no data tree) and synthetic test systems keep
-    # the ungated behavior even though the framework defaults exist.
-    has_any_version_dir = False
+    # Regular lookups require operation data. A snapshot supplies its own
+    # timings, so the hardware YAML and version policy suffice.
     for systems_root in systems_paths:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
             continue
+        if snapshot_backed:
+            break
         try:
             with open(system_yaml_path) as f:
                 system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
             if any(True for _ in _iter_backend_version_dirs(data_dir, backend)):
-                has_any_version_dir = True
                 break
         except Exception:
             continue
-    if not has_any_version_dir:
+    else:
         return None
     slots = {"current": str(entry["current"])}
     if entry.get("previous"):
