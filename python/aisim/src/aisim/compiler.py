@@ -283,17 +283,6 @@ def _prediction_encoder(config: CorePredictionConfig, workload):
     return next(iter(pools.values()))
 
 
-def _tokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
-    tokenization = getattr(engine, "tokenization", None)
-    if tokenization is None or (tokenization.base_ms == 0 and tokenization.per_input_token_us == 0):
-        return None
-    return {
-        "workers": tokenization.workers,
-        "base_ms": tokenization.base_ms,
-        "per_input_token_ms": tokenization.per_input_token_us / 1000.0,
-    }
-
-
 def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
     extra = getattr(engine, "extra_cpu_overhead", None)
     if extra is None or not extra.active:
@@ -472,7 +461,7 @@ def _deployment(
         "deployment_mode": mode,
         "backend": engine.backend,
         "backend_version": engine.backend_version or "",
-        "tokenization": _tokenization(engine),
+        "tokenization": engine.tokenization.replay_payload() if engine.tokenization is not None else None,
         "extra_cpu_overhead": _extra_cpu_overhead(engine),
         "detokenization": _detokenization(engine),
     }

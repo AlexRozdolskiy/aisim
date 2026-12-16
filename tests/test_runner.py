@@ -3961,17 +3961,14 @@ def test_prediction_extra_cpu_overhead_exclusions_require_active_cost(mode, feat
         {"latency_ms": 1},
     ],
 )
-def test_prediction_rejects_invalid_tokenization(tokenization) -> None:
-    with pytest.raises(ValidationError):
-        _tokenization_prediction(tokenization)
-
-
-def test_recommendation_rejects_tokenization() -> None:
+def test_prediction_and_recommendation_reject_invalid_tokenization(tokenization) -> None:
     from aisim.config.engine import EngineRecommendationConfig
 
+    with pytest.raises(ValidationError):
+        _tokenization_prediction(tokenization)
     with pytest.raises(ValidationError, match="tokenization"):
         EngineRecommendationConfig.model_validate(
-            {"model": "example/model", "hardware": "h200_sxm", "tokenization": {"base_ms": 1}}
+            {"model": "example/model", "hardware": "h200_sxm", "tokenization": tokenization}
         )
 
 

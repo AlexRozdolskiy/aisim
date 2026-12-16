@@ -1651,8 +1651,11 @@ searched. Scheduler limits are not capped at the snapshot's correction grid:
 outside the observed region a fixed correction applies factor 1.0 and a
 dynamic or hybrid correction a constant recent ratio. The engine-wide values
 also apply to roles without a snapshot, and two snapshot roles must agree on
-them. A snapshot with `nextn > 0` needs `engine.nextn` set to the saved depth
-and `engine.nextn_accepted`, which a snapshot does not record.
+them. A snapshot pins the draft depth but does not record acceptance.
+For a fitted vLLM snapshot, set `engine.speculation.depth.choices` to the
+single saved depth and supply the [conditional acceptance rates](../replay/engine/speculation.md).
+Use `[0]` and an empty list of rates for an autoregressive snapshot.
+The legacy `engine.nextn` form still requires `engine.nextn_accepted` for a positive depth.
 
 The role takes every estimator control from the snapshot, so `timing` may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,
@@ -1723,7 +1726,7 @@ handled as follows:
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |
 | `deployment_limits.max_num_batched_tokens`, `max_num_seqs` | Required. The role's `max_batched_tokens` and `max_sequences` domains keep only values at most the recorded limit; an empty domain is an error. |
-| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Fixed recommendation uses `engine.nextn` (1–5 draft tokens) and requires `engine.nextn_accepted`. Depths 6–7 are prediction-only for this snapshot route. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
+| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation accepts `engine.speculation.depth.choices: [N]` with N conditional rates for depths 1–7, or `engine.nextn` with `engine.nextn_accepted` for depths 1–5. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
 
 A snapshot whose `backend_version` is unset (`null`) is rejected: save the
 deployed version or `"unknown"`. `deployment_limits.num_gpus` and

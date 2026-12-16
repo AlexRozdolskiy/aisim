@@ -115,7 +115,7 @@ note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 
 name = "Frontend tokenization cost"
 doc = "replay/engine/README.md#request-tokenization"
 cells = ["supported", "supported", "supported"]
-note = "Each worker's tokenizer servers add a fixed plus per-input-token delay."
+note = "Each worker's tokenizer servers add a fixed plus per-input-token delay. Offline engine recommendations use the same fixed settings as prediction."
 
 [[sections.rows]]
 name = "Response detokenization cost"
