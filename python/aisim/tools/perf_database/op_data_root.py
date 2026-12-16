@@ -10,23 +10,34 @@ op-latency dataset (downloaded into the data cache on first use, ``AISIM_DATA_OF
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
+from functools import cache
+from importlib.util import find_spec
 from pathlib import Path
+from runpy import run_path
 
 
-def _environment_root() -> str | None:
+@cache
+def _environment_reader() -> Callable[[], str | None]:
+    """Cache the reader and its warning state, never the environment value."""
+    src = Path(__file__).resolve().parents[2] / "src"
+    if find_spec("aisim_core") is None:
+        # A standalone checkout also supplies default_systems_path when no root is set.
+        sys.path.append(str(src))
     try:
         from aisim_core.sdk.systems_env import systems_path_from_env
-    except ImportError:
-        # The data checks also run from a checkout without AISim installed. The helper needs only the standard
-        # library, so the source tree can supply it; appended, it never shadows an installed package.
-        sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-        from aisim_core.sdk.systems_env import systems_path_from_env
-    return systems_path_from_env()
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"aisim_core.sdk", "aisim_core.sdk.systems_env"}:
+            raise
+        # An older installed package owns its import path. Load just the checkout's stdlib-only helper.
+        return run_path(str(src / "aisim_core" / "sdk" / "systems_env.py"))["systems_path_from_env"]
+    return systems_path_from_env
 
 
 def systems_root() -> Path:
     """The systems root the SDK reads by default (never a path inside the source tree)."""
-    configured = _environment_root()
+    systems_path_from_env = _environment_reader()
+    configured = systems_path_from_env()
     if configured is not None:
         if not configured:
             raise ValueError("the configured systems path is empty; unset it to use the default root")

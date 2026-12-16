@@ -263,9 +263,9 @@ default root. A literal `default` (the default operation data) and explicit cust
 precedence over the environment variable.
 
 `AISIM_SYSTEMS_PATH` replaces `AICONFIGURATOR_SYSTEMS_PATH`. AISim 0.16 is the last release that reads the old
-name. Set alone, the old name still supplies the root and each process warns once, naming the new variable. Set to
-the same value as `AISIM_SYSTEMS_PATH`, it changes nothing and there is no warning. Set to a different value, the
-run fails with an error that names both variables: unset the old one.
+name. These compatibility rules apply only when a lookup uses the environment. The old name alone supplies the
+root and triggers one `FutureWarning` per process. Setting both names to the same value produces no warning.
+If the values differ, the lookup fails with an error naming both variables. Unset the old one to resolve it.
 
 When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
 selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
@@ -343,7 +343,8 @@ window it sets both systems-path names to the composed root, replacing any inher
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
 Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
-`set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
+`set_systems_paths()`, otherwise `AISIM_SYSTEMS_PATH` (see the compatibility rules above), followed by the
+packaged hardware definitions.
 Missing YAML files fall through to the packaged definition; malformed selected YAML or a missing/invalid
 `gpu.mem_capacity` fails rather than using generic GPU memory defaults. This lookup never composes the operation
 dataset, even after an earlier `get_systems_paths()` call. Profile-based collection freezes its selected hardware in

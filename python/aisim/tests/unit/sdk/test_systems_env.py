@@ -4,7 +4,7 @@
 """``AISIM_SYSTEMS_PATH`` and the deprecated ``AICONFIGURATOR_SYSTEMS_PATH``: one rule in every reader.
 
 The same data root must be chosen, and the same numbers predicted, whether the root is named by the new variable,
-by the old one, by both, or by neither. Two names that disagree are an error everywhere.
+by the old one, by both, or by neither. Two names that disagree are an error when the environment is consulted.
 """
 
 from __future__ import annotations
@@ -195,6 +195,39 @@ def test_each_reader_refuses_two_names_that_disagree(monkeypatch, tmp_path, read
         res._names_systems_paths({})
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_explicit_roots_bypass_environment_validation(monkeypatch, tmp_path, conflict):
+    from aisim.sweeper.forward_pass_estimator import request_systems_paths
+
+    if conflict:
+        _disagree(monkeypatch, tmp_path)
+    else:
+        monkeypatch.setenv(DEPRECATED_SYSTEMS_PATH_ENV, "/old")
+    root = str(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        assert res._names_systems_paths({"systems_paths": [root]})
+        assert res._resolve_forward_pass_systems_paths((root,)) == [root]
+        assert perf_database.resolve_deployment_systems_paths(root) == [root]
+        assert request_systems_paths([root]) == (root,)
+        perf_database.set_systems_paths([root])
+        assert res._names_systems_paths({})
+        assert res._resolve_forward_pass_systems_paths(()) == [root]
+        assert perf_database.hardware_systems_paths()[0] == root
+
+
+def test_expanded_default_consults_environment_but_literal_default_does_not(monkeypatch, tmp_path):
+    from aisim_core.data import default_systems
+
+    root = str(tmp_path)
+    monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: root)
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: root)
+    new, old = _disagree(monkeypatch, tmp_path)
+    assert res._resolve_forward_pass_systems_paths(("default",)) == [root]
+    with _refuses(new, old):
+        res._resolve_forward_pass_systems_paths((root,))
+
+
 @pytest.mark.parametrize("reader", ["forward-pass roots", "deployment roots", "data tools"])
 def test_without_either_name_each_reader_uses_the_default_root(reader):
     with _warnings() as caught:
@@ -342,6 +375,14 @@ def test_the_extension_refuses_two_names_that_disagree(monkeypatch, tmp_path, en
     with _refuses(new, old) as error:
         EngineHandle(engine_spec)
     assert isinstance(error.value, ConflictingSystemsPathError)
+
+
+def test_native_probe_only_checks_for_conflicts_without_an_explicit_root(monkeypatch, tmp_path):
+    database = perf_database.get_database(SYSTEM, BACKEND, perf_database.get_latest_database_version(SYSTEM, BACKEND))
+    new, old = _disagree(monkeypatch, tmp_path)
+    EngineHandle.for_database(database, systems_path=database.systems_root)
+    with _refuses(new, old):
+        EngineHandle.for_database(database)
 
 
 def test_the_extension_and_python_share_one_warning(monkeypatch, engine_spec, linked_root):

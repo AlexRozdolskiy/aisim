@@ -1113,9 +1113,6 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     # The literal ``default`` token is an explicit request for the default tables, not an unset value.
     if any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in named or ()):
         return True
-    # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
-    if systems_path_from_env() is not None:
-        return True
     # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
     # dataset: a saved source answers these runs, and offline hosts may have none cached.
     if named:
@@ -1124,7 +1121,10 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
         from aisim_core.sdk.perf_database import explicit_systems_paths
 
         roots = explicit_systems_paths() or []
-    return bool(roots) and not _is_default_systems_roots(roots)
+    if roots and not _is_default_systems_roots(roots):
+        return True
+    # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
+    return systems_path_from_env() is not None
 
 
 def _forward_pass_config_json(
@@ -1205,23 +1205,20 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 def _resolve_forward_pass_systems_paths(
     entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
 ) -> list[str]:
-    env_root = systems_path_from_env()
-    if not entries:
-        from aisim_core.sdk import perf_database
+    from aisim_core.sdk import perf_database
 
-        # Unset roots follow the SDK's configured roots. With no override held, an environment root is used before
-        # the default dataset is composed (and, on a cold cache, fetched).
-        if env_root is not None and perf_database.explicit_systems_paths() is None:
+    if not entries:
+        entries = tuple(perf_database.explicit_systems_paths() or ())
+    # Only unset roots and their default expansion use the environment. Explicit paths and the literal
+    # ``default`` token bypass both the deprecation warning and conflict validation.
+    if not entries or _is_default_systems_roots(entries):
+        env_root = systems_path_from_env()
+        if env_root is not None:
             entries = (env_root,)
-        else:
-            if not resolve_default and perf_database.explicit_systems_paths() is None:
+        elif not entries:
+            if not resolve_default:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-    if env_root is not None and _is_default_systems_roots(entries):
-        # The default root alone is a caller's expansion of unset roots; preserve the environment's choice. A literal
-        # ``default`` is an explicit request for the default data (the sweeper keeps the token), so it never equals
-        # the root and the environment variable never replaces it.
-        entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():

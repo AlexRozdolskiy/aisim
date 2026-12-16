@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import importlib.util
-import os
 import subprocess
 import sys
 import warnings
@@ -82,23 +81,30 @@ def test_empty_environment_root_fails_without_fetching_default_data(op_data_root
 
 
 @pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])
-def test_the_data_checks_read_the_environment_root_without_aisim_installed(tmp_path, name):
-    """The cross-backend check runs from a checkout with no AISim installed and finds its data through the
-    environment. ``-S -I`` gives the tool such an interpreter: no installed packages and no ``PYTHONPATH``."""
+@pytest.mark.parametrize("older_install", [False, True])
+def test_data_checks_read_the_environment_root_without_a_current_aisim(tmp_path, monkeypatch, name, older_install):
+    """Isolate Python imports with ``-S -I``, keeping runtime settings such as the runner's LD_LIBRARY_PATH."""
+    if older_install:
+        sdk = tmp_path / "aisim_core" / "sdk"
+        sdk.mkdir(parents=True)
+        (sdk.parent / "__init__.py").touch()
+        (sdk / "__init__.py").touch()
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(name, str(tmp_path / "env"))
     script = (
         "import sys, warnings; "
-        f"sys.path.insert(0, {str(PERF_DATABASE)!r}); "
-        "warnings.simplefilter('ignore', FutureWarning); "
+        f"sys.path[:0] = [{str(PERF_DATABASE)!r}, {str(tmp_path)!r}]; "
+        "warnings.simplefilter('always', FutureWarning); "
         "import op_data_root; "
         "assert 'aisim_core' not in sys.modules; "  # importing the tool must not need the package either
+        "op_data_root.op_data_root(); "
         "print(op_data_root.op_data_root())"
     )
-    environment = {"PATH": os.environ.get("PATH", ""), name: str(tmp_path / "env")}
-    result = subprocess.run(
-        [sys.executable, "-S", "-I", "-c", script], env=environment, capture_output=True, text=True, timeout=60
-    )
+    result = subprocess.run([sys.executable, "-S", "-I", "-c", script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(tmp_path / "env" / "data")
+    assert result.stderr.count("FutureWarning:") == int(name == "AICONFIGURATOR_SYSTEMS_PATH")
 
 
 def test_prediction_gate_discovers_combos_in_the_composed_root(composed, monkeypatch):
