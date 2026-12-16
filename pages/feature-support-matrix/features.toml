@@ -115,7 +115,7 @@ note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 
 name = "Frontend tokenization cost"
 doc = "replay/engine/README.md#request-tokenization"
 cells = ["supported", "supported", "supported"]
-note = "Each worker's tokenizer servers add a fixed plus per-input-token delay."
+note = "Each worker's tokenizer servers add a fixed plus per-input-token delay. Offline engine recommendations use the same fixed settings as prediction."
 
 [[sections.rows]]
 name = "Response detokenization cost"
@@ -128,7 +128,7 @@ name = "Engine-loop launch cost"
 doc = "replay/engine/workers.md#vllm-pass-launch"
 # SGLang's host loop leaves the scheduler thread's batch-level CPU work uncharged.
 cells = ["limited", "not_supported", "not_supported"]
-note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling in offline replay. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
+note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling on the engine stack. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
 
 [[sections.rows]]
 name = "Serial batch-selection cost"
@@ -208,6 +208,14 @@ doc = "replay/engine/kv-cache.md#g3-offload"
 cells = ["limited", "not_supported", "not_supported", "na", "na", "na"]
 note = "Same g3_offload limits as G3 local."
 
+[[sections.rows]]
+name = "External KV manager"
+detail = "LMCache through vLLM's KV connector"
+doc = "replay/engine/README.md#kv-connector"
+# config/engine.py _validate_prediction_kv_connector; sweeper/replay.py requires online execution.
+cells = ["limited", "not_supported", "not_supported", "not_supported", "na", "na"]
+note = "engine.kv_connector puts a real LMCache worker behind each rank of an aggregated vLLM worker, with any replica count and attention DP: lookups, loads and saves take their real time, so it needs prefix caching and predict --online on the engine stack. No P/D, speculation, host_offload, g3_offload, kvcr, state_cache, scheduler.launch, pipeline or context parallelism, or recommend; saves of generated tokens are not modeled."
+
 [[sections]]
 id = "routing"
 title = "KV transfer and routing"
@@ -245,6 +253,13 @@ name = "Multi-turn sessions"
 doc = "replay/workloads.md#synthetic-session-source"
 cells = ["supported", "supported", "supported"]
 note = "Think time between turns."
+
+[[sections.rows]]
+name = "Online (wall-clock) replay"
+doc = "reference/cli.md#choose-an-execution-stack"
+# runner.py supported_execution_modes; offline-only gates in compiler.py, runner.py and sweeper/replay.py.
+cells = ["limited", "limited", "limited"]
+note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, telemetry capture, AIPerf metric objectives or agentic G2; recommend is always offline."
 
 [[sections.rows]]
 name = "Vision-language on the language worker"
@@ -309,7 +324,7 @@ title = "Deployment search"
 name = "Configuration search (recommend)"
 doc = "sweeper/README.md"
 cells = ["supported", "supported", "supported"]
-note = "Ranks candidates under a GPU budget and SLA. Native request replay also supports AIPerf avg, p50, p75, p90, p95 and p99 objectives and optional strict constraints."
+note = "vLLM and SGLang can search MTP depth with a conditional acceptance curve and a disabled baseline. Ranks candidates under a GPU budget and SLA. Native request replay also supports AIPerf avg, p50, p75, p90, p95 and p99 objectives and optional strict constraints."
 
 [[sections.rows]]
 name = "Dynamo deployment generation"

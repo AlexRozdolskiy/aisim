@@ -58,8 +58,8 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off) | Rejected | Recurrent-state block; see [state cache](#state-cache). |
-| `prefix_match_unit` | Unset | Rejected | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
+| `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
 role block size is absent or `null`, the deployment generator omits `--block-size`
@@ -306,8 +306,11 @@ the host only after repeated hits, so the device pool alone bounds the cached
 SWA pages.
 
 `auto` sizes the pool as SGLang's `cap` mode does: four tails per running
-request (`max_sequences`). It applies to a checkpoint whose bundled or local
-config has architecture `DeepseekV4ForCausalLM` or `DeepseekV41ForCausalLM`.
+request (`max_sequences`). It applies to a supported model or a local model
+directory whose config has architecture `DeepseekV4ForCausalLM` or
+`DeepseekV41ForCausalLM`. For a supported model, AISim reads the config from its
+data cache and downloads it on the first run; when it can do neither, as in an
+offline run before `aisim data fetch --category model-config`, `auto` is off.
 Set a number to match a server that sized its SWA pool another way (for
 `swa_full_tokens_ratio`, the pool's tokens beyond 384 per running request,
 divided by 384), or `null` to match full KV at any page. These are modeling
@@ -931,6 +934,7 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 | Knob | Default | Rules |
 |---|---|---|
 | `state_cache.bytes_per_request` | Inferred | State bytes per request per rank. When set, `block_size` and numeric `bytes_per_token` must also be set. |
+| `state_cache.max_state_slots` | Unset | Lower-level Rust `EngineConfig` only (not replay YAML). Required positive capacity for TRT-LLM's independent state pool, including active states, intermediate-promotion scratch and cached snapshots; rejected for vLLM, which continues to use the shared pool. |
 | `state_cache.num_speculative_states` | Unset | Explicit full-state scratch copies per request. Must match the draft depth, from positive `nextn` or `engine.speculation`. Requires numeric state bytes and token geometry. Under MTP it also applies vLLM's [EAGLE block drop](speculation.md#prefix-caching) to state lookups. |
 | `state_cache.prefill_checkpoint` | `false` | vLLM's internal prefill checkpoint; see [below](#opt-in-align-rules). Needs `prefix_match_unit` equal to `block_size`. |
 | `state_cache.junction_checkpoints` | `false` | vLLM v0.29.0's shared-prefix junction states; see [below](#opt-in-align-rules). Needs an explicit `prefix_match_unit`. |
@@ -942,6 +946,15 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 
 `state_cache: {}` infers Kimi K3 geometry from the model. `block_size` is then
 a requested page size (default 64) that is enlarged to fit one state per layer.
+An MTP depth recommendation resolves this geometry separately for each topology
+before excluding shapes for insufficient capacity. With a fixed block count,
+the token capacity is the remaining block count after reserving one request's
+state and any explicit speculative scratch copies, multiplied by the resolved
+page size. A topology remains
+eligible when at least one searched depth and page size holds the requested
+context length; Replay still checks each selected candidate's exact geometry.
+Inferred logarithmic page-size domains defer capacity pruning to that candidate
+check, because resolving just the endpoints could exclude a valid interior size.
 For example, TP8 with FP8 KV and `block_size: 128` resolves to 1536-token blocks
 of 13824 bytes per token. The same estimate is available in the SDK:
 
@@ -950,6 +963,18 @@ from aisim_core.sdk import estimate_state_cache
 
 state = estimate_state_cache("moonshotai/Kimi-K3", tp_size=8, kvcache_quant_mode="fp8", block_size=128)
 ```
+
+With `parallelism.decode_context` above 1, `block_size` is the logical block.
+vLLM widens the page by the decode CP width, so each rank stores
+`block_size / decode_context` of a block's tokens. The inferred
+`bytes_per_token` is then the rank's rate, and a state pads to the rank's page.
+`block_size` must be a multiple of 16 tokens on every rank. For example, TP8
+with FP8 KV, `decode_context: 8` and `block_size: 12288` resolves to 1,728
+bytes per token and a 61,046,784-byte state: the bytes of a 1,536-token block
+without decode CP. A numeric `bytes_per_token` is already the rank's rate. The
+SDK takes the width as `dcp_size`; its input and returned `block_size` are both
+logical token counts. When omitted, the requested size is 64 tokens per rank,
+or `64 * dcp_size` logical tokens, before enlargement to fit a state.
 
 Kimi K3.1 requires explicit state accounting at the native Replay entry point,
 including fixed-capacity configurations and saved estimators. Supply manual
@@ -1077,6 +1102,59 @@ for requests without speculative decoding. A
 and decode workers. Aggregated workers use the computed count for a state hit
 and scheduler steps for their working-state copies.
 
+### Default estimate for Kimi K3
+
+Native Replay refuses Kimi K3 without request-state geometry, because token KV
+capacity does not hold the KDA state. `aisim predict` therefore sizes the state
+itself when a Kimi K3 configuration sets no `state_cache` and the selected runner
+opts into compiler sizing. The native engine opts in; optional runners retain
+ownership of missing geometry unless they separately opt in through
+[`uses_compiler_state_cache_estimate`](../../adapters/runner-abi.md#capabilities).
+Supporting explicit state-cache geometry alone does not enable the estimate.
+The result is the one `state_cache: {}` resolves,
+and the same rules apply, such as fixed capacity. The prediction then:
+
+- prints a warning that names the estimated bytes per request per rank and the
+  blocks they take;
+- reports the geometry in `prediction.json` under `state_cache.<role>`, with
+  `source: default_estimate` and the warning text. An authored `state_cache: {}`
+  reports `source: inferred`, and authored bytes report `source: overridden`.
+
+For a fixed `capacity.bytes` pool with automatic token geometry, explicitly set
+`state_cache: {}`. Without it, initial configuration validation requires numeric
+`block_size` and `bytes_per_token` before the compiler can add the default state
+estimate.
+
+The estimate comes from the checkpoint and vLLM's allocation rules, not from a
+measurement of the deployment. The published Example A timing-only FPM profile
+does not record the state an engine allocated. Other FPM profiles can record
+grouped state-cache geometry in their resources, which Replay uses instead of
+this estimate. Treat results that use the estimate and depend on cache capacity,
+such as the admitted concurrency of a full pool, as unverified. To replace the
+estimate, read the state allocation from the running
+engine and set `state_cache.bytes_per_request` with numeric `block_size` and
+`bytes_per_token`. Please contribute a measured allocation, with the deployment
+it came from, through an AISim issue or pull request
+([contributing](../../../CONTRIBUTING.md)), so that AISim can publish it with
+the profile.
+
+`fallback_policy` selects the timing estimator. It does not govern this memory
+estimate, which also applies under `fallback_policy: deny`.
+
+The default applies to the vLLM backend with the default timing model. A role
+whose effective `estimator_config.state_snapshot` restores an FPM profile keeps
+that profile's cache geometry. In P/D, if only one role restores an FPM profile,
+adding the default estimate to its peer fails validation: `state_cache` must be
+set on both prefill and decode workers. Automatic estimation does not bridge
+this mixed case; configure a supported, compatible cache layout for both roles.
+Other eligible roles use the estimate. Kimi K3.1, another backend, a
+configuration with `engine.fpm_profile` (the profile's memory resources decide),
+and `aisim recommend` keep the existing native checks and geometry requirements.
+Fixed and polynomial timing skip checkpoint-based state validation and the
+default estimate; they retain their existing cache behavior, including a
+token-only cache when no state geometry is configured. A configuration that the
+estimate cannot size reports the rule it does not meet.
+
 ### State pool from recorded runtime memory
 
 An `fpm_profile` of `engine.ais_perf_model` whose deployment records `resources.runtime_memory`
@@ -1169,10 +1247,10 @@ boundary and the checkpoint, which becomes the request's state there, as the
 state a prefill worker hands to a decode worker does. G1 also caches the window
 at that boundary when it has room, so a later request resumes there from G1.
 
-vLLM has sliding-window groups from v0.32.0 on, so a rank-local pool that
-offloads a sliding-window state follows the `offloading_v0_32`
-[profile](#connector-profiles), whether `connector` names it or keeps its
-default. `simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
+vLLM has sliding-window groups from v0.32.0 on. For rank-local sliding-window
+G2, both `offloading_v0_24` (the default) and `offloading_v0_32` follow the
+[v0.32 offloading rules](#g2-connector-profiles).
+`simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
 keeps sliding-window groups too, but replay does not model how it stores them
 block by block. Blocks and checkpoints are ranked when their store starts. A finishing request offers a cohort it could not store
 earlier and re-ranks what it stored, offered or loaded, each checkpoint just
@@ -1206,10 +1284,12 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
-[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
-`host_offload.connector` other than `offloading_v0_24`, and speculative
-sub-block matching without an explicit full-state scratch count.
+For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
+
+Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
+[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or
+`simple_cpu_v0_32`, and speculative sub-block matching without an explicit
+full-state scratch count.
 
 ## Other cache modes
 

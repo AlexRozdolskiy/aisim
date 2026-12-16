@@ -133,7 +133,7 @@
   },
   "trace_classifier_sha256": "0de9cde8986c9eebe1cdb8dbc94d1d0235cac103cf20ece685d645fc0fed0848",
   "variability_sha256": "46acbff362c7804b6af46f6e956f438c6bbc6c0d8d73d24c06f66272125ec1b5",
-  "allreduce_profile_sha256": "9e64b11d18c4e8d48c304e7bd6cb61bcd87085b1778670c657749f57e733b2d5",
+  "allreduce_profile_sha256": "3562f03a2c81f6aa69353a58064a59e4fb5d63cb833bd63a930e7b9a6754654c",
   "source_curve_sha256": "fc5123cc904004b6b397d1a317d7f57967dbd2ef3175a57915936c1196d65afc",
   "calibration_code_base": "bb63046bc696",
   "standalone_collection_job": 2587947,

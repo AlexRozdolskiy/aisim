@@ -31,6 +31,61 @@ pub(super) fn dispatch_failure(error: anyhow::Error, abort: anyhow::Result<()>) 
     }
 }
 
+/// Paces a replay by the wall clock: the run reaches virtual time `t` no
+/// earlier than `t` after it started.
+#[derive(Default)]
+pub(crate) struct WallClock {
+    /// Unset until the run starts.
+    origin: Option<std::time::Instant>,
+    max_lag_ms: f64,
+}
+
+impl WallClock {
+    /// Start the clock with the run, not with building its engines.
+    pub(crate) fn start(&mut self) -> std::time::Instant {
+        *self.origin.insert(std::time::Instant::now())
+    }
+
+    /// Sleep until the wall clock reaches virtual time `at_ms`.
+    pub(crate) fn wait_until(&mut self, at_ms: f64) {
+        let Some(origin) = self.origin else {
+            return;
+        };
+        let elapsed_ms = || origin.elapsed().as_secs_f64() * 1_000.0;
+        let early_ms = at_ms - elapsed_ms();
+        if early_ms > 0.0 {
+            // A wait too long for a `Duration` is as long as one can be.
+            std::thread::sleep(
+                std::time::Duration::try_from_secs_f64(early_ms / 1_000.0)
+                    .unwrap_or(std::time::Duration::MAX),
+            );
+        }
+        // A sleep can end late too, so the lag is read after it.
+        self.max_lag_ms = self.max_lag_ms.max(elapsed_ms() - at_ms);
+    }
+
+    /// The longest the run reached a virtual time after the wall clock did.
+    pub(crate) fn max_lag_ms(&self) -> f64 {
+        self.max_lag_ms
+    }
+}
+
+/// Lag at or below this is timer and scheduling noise.
+const WALL_CLOCK_LAG_WARNING_MS: f64 = 5.0;
+
+/// Say when a wall-clock run could not keep up. Events keep their virtual
+/// times, but real I/O that a late event starts ends that much later, which
+/// its pass and every pass after it report.
+pub(super) fn warn_of_wall_clock_lag(clock: &WallClock) {
+    let max_lag_ms = clock.max_lag_ms();
+    if max_lag_ms > WALL_CLOCK_LAG_WARNING_MS {
+        tracing::warn!(
+            max_lag_ms,
+            "wall-clock replay fell behind the wall clock; times after real I/O include the delay"
+        );
+    }
+}
+
 /// Result of advancing a replay runtime to its next settled semantic boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ReplayStepOutcome {

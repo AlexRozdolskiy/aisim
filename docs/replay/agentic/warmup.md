@@ -94,11 +94,11 @@ it remains resident on every worker.
 Weka, Agentic Mooncake, and agentic Dynamo trace inputs use this same offline
 path. Reading a Dynamo trace does not require the Dynamo integration. Agentic
 TensorRT-LLM, G3 offload outside
-[its scope](../engine/kv-cache.md#g3-offload), G2 offload with speculation
-other than those MTP cases, and online P/D
-are rejected;
+[its scope](../engine/kv-cache.md#g3-offload), and G2 offload with speculation
+other than those MTP cases are rejected;
 the built-in runner does not silently change the requested configuration.
-Dynamo-owned routing and online integration require separate downstream
+An online run on the engine stack is the same replay paced by the wall clock.
+Dynamo-owned routing and its online integration require separate downstream
 qualification.
 
 `agentic_phases` records per-lane completion, request phase/source identity,
@@ -188,12 +188,13 @@ These APIs reuse the existing dependency executor and runtime feedback contract.
 Set `traffic.load.agentic_warmup_policy: live_trajectory_v1` together with
 `agentic_warmup: true` and `agentic_profile`. Finite warmup without a continuous
 profile is not supported by this policy, because shared-cursor lane recycling
-belongs to profile orchestration. The CLI requires offline execution and a
-stack that advertises `supports_agentic_live_warmup`, such as `--stack engine`,
-and rejects a stack without that capability before it removes any output
-or estimates resources. SDK integrations need that capability and the new native JSON field;
-passing only the warmup boolean is not equivalent. Existing configuration
-serialization and seed sampling remain unchanged when the policy is omitted.
+belongs to profile orchestration. The CLI requires a stack that advertises
+`supports_agentic_live_warmup`, such as `--stack engine`, and rejects a stack
+without that capability before it removes any output or estimates resources.
+The engine stack runs the policy offline and with `predict --online`. SDK
+integrations need that capability and the new native JSON field; passing only
+the warmup boolean is not equivalent. Existing configuration serialization and
+seed sampling remain unchanged when the policy is omitted.
 
 The policy follows the accelerated request-count warmup contract in
 [AIPerf `754356e9`](https://github.com/SemiAnalysisAI/aiperf/blob/754356e9a39acc6cc6afb242d123bb57c3fb6f75/src/aiperf/timing/strategies/agentic_replay.py):
@@ -267,7 +268,8 @@ warmup when no cache-pressure warmup is configured, as in its
 ([`agentic_replay.py`](https://github.com/ai-dynamo/aiperf/blob/bb79be22fdc8ce7860e7b81eda1e7765474d568c/src/aiperf/timing/strategies/agentic_replay.py),
 `_execute_warmup` and `_capped_warmup_lead_ms`, Apache-2.0). It requires
 `agentic_warmup: true`; a continuous profile is optional. SDK integrations need
-the explicit `supports_agentic_primers_only` capability.
+the explicit `supports_agentic_primers_only` capability. The engine stack runs
+the policy offline and with `predict --online`.
 
 1. Primers are timed as in step 1 of the live policy: leads are divided by
    `speedup`, capped at `agentic_profile.global_idle_cap_seconds` (10 s without

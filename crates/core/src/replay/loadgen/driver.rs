@@ -2259,7 +2259,7 @@ impl WorkloadDriver {
                         priority: source.priority,
                         strict_priority: source.strict_priority,
                         policy_class: source.policy_class.clone(),
-                        synthetic_session_id: false,
+                        synthetic_session_id: source.synthetic_session_id,
                         images: Vec::new(),
                         deterministic_request_id: Some(snapshot.request_uuid(source_index)?),
                     }],
@@ -3065,7 +3065,11 @@ impl WorkloadDriver {
                 .zip(turn.play_id.as_ref())
                 .map(|(request_id, _play_id)| ReplayRequestContext {
                     authored_id: request_id.clone(),
-                    session_id: (!turn.synthetic_session_id).then(|| session.session_id.clone()),
+                    // Snapshot placement uses the generated conversation ID even
+                    // when the source supplied no session evidence for telemetry.
+                    session_id: (!turn.synthetic_session_id
+                        || matches!(turn.prompt_tokens, PromptTokens::Snapshot { .. }))
+                    .then(|| session.session_id.clone()),
                     turn_index: None,
                     metadata: if live_warmup {
                         serde_json::json!({"agentic_phase": "warmup"})

@@ -5,7 +5,7 @@
 
 import json
 import os
-from importlib.util import find_spec
+from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import pytest
@@ -21,6 +21,19 @@ try:
     _sweeper_available = find_spec("aisim.sweeper.config") is not None
 except ModuleNotFoundError:
     _sweeper_available = False
+
+# Tests that need a model configuration AISim does not distribute are skipped when it is not supplied. The hooks
+# and the fixture live with the package tests; pytest registers them here by name.
+_private_configs = Path(__file__).parents[1] / "python/aisim/tests/private_configs.py"
+if _core_available and _private_configs.is_file():
+    _spec = spec_from_file_location("aisim_private_test_configs", _private_configs)
+    _module = module_from_spec(_spec)
+    _spec.loader.exec_module(_module)
+    _private_configs_are_not_downloaded = _module._private_configs_are_not_downloaded
+    needs_model_config = _module.needs_model_config
+    pytest_make_collect_report = _module.pytest_make_collect_report
+    pytest_runtest_call = _module.pytest_runtest_call
+    pytest_runtest_setup = _module.pytest_runtest_setup
 
 collect_ignore = []
 if not _core_available:

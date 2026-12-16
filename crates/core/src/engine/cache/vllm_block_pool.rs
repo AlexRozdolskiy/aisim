@@ -1326,7 +1326,7 @@ impl VllmBlockPool {
     }
 
     pub(crate) fn can_attach_source_reuse_dependency(&self, copies: &[BlockCopyId]) -> bool {
-        let mut unique = FxHashSet::default();
+        let mut unique = FxHashSet::with_capacity_and_hasher(copies.len(), Default::default());
         copies.iter().all(|id| {
             unique.insert(*id)
                 && self.copies.contains_key(*id)
@@ -2874,6 +2874,7 @@ mod tests {
         assert!(pool.cache_private(source_id, 7));
         let dependency = SourceReuseDependency::from_adapter_id(41);
         assert!(pool.can_attach_source_reuse_dependency(&[source_id]));
+        assert!(!pool.can_attach_source_reuse_dependency(&[source_id, source_id]));
         pool.attach_source_reuse_dependency(&[source_id], dependency);
         assert!(pool.is_source_reuse_dependency_pending(dependency));
 

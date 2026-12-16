@@ -181,7 +181,11 @@ def _collection_controls(cells, deployment, probe_environment=()):
 def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, Any]):
     from collector.fpm_forward.repeatability import load_repeatability_deployment, load_repeatability_source
     from collector.fpm_forward.runtime_instrumentation import contained_file
-    from collector.fpm_forward.runtime_probe import validate_collection_probe_launch
+    from collector.fpm_forward.runtime_probe import (
+        LAUNCH_SCHEMA,
+        probe_node_layout,
+        validate_collection_probe_launch,
+    )
 
     path, saved, plan_bytes = _read(binding["plan"], plan=True)
     if path.name != "collection-plan.json":
@@ -220,6 +224,18 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     compared_cells, compared_deployment, controls = _collection_controls(
         plan.cells, deployment, launch["deployment"].get("extra_env") or ()
     )
+    # Source identity was checked above; deployment/control differences are
+    # reported below. Recover placement from the verified accepted evidence,
+    # including for archived plans that predate the context field.
+    total_gpus = cells[0].topology.total_gpus
+    source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+    placement = probe_node_layout(source["provenance"], source_root, total_gpus)
+    spec = plan.system_spec
+    if spec is None:
+        # Plan preflight precedes any collection attempt. Check its frozen
+        # settings against accepted placement here; completed binding verification
+        # must separately compare the attempt's retained render with that probe.
+        spec = {"node": {"num_gpus_per_node": placement["gpus_per_node"]}}
     validate_collection_probe_launch(
         launch,
         bundle,
@@ -232,6 +248,13 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
         profile=plan.fpm_profile,
         generator_overrides=compared_deployment,
         phases=tuple(cell.workload_kind for cell in plan.cells),
+        system_spec=spec,
+        probe_context={
+            "schema_version": LAUNCH_SCHEMA,
+            "launch": launch,
+            "bundle_sha256": bundle.sha256,
+            "node_layout": placement,
+        },
     )
     reviewed = {
         "accepted_bundle_sha256": source["provenance"]["bundle_sha256"],
@@ -347,6 +370,7 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
     from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
     from collector.fpm_forward.runtime_observations import validate_observation_phase
+    from collector.fpm_forward.runtime_probe import probe_node_layout
 
     from .runtime import _resource_values, as_saved_resources, prefix_caching_evidence, runtime_probe_manifest
 
@@ -393,6 +417,12 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             )
             if result["provenance"]["bundle_sha256"] != bundle.sha256:
                 raise ValueError("runtime observation bundle differs from the frozen plan")
+            total_gpus = cell.topology.total_gpus
+            source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+            if probe_node_layout(result["provenance"], index.parent, total_gpus) != probe_node_layout(
+                source["provenance"], source_root, total_gpus
+            ):
+                raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
             entry = document["configurations"][plan.runtime_configuration]
             attempt = next(value for value in entry["attempts"] if value["attempt_id"] == binding["attempt_id"])
             recorded = attempt["phases"][phase]

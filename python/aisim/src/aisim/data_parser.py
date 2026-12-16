@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 SUPPORTED_CATEGORIES = ("op-latency", "fpm", "e2e", "eval")
-#: Not a dataset category: the config.json files of Hugging Face models AISim does not bundle.
+#: Not a dataset category: the config.json files of Hugging Face models. AISim distributes none of them.
 MODEL_CONFIG_CATEGORY = "model-config"
 PURPOSES = ("prediction", "validation", "results", "full-evidence")
 # Library entry purposes that hold the data a predictor reads, per category.

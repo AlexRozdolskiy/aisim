@@ -6,6 +6,10 @@
 This is an offline inventory/integrity check, not license approval or automatic
 inference of a file's origin. Unknown pre-existing files remain visible under a
 frozen, byte-addressed baseline; additions and changes cannot use that exception.
+
+AISim distributes no model configuration, so the current inventory is empty and
+any model configuration found in the source tree or a wheel is an error. The
+entry checks remain for historical sources, which pass their own inventory.
 """
 
 from __future__ import annotations
@@ -29,7 +33,6 @@ INVENTORY = Path("scripts/ci/bundled_configs.json")
 BASELINE = Path(__file__).with_name("bundled_config_legacy.json")
 # Changes to this frozen exception set require an explicit checker/policy review.
 BASELINE_SHA256 = "5d88f361eba4d2e6a33a9fc5f5f6e1e2c1e45dca8fd4d39a7d0d69b412e3eafe"
-CONFIG_PREFIX = "aisim_core/model_configs/"
 CONFIG_SUFFIXES = {".json", ".yaml", ".yml", ".toml"}
 FIELDS = ("dependency_type", "name", "version", "spdx_license")
 
@@ -212,8 +215,6 @@ def source_configs(root: Path, declared: dict[str, dict]) -> dict[str, bytes]:
                 if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
                     raise InventoryError(f"configuration must be a regular in-tree file: {name}")
                 result[name] = data
-    if not any(name.startswith(CONFIG_PREFIX) for name in result):
-        raise InventoryError("model configuration source directory is missing or empty")
     return result
 
 

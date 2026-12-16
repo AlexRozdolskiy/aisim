@@ -39,6 +39,7 @@ pub struct StateSpaceTable {
     mamba2_sources: Vec<PerfSource>,
     gdn_sources: Vec<PerfSource>,
     kda_sources: Vec<PerfSource>,
+    gdp_sources: Vec<PerfSource>,
     /// Which backend-specific physical GDN kernel labels this
     /// (backend, version) persists in place of the logical modeling names
     /// (see [`GdnAliasProfile`]).
@@ -52,6 +53,7 @@ pub struct StateSpaceTable {
     mamba2: OnceLock<Result<Mamba2Grids, AicError>>,
     gdn: OnceLock<Result<GdnGrids, AicError>>,
     kda: OnceLock<Result<KdaGrids, AicError>>,
+    gdp: OnceLock<Result<GdpGrids, AicError>>,
 }
 
 /// The physical GDN kernel labels a backend persists in place of the
@@ -169,6 +171,24 @@ struct KdaGrids {
     by_keys: BTreeMap<KdaKey, PreparedGrid>,
 }
 
+struct GdpGrids {
+    by_keys: BTreeMap<GdpKey, PreparedGrid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GdpKey {
+    kernel_source: String,
+    phase: String,
+    d_model: u32,
+    d_conv: u32,
+    num_heads: u32,
+    num_groups: u32,
+    head_v_dim: u32,
+    head_k_dim: u32,
+    num_householder: u32,
+    write_intermediate_state: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Mamba2Key {
     /// Kernel routine name (e.g. `causal_conv1d_fn` /
@@ -251,11 +271,13 @@ impl StateSpaceTable {
         let mamba2_sources = resolver.sources_for("mamba2_perf.parquet", &data_root)?;
         let gdn_sources = resolver.sources_for("gdn_perf.parquet", &data_root)?;
         let kda_sources = resolver.sources_for("kda_perf.parquet", &data_root)?;
+        let gdp_sources = resolver.sources_for("gdp_perf.parquet", &data_root)?;
         Ok(Self {
             data_root,
             mamba2_sources,
             gdn_sources,
             kda_sources,
+            gdp_sources,
             gdn_alias_profile: GdnAliasProfile::for_backend_version(backend, version),
             // Mirror sglang's `is_sm100_supported` (utils/common.py @ pinned
             // v0.5.14 clone): device capability major EXACTLY 10, so sm
@@ -265,6 +287,7 @@ impl StateSpaceTable {
             mamba2: OnceLock::new(),
             gdn: OnceLock::new(),
             kda: OnceLock::new(),
+            gdp: OnceLock::new(),
         })
     }
 
@@ -540,6 +563,57 @@ impl StateSpaceTable {
     fn load_kda(&self) -> Result<&KdaGrids, AicError> {
         let cell = self.kda.get_or_init(|| load_kda_parquet(&self.kda_sources));
         cell.as_ref().map_err(clone_err)
+    }
+
+    fn load_gdp(&self) -> Result<&GdpGrids, AicError> {
+        self.gdp
+            .get_or_init(|| load_gdp_parquet(&self.gdp_sources))
+            .as_ref()
+            .map_err(clone_err)
+    }
+
+    pub fn gdp_has_kernel(
+        &self,
+        kernel_source: &str,
+        phase: &str,
+        write_intermediate_state: bool,
+    ) -> Result<bool, AicError> {
+        if !self.gdp_sources.iter().any(|source| source.path().exists()) {
+            return Ok(false);
+        }
+        let grids = self.load_gdp()?;
+        Ok(grids.by_keys.keys().any(|key| {
+            key.kernel_source == kernel_source
+                && key.phase == phase
+                && key.write_intermediate_state == write_intermediate_state
+        }))
+    }
+
+    pub fn query_gdp(
+        &self,
+        op: &crate::operators::GdpOp,
+        batch_size: u32,
+        seq_len: u32,
+        sol: &dyn Fn(f64, f64) -> f64,
+    ) -> Result<LeafValue, AicError> {
+        let key = GdpKey {
+            kernel_source: op.kernel_source.clone(),
+            phase: op.phase.clone(),
+            d_model: op.d_model,
+            d_conv: op.d_conv,
+            num_heads: op.num_heads,
+            num_groups: op.num_groups,
+            head_v_dim: op.head_v_dim,
+            head_k_dim: op.head_k_dim,
+            num_householder: op.num_householder,
+            write_intermediate_state: op.write_intermediate_state,
+        };
+        let node = self
+            .load_gdp()?
+            .by_keys
+            .get(&key)
+            .ok_or_else(|| missing("GDP", &self.data_root, format!("{key:?}")))?;
+        engine_query(node, &op.phase, batch_size, seq_len, sol)
     }
 
     /// Whether the loaded KDA table holds any verify-phase rows for
@@ -895,14 +969,102 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
     })
 }
 
-/// Load the KDA table from an ordered, priority-sorted source list. Same
+fn invalid_data(err: AicError) -> AicError {
+    match err {
+        AicError::InvalidPerfData(msg) => AicError::InvalidPerfData(msg),
+        other => AicError::InvalidPerfData(other.to_string()),
+    }
+}
+
+/// Load the GDP table from an ordered, priority-sorted source list. Same
 /// first-wins-across-sources + missing-file-skip semantics as
-/// [`load_gdn_parquet`], and the same column layout as `gdn_perf.parquet`.
-/// Unlike GDN there is NO kernel-source normalization on load (Python
-/// `load_kda_data` keeps the recorded name; SOL-side aliasing lives in the
-/// operator's byte model only). "context" AND "verify" rows nest
-/// `[batch][seq]` (`seq_len` carries the per-request draft-token count for
-/// verify rows); "generation" rows nest `[batch]` only.
+fn load_gdp_parquet(sources: &[PerfSource]) -> Result<GdpGrids, AicError> {
+    let mut by_keys: BTreeMap<GdpKey, Node> = BTreeMap::new();
+    for source in sources {
+        if !source.path().exists() {
+            continue;
+        }
+        let reader = PerfReader::open(source.path()).map_err(invalid_data)?;
+        let kernel_source = reader.col("kernel_source").map_err(invalid_data)?;
+        let phase = reader.col("phase").map_err(invalid_data)?;
+        let batch = reader.col("batch_size").map_err(invalid_data)?;
+        let seq = reader.col("seq_len").map_err(invalid_data)?;
+        let width = reader.col_optional("verify_width");
+        let intermediate = reader.col_optional("write_intermediate_state");
+        let d_model = reader.col("d_model").map_err(invalid_data)?;
+        let d_conv = reader.col("d_conv").map_err(invalid_data)?;
+        let heads = reader.col("num_heads").map_err(invalid_data)?;
+        let groups = reader.col("num_groups").map_err(invalid_data)?;
+        let v_dim = reader.col("head_v_dim").map_err(invalid_data)?;
+        let k_dim = reader.col("head_k_dim").map_err(invalid_data)?;
+        let householder = reader.col("num_householder").map_err(invalid_data)?;
+        let latency = reader.col("latency").map_err(invalid_data)?;
+        let power = reader.col_optional("power");
+        for row in reader.rows().map_err(invalid_data)? {
+            let row = row.map_err(invalid_data)?;
+            if !kernel_source_ok(source.kernel_sources(), Some(kernel_source), &row)
+                .map_err(invalid_data)?
+            {
+                continue;
+            }
+            let phase = row.str_owned(phase).map_err(invalid_data)?;
+            let write_intermediate_state = match intermediate {
+                Some(col) => row.bool_strict(col).map_err(invalid_data)?,
+                None if phase != "verify" => false,
+                None => {
+                    return Err(AicError::InvalidPerfData(
+                        "GDP verify rows require write_intermediate_state".into(),
+                    ));
+                }
+            };
+            let key = GdpKey {
+                kernel_source: row.str_owned(kernel_source).map_err(invalid_data)?,
+                phase: phase.clone(),
+                d_model: row.u32(d_model).map_err(invalid_data)?,
+                d_conv: row.u32(d_conv).map_err(invalid_data)?,
+                num_heads: row.u32(heads).map_err(invalid_data)?,
+                num_groups: row.u32(groups).map_err(invalid_data)?,
+                head_v_dim: row.u32(v_dim).map_err(invalid_data)?,
+                head_k_dim: row.u32(k_dim).map_err(invalid_data)?,
+                num_householder: row.u32(householder).map_err(invalid_data)?,
+                write_intermediate_state,
+            };
+            let leaf = LeafValue::with_power(
+                row.f64(latency).map_err(invalid_data)?,
+                row.f64_optional(power)
+                    .map_err(invalid_data)?
+                    .unwrap_or(0.0),
+            );
+            let node = by_keys.entry(key).or_insert_with(Node::branch);
+            let batch = row.u32(batch).map_err(invalid_data)?;
+            match phase.as_str() {
+                "context" => {
+                    insert_first_wins(node, &[batch, row.u32(seq).map_err(invalid_data)?], leaf)
+                }
+                "verify" => {
+                    let col = width.ok_or_else(|| {
+                        AicError::InvalidPerfData("GDP verify rows require verify_width".into())
+                    })?;
+                    insert_first_wins(node, &[batch, row.u32(col).map_err(invalid_data)?], leaf)
+                }
+                "generation" => insert_first_wins(node, &[batch], leaf),
+                _ => {
+                    return Err(AicError::InvalidPerfData(format!(
+                        "invalid GDP phase {phase:?}"
+                    )));
+                }
+            }
+        }
+    }
+    if by_keys.is_empty() {
+        return Err(AicError::PerfDatabase("no GDP rows loaded".into()));
+    }
+    Ok(GdpGrids {
+        by_keys: prepare_nodes(by_keys),
+    })
+}
+
+/// KDA uses `[batch][seq]` for context and verify and `[batch]` for generation.
 fn load_kda_parquet(sources: &[PerfSource]) -> Result<KdaGrids, AicError> {
     let mut by_keys: BTreeMap<KdaKey, Node> = BTreeMap::new();
     let mut any_source = false;
@@ -980,7 +1142,10 @@ fn missing(table: &str, data_root: &Path, descriptor: String) -> AicError {
 }
 
 fn clone_err(err: &AicError) -> AicError {
-    AicError::PerfDatabase(err.to_string())
+    match err {
+        AicError::InvalidPerfData(msg) => AicError::InvalidPerfData(msg.clone()),
+        _ => AicError::PerfDatabase(err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1002,6 +1167,128 @@ mod tests {
 
     fn dummy_sol(_b: f64, _s: f64) -> f64 {
         1.0
+    }
+
+    #[test]
+    fn gdp_parquet_uses_exact_geometry_and_verify_width() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let tmp = tempfile::tempdir().unwrap();
+        write_parquet(
+            &tmp.path().join("gdp_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["gdp_decode", "gdp_decode"]),
+                Col::Str("phase", vec!["verify", "verify"]),
+                Col::I64("batch_size", vec![2, 2]),
+                Col::I64("seq_len", vec![0, 0]),
+                Col::I64("verify_width", vec![2, 4]),
+                Col::Bool("write_intermediate_state", vec![true, true]),
+                Col::I64("d_model", vec![5632, 5632]),
+                Col::I64("d_conv", vec![4, 4]),
+                Col::I64("num_heads", vec![40, 40]),
+                Col::I64("num_groups", vec![40, 40]),
+                Col::I64("head_v_dim", vec![64, 64]),
+                Col::I64("head_k_dim", vec![128, 128]),
+                Col::I64("num_householder", vec![3, 3]),
+                Col::F64("latency", vec![1.0, 3.0]),
+            ],
+        );
+        let table = StateSpaceTable::new(tmp.path().to_path_buf(), "trtllm", "1.0");
+        let mut op = crate::operators::GdpOp {
+            name: "gdp".into(),
+            scale_factor: 1.0,
+            kernel_source: "gdp_decode".into(),
+            phase: "verify".into(),
+            d_model: 5632,
+            d_conv: 4,
+            num_heads: 40,
+            num_groups: 40,
+            head_v_dim: 64,
+            head_k_dim: 128,
+            num_householder: 3,
+            verify_width: 3,
+            write_intermediate_state: true,
+        };
+        assert!(table.gdp_has_kernel("gdp_decode", "verify", true).unwrap());
+        assert!(!table.gdp_has_kernel("gdp_decode", "verify", false).unwrap());
+        assert_eq!(table.query_gdp(&op, 2, 3, &dummy_sol).unwrap().latency, 2.0);
+        op.write_intermediate_state = false;
+        assert!(matches!(
+            table.query_gdp(&op, 2, 3, &dummy_sol),
+            Err(AicError::PerfDatabase(_))
+        ));
+        op.write_intermediate_state = true;
+        op.num_heads = 20;
+        assert!(matches!(
+            table.query_gdp(&op, 2, 3, &dummy_sol),
+            Err(AicError::PerfDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn gdp_verify_requires_intermediate_identity() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let tmp = tempfile::tempdir().unwrap();
+        write_parquet(
+            &tmp.path().join("gdp_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["gdp_decode"]),
+                Col::Str("phase", vec!["verify"]),
+                Col::I64("batch_size", vec![1]),
+                Col::I64("seq_len", vec![0]),
+                Col::I64("verify_width", vec![2]),
+                Col::I64("d_model", vec![5632]),
+                Col::I64("d_conv", vec![4]),
+                Col::I64("num_heads", vec![40]),
+                Col::I64("num_groups", vec![40]),
+                Col::I64("head_v_dim", vec![64]),
+                Col::I64("head_k_dim", vec![128]),
+                Col::I64("num_householder", vec![3]),
+                Col::F64("latency", vec![1.0]),
+            ],
+        );
+        let table = StateSpaceTable::new(tmp.path().to_path_buf(), "trtllm", "1.0");
+        assert!(matches!(
+            table.gdp_has_kernel("gdp_decode", "verify", true),
+            Err(AicError::InvalidPerfData(_))
+        ));
+        assert!(matches!(
+            table.gdp_has_kernel("gdp_decode", "verify", true),
+            Err(AicError::InvalidPerfData(_))
+        ));
+    }
+
+    #[test]
+    fn gdp_nonverify_missing_intermediate_defaults_false() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let tmp = tempfile::tempdir().unwrap();
+        write_parquet(
+            &tmp.path().join("gdp_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["gdp_decode"]),
+                Col::Str("phase", vec!["generation"]),
+                Col::I64("batch_size", vec![1]),
+                Col::I64("seq_len", vec![0]),
+                Col::I64("d_model", vec![5632]),
+                Col::I64("d_conv", vec![4]),
+                Col::I64("num_heads", vec![40]),
+                Col::I64("num_groups", vec![40]),
+                Col::I64("head_v_dim", vec![64]),
+                Col::I64("head_k_dim", vec![128]),
+                Col::I64("num_householder", vec![3]),
+                Col::F64("latency", vec![1.0]),
+            ],
+        );
+        let table = StateSpaceTable::new(tmp.path().to_path_buf(), "trtllm", "1.0");
+        assert!(
+            table
+                .gdp_has_kernel("gdp_decode", "generation", false)
+                .unwrap()
+        );
+        assert!(
+            !table
+                .gdp_has_kernel("gdp_decode", "generation", true)
+                .unwrap()
+        );
     }
 
     #[test]

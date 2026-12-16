@@ -288,8 +288,9 @@ A static or disaggregated FPM run over a schema-6 or 7 table now reports
 
 ### Try the published H200 profile
 
-One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
-H200 SXM, TP2, vLLM 0.34.0. The pin is marked as development, so
+Schema-8 tables with measured power are published for Qwen/Qwen3-32B-FP8,
+TP2, vLLM 0.34.0 on H200 SXM, B200 SXM and GB200. The pins are marked as
+development, so
 `fetch` requires `--allow-unqualified`. To collect a measured-power profile, follow
 [Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
 
@@ -348,8 +349,8 @@ for concurrency in 1 4 8; do
 done
 ```
 
-The preparation script checks the Parquet and metadata hashes against the
-[dataset revision](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/d52be03b2c3b986921674122d5402eed6a2b8af2).
+The preparation script checks the Parquet and metadata hashes in the
+[packaged pin manifest](../../python/aisim/src/aisim_core/systems/profiles/qwen3_32b_fpm/hf_dataset.json).
 It turns the captured submit offsets into three timestamped Mooncake traces.
 Each trace has 64 requests with 2,048 input and 256 output tokens and no
 shared prefixes. Replay uses the same offered arrivals and request lengths.
@@ -373,6 +374,31 @@ request latency was 15.2% high. The aggregate results include 32 mixed
 prefill/decode steps at concurrency 4 and 16 at concurrency 8. NVML sampling
 could not isolate their energy tightly enough to evaluate the separate
 10% mixed-step power criterion.
+
+### Compare against captured B200 SXM and GB200 arrivals
+
+Use the environment above, then prepare and run each hardware case. The
+[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f3a67509673fafa379ccbda4192fc6085ea51d15)
+covers both sets of profile files. The preparation script checks their hashes
+and reconstructs the three original request traces from relative submit times.
+
+```bash
+for hardware in b200_sxm gb200; do
+  gpu=${hardware%_sxm}
+  output_dir="./fpm-${gpu}"
+  .venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py \
+    "$output_dir" --hardware "$hardware"
+  for concurrency in 1 4 8; do
+    case_name="${gpu}-c${concurrency}"
+    AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+      --stack engine -c "$output_dir/$case_name.yaml" \
+      --detail energy --capture-per-request --output-dir "$output_dir/$case_name"
+  done
+done
+```
+
+See the [B200 SXM and GB200 benchmark evidence](../../benchmarks/evidence/fpm-power-b200-gb200.md)
+for measured and Replay power, latency, and the mixed-step qualification limits.
 
 ### Withheld or unsupported
 

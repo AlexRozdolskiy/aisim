@@ -480,6 +480,14 @@ def test_probe_declared_content_control_must_match(split_collection, collection_
         profile=plan.fpm_profile,
         generator_overrides=compared,
         phases=("prefill",),
+        system_spec=plan.system_spec,
+        probe_context={
+            "schema_version": "aisimulate-runtime-probe-launch/v1",
+            "launch": launch,
+            "bundle_sha256": plan.runtime_instrumentation.sha256,
+            # The synthetic split campaign allocates two GPUs on one GB300 node.
+            "node_layout": {"nodes": 1, "gpus_per_node": 2},
+        },
     )
     if collection_value == "sharegpt":
         validate_collection_probe_launch(launch, plan.runtime_instrumentation, **arguments)
@@ -1286,3 +1294,59 @@ def test_runtime_index_path_resolution_preserves_binding_checks(split_collection
 
     with pytest.raises(ValueError, match=expected):
         runtime.verify_collection_runtime_bindings(request, bindings)
+
+
+@pytest.mark.parametrize("live_manifest", ["missing", "replaced", "different-retained-placement"])
+@pytest.mark.parametrize("frozen_spec", [False, True])
+def test_binding_uses_attempt_snapshot_placement(split_collection, live_manifest, frozen_spec):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    request, bindings = split_collection
+    for binding in bindings:
+        path = Path(binding["plan"]["path"])
+        saved = json.loads(path.read_text())
+        assert saved["system_spec"] is not None
+        if not frozen_spec:
+            saved.pop("system_spec")
+        saved["sha256"] = saved_plan_sha256(saved)
+        _write(path, saved)
+        binding["plan"]["sha256"] = saved["sha256"]
+        checkpoint = Path(binding["checkpoint"]["path"])
+        payload = json.loads(checkpoint.read_text())
+        payload["plan_sha256"] = saved["sha256"]
+        _write(checkpoint, payload)
+        binding["checkpoint"] = _ref(checkpoint)
+        plan = load_repeatability_source(path.parent)
+        cell = next(cell for cell in plan.cells if cell.workload_kind == binding["phase"])
+        live = path.parent / "cells" / cell.cell_id / "k8s_deploy.yaml"
+        if live_manifest == "missing":
+            live.unlink(missing_ok=True)
+        else:
+            live.parent.mkdir(parents=True, exist_ok=True)
+            live.write_text("not the bound attempt's manifest")
+        if live_manifest == "different-retained-placement":
+            index = Path(binding["observations"]["path"])
+            document = json.loads(index.read_text())
+            phase = document["configurations"][plan.runtime_configuration]["attempts"][0]["phases"][binding["phase"]]
+            for ref in (phase["launch_manifest"], *phase["artifacts"]):
+                retained = index.parent / ref["path"]
+                if ref is phase["launch_manifest"]:
+                    context = json.loads(retained.read_text())
+                    context["node_layout"] = {"nodes": 2, "gpus_per_node": 1}
+                    _write(retained, context)
+                elif retained.name == "k8s_deploy.yaml":
+                    _write(
+                        retained,
+                        {"kind": "LeaderWorkerSet", "spec": {"replicas": 1, "leaderWorkerTemplate": {"size": 2}}},
+                    )
+                ref["sha256"] = _ref(retained)["sha256"]
+            _write(index, document)
+            binding["observations"] = _ref(index)
+    _review(request, bindings)
+    planned = [{key: value for key, value in item.items() if key in {"phase", "plan", "review"}} for item in bindings]
+    assert runtime.verify_collection_runtime_plans(request, planned)["status"] == "verified"
+    if live_manifest == "different-retained-placement":
+        with pytest.raises(ValueError, match="node layout differs"):
+            runtime.verify_collection_runtime_bindings(request, bindings)
+        return
+    assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"

@@ -12,6 +12,27 @@ class InvalidEngineConfigurationError(ValueError):
     """Invalid caller controls; estimator fallback must not hide these errors."""
 
 
+class UnsupportedTensorParallelMemoryError(ValueError):
+    """The backend has no activation-memory coefficient for this TP width."""
+
+
+class ModelBuildRefusal(ValueError):
+    """The native memory estimator classified a construction failure as a refusal.
+
+    When ``estimate_kv_cache`` wraps a ``KVCacheEstimator.from_request`` failure,
+    it uses an exact-type heuristic: only a plain ``ValueError`` or
+    ``NotImplementedError`` receives this type. That call resolves the database
+    and computes non-KV memory as well as building the model/backend, so this
+    type does not prove that a model builder rejected the shape. Plain errors
+    from any of those steps share the classification; distinguishing them
+    requires typed errors at their source.
+
+    Specialized subclasses (including configuration errors) and other exception
+    types are not refusals, even when their compatibility wrapper is also a
+    ``ValueError``.
+    """
+
+
 class UnsupportedVisionFamilyError(ValueError):
     """The model's image processor is not supported by native VL replay."""
 

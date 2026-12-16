@@ -126,12 +126,34 @@ struct Reply {
     external: Option<usize>,
     /// The worker's protocol version, in its reply to `hello`.
     v: Option<u32>,
+    /// In the reply to `start_load`: `false` when the step loads and saves
+    /// nothing. A worker that does not say moves data.
+    transfers: Option<bool>,
 }
 
-struct Connection {
+/// The reading half of a connection.
+struct Replies {
     stream: BufReader<UnixStream>,
     reply_timeout: Duration,
     buffer: Vec<u8>,
+}
+
+struct Connection {
+    /// Lent to a `start_load` or `wait_for_save` while it waits for its
+    /// reply, so that the scheduler can register arrivals meanwhile.
+    replies: Option<Replies>,
+    writer: UnixStream,
+    buffer: Vec<u8>,
+    /// Requests registered during a load or save. The worker reads nothing
+    /// until it has replied, so they are written after the reply, by
+    /// [`KvConnector::flush_deferred`], instead of blocking on a full socket.
+    deferred: Vec<u8>,
+    /// Set from the start of a load or save until `flush_deferred`: the
+    /// driver may see the reply later than it arrived, and for the driver
+    /// the load or save lasts until then.
+    deferring: bool,
+    /// Whether the last started step moves KV data.
+    transfers: bool,
     phase: Phase,
     finished: Vec<Uuid>,
     /// Unfinished requests the worker has seen in a step. Admitting one of
@@ -164,7 +186,7 @@ impl Connection {
         self.buffer.clear();
         serde_json::to_writer(&mut self.buffer, message).expect("protocol messages serialize");
         self.buffer.push(b'\n');
-        let Err(error) = self.stream.get_mut().write_all(&self.buffer) else {
+        let Err(error) = self.writer.write_all(&self.buffer) else {
             return Ok(());
         };
         // A worker that fails on a message without a reply writes its reason
@@ -175,6 +197,23 @@ impl Connection {
         })
     }
 
+    fn read(&mut self) -> Result<Reply, String> {
+        match &mut self.replies {
+            Some(replies) => replies.read(),
+            None => Err("a load or save is waiting for its reply".to_string()),
+        }
+    }
+
+    fn call(&mut self, message: &Message) -> Result<Reply> {
+        if self.replies.is_none() {
+            return Err(self.fail("a load or save is waiting for its reply"));
+        }
+        self.send(message)?;
+        self.read().map_err(|error| self.fail(error))
+    }
+}
+
+impl Replies {
     fn read(&mut self) -> Result<Reply, String> {
         self.buffer.clear();
         let started = Instant::now();
@@ -227,11 +266,6 @@ impl Connection {
             Err(error) => Err(format!("malformed reply: {error}")),
         }
     }
-
-    fn call(&mut self, message: &Message) -> Result<Reply> {
-        self.send(message)?;
-        self.read().map_err(|error| self.fail(error))
-    }
 }
 
 /// One rank's connection to the connector worker.
@@ -269,9 +303,16 @@ impl KvConnector {
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         let mut connection = Connection {
-            stream: BufReader::new(stream),
-            reply_timeout: Duration::from_millis(timeout_ms),
+            writer: stream.try_clone()?,
+            replies: Some(Replies {
+                stream: BufReader::new(stream),
+                reply_timeout: Duration::from_millis(timeout_ms),
+                buffer: Vec::new(),
+            }),
             buffer: Vec::new(),
+            deferred: Vec::new(),
+            deferring: false,
+            transfers: true,
             phase: Phase::Idle,
             finished: Vec::new(),
             told: FxHashSet::default(),
@@ -294,6 +335,56 @@ impl KvConnector {
         self.0.lock().unwrap()
     }
 
+    /// Send `message` and wait for its reply without holding the connection:
+    /// a load or save takes real time, and the scheduler registers requests
+    /// that arrive meanwhile.
+    fn call_unlocked(
+        &self,
+        mut connection: MutexGuard<'_, Connection>,
+        message: &Message,
+    ) -> Result<Reply> {
+        connection.send(message)?;
+        let Some(mut replies) = connection.replies.take() else {
+            return Err(connection.fail("a load or save is waiting for its reply"));
+        };
+        connection.deferring = true;
+        drop(connection);
+        let reply = replies.read();
+        let mut connection = self.connection();
+        connection.replies = Some(replies);
+        let reply = reply.map_err(|error| connection.fail(error))?;
+        // A run that failed meanwhile has closed the session.
+        connection.check()?;
+        Ok(reply)
+    }
+
+    /// Write the requests registered during a load or save. A driver that
+    /// ran it off its loop calls this once the run has reached the reply: a
+    /// run that ends before the reply then writes none of them.
+    pub(crate) fn flush_deferred(&self) -> Result<()> {
+        let mut connection = self.connection();
+        connection.check()?;
+        connection.deferring = false;
+        let deferred = std::mem::take(&mut connection.deferred);
+        connection
+            .writer
+            .write_all(&deferred)
+            .map_err(|error| connection.fail(format!("send failed: {error}")))
+    }
+
+    /// Hold back the requests registered from now on, until
+    /// [`Self::flush_deferred`]. A driver calls this when it hands a load or
+    /// save to another thread: for the driver the call is in flight at once.
+    pub(crate) fn defer(&self) {
+        self.connection().deferring = true;
+    }
+
+    /// Whether the step [`Self::start_load`] last started moves KV data. A
+    /// step that moves none blocks its worker for neither loads nor saves.
+    pub fn step_transfers(&self) -> bool {
+        self.connection().transfers
+    }
+
     /// Whether the pass left a step. Reads no socket, so a driver can skip
     /// its blocking calls on a pass without one; fails after any failure.
     pub fn has_step(&self) -> Result<bool> {
@@ -306,6 +397,15 @@ impl KvConnector {
     /// `false` when the pass left no step. Call once per pass, before the
     /// modeled forward.
     pub fn start_load(&self) -> Result<bool> {
+        let started = self.start_load_deferring()?;
+        self.flush_deferred()?;
+        Ok(started)
+    }
+
+    /// As [`Self::start_load`], for a driver that runs it off its loop and
+    /// sees it return later: the requests registered until then wait for
+    /// [`Self::flush_deferred`].
+    pub(crate) fn start_load_deferring(&self) -> Result<bool> {
         let mut connection = self.connection();
         connection.check()?;
         match std::mem::replace(&mut connection.phase, Phase::Loaded) {
@@ -314,7 +414,8 @@ impl KvConnector {
                 Ok(false)
             }
             Phase::StepPending(step) => {
-                connection.call(&Message::StartLoad { step: &step })?;
+                let reply = self.call_unlocked(connection, &Message::StartLoad { step: &step })?;
+                self.connection().transfers = reply.transfers.unwrap_or(true);
                 Ok(true)
             }
             Phase::Loaded => Err(connection.fail("start_load twice for one step")),
@@ -324,13 +425,20 @@ impl KvConnector {
     /// Wait until every save of the started step has finished. Call after the
     /// modeled forward, only when [`Self::start_load`] returned `true`.
     pub fn wait_for_save(&self) -> Result<()> {
+        self.wait_for_save_deferring()?;
+        self.flush_deferred()
+    }
+
+    /// As [`Self::wait_for_save`], with the requests registered meanwhile
+    /// left for [`Self::flush_deferred`].
+    pub(crate) fn wait_for_save_deferring(&self) -> Result<()> {
         let mut connection = self.connection();
         connection.check()?;
         if !matches!(connection.phase, Phase::Loaded) {
             return Err(connection.fail("wait_for_save without a load"));
         }
-        connection.call(&Message::WaitForSave)?;
-        connection.phase = Phase::Idle;
+        self.call_unlocked(connection, &Message::WaitForSave)?;
+        self.connection().phase = Phase::Idle;
         Ok(())
     }
 
@@ -339,7 +447,21 @@ impl KvConnector {
     /// worker is still sent `close`, with the failure, and the failure is
     /// returned.
     pub fn close(&self) -> Result<()> {
+        self.close_with(None)
+    }
+
+    /// End the session of a run that failed with `error`, which the worker
+    /// is told unless this session failed itself.
+    pub fn close_failed(&self, error: &str) {
+        // The session now reports `error` or its own, which the caller has.
+        let _ = self.close_with(Some(error));
+    }
+
+    fn close_with(&self, run_error: Option<&str>) -> Result<()> {
         let mut connection = self.connection();
+        if let Some(error) = run_error {
+            connection.fail(error);
+        }
         if connection.error.is_none() && !matches!(connection.phase, Phase::Idle) {
             connection.fail("close with an unconsumed step");
         }
@@ -349,9 +471,13 @@ impl KvConnector {
             finished: &finished,
             error: error.as_deref(),
         };
-        let told = connection.write(&message).and_then(|()| connection.read());
+        let told = connection.write(&message).and_then(|()| match run_error {
+            // The run has failed: do not wait on a worker that may be why.
+            Some(_) => Ok(()),
+            None => connection.read().map(drop),
+        });
         connection.check()?;
-        told.map(drop).map_err(|error| connection.fail(error))
+        told.map_err(|error| connection.fail(error))
     }
 
     /// Give the worker a request's prompt before its first lookup.
@@ -371,8 +497,16 @@ impl KvConnector {
                 && !release_pending,
             "request {id} is already active in the KV connector"
         );
-        // A failure stays in the connection and fails the next lookup.
-        let _ = connection.send(&Message::Request { id, tokens });
+        let message = Message::Request { id, tokens };
+        if connection.deferring {
+            serde_json::to_writer(&mut connection.deferred, &message)
+                .expect("protocol messages serialize");
+            connection.deferred.push(b'\n');
+            return Ok(());
+        }
+        // A failure stays in the connection and fails the next call, as a
+        // failed write of a deferred request fails its load or save.
+        let _ = connection.send(&message);
         Ok(())
     }
 
@@ -448,14 +582,19 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A connector whose peer answers each message that expects a reply with
-    /// `reply(message)`, and returns every message it received at EOF. Like
-    /// the worker, it reports an error for any message and then leaves.
-    pub(crate) fn scripted(
-        timeout_ms: u64,
-        mut reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
-    ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
-        scripted_raw(timeout_ms, move |message, writer| {
+    /// The reply that accepts a message.
+    pub(crate) fn ok() -> Value {
+        json!({"ok": true, "v": PROTOCOL_VERSION})
+    }
+
+    /// Serve one worker session on `server`: answer each message that expects
+    /// a reply with `reply(message)` and return every message received at
+    /// EOF. Like the worker, report an error for any message and then leave.
+    pub(crate) fn serve(
+        server: UnixStream,
+        mut reply: impl FnMut(&Value) -> Option<Value>,
+    ) -> Vec<Value> {
+        serve_raw(server, move |message, writer| {
             let answer = reply(message);
             let failed = answer
                 .as_ref()
@@ -472,25 +611,55 @@ pub(crate) mod tests {
         })
     }
 
-    fn scripted_raw(
+    fn serve_raw(
+        server: UnixStream,
+        mut reply: impl FnMut(&Value, &mut UnixStream) -> bool,
+    ) -> Vec<Value> {
+        let mut writer = server.try_clone().unwrap();
+        let mut received = Vec::new();
+        for line in BufReader::new(server).lines() {
+            let Ok(line) = line else { break };
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let keep_reading = reply(&message, &mut writer);
+            received.push(message);
+            if !keep_reading {
+                break;
+            }
+        }
+        received
+    }
+
+    /// A worker listening on `socket` whose manager holds nothing: every
+    /// lookup misses and every other message is accepted.
+    pub(crate) fn empty_worker(socket: &std::path::Path) -> JoinHandle<Vec<Value>> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            serve(listener.accept().unwrap().0, |message| {
+                Some(if message["op"] == "lookup" {
+                    json!({"external": 0})
+                } else {
+                    ok()
+                })
+            })
+        })
+    }
+
+    /// A connector whose peer is [`serve`] with `reply`.
+    pub(crate) fn scripted(
         timeout_ms: u64,
-        mut reply: impl FnMut(&Value, &mut UnixStream) -> bool + Send + 'static,
+        reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
     ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
         let (client, server) = UnixStream::pair().unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut writer = server.try_clone().unwrap();
-            let mut received = Vec::new();
-            for line in BufReader::new(server).lines() {
-                let Ok(line) = line else { break };
-                let message: Value = serde_json::from_str(&line).unwrap();
-                let keep_reading = reply(&message, &mut writer);
-                received.push(message);
-                if !keep_reading {
-                    break;
-                }
-            }
-            received
-        });
+        let worker = std::thread::spawn(move || serve(server, reply));
+        (KvConnector::open(client, timeout_ms, 1, 4), worker)
+    }
+
+    fn scripted_raw(
+        timeout_ms: u64,
+        reply: impl FnMut(&Value, &mut UnixStream) -> bool + Send + 'static,
+    ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve_raw(server, reply));
         (KvConnector::open(client, timeout_ms, 1, 4), worker)
     }
 
@@ -502,7 +671,7 @@ pub(crate) mod tests {
             Some(if message["op"] == "lookup" {
                 json!({"external": external(message)})
             } else {
-                json!({"ok": true, "v": PROTOCOL_VERSION})
+                ok()
             })
         });
         (connector.unwrap(), worker)
@@ -556,7 +725,16 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("reply exceeds"), "{error}");
-            assert!(connector.connection().buffer.len() <= 64 * 1024);
+            assert!(
+                connector
+                    .connection()
+                    .replies
+                    .as_ref()
+                    .unwrap()
+                    .buffer
+                    .len()
+                    <= 64 * 1024
+            );
             assert_failure_retained(&connector, &error);
             drop(connector);
             let received = peer.join().unwrap();
@@ -705,6 +883,47 @@ pub(crate) mod tests {
             external,
             scheduled,
         }]
+    }
+
+    #[test]
+    fn a_request_registered_during_a_load_does_not_wait_for_the_worker_to_read_it() {
+        // The worker reads its next message once it has replied to the load.
+        let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (connector, peer) = scripted(30_000, {
+            let replied = Arc::clone(&replied);
+            move |message| {
+                if message["op"] == "start_load" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    replied.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Some(ok())
+            }
+        });
+        let connector = connector.unwrap();
+        connector.set_step(admitted(), Vec::new()).unwrap();
+        let load = {
+            let connector = Arc::clone(&connector);
+            std::thread::spawn(move || connector.start_load())
+        };
+        while connector.connection().replies.is_some() {
+            std::thread::yield_now();
+        }
+
+        // Most of a megabyte of prompt: more than the socket holds unread.
+        let prompt = vec![1_000_000; 100_000];
+        connector.register(Uuid::from_u128(2), &prompt).unwrap();
+        assert!(!replied.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(load.join().unwrap().unwrap());
+        connector.wait_for_save().unwrap();
+        connector.close().unwrap();
+        drop(connector);
+        let ops = peer.join().unwrap();
+        let ops = ops.iter().map(|message| message["op"].as_str().unwrap());
+        assert_eq!(
+            ops.collect::<Vec<_>>(),
+            ["hello", "start_load", "request", "wait_for_save", "close"]
+        );
     }
 
     #[test]

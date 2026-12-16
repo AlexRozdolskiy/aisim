@@ -190,10 +190,9 @@ The [artifact contract](../ci/release.md) describes wheel/crate versioning.
 
 ## Optional Dynamo integration
 
-For `--stack dynamo`, install the AISim 0.14 RC4 and matching Dynamo 1.7 RC
-wheels in a fresh Linux Python 3.12 environment, following the
-[root README](../../README.md#with-dynamo). Keep AISim aligned with Dynamo's
-declared dependency and run `pip check` after installation.
+For `--stack dynamo`, install AISim and Dynamo together in a fresh Linux
+Python 3.12 environment. Pip resolves a compatible AISim release and Dynamo
+runtime. Follow the [installation commands in the root README](../../README.md#with-dynamo).
 
 Planner requires additional dependencies from the same Dynamo revision as the
 installed wheels; see the

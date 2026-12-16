@@ -66,23 +66,24 @@ The artifact records the MTP draft depth of its training steps in
 speculative depth (`nextn`, or the MTP scheme's `depth`), so an artifact
 trained without MTP is never used for MTP, and an MTP artifact is never used
 for plain decode or another depth. The trainer writes `metadata.nextn` from the
-steps' `spec_num_steps` (or `spec_num_draft_tokens - 1`), or from `--nextn`
-for telemetry without those fields, reading only the steps the trained
-worker role uses (see
-[Train](learned-forward-pass-model.md#2-train)). It checks each step's
+steps' `spec_num_steps` (or `spec_num_draft_tokens - 1`), reading only the steps
+the trained worker role uses. For telemetry without those fields, supply
+`--nextn` only when you have independently verified one fixed MTP depth
+(see [Train](learned-forward-pass-model.md#2-train)). It checks each step's
 per-request extend lengths against that depth, since replay queries a decode
 request at its verify width: 1 without MTP; exactly `nextn + 1` for steps that
-record the hook's depth fields (SGLang); and 1 to `nextn + 1` for other MTP
-steps (vLLM), of which at least one decode-only request must be wider than 1.
+record the full verify width (SGLang); and 1 to `nextn + 1` for other MTP
+steps (vLLM). If decode-only steps list requests, at least one of those
+requests must be wider than 1 for MTP.
 Every width of a decode-only step must be allowed. A mixed step's lists do not
 mark which requests decode (vLLM sorts them by KV length), so at least
 `num_decode_requests` of its widths must be allowed, and the tokens beyond
 `sum_prefill_tokens` must fit that many decode requests at the allowed
 widths. The stock SGLang decode
 hook lists 1 for every request, so its MTP captures are rejected.
-Aggregate-only captures carry no widths. The trained depth must be 0 to 5, the
-range a configuration accepts; `metadata.nextn` itself must fit in the
-loader's `u32`.
+Aggregate-only captures carry no widths. Learned FPM training supports depths
+0 to 5. Use operation-level timing to replay registered MTP at depth 6 or 7.
+`metadata.nextn` itself must fit in the loader's `u32`.
 
 `nextn: N` and an MTP scheme of depth N are one deployment identity: an
 artifact's `metadata.identity` and a checkpoint's identity record the scheme as

@@ -30,14 +30,14 @@ try:
     from registry_types import PerfFile
     from version_resolver import _check_compat
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 except ModuleNotFoundError:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from case_generator import get_common_mhc_test_cases
     from registry_types import PerfFile
     from version_resolver import _check_compat
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 
 from collector.op_plans import plan_cases
 
@@ -127,9 +127,10 @@ def _require_audited_runtime(architecture: str, runtime_version: str) -> None:
         )
 
 
-# AIC's cached HuggingFace model configs — avoids HF downloads and local
-# model directories. Under dummy load_format the collector never needs
-# tokenizer files or weights, so the packaged config.json alone is enough.
+# Where a model config restored into the checkout sits; helper.model_config_path
+# reads it, or the copy `aisim data fetch` downloaded — no HF download here and no
+# local model directory. Under dummy load_format the collector never needs
+# tokenizer files or weights, so the config.json alone is enough.
 _MODEL_CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "src",
@@ -143,16 +144,18 @@ def _parse_int_list(value: str) -> list[int]:
 
 
 def _read_model_config(model_id: str) -> dict:
-    """Load AIC's packaged ``model_configs/<id>_config.json`` for ``model_id``.
+    """Load the ``config.json`` of ``model_id``: the copy restored into the checkout, else the downloaded one.
 
-    Only AIC-cached configs are supported — local model directories and HF
+    Only these two copies are supported — local model directories and HF
     Hub downloads are intentionally not attempted. The dummy ``load_format``
     used by this collector does not need tokenizer or weight files.
     """
-    cfg_fname = model_id.replace("/", "--") + "_config.json"
-    config_file = os.path.join(_MODEL_CONFIG_DIR, cfg_fname)
+    config_file = model_config_path(model_id, directory=_MODEL_CONFIG_DIR)
     if not os.path.isfile(config_file):
-        raise FileNotFoundError(f"AIC packaged config not found for model_id={model_id!r}: expected {config_file}")
+        raise FileNotFoundError(
+            f"AIC packaged config not found for model_id={model_id!r}: expected {config_file}. "
+            f"{MODEL_CONFIG_FETCH_HINT}"
+        )
     with open(config_file) as f:
         return json.load(f)
 

@@ -1,0 +1,109 @@
+{
+  "aic_revision": "582e54b5f85f628c25a6406e76ed1d139f8b76b5",
+  "backend": "trtllm",
+  "backend_version": "1.3.0rc29",
+  "bundle_sha256": "5dbc10aaf054f67898b8d84037211405b0c0b432756bb57ea6aa82b48f4388a0",
+  "cells": [
+    {
+      "backend_policy": {
+        "admission_reason": "",
+        "aic_fields": {},
+        "expected_markers": {},
+        "generator_overrides": {},
+        "policy_id": "baseline_auto"
+      },
+      "cell_id": "trtllm-prefill-5c1c2a3b75d9f9da",
+      "execution_identity": {
+        "engram_residency": "none",
+        "execution_profile": "full",
+        "input_modality": "text",
+        "model_config_sha256": ""
+      },
+      "input_text_sha256": "",
+      "kv_cache_dtype": "bfloat16",
+      "parallel_strategy": "tp",
+      "point_source": "trtllm_observer",
+      "resolved_dtypes": {
+        "comm_quant_mode": "half",
+        "fmha_quant_mode": "bfloat16",
+        "fmha_resolution": null,
+        "gemm_quant_mode": "fp8_block",
+        "kvcache_quant_mode": "bfloat16",
+        "moe_quant_mode": "bfloat16"
+      },
+      "topology": {
+        "cp": 1,
+        "dp": 1,
+        "moe_ep": 1,
+        "moe_tp": 2,
+        "pp": 1,
+        "tp": 2
+      },
+      "weight_quantization": "fp8_block",
+      "workload_kind": "prefill"
+    },
+    {
+      "backend_policy": {
+        "admission_reason": "",
+        "aic_fields": {},
+        "expected_markers": {},
+        "generator_overrides": {},
+        "policy_id": "baseline_auto"
+      },
+      "cell_id": "trtllm-decode-5c1c2a3b75d9f9da",
+      "execution_identity": {
+        "engram_residency": "none",
+        "execution_profile": "full",
+        "input_modality": "text",
+        "model_config_sha256": ""
+      },
+      "input_text_sha256": "",
+      "kv_cache_dtype": "bfloat16",
+      "parallel_strategy": "tp",
+      "point_source": "trtllm_observer",
+      "resolved_dtypes": {
+        "comm_quant_mode": "half",
+        "fmha_quant_mode": "bfloat16",
+        "fmha_resolution": null,
+        "gemm_quant_mode": "fp8_block",
+        "kvcache_quant_mode": "bfloat16",
+        "moe_quant_mode": "bfloat16"
+      },
+      "topology": {
+        "cp": 1,
+        "dp": 1,
+        "moe_ep": 1,
+        "moe_tp": 2,
+        "pp": 1,
+        "tp": 2
+      },
+      "weight_quantization": "fp8_block",
+      "workload_kind": "decode"
+    }
+  ],
+  "container_sha256": "e9dab9fccc550dcc04356962ff152908d692e0e47ba143f57402a24a4ad64b77",
+  "decode_kv_tolerance": 128,
+  "model_path": "Qwen/Qwen3-32B-FP8",
+  "model_revision": "aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df",
+  "points": {
+    "decode": [
+      {
+        "batch_size": 4,
+        "total_kv_read_tokens": 32768,
+        "total_prefill_tokens": 0
+      }
+    ],
+    "prefill": [
+      {
+        "batch_size": 4,
+        "total_kv_read_tokens": 0,
+        "total_prefill_tokens": 8192
+      }
+    ],
+    "schema_version": 1
+  },
+  "schema_name": "aisim_trtllm_fpm_plan",
+  "schema_version": 1,
+  "sha256": "5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940",
+  "system": "h200_sxm"
+}

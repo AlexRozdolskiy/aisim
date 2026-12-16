@@ -273,8 +273,9 @@ For example, if `prefill_cp_candidates: [1, 2]` and
 run predictions with `(prefill_context, tensor)` set to `(1, 1)`, `(1, 2)`,
 `(2, 1)`, and `(2, 2)` under `engine.workers.prefill.parallelism`. Pinning tensor
 parallelism to one would omit two candidates. One named experiment can require
-several prediction commands. Keep the sweep on the legacy `aiconfigurator cli exp`
-command if you do not enumerate all applicable combinations.
+several prediction commands. A sweep whose applicable combinations you do not
+enumerate has no equivalent: AISim 0.15.0 is the last release that runs
+`aiconfigurator cli exp`.
 
 | AIC input | Prediction input | Meaning |
 | --- | --- | --- |
@@ -694,11 +695,33 @@ the same way.
 | --- | --- | --- |
 | `Task`, `sweep_agg`, `sweep_disagg`, the Pareto helpers and `pick_default`, `pick_load_match`, `pick_autoscale` | `aisim recommend`, or `aisim.sweeper.Sweeper(...).run(config)` | These interfaces are removed. Supply a runner factory and typed search configuration; workload/search semantics differ. See the [Sweeper guide](../sweeper/README.md). |
 | `InferenceSession`, `DisaggInferenceSession`, `predict_agg_worker`, `predict_disagg_worker`, `AnalyticPredictor` | `aisim predict`; for step estimates, the [core SDK facade](../perf-model/api/python.md) | These wrappers are removed. The backend methods they called, `run_static` and `run_agg` of `aisim_core.sdk.backends.factory.get_backend(...)`, stay importable by module path but are outside the facade. The disaggregated session has no SDK replacement. |
-| `task_config_to_generator_config`, `task_config_to_request` | `aisim.generator.request.from_sweeper_candidate` with `generate_from_request` | The Task bridge is removed. A caller with complete generator parameters can pass them to `generate_backend_artifacts`. See the [deployment-generation recipe](../sweeper/deployment-generation.md). |
+| `task_config_to_generator_config`, `task_config_to_request` | `aisim.generator.request.from_sweeper_candidate` with `generate_from_request` | The Task bridge is removed. `from_sweeper_candidate` does not copy every launch setting that the bridge took from a `Task`. An explicit SGLang `attention_backend` of the candidate is not written to the launch artifacts, so SGLang chooses its own default and can run a different kernel from the evaluated one. Before `generate_from_request`, copy each active role's evaluated `attention_backend` into that role's `extra`, as shown below. A caller with complete generator parameters can pass them to `generate_backend_artifacts`. See the [deployment-generation recipe](../sweeper/deployment-generation.md). |
 | Legacy `sweep_afd`, `afd_pareto`, and AFD `Task` fields | Unified CLI with `workers.<role>.type: afd` | These legacy interfaces are removed. Use the [AFD workflow](#afd-translation). |
 | Flat Rust `build_aic_engine` adapter | `aisim_core::perfmodel::AicEngineBuilder` | Construct through the builder; the flat adapter is removed. |
 | Positional worker/options and separate estimator constructors | `RustForwardPassPerfModel.best_available(config)` / Rust `ForwardPassPerfModel::best_available(config)` | Pass one complete `ForwardPassPerfModelConfig`; use its Rust constructor or Python SDK config class. |
 | Flat `EngineConfig` plus `ForwardPassPerfOptions` | Canonical `ForwardPassPerfModelConfig` | Convert saved legacy values with the explicit migration helper below. |
+
+For SGLang, use each role's resolved estimator configuration from the evaluated
+candidate to build `evaluated_attention_backend_by_role`. The active roles are
+`agg`, or `prefill` and `decode`; prefill and decode can have different resolved
+values. `flashinfer` is only an example backend, not a value to copy for every
+candidate. Preserve the evaluated value for each role:
+
+```python
+from dataclasses import replace
+
+roles = {
+    role: replace(
+        sizing,
+        extra={**sizing.extra, "attention_backend": evaluated_attention_backend_by_role[role]},
+    )
+    for role, sizing in request.topology.roles.items()
+}
+request = replace(request, topology=replace(request.topology, roles=roles))
+artifacts = generate_from_request(request)
+```
+
+Each role's command then carries its own `--attention-backend` value.
 
 ### SDK power results and accessors
 

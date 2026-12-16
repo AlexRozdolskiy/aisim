@@ -42,6 +42,8 @@ class ForwardPassEstimatorSpec:
     config: dict[str, JSONValue]
     options: dict[str, JSONValue] | None = None
     diagnostics: dict[str, JSONValue] = field(default_factory=dict)
+    # Rendering facts frozen when the estimator is resolved. Older ledgers omit them.
+    hardware_facts: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def model_path(self) -> str:
@@ -466,6 +468,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False
@@ -718,30 +722,23 @@ class RunnerCapabilities:
                         "runner does not support the SGLang host loop "
                         "(vision, frontend, sglang.host_loop, sglang.vlm_cache_bytes); use --stack engine"
                     )
-        if deployment.tokenization is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.tokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.tokenization requires offline replay")
-        if deployment.extra_cpu_overhead is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.extra_cpu_overhead requires offline replay")
+        if deployment.tokenization is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.tokenization; use --stack engine")
+        if deployment.extra_cpu_overhead is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
         if deployment.detokenization is not None:
             if is_afd:
                 raise ValueError("engine.detokenization is unsupported for AFD")
             if not self.supports_detokenization:
                 raise ValueError("runner does not support engine.detokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.detokenization requires offline replay")
         agg_rank = (deployment.agg_engine_args or {}).get("rank", deployment.agg_engine_args)
-        if isinstance(agg_rank, Mapping) and agg_rank.get("launch") is not None:
-            # Only offline replay releases the outputs a vLLM rank holds until it returns them.
-            if not self.supports_scheduler_launch:
-                raise ValueError("runner does not support scheduler.launch; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("scheduler.launch requires offline replay")
+        if (
+            isinstance(agg_rank, Mapping)
+            and agg_rank.get("launch") is not None
+            # Only the engine stack releases the outputs a vLLM rank holds until it returns them.
+            and not self.supports_scheduler_launch
+        ):
+            raise ValueError("runner does not support scheduler.launch; use --stack engine")
         if deployment.encoder is not None and deployment.deployment_mode not in {"agg", "disagg"}:
             raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")
         if deployment.encoder is not None:

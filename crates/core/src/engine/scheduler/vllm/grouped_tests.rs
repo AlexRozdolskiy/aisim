@@ -7063,6 +7063,7 @@ fn grouped_scheduler_tells_the_kv_manager_when_the_pass_before_is_in_flight() {
                     .kv_cache_bytes_per_token(Some(16))
                     .state_cache(Some(crate::engine::StateCacheConfig {
                         bytes_per_request: 64,
+                        max_state_slots: None,
                         sliding_window: None,
                         num_speculative_states: None,
                         prefill_checkpoint: false,
@@ -8457,6 +8458,7 @@ fn linear_prefill_and_decode_ranks_preempt_a_request_that_the_pass_in_flight_run
                         .kv_cache_bytes_per_token(Some(16))
                         .state_cache(Some(crate::engine::StateCacheConfig {
                             bytes_per_request: 64,
+                            max_state_slots: None,
                             sliding_window: None,
                             num_speculative_states: None,
                             prefill_checkpoint: false,
@@ -10987,6 +10989,7 @@ fn grouped_state_matches_state_cache_for_aligned_hits_and_checkpoints() {
                     .kv_cache_bytes_per_token(Some(4))
                     .state_cache(Some(crate::engine::StateCacheConfig {
                         bytes_per_request: 16 * width,
+                        max_state_slots: None,
                         sliding_window: None,
                         num_speculative_states: None,
                         prefill_checkpoint: checkpoint,

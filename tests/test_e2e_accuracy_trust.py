@@ -45,6 +45,12 @@ def steps(name: str):
 # GitHub Actions reads a context property with dot or index notation: secrets.NAME, secrets['NAME'], secrets["NAME"].
 _SECRET = r"""\bsecrets\s*(?:\.\s*|\[\s*['"])"""
 _HF_SECRET = re.compile(_SECRET + "HF_", re.IGNORECASE)
+_CONFIG_SECRET = re.compile(_SECRET + "AISIM_PRIVATE_TEST_CONFIGS", re.IGNORECASE)
+# The payload is larger than one secret, so it comes in parts (scripts/ci/private_test_configs.py PAYLOAD_ENVS).
+_CONFIG_SECRETS = {
+    name: f"${{{{ secrets.{name} }}}}"
+    for name in ("AISIM_PRIVATE_TEST_CONFIGS", *(f"AISIM_PRIVATE_TEST_CONFIGS_{part}" for part in (2, 3, 4)))
+}
 _ANY_SECRET = re.compile(_SECRET, re.IGNORECASE)
 
 
@@ -131,13 +137,44 @@ def test_no_other_step_receives_a_secret_and_secrets_are_not_job_or_workflow_wid
     assert not references_secret(wheel)
 
 
+def test_model_configuration_steps_run_only_main_code_and_keep_the_wheel_s_own_files():
+    """The model configurations, which no wheel distributes, are further secrets behind the same boundary.
+
+    Main's script decodes them on the trusted interpreter and adds them to the evaluated wheel's directory. The
+    evaluated code reads the files afterwards, as it reads the measurement tables.
+    """
+    seen = set()
+    for job_id, _, step in steps("e2e-accuracy-branch.yml"):
+        if not any(_CONFIG_SECRET.search(text) for text in _strings(step)):
+            continue
+        seen.add(job_id)
+        assert "uses" not in step, job_id
+        assert step["env"] == _CONFIG_SECRETS, job_id
+        assert step["if"] == "hashFiles('trusted/scripts/ci/private_test_configs.py') != ''", job_id
+        assert "${{" not in step["run"], "expressions must go through env, never into the shell text"
+        lines = [ln.strip() for ln in step["run"].splitlines()]
+        # The evaluated virtualenv is first on PATH: only the trusted interpreter may start in this step.
+        assert not [ln for ln in lines if re.match(r"python[\d.]*\s", ln)], job_id
+        launches = [ln for ln in lines if "bin/python" in ln]
+        assert len(launches) == 1 and launches[0].startswith(
+            TRUSTED_PYTHON + "scripts/ci/private_test_configs.py restore"
+        ), (job_id, launches)
+        assert '--keep-existing --directory "${package}/model_configs"' in step["run"], job_id
+    assert seen == set(WHEEL_JOBS)
+    for job_id, job in load("e2e-accuracy-branch.yml")["jobs"].items():
+        if job_id not in WHEEL_JOBS:
+            assert not any(_CONFIG_SECRET.search(text) for text in _strings(job)), job_id
+
+
 def test_every_job_that_seals_or_opens_artifacts_uses_the_same_key_secret():
     """The artifact key derives from HF_TOKEN, so producers and consumers must name the same secret."""
     expected = "${{ secrets.HF_READ_AISIM_INFX_CACHE }}"
     seen = {"seal": set(), "open": set()}
     for name in NAMES:
         for job_id, _, step in steps(name):
-            for action in re.findall(r"private_artifacts\.py (seal|open)\b", step.get("run", "")):
+            for action in re.findall(r"private_artifacts\.py\s+([\w-]+)\b", step.get("run", "")):
+                # Trusted main's helper supports seal/open; a new subcommand would need to land there first.
+                assert action in seen, f"{name}:{job_id}: unsupported trusted helper action {action}"
                 assert step["env"]["HF_TOKEN"] == expected, f"{name}:{job_id}: {step.get('name')}"
                 seen[action].add(job_id)
     # Every producer has a consumer in another job (the environments differ between them).
@@ -534,6 +571,7 @@ def test_secrets_flow_only_through_the_default_branch_or_exact_preview_gate():
     assert branches["secrets"] == {
         "ARTIFACTORY_TOKEN": "${{ secrets.ARTIFACTORY_TOKEN }}",
         "HF_READ_AISIM_INFX_CACHE": "${{ secrets.HF_READ_AISIM_INFX_CACHE }}",
+        **_CONFIG_SECRETS,
     }
     assert branches["uses"] == "./.github/workflows/e2e-accuracy-branch.yml"
     assert document["permissions"] == {"contents": "read"}

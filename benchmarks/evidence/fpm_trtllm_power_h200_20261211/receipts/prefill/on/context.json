@@ -1,0 +1,14 @@
+{
+  "attempt_id": "2813f77fda76435793c0ba2f1ce59e9c",
+  "bundle_sha256": "5dbc10aaf054f67898b8d84037211405b0c0b432756bb57ea6aa82b48f4388a0",
+  "cell_id": "trtllm-prefill-5c1c2a3b75d9f9da",
+  "collector_attempt_id": "2813f77fda76435793c0ba2f1ce59e9c",
+  "configuration": "collection",
+  "container_sha256": "e9dab9fccc550dcc04356962ff152908d692e0e47ba143f57402a24a4ad64b77",
+  "decode_kv_tolerance": 128,
+  "decode_total_kv_read_tokens": 32768,
+  "grid_digest": "6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20",
+  "phase": "prefill",
+  "plan_sha256": "5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940",
+  "run_id": "slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c"
+}
