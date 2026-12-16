@@ -393,6 +393,12 @@ runner. If every selected backend/topology pair is runner-incompatible, prefligh
 either or both fields. Other backends and attention DP1 candidates keep their
 defaults. A setting that no selected backend or mode consumes is rejected.
 
+## SDK: Request Tokenization
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.tokenization` | Unset (off) | Uses fixed `workers`, `base_ms`, and `per_input_token_us` for every candidate with the offline Engine runner. See [request tokenization](../replay/engine/README.md#tokenization) for units and supported deployments. |
+
 <a id="sampler-algorithm-override"></a>
 
 ## SDK: Sampler Algorithm Override

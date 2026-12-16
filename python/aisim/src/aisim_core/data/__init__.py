@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationInfo, field_validator
 
 from aisim_core.data.fpm_layout import OTHER_CATEGORY_PREFIXES, PHYSICAL_PREFIX, storage_path
 
@@ -109,9 +109,16 @@ class Identity(_Record):
 
     @field_validator("parallelism")
     @classmethod
-    def normalize_parallelism(cls, value):
+    def normalize_parallelism(cls, value, info: ValidationInfo):
         if value is None:
             return None
+        # Check explicit degrees before normalization makes a stated 1 indistinguishable from an unknown degree.
+        settings = info.data.get("effective_settings", {})
+        if settings.get("operator_profile") == "dsv41":
+            aggregated = value.get("aggregated", {})
+            for key in ("tp", "moe_tp"):
+                if key in aggregated and aggregated[key] != settings.get("tp_size"):
+                    raise ValueError(f"Explicit {key} conflicts with the DeepSeek-V4.1 profile identity")
         out = {}
         for role, dims in value.items():
             if not role:

@@ -107,9 +107,15 @@ def _one_wheel(dist_dir: Path, pattern: str) -> Path:
     return matches[0]
 
 
+def _is_operation_data(name: str) -> bool:
+    return (name.startswith(OP_DATA_PREFIX) and not name.endswith("/")) or (
+        name.startswith("aisim_core/systems/") and name.endswith(".parquet")
+    )
+
+
 def _verify_op_latency_contract(wheel: Path, names: set[str]) -> None:
     """Operation tables come from the pinned dataset: the wheel carries the pin and none of the tables."""
-    packaged = sorted(name for name in names if name.startswith(OP_DATA_PREFIX) and not name.endswith("/"))
+    packaged = sorted(name for name in names if _is_operation_data(name))
     if packaged:
         raise RuntimeError(
             f"{wheel.name}: operation data must come from the pinned dataset, not the wheel: {packaged[:5]}"
@@ -146,13 +152,13 @@ def _add_source_tree(expected: set[str], source_root: Path, package_root: str) -
 
 def _source_payloads() -> set[str]:
     """Return package payloads that the sole wheel must own."""
-    source_root = Path(__file__).resolve().parents[1] / "src"
+    source_root = PACKAGE_ROOT / "src"
     expected: set[str] = set()
     for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
         _add_source_tree(expected, source_root / package, package)
-    # A model configuration restored into the checkout for the tests is never part of the wheel.
-    expected = {name for name in expected if "/model_configs/" not in name}
-    collector_root = Path(__file__).resolve().parents[1] / "collector"
+    # A checkout can contain local model configs and operation data that the wheel must omit.
+    expected = {name for name in expected if "/model_configs/" not in name and not _is_operation_data(name)}
+    collector_root = PACKAGE_ROOT / "collector"
     expected.update({"collector/__init__.py", "collector/model_cases.py", "collector/skips.py"})
     for pattern in ("cases/**/*.yaml", "fpm_forward/**/*.py", "fpm_forward/runtime/fpm_exec.sh"):
         expected.update(

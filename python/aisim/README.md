@@ -6,13 +6,18 @@ SPDX-License-Identifier: Apache-2.0
 # AISim
 
 AISim predicts LLM serving behavior and searches for deployment
-configurations offline, without bringing up a GPU serving cluster. The Python
+configurations without bringing up a GPU serving cluster. The Python
 package includes the simulation engine, performance estimator and profiles,
 Replay, Sweeper, and deployment generation through the generator API.
 
 [Website](https://ai-dynamo.org/aisim/) ·
 [Repository](https://github.com/ai-dynamo/aisim) ·
 [CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/reference/cli.md)
+
+The wheel includes hardware definitions. Before working offline, cache
+the operation tables from Hugging Face. They include the
+[DeepSeek-V4.1 SILICON profiles](https://github.com/ai-dynamo/aisim/blob/main/python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+you plan to use.
 
 ## External materials notice and disclaimer
 

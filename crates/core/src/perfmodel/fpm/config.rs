@@ -785,6 +785,9 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if self.gemm_quant_mode.as_deref() == Some("fp8_ootb") {
+            return Err(invalid_config("unknown gemm_quant_mode: 'fp8_ootb'"));
+        }
         if self.fpm_checkpoint_source.is_some() && self.fpm_profile.is_none() {
             return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
         }
@@ -1240,6 +1243,21 @@ mod tests {
             .unwrap()
             .extend(value.as_object().unwrap().clone());
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn retired_gemm_mode_is_rejected_without_a_profile() {
+        for mode in ["auto", "op_level", "fpm_interpolation", "fpm_regression"] {
+            let cfg = config(serde_json::json!({
+                "estimation_mode": mode, "gemm_quant_mode": "fp8_ootb"
+            }));
+            assert!(
+                cfg.resolve()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown gemm_quant_mode: 'fp8_ootb'")
+            );
+        }
     }
 
     fn mixed_config(scenario: &str, mode: &str) -> ForwardPassPerfModelConfig {

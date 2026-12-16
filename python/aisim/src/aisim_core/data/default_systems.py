@@ -120,7 +120,8 @@ def clear_default_systems_cache() -> None:
 
 
 def _specs_fingerprint() -> str:
-    digest = hashlib.sha256()
+    # Recompose roots created before profile destinations were checked against the manifest identity.
+    digest = hashlib.sha256(b"profile-sha256-v2\0")
     for path in sorted(PACKAGED_SYSTEMS_DIR.rglob("*")):
         if path.is_file() and path.relative_to(PACKAGED_SYSTEMS_DIR).parts[0] != "data":
             stat = path.stat()
@@ -161,8 +162,9 @@ def _compose(
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=".compose-")) / "systems"
     try:
-        load_op_latency_tree(tree, staging)
-        (staging / MARKER).write_text(json.dumps(source, sort_keys=True) + "\n")
+        loaded = load_op_latency_tree(tree, staging)
+        marker = {**source, "profile_sha256": dict(loaded.profile_sha256)}
+        (staging / MARKER).write_text(json.dumps(marker, sort_keys=True) + "\n")
         try:
             os.rename(staging, destination)  # atomic; a concurrent process may have won
         except OSError:

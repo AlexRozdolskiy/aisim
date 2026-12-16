@@ -9,9 +9,9 @@ Two sources, same report:
 * default: an estimate from the source tree, deflating every file the maturin
   ``include`` list ships from ``systems/`` (what ``maturin build`` would add).
 
-Packaged operation data is ``aisim_core/systems/data/**``; the rest of
-``systems/`` (specs, version tables, profiles) is reported as ``systems-other``.
-Operation data now comes from the pinned Hugging Face dataset, so the wheel must stay small:
+Count the legacy ``systems/data/**`` tree and Parquet tables anywhere in
+``systems/``, including model-specific profile roots. Specs, manifests and
+collection metadata outside the legacy tree remain in ``systems-other``.
 ``--max-wheel-mib N`` fails when the wheel file exceeds N MiB or still packages operation tables.
 """
 
@@ -39,6 +39,8 @@ def bucket(name: str) -> str:
         parts = name[len(DATA_PREFIX) :].split("/")
         return f"data/{parts[0]}" if len(parts) > 1 else "data"
     if name.startswith(SYSTEMS_PREFIX):
+        if name.endswith(".parquet"):
+            return "data/profiles"
         return "systems-other"
     if name.endswith((".so", ".pyd")):
         return "native"
@@ -76,15 +78,25 @@ def wheel_members(wheel: Path) -> list[tuple[str, int, int]]:
 def tree_members(package: Path = PACKAGE) -> list[tuple[str, int, int]]:
     """Estimate: deflate each file the maturin include list ships from ``src/aisim_core``."""
     config = tomllib.loads((package / "pyproject.toml").read_text())
-    patterns = [p for p in config["tool"]["maturin"]["include"] if isinstance(p, str)]
+    maturin = config["tool"]["maturin"]
+    patterns = [p for p in maturin["include"] if isinstance(p, str)]
+    exclusions = maturin.get("exclude", [])
+    exclude_data = "**/aisim_core/systems/data/**" in exclusions
+    exclude_tables = "**/aisim_core/systems/**/*.parquet" in exclusions
     source = package / "src"
     seen: dict[str, Path] = {}
     for pattern in patterns:
         if not pattern.startswith("src/aisim_core/"):
             continue
-        for path in source.parent.glob(pattern):
+        for path in package.glob(pattern):
+            name = path.relative_to(source).as_posix()
+            # Broad systems globs can also match operation data in a populated checkout.
+            if exclude_data and name.startswith(DATA_PREFIX):
+                continue
+            if exclude_tables and name.startswith(SYSTEMS_PREFIX) and name.endswith(".parquet"):
+                continue
             if path.is_file():
-                seen[path.relative_to(source).as_posix()] = path
+                seen[name] = path
     members = []
     for name, path in sorted(seen.items()):
         raw = path.read_bytes()

@@ -398,14 +398,15 @@ before writing reports; identical duplicates are deduplicated.
 The combined artifacts deliberately retain stable source subtrees:
 
 - `python/aisim/src/aisim/` and
-  `python/aisim/src/aisim_core/` mirror AIC Python code and data;
-- `crates/core/src/perfmodel/` mirrors the AIC Rust estimator;
-- AISim-owned facades and native integration stay outside those mirrors.
+  `python/aisim/src/aisim_core/` hold the Python code and data imported from
+  AIC;
+- `crates/core/src/perfmodel/` holds the Rust estimator imported from AIC;
+- AISim-owned facades and native integration sit outside those subtrees.
 
-Keeping those folders separate makes an upstream AIC code, data, or test diff
-mechanically path-rewritable while AIC remains active. It does not create a
-package boundary: one Maturin manifest collects the Python trees and one Cargo
-manifest compiles the Rust trees. See [AIC synchronization](aic-sync.md).
+The folders are separate because of where the code came from; AISim no longer
+synchronizes them with AIC. The split does not create a package boundary: one
+Maturin manifest collects the Python trees and one Cargo manifest compiles the
+Rust trees. See the [AIC import record](aic-sync.md).
 
 ## Nightly CI and FPE qualification
 

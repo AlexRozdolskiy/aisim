@@ -8,6 +8,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -200,6 +201,25 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
 
 
+def test_release_verifier_ignores_local_operation_data_but_requires_profile_specs(verifier, monkeypatch, tmp_path):
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    profile = "aisim_core/systems/profiles/dsv41/full/"
+    spec = profile + "b300_sxm.yaml"
+    table = profile + "data/b300_sxm/gemm/sglang/dev/gemm_perf.parquet"
+    for name in (spec, table, "aisim_core/systems/data/meta.yaml"):
+        path = tmp_path / "src" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    expected = verifier._source_payloads()
+    collector = ["collector/__init__.py", "collector/model_cases.py", "collector/skips.py"]
+    wheel = _release_wheel(tmp_path, verifier, extra=[spec, *collector])
+    assert spec in verifier._verify_wheel(wheel, expected)
+    wheel = _release_wheel(tmp_path, verifier, extra=collector)
+    with pytest.raises(RuntimeError, match="missing source-tree payload.*b300_sxm"):
+        verifier._verify_wheel(wheel, expected)
+
+
 @pytest.mark.parametrize(
     "retired",
     [
@@ -227,11 +247,34 @@ def test_release_verifier_rejects_retired_aic_archive_members(verifier, monkeypa
     assert retired in str(exc.value)
 
 
-def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch, tmp_path):
-    wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/systems/data/h200_sxm/gemm/vllm/1/gemm_perf.parquet"])
+@pytest.mark.parametrize(
+    "member",
+    [
+        "aisim_core/systems/data/h200_sxm/gemm/vllm/1/gemm_perf.parquet",
+        "aisim_core/systems/data/collection_meta.yaml",
+        "aisim_core/systems/profiles/dsv41/full/data/b300_sxm/gemm/sglang/dev/gemm_perf.parquet",
+    ],
+)
+def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch, tmp_path, member):
+    wheel = _release_wheel(tmp_path, verifier, extra=[member])
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     with pytest.raises(RuntimeError, match="must come from the pinned dataset"):
         verifier._verify_wheel(wheel, set())
+
+
+def test_installed_verifier_rejects_nested_profile_tables_but_allows_specs(monkeypatch):
+    script = VERIFY_RELEASE_WHEELS.with_name("verify_installed_package_layers.py")
+    spec = importlib.util.spec_from_file_location("verify_installed_package_layers", script)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec.loader.exec_module(module)
+    profile = "aisim_core/systems/profiles/dsv41/full/"
+    files = [profile + "b300_sxm.yaml", "aisim_core/data/op_latency_pin.json"]
+    monkeypatch.setattr(module.importlib.metadata, "distribution", lambda _: SimpleNamespace(files=files))
+    module._forbid_distribution_files("aisim", ())
+    files.append(profile + "data/b300_sxm/gemm/sglang/dev/gemm_perf.parquet")
+    with pytest.raises(RuntimeError, match=r"gemm_perf\.parquet"):
+        module._forbid_distribution_files("aisim", ())
 
 
 def test_release_verifier_rejects_a_packaged_model_configuration(verifier, monkeypatch, tmp_path):

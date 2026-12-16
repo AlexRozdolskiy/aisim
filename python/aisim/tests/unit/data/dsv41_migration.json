@@ -1,0 +1,45 @@
+{
+  "original_revision": "0ad86d84c5e071b3637d7c550246f034393ef4f6",
+  "dataset_revision": "314ce55a65a9a6ed4a2e08f6d902bd1d31a57b24",
+  "latency_unit": "ms",
+  "changed_rows": 0,
+  "null_nonfinite_or_nonpositive_latency": 0,
+  "tables": {
+    "dsv41_module_perf": {
+      "columns": 15,
+      "keys": ["component", "geometry", "batch_size", "prefix", "x"],
+      "rows": {
+        "b300_sxm_tp2": {"full": 985, "decoder_bounded": 1029},
+        "b300_sxm_tp4": {"full": 985, "decoder_bounded": 1029},
+        "gb300_tp4": {"full": 848, "decoder_bounded": 948}
+      }
+    },
+    "gemm_perf": {
+      "columns": 7,
+      "keys": ["gemm_dtype", "m", "n", "k"],
+      "rows": {
+        "b300_sxm_tp2": {"full": 46, "decoder_bounded": 46},
+        "b300_sxm_tp4": {"full": 46, "decoder_bounded": 46},
+        "gb300_tp4": {"full": 32, "decoder_bounded": 32}
+      }
+    },
+    "moe_perf": {
+      "columns": 12,
+      "keys": ["moe_dtype", "num_tokens", "hidden_size", "inter_size", "topk", "num_experts", "moe_tp_size", "moe_ep_size", "distribution"],
+      "rows": {
+        "b300_sxm_tp2": {"full": 23, "decoder_bounded": 23},
+        "b300_sxm_tp4": {"full": 23, "decoder_bounded": 23},
+        "gb300_tp4": {"full": 16, "decoder_bounded": 16}
+      }
+    },
+    "nccl_perf": {
+      "columns": 8,
+      "keys": ["op_name", "nccl_dtype", "num_gpus", "message_size", "wire_dtype"],
+      "rows": {
+        "b300_sxm_tp2": {"full": 46, "decoder_bounded": 46},
+        "b300_sxm_tp4": {"full": 46, "decoder_bounded": 46},
+        "gb300_tp4": {"full": 32, "decoder_bounded": 32}
+      }
+    }
+  }
+}
