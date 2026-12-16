@@ -726,6 +726,11 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
         if isinstance(current, str):
             current = current.strip()
         if current in _VERSION_ALIASES and current != version:
+            # SearchSpace normalizes the singular SDK field after this check.
+            # Use the same configured roots here, below any role override.
+            roots = value.get("systems_paths")
+            if roots is None and value.get("systems_path") is not None:
+                roots = [value["systems_path"]]
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]
                 resolve_snapshot_version(
@@ -733,7 +738,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     snapshot.identity["backend_version"],
                     system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
                     backend=backend,
-                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    roots=controls.get("systems_paths", roots),
                     role=snapshot.role,
                 )
             # A non-snapshot estimator must resolve the alias under its own

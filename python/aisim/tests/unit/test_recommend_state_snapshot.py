@@ -902,6 +902,42 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
+@pytest.mark.parametrize("singular", [True, False])
+@pytest.mark.parametrize("matching", [True, False])
+def test_sdk_snapshot_alias_uses_configured_hardware_policy(
+    tmp_path, planner_snapshots, monkeypatch, singular, matching
+):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    def policy(name, current):
+        root = tmp_path / name
+        root.mkdir()
+        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", root)
+        (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": current}}}))
+        return str(root)
+
+    configured = policy("configured", "0.19.0" if matching else "0.32.0")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", policy("ambient", "0.32.0" if matching else "0.19.0"))
+    paths = {"systems_path": configured} if singular else {"systems_paths": [configured]}
+    request = dict(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        deployment_mode=["disagg"],
+        backend=["vllm"],
+        backend_version="current",
+        prefill_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        role_estimator_controls={
+            "decode": {"estimator_config": {"state_snapshot": {"path": str(planner_snapshots["known"])}}}
+        },
+        **paths,
+    )
+    if matching:
+        assert SearchSpace(**request).systems_paths_for("decode") == [configured]
+    else:
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.19.0"):
+            SearchSpace(**request)
+
+
 def test_snapshot_alias_with_op_level_prefill(snapshots):
     raw = _request(snapshots["decode"], mode="disaggregated", role="decode")
     raw["engine"].update(backend="vllm", backend_version="current")
