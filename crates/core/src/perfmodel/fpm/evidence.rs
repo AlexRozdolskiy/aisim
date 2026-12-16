@@ -28,6 +28,9 @@ pub enum FpmQueryResolution {
     CrossBatchInterpolation,
     /// Prefill fallback that interpolates KV at each supported token count first.
     KvFirstInterpolation,
+    /// Prefill at a batch count without rows: a linear blend of the nearest
+    /// measured batch counts on each side, each resolved at the same batch.
+    BatchBracketInterpolation,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -116,6 +116,31 @@ def batching_systems(evidence_systems):
     return evidence_systems
 
 
+@pytest.fixture
+def bracket_systems(evidence_systems):
+    path = Path(evidence_systems) / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    rows = pq.read_table(path).to_pylist()
+    # Batch 4 repeats the batch-1 prefill grid 20 ms higher. Batch 2 has no
+    # rows, so it brackets between the measured batches 1 and 4.
+    rows.extend(
+        {**row, "batch_size": 4, "latency_ms": row["latency_ms"] + 20.0}
+        for row in list(rows)
+        if row["workload_kind"] == "prefill" and row["batch_size"] == 1 and row["total_prefill_tokens"] >= 4
+    )
+    # Replay caps capacity at the largest collected decode KV: a batch-1 row
+    # at 8192 tokens admits two requests at once.
+    rows.extend(
+        {**row, "total_kv_read_tokens": 8192, "latency_ms": 8195.0}
+        for row in list(rows)
+        if row["workload_kind"] == "decode" and row["batch_size"] == 1 and row["total_kv_read_tokens"] == 64
+    )
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    metadata = json.loads(path.with_suffix(".metadata.json").read_text())
+    metadata.update(row_count=len(rows), parquet_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    path.with_suffix(".metadata.json").write_text(json.dumps(metadata))
+    return evidence_systems
+
+
 def canonical(profile, systems):
     return {
         "model": profile["model"],
@@ -739,3 +764,60 @@ def test_prediction_details_preserve_valid_nested_fpm_evidence(profile, evidence
     jsonschema.validate(details, schema)
     for section in (details["sections"]["source"], details["sections"]["time"]["diagnostics"]):
         assert "fpm_estimates" not in section["phases"][0]["operations"][0]
+
+
+def test_prefill_batch_without_rows_brackets_measured_batches(profile, bracket_systems):
+    config = canonical(profile, bracket_systems)
+    config["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
+    model = RustForwardPassPerfModel.best_available(config)
+    metrics = {"scheduled_requests": {"num_prefill_requests": 2, "sum_prefill_tokens": 6, "sum_prefill_kv_tokens": 2}}
+    detailed = model.estimate_forward_pass_detailed(metrics)
+    # 17.5 ms at batch 1 and 37.5 ms at batch 4, blended at w = 1/3.
+    assert detailed["latency_ms"] == pytest.approx(17.5 * 2 / 3 + 37.5 / 3)
+    evidence = detailed["ranks"][0]["queries"][0]
+    assert evidence["resolution"] == "batch_bracket_interpolation"
+    assert {point["coordinates"]["batch_size"] for point in evidence["support"]} == {1, 4}
+    assert sum(point["weight"] for point in evidence["support"]) == pytest.approx(1.0)
+    assert model.fpm_query_coverage()["prefill"] == {
+        "measured": 0,
+        "interpolated": 1,
+        "unsupported": 0,
+        "batch_bracket": 1,
+    }
+    # Two prefill tokens cannot fill the four sequences of the upper batch.
+    short = {"scheduled_requests": {"num_prefill_requests": 2, "sum_prefill_tokens": 2, "sum_prefill_kv_tokens": 0}}
+    with pytest.raises(Exception, match="upper batch_size 4"):
+        model.estimate_forward_pass_time_ms(short)
+
+
+def test_replay_coverage_artifact_reports_batch_brackets(profile, bracket_systems, tmp_path):
+    from aisim.output import write_fpm_coverage
+
+    raw = prediction(profile, bracket_systems)
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=2)
+    # Two lanes start together, so both requests prefill in one pass.
+    raw["traffic"]["load"]["concurrency"] = 2
+    raw["traffic"]["stop"]["requests"] = 2
+    raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)),
+            output_requirements=ReplayOutputRequirements(include_raw_report=True),
+        )
+    finally:
+        runner.close()
+    coverage = report.metadata["native_report"]["fpm_query_coverage"]
+    # Both requests prefill together as batch 2, between measured batches 1 and 4.
+    (role,) = coverage["roles"]
+    assert role["coverage"]["prefill"]["batch_bracket"] == 1
+    queries = coverage["queries"]
+    assert queries["batch_bracket"] == 1
+    assert queries["batch_bracket"] <= queries["interpolated"]
+    assert queries["measured"] + queries["interpolated"] == sum(
+        role["coverage"]["queries"]["measured"] + role["coverage"]["queries"]["interpolated"]
+        for role in coverage["roles"]
+    )
+    assert coverage["status"] == "covered"
+    saved = json.loads(write_fpm_coverage(tmp_path, coverage).read_text())
+    assert saved["queries"] == queries

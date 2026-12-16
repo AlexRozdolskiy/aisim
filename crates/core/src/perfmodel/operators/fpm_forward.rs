@@ -619,7 +619,7 @@ impl FpmForwardOp {
         cell: &FpmForwardCell,
         coords: &[f64],
     ) -> Result<(PerformanceResult, DirectFpmResolution), AicError> {
-        let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
+        let batch = coords[0];
         if !batch.is_finite() || batch.fract() != 0.0 || batch < 1.0 || batch > u32::MAX as f64 {
             return Err(self.direct_coverage_err(
                 cell,
@@ -627,6 +627,22 @@ impl FpmForwardOp {
                 "batch_size must be a positive integer",
             ));
         }
+        let (latency, resolution, support) = match self.direct_prefill_same_batch(cell, coords)? {
+            Some(found) => found,
+            None => self.direct_prefill_batch_bracket(cell, coords)?,
+        };
+        self.direct_result(cell, coords, latency, resolution, support, false)
+    }
+
+    /// Resolves a prefill query from the rows at its own batch count. Returns
+    /// `None` only when the cell has no rows at that batch count; a batch
+    /// count with rows that cannot cover the query fails.
+    fn direct_prefill_same_batch(
+        &self,
+        cell: &FpmForwardCell,
+        coords: &[f64],
+    ) -> Result<Option<DirectSupport>, AicError> {
+        let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
         if let Some((curve, value)) = cell
             .direct_prefill
             .get(&(batch as u32, kv as u32))
@@ -641,11 +657,16 @@ impl FpmForwardOp {
             } else {
                 FpmQueryResolution::WithinCurveInterpolation
             };
-            return self.direct_result(cell, coords, value, resolution, support, false);
+            return Ok(Some((value, resolution, support)));
         }
-        let covered: Vec<(u32, f64)> = cell
+        let mut sites = cell
             .direct_prefill
             .range((batch as u32, 0)..=(batch as u32, u32::MAX))
+            .peekable();
+        if sites.peek().is_none() {
+            return Ok(None);
+        }
+        let covered: Vec<(u32, f64)> = sites
             .filter_map(|(&(.., site_kv), curve)| {
                 direct_curve_value(curve, tokens).map(|value| (site_kv, value))
             })
@@ -658,7 +679,7 @@ impl FpmForwardOp {
             .find(|&&(site_kv, _)| (site_kv as f64) < kv);
         let upper = covered.iter().find(|&&(site_kv, _)| (site_kv as f64) > kv);
         let Some((&(lo, lo_ms), &(hi, hi_ms))) = lower.zip(upper) else {
-            return self.resolve_direct_prefill_kv_first(cell, coords);
+            return self.direct_prefill_kv_first(cell, coords).map(Some);
         };
         let weight = (kv - lo as f64) / (hi as f64 - lo as f64);
         let latency = lo_ms + (hi_ms - lo_ms) * weight;
@@ -677,21 +698,86 @@ impl FpmForwardOp {
                 }),
             );
         }
-        self.direct_result(
-            cell,
-            coords,
+        Ok(Some((
             latency,
             FpmQueryResolution::CrossKvInterpolation,
             support,
-            false,
-        )
+        )))
     }
 
-    fn resolve_direct_prefill_kv_first(
+    /// A batch count without rows of its own blends the nearest measured
+    /// batch counts `b_lo < b < b_hi` of the cell, each resolved at the same
+    /// total tokens and KV through the same-batch paths above, linearly in
+    /// batch: `w = (b - b_lo) / (b_hi - b_lo)`. The latency and the weights
+    /// of the supporting measurements take `1 - w` and `w`, so power blends
+    /// with them. A missing side, a side that cannot cover the tokens and KV,
+    /// and fewer tokens than `b_hi` sequences fail: FPM never extrapolates.
+    fn direct_prefill_batch_bracket(
         &self,
         cell: &FpmForwardCell,
         coords: &[f64],
-    ) -> Result<(PerformanceResult, DirectFpmResolution), AicError> {
+    ) -> Result<DirectSupport, AicError> {
+        let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
+        let batch_key = batch as u32;
+        let lo = cell
+            .direct_prefill
+            .range(..(batch_key, 0))
+            .next_back()
+            .map(|(&(row_batch, _), _)| row_batch);
+        let hi = cell
+            .direct_prefill
+            .range((batch_key, u32::MAX)..)
+            .find(|((row_batch, _), _)| *row_batch > batch_key)
+            .map(|(&(row_batch, _), _)| row_batch);
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            return Err(self.direct_coverage_err(
+                cell,
+                coords,
+                "no measured batch_size on both sides of the query for a batch bracket",
+            ));
+        };
+        if tokens < hi as f64 {
+            return Err(self.direct_coverage_err(
+                cell,
+                coords,
+                &format!(
+                    "a batch bracket needs total_prefill_tokens of at least its upper batch_size {hi}"
+                ),
+            ));
+        }
+        let weight = direct_weight(lo, hi, batch);
+        let mut latency = 0.0;
+        let mut support = Vec::new();
+        for (side, side_weight) in [(lo, 1.0 - weight), (hi, weight)] {
+            let side_err = |reason: String| {
+                self.direct_coverage_err(
+                    cell,
+                    coords,
+                    &format!("batch bracket side batch_size={side} is unsupported: {reason}"),
+                )
+            };
+            let (side_ms, _, side_support) = self
+                .direct_prefill_same_batch(cell, &[side as f64, tokens, kv])
+                .map_err(|err| side_err(err.to_string()))?
+                .ok_or_else(|| side_err("the batch has no rows".into()))?;
+            latency += side_ms * side_weight;
+            support.extend(side_support.into_iter().map(|mut point| {
+                point.weight *= side_weight;
+                point
+            }));
+        }
+        Ok((
+            latency,
+            FpmQueryResolution::BatchBracketInterpolation,
+            support,
+        ))
+    }
+
+    fn direct_prefill_kv_first(
+        &self,
+        cell: &FpmForwardCell,
+        coords: &[f64],
+    ) -> Result<DirectSupport, AicError> {
         let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
         let unsupported = || {
             self.direct_coverage_err(
@@ -748,14 +834,7 @@ impl FpmForwardOp {
                 })
             })
             .collect();
-        self.direct_result(
-            cell,
-            coords,
-            latency,
-            FpmQueryResolution::KvFirstInterpolation,
-            support,
-            false,
-        )
+        Ok((latency, FpmQueryResolution::KvFirstInterpolation, support))
     }
 
     fn direct_result(
@@ -772,10 +851,13 @@ impl FpmForwardOp {
                 "FPM direct interpolation produced an invalid latency ({latency}) at {coords:?}"
             )));
         }
-        let coverage_resolution = if resolution == FpmQueryResolution::ExactLookup {
-            DirectFpmResolution::Measured
-        } else {
-            DirectFpmResolution::Interpolated
+        let coverage_resolution = match resolution {
+            FpmQueryResolution::ExactLookup => DirectFpmResolution::Measured,
+            FpmQueryResolution::BatchBracketInterpolation => DirectFpmResolution::BatchBracket,
+            FpmQueryResolution::WithinCurveInterpolation
+            | FpmQueryResolution::CrossKvInterpolation
+            | FpmQueryResolution::CrossBatchInterpolation
+            | FpmQueryResolution::KvFirstInterpolation => DirectFpmResolution::Interpolated,
         };
         let power = if cell.has_power_column {
             support
@@ -1140,6 +1222,10 @@ fn direct_axis(coordinate: f64) -> Option<u32> {
 fn direct_lerp((lo, lo_ms): (u32, f64), (hi, hi_ms): (u32, f64), coordinate: f64) -> f64 {
     lo_ms + (hi_ms - lo_ms) * (coordinate - lo as f64) / (hi as f64 - lo as f64)
 }
+
+/// A direct lookup before its evidence and power: latency, resolution and
+/// the weighted measurements that support it.
+type DirectSupport = (f64, FpmQueryResolution, Vec<FpmMeasurementSupport>);
 
 /// Support weight of the upper point; the lower point's is `1.0 - weight`.
 fn direct_weight(lo: u32, hi: u32, coordinate: f64) -> f64 {
@@ -1831,8 +1917,15 @@ mod tests {
                 .query_totals(&db, &[16.0, 200.0, 0.0])
                 .is_ok()
         );
+        // Batch 3 has no rows: it blends the measured batches 2 and 4, which
+        // agree here.
+        let bracket = direct.query_totals(&db, &[3.0, 200.0, 0.0]).unwrap();
+        assert_eq!(bracket.latency_ms, 20.0);
+        assert_eq!(
+            bracket.fpm_queries.as_ref().unwrap()[0].resolution,
+            FpmQueryResolution::BatchBracketInterpolation
+        );
         for coords in [
-            [3.0, 200.0, 0.0],
             [16.0, 200.0, 0.0],
             [1.0, 400.0, 32.0],
             [1.0, 150.0, -1.0],
@@ -3163,5 +3256,218 @@ mod tests {
                 .energy_wms,
             0.0
         );
+    }
+
+    #[test]
+    fn direct_prefill_brackets_an_unmeasured_batch_between_measured_batches() {
+        // Batches 1, 2 and 4 at 100 to 300 tokens and KV 0 to 128, with
+        // latency t / 10 + kv / 16 + 5 b ms and power 100 b W.
+        let mut rows = Vec::new();
+        for batch in [1u32, 2, 4] {
+            for tokens in [100u32, 200, 300] {
+                for kv in [0u32, 64, 128] {
+                    rows.push(RowSpec {
+                        workload_kind: "prefill",
+                        batch_size: batch,
+                        total_prefill_tokens: tokens,
+                        total_kv_read_tokens: kv,
+                        latency_ms: tokens as f64 / 10.0 + kv as f64 / 16.0 + 5.0 * batch as f64,
+                        power_w: Some(PowerCell::Double(Some(100.0 * batch as f64))),
+                        ..RowSpec::default()
+                    });
+                }
+            }
+        }
+        let (_tmp, db) = db_for(rows);
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        // Batch 3 at 150 tokens and KV 96: 31 ms at batch 2 and 41 ms at
+        // batch 4, each a token-first cross-KV interpolation, blended at
+        // weight (3 - 2) / (4 - 2) = 0.5. Power blends with the same weights.
+        let mut coverage = FpmQueryCoverage::default();
+        let result = direct
+            .query_totals_with_coverage(&db, &[3.0, 150.0, 96.0], Some(&mut coverage))
+            .unwrap();
+        close(result.latency_ms, 36.0);
+        close(result.energy_wms, 300.0 * 36.0);
+        let evidence = &result.fpm_queries.as_ref().unwrap()[0];
+        assert_eq!(
+            evidence.resolution,
+            FpmQueryResolution::BatchBracketInterpolation
+        );
+        let support: Vec<_> = evidence
+            .support
+            .iter()
+            .map(|point| (point.coordinates.batch_size, point.weight))
+            .collect();
+        assert_eq!(support.len(), 8);
+        for (batch, weight) in support {
+            assert!(batch == 2.0 || batch == 4.0, "{batch}");
+            close(weight, 0.125);
+        }
+        assert_eq!(
+            (
+                coverage.prefill.interpolated,
+                coverage.prefill.batch_bracket,
+                coverage.prefill.unsupported
+            ),
+            (1, 1, 0)
+        );
+        // A measured batch keeps its own rows.
+        let own = direct.query_totals(&db, &[2.0, 150.0, 96.0]).unwrap();
+        close(own.latency_ms, 31.0);
+        assert_eq!(
+            own.fpm_queries.as_ref().unwrap()[0].resolution,
+            FpmQueryResolution::CrossKvInterpolation
+        );
+        // FPM never extrapolates: no upper batch, fewer tokens than the upper
+        // batch, and a side that cannot cover the tokens or the KV all fail.
+        for (coords, reason) in [
+            ([8.0, 200.0, 0.0], "no measured batch_size on both sides"),
+            ([3.0, 3.0, 0.0], "upper batch_size 4"),
+            ([3.0, 150.0, 200.0], "batch bracket side batch_size=2"),
+            ([3.0, 50.0, 0.0], "batch bracket side batch_size=2"),
+        ] {
+            let error = direct
+                .query_totals_with_coverage(&db, &coords, Some(&mut coverage))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{coords:?}: {error}");
+        }
+        assert_eq!(coverage.prefill.unsupported, 4);
+        assert_eq!(coverage.prefill.batch_bracket, 1);
+        // A snapshot without a bracket keeps its earlier shape both ways.
+        let old = r#"{"measured":1,"interpolated":2,"unsupported":0}"#;
+        let counts: crate::fpm::coverage::FpmQueryCoverageCounts =
+            serde_json::from_str(old).unwrap();
+        assert_eq!(counts.batch_bracket, 0);
+        assert_eq!(serde_json::to_string(&counts).unwrap(), old);
+        assert!(
+            serde_json::to_string(&coverage.prefill)
+                .unwrap()
+                .contains(r#""batch_bracket":1"#)
+        );
+        // Binary output always writes the count, so it round-trips at zero.
+        for counts in [
+            crate::fpm::coverage::FpmQueryCoverageCounts::default(),
+            coverage.prefill.clone(),
+        ] {
+            let bytes = bincode::serialize(&counts).unwrap();
+            assert_eq!(bytes.len(), 4 * 8);
+            let back: crate::fpm::coverage::FpmQueryCoverageCounts =
+                bincode::deserialize(&bytes).unwrap();
+            assert_eq!(back, counts);
+        }
+    }
+
+    #[test]
+    fn direct_prefill_bracket_blends_a_kv_first_side_and_keeps_measured_batches() {
+        // (batch, tokens, kv, latency ms, power W). Batch 2 is a rectangle,
+        // so (200 tokens, KV 50) resolves token-first. Batch 4 has a different
+        // maximum KV at each token count, so the same query resolves KV-first.
+        let grid = [
+            (2u32, 100u32, 0u32, 10.0, 200.0),
+            (2, 300, 0, 30.0, 200.0),
+            (2, 500, 0, 50.0, 200.0),
+            (2, 100, 100, 20.0, 400.0),
+            (2, 300, 100, 40.0, 400.0),
+            (2, 500, 100, 60.0, 400.0),
+            (4, 100, 0, 50.0, 600.0),
+            (4, 100, 200, 70.0, 1000.0),
+            (4, 300, 0, 90.0, 800.0),
+            (4, 300, 100, 110.0, 1200.0),
+        ];
+        let rows = |extra: &[(u32, u32, u32, f64, f64)]| {
+            grid.iter()
+                .chain(extra)
+                .map(|&(batch, tokens, kv, latency_ms, power)| RowSpec {
+                    workload_kind: "prefill",
+                    batch_size: batch,
+                    total_prefill_tokens: tokens,
+                    total_kv_read_tokens: kv,
+                    latency_ms,
+                    power_w: Some(PowerCell::Double(Some(power))),
+                    ..RowSpec::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (_tmp, db) = db_for(rows(&[]));
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        let query = |db: &PerfDatabase, coords: [f64; 3]| direct.query_totals(db, &coords);
+
+        // Batch 2, token-first: 20 ms at KV 0 and 30 ms at KV 100 give 25 ms;
+        // each of the four leaves weighs 1/4, so power is 300 W.
+        let low = query(&db, [2.0, 200.0, 50.0]).unwrap();
+        close(low.latency_ms, 25.0);
+        assert_eq!(
+            low.fpm_queries.as_ref().unwrap()[0].resolution,
+            FpmQueryResolution::CrossKvInterpolation
+        );
+        // Batch 4, KV-first: 55 ms at 100 tokens (KV weights 3/4, 1/4) and
+        // 100 ms at 300 tokens (1/2, 1/2) give 77.5 ms at token weight 1/2.
+        // Power is 3/8 * 600 + 1/8 * 1000 + 1/4 * 800 + 1/4 * 1200 = 850 W.
+        let high = query(&db, [4.0, 200.0, 50.0]).unwrap();
+        close(high.latency_ms, 77.5);
+        assert_eq!(
+            high.fpm_queries.as_ref().unwrap()[0].resolution,
+            FpmQueryResolution::KvFirstInterpolation
+        );
+
+        // Batch 3 blends them at w = 1/2: 51.25 ms and 575 W.
+        let bracket = query(&db, [3.0, 200.0, 50.0]).unwrap();
+        close(bracket.latency_ms, 51.25);
+        close(bracket.energy_wms, 575.0 * 51.25);
+        let evidence = &bracket.fpm_queries.as_ref().unwrap()[0];
+        assert_eq!(
+            evidence.resolution,
+            FpmQueryResolution::BatchBracketInterpolation
+        );
+        close(evidence.latency_ms, 51.25);
+        let leaves: Vec<_> = evidence
+            .support
+            .iter()
+            .map(|point| {
+                let at = &point.coordinates;
+                (
+                    at.batch_size,
+                    at.total_prefill_tokens.unwrap(),
+                    at.total_kv_read_tokens,
+                    point.weight,
+                    point.latency_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            leaves,
+            [
+                (2.0, 100.0, 0.0, 0.125, 10.0),
+                (2.0, 300.0, 0.0, 0.125, 30.0),
+                (2.0, 100.0, 100.0, 0.125, 20.0),
+                (2.0, 300.0, 100.0, 0.125, 40.0),
+                (4.0, 100.0, 0.0, 0.1875, 50.0),
+                (4.0, 100.0, 200.0, 0.0625, 70.0),
+                (4.0, 300.0, 0.0, 0.125, 90.0),
+                (4.0, 300.0, 100.0, 0.125, 110.0),
+            ]
+        );
+
+        // Batch 4 cannot cover 400 tokens: the failure names the upper side.
+        let error = query(&db, [3.0, 400.0, 50.0]).unwrap_err().to_string();
+        assert!(
+            error.contains("batch bracket side batch_size=4 is unsupported"),
+            "{error}"
+        );
+        assert!(query(&db, [2.0, 400.0, 50.0]).is_ok());
+
+        // A genuine batch-3 row that cannot cover the query makes it fail:
+        // a measured batch never borrows its neighbors.
+        let (_tmp, holed) = db_for(rows(&[(3, 1000, 0, 80.0, 700.0)]));
+        let error = query(&holed, [3.0, 200.0, 50.0]).unwrap_err().to_string();
+        assert!(
+            error.contains("no same-batch, two-sided measured support"),
+            "{error}"
+        );
+        assert!(!error.contains("batch bracket"), "{error}");
     }
 }

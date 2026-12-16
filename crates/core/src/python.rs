@@ -33,7 +33,8 @@ use crate::replay::{
 };
 use crate::{
     DeploymentLimits, EstimationMode, EstimatorConfig, ForwardPassFallbackPolicy,
-    ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, UNKNOWN_SIZE,
+    ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType,
+    FpmQueryCoverageCounts, UNKNOWN_SIZE,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use pyo3::exceptions::{
@@ -4442,17 +4443,16 @@ fn replay_fpm_coverage(
     if sources.is_empty() {
         return Ok(None);
     }
-    let mut measured = 0u64;
-    let mut interpolated = 0u64;
-    let mut unsupported = 0u64;
+    let mut queries = FpmQueryCoverageCounts::default();
     let mut roles = Vec::with_capacity(sources.len());
     for (role, model) in sources {
         let coverage = model
             .fpm_query_coverage()?
             .context("requested FPM query coverage is unavailable")?;
-        measured += coverage.queries.measured;
-        interpolated += coverage.queries.interpolated;
-        unsupported += coverage.queries.unsupported;
+        queries.measured += coverage.queries.measured;
+        queries.interpolated += coverage.queries.interpolated;
+        queries.unsupported += coverage.queries.unsupported;
+        queries.batch_bracket += coverage.queries.batch_bracket;
         roles.push(serde_json::json!({"worker_type": role, "coverage": coverage}));
     }
     let replay_completed = report.is_some_and(|report| {
@@ -4475,13 +4475,14 @@ fn replay_fpm_coverage(
                         })
             })
     });
-    let covered = replay_completed && measured + interpolated > 0 && unsupported == 0;
+    let covered =
+        replay_completed && queries.measured + queries.interpolated > 0 && queries.unsupported == 0;
     Ok(Some(serde_json::json!({
         "schema_version": 1,
         "status": if covered { "covered" } else { "incomplete" },
         "replay_completed": replay_completed,
         "counting_unit": "native_lookup_resolutions",
-        "queries": {"measured": measured, "interpolated": interpolated, "unsupported": unsupported},
+        "queries": queries,
         "roles": roles,
         "accuracy": "not_assessed",
     })))
