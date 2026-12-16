@@ -307,6 +307,7 @@
 /python/aisim/src/aisim/supervision.py                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /tests/fixtures/power-contract-v1.json                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/golden/replay-v1-contracts.json                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
+/tests/test_recommend_request_state.py                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_spline_estimator_config.py                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_unified_traffic_runtime.py                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-onboard-validate/                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
