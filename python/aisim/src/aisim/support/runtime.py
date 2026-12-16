@@ -140,10 +140,6 @@ def checkpoint_launch(
         payload[section] = values
     if not config.draft_request:
         payload["collection"].setdefault("prefill_cudagraph_policy", "runtime")
-    if not payload.get("fpm_profile"):
-        missing = [key for key in (*_TOPOLOGY, "context_length") if payload["search"].get(key) is None]
-        if missing:
-            raise ValueError("explicit search launch facts required: " + ", ".join(missing))
     # A probe validates launch selections, independently of a simulation
     # workload or the previous profile's observed resource envelope.
     identity = SupportIdentity.model_validate(payload["identity"])
@@ -152,13 +148,20 @@ def checkpoint_launch(
     if profile is not None:
         search_values.setdefault("context_length", min(profile.context_length, AGENTX_REFERENCE_CONTEXT))
     search = SearchProfile.model_validate(search_values)
+    if profile is None:
+        missing = [key for key in (*_TOPOLOGY, "context_length") if search_values.get(key) is None]
+        if identity.model_kind == "moe" and (search.moe_expert_parallel or 1) > 1 and "moe_tensor_parallel" in missing:
+            missing.remove("moe_tensor_parallel")
+        if missing:
+            raise ValueError("explicit search launch facts required: " + ", ".join(missing))
     collection = CollectionSpec.model_validate(payload["collection"])
+    parallel = search.parallelism(identity.model_kind)
     topology = {
-        "tp": search.tensor_parallel,
-        "pp": 1,
-        "dp": search.attention_data_parallel or 1,
-        "moe_tp": search.moe_tensor_parallel or (search.tensor_parallel if identity.model_kind == "moe" else 1),
-        "moe_ep": search.moe_expert_parallel or 1,
+        "tp": parallel["tensor"],
+        "pp": parallel["pipeline"],
+        "dp": parallel["attention_data"],
+        "moe_tp": parallel["moe_tensor"],
+        "moe_ep": parallel["moe_expert"],
         "cp": 1,
     }
     if profile is not None and identity.framework_version is not None:

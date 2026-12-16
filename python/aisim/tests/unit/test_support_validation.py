@@ -190,6 +190,27 @@ def validation_case(tmp_path, monkeypatch, request):
     return args, request, plan, trace, output
 
 
+@pytest.mark.parametrize("validation_case", ["tp"], indirect=True)
+def test_onboard_validation_writes_the_report_when_the_timing_table_is_truncated(validation_case, capsys):
+    args, _request, plan, _trace, output = validation_case
+    table = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    table.write_bytes(table.read_bytes()[:64])
+
+    try:
+        status = cli.main(args)
+    except SystemExit as error:
+        status = error.code
+    validation = json.loads((output / "validation.json").read_text())
+
+    assert status != 0
+    assert validation["status"] != "covered"
+    assert validation["prediction_exit_code"] != 0
+    assert "replay has not completed" not in validation["issues"]
+    assert any("replay coverage is incomplete" in issue for issue in validation["issues"])
+    assert validation["context_extent"]["unavailable"].startswith("the published FPM rows could not be read: ")
+    assert "FPM context extent: the context extent is unavailable" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("validation_case", ["tp", "dep", "tep"], indirect=True)
 def test_onboard_validation_replays_profile_without_graph_and_preserves_timing(validation_case, tmp_path):
     args, request, plan, _trace, output = validation_case

@@ -100,8 +100,9 @@ def _native(phase):
     return result
 
 
-def _memory(provenance, phase, model, revision):
-    count = 1000 if phase == "prefill" else 900
+def _memory(provenance, phase, model, revision, max_model_len=128):
+    # The block count scales with the context so that one request always fits.
+    count = (1000 if phase == "prefill" else 900) * max(1, max_model_len // 128)
     group = {
         "layer_names": ["model.layers.0.attn", "model.layers.1.attn"],
         "spec_type": "vllm.v1.kv_cache_interface.FullAttentionSpec",
@@ -122,7 +123,7 @@ def _memory(provenance, phase, model, revision):
             "revision": revision,
             "dtype": "torch.bfloat16",
             "quantization": None,
-            "max_model_len": 128,
+            "max_model_len": max_model_len,
             "enforce_eager": False,
         },
         "cache_config": {
@@ -213,6 +214,7 @@ def _prepare_collection(
     *,
     declared_memory: bool = False,
     moe: bool = False,
+    max_position_embeddings: int = 128,
 ) -> tuple[SupportRequest, Path]:
     source = tmp_path / "config.json"
     _write(
@@ -228,7 +230,7 @@ def _prepare_collection(
             "num_key_value_heads": 2,
             "head_dim": 4,
             "vocab_size": 64,
-            "max_position_embeddings": 128,
+            "max_position_embeddings": max_position_embeddings,
             "torch_dtype": "bfloat16",
             **({"num_local_experts": 4, "num_experts_per_tok": 2} if moe else {}),
         },
@@ -309,6 +311,7 @@ def build_completed_collection(
     extra_init_args: tuple[str, ...] = (),
     plan_changes: dict | None = None,
     framework_version: str = "0.27.0",
+    max_position_embeddings: int = 128,
 ) -> tuple[SupportRequest, Path]:
     """Reusable CPU-only fixture for source and installed-wheel CLI checks.
 
@@ -321,7 +324,9 @@ def build_completed_collection(
     from collector.fpm_forward.planner import build_collection_plan
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
-    request, root = _prepare_collection(tmp_path, extra_init_args, framework_version)
+    request, root = _prepare_collection(
+        tmp_path, extra_init_args, framework_version, max_position_embeddings=max_position_embeddings
+    )
     source = tmp_path / "config.json"
     manifest = json.loads((root / "support-plan.json").read_text())
     args = collector_cli._parser().parse_args(manifest["fpm"]["plan_command"][3:])
@@ -354,7 +359,11 @@ def build_completed_collection(
         _write(raw / "collector-provenance.json", provenance)
         _write(raw / "benchmark.json", _native(cell.workload_kind))
         worker, scheduler = _memory(
-            provenance, cell.workload_kind, request.identity.model, request.identity.model_revision
+            provenance,
+            cell.workload_kind,
+            request.identity.model,
+            request.identity.model_revision,
+            max_model_len=request.search.context_length,
         )
         sampling = plan.options.prefill_sampling
         if sampling.cudagraph_policy == "explicit":
@@ -461,6 +470,85 @@ def test_public_finalize_binds_reviewed_collection_options(
         assert not target.exists()
     else:
         assert SupportRequest.from_yaml(target / "request.yaml").collection.max_prefill_cudagraph_size == 64
+
+
+@pytest.mark.parametrize("policy", ["legacy", "context_v1"])
+def test_public_finalize_keeps_the_frozen_prefill_kv_read_sample_cap(tmp_path, capsys, policy):
+    # At a 1M context with a 64-token budget and 4 sequences, the context-bounded cap (24) exceeds the
+    # scheduler-bounded one (11). A plan saved before that policy keeps its frozen cap through finalization.
+    _request, root = build_completed_collection(
+        tmp_path,
+        extra_init_args=("--context-length", "1048576"),
+        plan_changes={"prefill_kv_read_sample_policy": policy},
+        max_position_embeddings=1048576,
+    )
+    (saved,) = (root / "fpm-artifacts").glob("*/collection-plan.json")
+    sampling = json.loads(saved.read_text())["options"]["prefill_sampling"]
+    assert sampling["prefill_max_kv_read_token_samples"] == (11 if policy == "legacy" else 24)
+    assert sampling.get("kv_read_sample_policy") == (None if policy == "legacy" else policy)
+    target = tmp_path / "resolved"
+    try:
+        status = cli.main(
+            [
+                "onboard",
+                "finalize",
+                "--config",
+                str(root / "request.yaml"),
+                "--output-dir",
+                str(root),
+                "--resolved-output-dir",
+                str(target),
+            ]
+        )
+    except SystemExit as error:
+        status = error.code
+    assert status == 0, capsys.readouterr().err
+    assert target.exists()
+
+
+def test_resume_of_an_unfinished_legacy_campaign_keeps_its_frozen_sample_cap(tmp_path):
+    from collector.fpm_forward import cli as collector_cli
+    from collector.fpm_forward.config import FPMCollectionOptions
+    from collector.fpm_forward.planner import build_collection_plan
+    from collector.fpm_forward.runner import _load_checkpoint
+
+    request, root = build_completed_collection(
+        tmp_path,
+        extra_init_args=("--context-length", "1048576"),
+        plan_changes={"prefill_kv_read_sample_policy": "legacy"},
+        max_position_embeddings=1048576,
+    )
+    checkpoint = root / "fpm-checkpoint/fpm_forward.json"
+    payload = json.loads(checkpoint.read_text())
+    # Interrupted before any cell finished or the database was published.
+    checkpoint.write_text(json.dumps({"schema": payload["schema"], "plan_sha256": payload["plan_sha256"], "cells": {}}))
+    command = json.loads((root / "support-plan.json").read_text())["fpm"]["plan_command"][3:]
+
+    def rebuild(*flags):
+        args = collector_cli._parser().parse_args([*command, *flags])
+        options = FPMCollectionOptions.from_args(args)
+        plan = build_collection_plan(
+            backend="vllm",
+            model_path=request.identity.model,
+            model_architecture=args.model_architecture,
+            model_config_path=str(tmp_path / "checkpoint/config.json"),
+            system="h200_sxm",
+            selected_ops={"attention_context", "attention_generation"},
+            options=options,
+            fpm_profile=request.fpm_profile,
+            collector_config={"runtime_backend_version": request.identity.runtime_framework_version},
+        )
+        return options, plan
+
+    resumed_options, resumed = rebuild("--resume")
+    assert resumed_options.prefill_kv_read_sample_policy == "legacy"
+    assert resumed_options.prefill_sampling.max_kv_read_token_samples == 11
+    assert resumed.sha256 == payload["plan_sha256"]
+    assert _load_checkpoint(checkpoint, resumed, True)["plan_sha256"] == payload["plan_sha256"]
+    # A fresh plan of the same settings uses the context-bounded cap and is a different plan.
+    fresh_options, fresh = rebuild()
+    assert fresh_options.prefill_sampling.max_kv_read_token_samples == 24
+    assert fresh.sha256 != payload["plan_sha256"]
 
 
 @pytest.mark.parametrize(

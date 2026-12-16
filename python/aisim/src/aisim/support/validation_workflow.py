@@ -203,6 +203,8 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
         max_batch_size=scheduler["max_sequences"],
         max_cudagraph_capture_size=request.collection.max_prefill_cudagraph_size,
         cudagraph_policy=request.collection.prefill_cudagraph_policy,
+        max_model_len=request.search.context_length,
+        kv_read_sample_policy=plan.options.prefill_kv_read_sample_policy,
     )
     warmup = request.collection.warmup_iterations
     if (

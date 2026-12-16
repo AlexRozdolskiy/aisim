@@ -40,7 +40,7 @@ from collector.fpm_forward.planner import (
     build_collection_plan,
 )
 from collector.fpm_forward.runner import RUNTIME_ENV_FILENAME, _render_cell
-from collector.fpm_forward.topology import enumerate_fpm_topologies
+from collector.fpm_forward.topology import enumerate_fpm_topologies, topology_strategy
 from collector.fpm_forward.types import ParallelTopology
 
 from aisim_core.sdk.utils import HuggingFaceDownloadError
@@ -350,6 +350,80 @@ def test_parallel_topologies_are_delegated_to_aic_enumerator():
         ParallelTopology(tp=4, pp=1, dp=1, moe_tp=4, moe_ep=1, cp=1),
         ParallelTopology(tp=4, pp=1, dp=1, moe_tp=1, moe_ep=4, cp=1),
     )
+
+
+@pytest.mark.parametrize(
+    ("tp", "dp"),
+    [(2, 2), (2, 4), (4, 2), (2, 8), (4, 4), (8, 2)],
+)
+def test_tdep_preset_plans_exactly_the_selected_attention_split(tp, dp):
+    width = tp * dp
+    options = FPMCollectionOptions.from_args(
+        _args(
+            fpm_max_gpus=width,
+            fpm_gpu_counts=[width],
+            fpm_parallel_presets=["tdep"],
+            fpm_tp_sizes=[tp],
+            fpm_dp_sizes=[dp],
+        )
+    )
+
+    topologies = enumerate_fpm_topologies(backend="vllm", is_moe=True, options=options)
+
+    assert topologies == (ParallelTopology(tp=tp, pp=1, dp=dp, moe_tp=1, moe_ep=width, cp=1),)
+    assert topology_strategy(topologies[0], is_moe=True) == "tdep"
+
+
+def test_tdep_preset_requires_explicit_tp_and_dp_sizes():
+    options = FPMCollectionOptions.from_args(
+        _args(fpm_max_gpus=8, fpm_gpu_counts=[8], fpm_parallel_presets=["tdep"], fpm_tp_sizes=[2])
+    )
+
+    with pytest.raises(ValueError, match="requires explicit --fpm-tp-sizes and --fpm-dp-sizes"):
+        enumerate_fpm_topologies(backend="vllm", is_moe=True, options=options)
+
+
+def test_tdep_is_not_a_dense_preset_and_rejects_mixed_moe_layouts():
+    options = FPMCollectionOptions.from_args(_args(fpm_parallel_presets=["tdep"], fpm_tp_sizes=[2], fpm_dp_sizes=[2]))
+    with pytest.raises(ValueError, match="dense models support only the TP"):
+        enumerate_fpm_topologies(backend="vllm", is_moe=False, options=options)
+    with pytest.raises(ValueError, match="not a recognized typical FPM preset"):
+        topology_strategy(ParallelTopology(tp=2, pp=1, dp=2, moe_tp=4, moe_ep=1, cp=1), is_moe=True)
+    with pytest.raises(ValueError, match="not a recognized typical FPM preset"):
+        topology_strategy(ParallelTopology(tp=2, pp=1, dp=2, moe_tp=2, moe_ep=2, cp=1), is_moe=True)
+
+
+def test_prefill_kv_sample_cap_keeps_every_power_of_two_up_to_the_context():
+    context = {"max_model_len": 1048576, "kv_read_sample_policy": "context_v1"}
+    legacy = PrefillSamplingProfile.build(max_isl=8192, max_batch_size=256)
+    assert legacy.max_kv_read_token_samples == 24
+    # A 1M context needs zero, B, 2^0..2^20 blocks and the maximum; the scheduler bound already covers it, so the
+    # profile and its frozen identity stay unchanged.
+    assert PrefillSamplingProfile.build(max_isl=8192, max_batch_size=256, **context) == legacy
+    small = PrefillSamplingProfile.build(max_isl=512, max_batch_size=32, max_model_len=1048576)
+    long_context = PrefillSamplingProfile.build(max_isl=512, max_batch_size=32, **context)
+    # The legacy policy keeps the cap that plans saved before the context-bounded cap froze.
+    assert small.max_kv_read_token_samples == 17
+    assert "kv_read_sample_policy" not in small.to_dict()
+    assert long_context.max_kv_read_token_samples == 24
+    assert long_context.to_dict()["kv_read_sample_policy"] == "context_v1"
+    # vLLM auto-fit (-1) leaves the scheduler-derived cap.
+    assert (
+        PrefillSamplingProfile.build(
+            max_isl=512, max_batch_size=32, max_model_len=-1, kv_read_sample_policy="context_v1"
+        )
+        == small
+    )
+
+
+def test_collection_options_forward_the_context_to_prefill_sampling():
+    options = FPMCollectionOptions.from_args(
+        _args(fpm_max_model_len=1048576, fpm_max_num_batched_tokens=512, fpm_max_num_seqs=32)
+    )
+    assert options.vllm_max_model_len == 1048576
+    assert options.prefill_kv_read_sample_policy == "context_v1"
+    assert options.prefill_sampling.max_kv_read_token_samples == 24
+    assert options.to_dict()["prefill_sampling"]["kv_read_sample_policy"] == "context_v1"
 
 
 def test_pure_tp_requires_explicit_model_runtime_capability():

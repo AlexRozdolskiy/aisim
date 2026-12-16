@@ -1379,6 +1379,83 @@ def test_fpm_exec_dp_follower_reports_its_rank_to_the_leader_barrier(tmp_path):
     assert received == [b"1"]
 
 
+# A TP8 x DP2 worker on four-GPU nodes: each DP rank spans two nodes, so
+# nodes 0 and 2 host the engine cores of ranks 0 and 1 and nodes 1 and 3
+# run headless TP workers.
+_SPANNING_DP_ENV = {"FPM_NODE_COUNT": 4, "FPM_DATA_PARALLEL_SIZE": 2, "FPM_LOCAL_DATA_PARALLEL_SIZE": 1}
+
+
+@pytest.mark.parametrize("rank", [1, 3])
+def test_fpm_exec_node_spanning_dp_rank_followers_write_no_results(tmp_path, rank):
+    staged = _stage(
+        tmp_path,
+        run_script="#!/usr/bin/env bash\nexit 0\n",
+        env_overrides={**_SPANNING_DP_ENV, "FPM_NODE_RANK": rank},
+        shadow_python3=True,
+    )
+    stale = staged.benchmark_output.with_name("benchmark_dp1.json")
+    stale.write_text(json.dumps(_benchmark_result(dp_rank=1)))
+
+    completed = _run(staged, timeout=30)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Refusing to overwrite" not in completed.stderr
+
+
+def test_fpm_exec_node_spanning_dp_leader_barrier_waits_only_for_rank_leaders(tmp_path):
+    staged = _stage(tmp_path, run_script="", env_overrides={**_SPANNING_DP_ENV, "FPM_NODE_RANK": 0})
+    body = _writer_engine_body({str(staged.benchmark_output): _benchmark_result(dp_rank=0)})
+    (staged.workdir / "run.sh").write_text(_setsid_run_script(tmp_path, body))
+
+    completed = _run(staged, extra_env={"FPM_COMPLETION_BARRIER_TIMEOUT_SECONDS": "1"})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "FPM completion barrier timed out: 0/1 followers reported" in completed.stderr
+
+
+def test_fpm_exec_node_spanning_dp_rank_leader_writes_its_rank_and_reports(tmp_path):
+    staged = _stage(tmp_path, run_script="", env_overrides={**_SPANNING_DP_ENV, "FPM_NODE_RANK": 2})
+    etcd_stand_in = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    etcd_stand_in.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    barrier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    barrier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    received: list[bytes] = []
+
+    def accept_report() -> None:
+        barrier.settimeout(30)
+        try:
+            conn, _ = barrier.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(5)
+            received.append(conn.recv(64))
+
+    try:
+        etcd_stand_in.bind(("127.0.0.1", staged.etcd_port))
+        etcd_stand_in.listen(8)
+        barrier.bind(("127.0.0.1", staged.barrier_port))
+        barrier.listen(8)
+        acceptor = threading.Thread(target=accept_report, daemon=True)
+        acceptor.start()
+
+        rank_path = staged.benchmark_output.with_name("benchmark_dp1.json")
+        body = _writer_engine_body({str(rank_path): _benchmark_result(dp_rank=1)})
+        (staged.workdir / "run.sh").write_text(_setsid_run_script(tmp_path, body))
+
+        completed = _run(staged)
+        acceptor.join(timeout=10)
+    finally:
+        barrier.close()
+        etcd_stand_in.close()
+
+    assert completed.returncode == 0, completed.stderr
+    assert received == [b"2"]
+    # The rank leader finalizes its own shard: rank 1's merged artifact lives on node 2.
+    merged = json.loads(rank_path.with_name("benchmark_dp1_merged.json").read_text())
+    assert merged["dp"]["source_ranks"] == [1]
+
+
 # ---------------------------------------------------------------------------
 # post-collection merge/probe completion
 # ---------------------------------------------------------------------------

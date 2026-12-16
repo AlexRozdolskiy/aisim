@@ -38,6 +38,23 @@ def _dtype_schema_pattern() -> str:
 
 
 _MUTABLE_REFERENCES = {"main", "master", "head", "latest", "current", "unknown", "tbd", "unpinned"}
+FPM_PROFILE_MATCH_COLUMNS = (
+    "gemm_quant_mode",
+    "moe_quant_mode",
+    "fmha_quant_mode",
+    "comm_quant_mode",
+    "kv_cache_dtype",
+    "tp",
+    "pp",
+    "dp",
+    "moe_tp",
+    "moe_ep",
+    "cp",
+    "moe_backend",
+    "attention_backend",
+    "enable_wideep",
+    "enable_eplb",
+)
 
 
 class _ProfileModel(BaseModel):
@@ -590,18 +607,7 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
 
     def match_identity(self) -> list[str]:
         """Return the exact 15-column native FPM identity, with no aliasing."""
-        return [
-            self.gemm_quant_mode,
-            self.moe_quant_mode,
-            self.fmha_quant_mode,
-            self.comm_quant_mode,
-            self.kv_cache_dtype,
-            *(str(value) for value in self.parallel_tuple),
-            self.moe_backend,
-            self.attention_backend,
-            str(self.enable_wideep),
-            str(self.enable_eplb),
-        ]
+        return [str(getattr(self, name)) for name in FPM_PROFILE_MATCH_COLUMNS]
 
     def execution_identity(self, model_revision: str) -> tuple[str, ...]:
         """The existing four-column suffix; absent execution preserves AR identity."""
@@ -675,12 +681,12 @@ class FpmModelProfile(_ProfileModel):
         identities: dict[tuple, set[str | None]] = {}
         for deployment in self.deployments:
             tp = deployment.dp == 1 and deployment.moe_ep == 1 and deployment.moe_tp == deployment.tp
-            dep = deployment.tp == 1 and deployment.moe_tp == 1 and deployment.moe_ep == deployment.dp
-            tep = deployment.dp == 1 and deployment.moe_tp == 1 and deployment.moe_ep == deployment.tp
+            # Experts over every attention rank: DEP (TP=1), TEP (DP=1) and their TP x DP hybrid (TDEP).
+            expert_parallel = deployment.moe_tp == 1 and deployment.moe_ep == deployment.tp * deployment.dp
             dense_tp = deployment.dp == 1 and deployment.moe_ep == 1 and deployment.moe_tp in (1, deployment.tp)
-            if not (dense_tp if self.num_experts == 0 else tp or dep or tep):
+            if not (dense_tp if self.num_experts == 0 else tp or expert_parallel):
                 raise ValueError(
-                    "FPM profile requires dense TP or an MoE TP, DEP, or TEP topology with matching world sizes"
+                    "FPM profile requires dense TP or an MoE TP, DEP, TEP or TDEP topology with matching world sizes"
                 )
             identity = (
                 deployment.system,

@@ -32,6 +32,40 @@ FPM_SLURM_CPUS_PER_TASK = 16
 FPM_SLURM_CPU_BIND = "cores"
 
 
+def _archived_resume_plan(
+    *,
+    resume: bool,
+    checkpoint_dir: str | Path | None,
+    artifact_root: str | Path | None,
+    smoke: bool,
+    purpose: str,
+    require_plan: bool = True,
+) -> dict[str, Any] | None:
+    """Return the verified frozen plan that a resumed checkpoint names, if any."""
+    if not (resume and checkpoint_dir and artifact_root):
+        return None
+    checkpoint_path = Path(checkpoint_dir).expanduser() / ("fpm_forward_smoke.json" if smoke else "fpm_forward.json")
+    if not checkpoint_path.exists():
+        return None
+    from .runtime_memory import validate_saved_plan
+
+    checkpoint = json.loads(checkpoint_path.read_text())
+    digest = checkpoint.get("plan_sha256")
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError(f"{purpose} requires a valid archived checkpoint plan hash")
+    campaign = Path(artifact_root).expanduser() / digest[:16]
+    if smoke:
+        campaign /= "smoke"
+    path = campaign / "collection-plan.json"
+    if not require_plan and not path.is_file():
+        return None
+    saved = json.loads(path.read_text())
+    validate_saved_plan(saved)
+    if saved["sha256"] != digest:
+        raise ValueError(f"archived {purpose} does not match the checkpoint")
+    return saved
+
+
 def resolve_slurm_cpu_policy(
     cpus_per_task: int | None,
     cpu_bind: str | None,
@@ -46,24 +80,15 @@ def resolve_slurm_cpu_policy(
     An old plan with no CPU policy stays unverified. The execution transport
     rejects new workers for it, while compatible post-processing remains usable.
     """
-    if (cpus_per_task is None or cpu_bind is None) and resume and checkpoint_dir and artifact_root:
-        checkpoint_path = Path(checkpoint_dir).expanduser() / (
-            "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
+    if cpus_per_task is None or cpu_bind is None:
+        saved = _archived_resume_plan(
+            resume=resume,
+            checkpoint_dir=checkpoint_dir,
+            artifact_root=artifact_root,
+            smoke=smoke,
+            purpose="Slurm CPU policy",
         )
-        if checkpoint_path.exists():
-            from .runtime_memory import validate_saved_plan
-
-            checkpoint = json.loads(checkpoint_path.read_text())
-            digest = checkpoint.get("plan_sha256")
-            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                raise ValueError("Slurm CPU policy requires a valid archived checkpoint plan hash")
-            campaign = Path(artifact_root).expanduser() / digest[:16]
-            if smoke:
-                campaign /= "smoke"
-            saved = json.loads((campaign / "collection-plan.json").read_text())
-            validate_saved_plan(saved)
-            if saved["sha256"] != digest:
-                raise ValueError("archived Slurm CPU policy does not match the checkpoint")
+        if saved is not None:
             options = saved["options"]
             return (
                 options.get("slurm_cpus_per_task") if cpus_per_task is None else cpus_per_task,
@@ -75,6 +100,23 @@ def resolve_slurm_cpu_policy(
     )
 
 
+def resolve_prefill_kv_read_sample_policy(
+    *, resume: bool, checkpoint_dir: str | Path | None, artifact_root: str | Path | None, smoke: bool
+) -> str:
+    """Fresh plans use the context-bounded cap; a resumed plan keeps the policy that it froze."""
+    saved = _archived_resume_plan(
+        resume=resume,
+        checkpoint_dir=checkpoint_dir,
+        artifact_root=artifact_root,
+        smoke=smoke,
+        purpose="prefill KV-read sample policy",
+        require_plan=False,
+    )
+    if saved is None:
+        return "context_v1"
+    return saved["options"]["prefill_sampling"].get("kv_read_sample_policy", "legacy")
+
+
 # Dynamo 1.5.0: components/src/dynamo/vllm/instrumented_scheduler.py,
 # _kvwarm_flag_on / _bench_realseed_on at b83b1d9304ebfc624709ac46db32b1b6f1ff1615:
 # https://github.com/ai-dynamo/dynamo/blob/b83b1d9304ebfc624709ac46db32b1b6f1ff1615/components/src/dynamo/vllm/instrumented_scheduler.py
@@ -84,7 +126,9 @@ def resolve_slurm_cpu_policy(
 FPM_KV_WARMUP_DEFAULTS = {"DYN_BENCH_KV_WARMUP": "on", "DYN_BENCH_PREFILL_REAL_SEED": "on"}
 
 PARALLEL_AXES = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
-PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp")
+PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp", "tdep")
+# Prefill KV-read sample caps. A saved plan records "context_v1" only when that cap exceeded the legacy one.
+PREFILL_KV_READ_SAMPLE_POLICIES = ("legacy", "context_v1")
 
 
 def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environment: bool = True) -> dict[str, Any]:
@@ -417,6 +461,9 @@ class PrefillSamplingProfile:
     max_new_token_samples: int | None
     max_kv_read_token_samples: int
     cudagraph_policy: str = "explicit"
+    # Set only when the context-bounded cap raised max_kv_read_token_samples, so that every other plan keeps its
+    # frozen identity.
+    kv_read_sample_policy: str | None = None
 
     @classmethod
     def build(
@@ -426,6 +473,8 @@ class PrefillSamplingProfile:
         max_batch_size: int | None,
         max_cudagraph_capture_size: int | None = None,
         cudagraph_policy: str = "explicit",
+        max_model_len: int | None = None,
+        kv_read_sample_policy: str = "legacy",
     ) -> PrefillSamplingProfile:
         if max_isl < 2:
             raise ValueError("FPM max prefill ISL must be at least 2")
@@ -433,6 +482,8 @@ class PrefillSamplingProfile:
             raise ValueError("FPM max prefill batch size must be positive")
         if cudagraph_policy not in {"explicit", "runtime"}:
             raise ValueError("FPM prefill CUDA-graph policy must be runtime or explicit")
+        if kv_read_sample_policy not in PREFILL_KV_READ_SAMPLE_POLICIES:
+            raise ValueError(f"FPM prefill KV-read sample policy must be one of {PREFILL_KV_READ_SAMPLE_POLICIES}")
         if cudagraph_policy == "runtime" and max_cudagraph_capture_size is not None:
             raise ValueError("runtime prefill CUDA-graph policy cannot specify a capture size")
         capture_sizes = None
@@ -450,6 +501,14 @@ class PrefillSamplingProfile:
         # its uniform limiter from deleting any generated candidate.
         max_total_kv_tokens = max_isl * batch_upper_bound
         max_kv_read_samples = max_total_kv_tokens.bit_length() + 2
+        applied_policy = None
+        if kv_read_sample_policy == "context_v1" and max_model_len is not None and max_model_len > 0:
+            # The per-request context also bounds the axis: for B requests its powers of two run from B to
+            # B * max_model_len blocks, at most bit_length(max_model_len) of them plus zero, B and the maximum.
+            # Long contexts (1M tokens) must keep every power of two; this never lowers the legacy cap.
+            context_cap = max_model_len.bit_length() + 3
+            if context_cap > max_kv_read_samples:
+                max_kv_read_samples, applied_policy = context_cap, kv_read_sample_policy
         return cls(
             max_isl=max_isl,
             max_batch_size=max_batch_size,
@@ -460,6 +519,7 @@ class PrefillSamplingProfile:
             max_new_token_samples=max(2, len(new_token_points)) if new_token_points is not None else None,
             max_kv_read_token_samples=max_kv_read_samples,
             cudagraph_policy=cudagraph_policy,
+            kv_read_sample_policy=applied_policy,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -487,6 +547,8 @@ class PrefillSamplingProfile:
         # graphs and their candidate axes cannot be known before initialization.
         if self.cudagraph_policy == "runtime":
             payload["cudagraph_policy"] = "runtime"
+        if self.kv_read_sample_policy is not None:
+            payload["kv_read_sample_policy"] = self.kv_read_sample_policy
         return payload
 
 
@@ -557,6 +619,8 @@ class FPMCollectionOptions:
     max_prefill_batch_size: int | None = None
     max_prefill_cudagraph_size: int | None = None
     prefill_cudagraph_policy: str = "explicit"
+    # "legacy" keeps the scheduler-bounded KV-read sample cap of saved plans; fresh CLI plans use "context_v1".
+    prefill_kv_read_sample_policy: str = "legacy"
     worker_type: str | None = None
     cudagraph_mode: str | None = None
     cudagraph_capture_sizes: tuple[int, ...] | None = None
@@ -760,6 +824,8 @@ class FPMCollectionOptions:
             else self.max_num_seqs,
             max_cudagraph_capture_size=self.max_prefill_cudagraph_size,
             cudagraph_policy=self.prefill_cudagraph_policy,
+            max_model_len=self.vllm_max_model_len,
+            kv_read_sample_policy=self.prefill_kv_read_sample_policy,
         )
 
     @classmethod
@@ -874,6 +940,12 @@ class FPMCollectionOptions:
             max_prefill_batch_size=getattr(args, "fpm_max_prefill_batch_size", None),
             max_prefill_cudagraph_size=getattr(args, "fpm_max_prefill_cudagraph_size", None),
             prefill_cudagraph_policy=getattr(args, "fpm_prefill_cudagraph_policy", None) or "explicit",
+            prefill_kv_read_sample_policy=resolve_prefill_kv_read_sample_policy(
+                resume=bool(getattr(args, "resume", False)),
+                checkpoint_dir=getattr(args, "checkpoint_dir", None),
+                artifact_root=getattr(args, "fpm_artifact_root", None) or "fpm_forward_artifacts",
+                smoke=bool(getattr(args, "smoke", False)),
+            ),
             worker_type=getattr(args, "fpm_worker_type", None),
             cudagraph_mode=getattr(args, "fpm_cudagraph_mode", None),
             cudagraph_capture_sizes=(
@@ -1069,7 +1141,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="+",
         choices=PARALLEL_PRESETS,
         default=None,
-        help="Typical deployment families: dense TP, MoE pure TP, TEP, or DEP.",
+        help=(
+            "Typical deployment families: dense TP, MoE pure TP, TEP, DEP, or TDEP (attention TP x DP with "
+            "MoE EP = TP * DP; select the split with --fpm-tp-sizes and --fpm-dp-sizes)."
+        ),
     )
     group.add_argument(
         "--fpm-parallel-axes",

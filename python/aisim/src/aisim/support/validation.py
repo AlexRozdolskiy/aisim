@@ -54,6 +54,96 @@ def _fpm_artifacts(plan: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _selects_row(row: dict[str, Any], requested: tuple[str, ...]) -> bool:
+    """Mirror the native ``select_cell`` rule for one parquet row (onboarding requests carry no DCP)."""
+
+    from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
+
+    identity = tuple("" if row.get(name) is None else str(row[name]) for name in FPM_PROFILE_MATCH_COLUMNS)
+    # An absent execution column takes its legacy value, as the native loader does.
+    identity += tuple(
+        LEGACY_EXECUTION_IDENTITY[index] if name not in row else ("" if row[name] is None else str(row[name]))
+        for index, name in enumerate(EXECUTION_COLUMNS)
+    )
+    if row.get("dcp") is not None:
+        identity += (str(row["dcp"]),)
+    legacy = len(requested) == len(FPM_PROFILE_MATCH_COLUMNS) and identity == requested + LEGACY_EXECUTION_IDENTITY
+    return identity == requested or legacy
+
+
+def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
+    """Longest one-request context the published rows of the replayed cell measure, per phase.
+
+    Direct-FPM interpolation never extrapolates, so a trace request longer than the measured extent cannot be
+    covered. Only the cell that replay selects counts: the profile deployment's system, backend and version
+    directory, and the native cell identity of that deployment. Like direct replay, it skips ``fake_fallback`` rows.
+    Without a profile deployment, the extent is unavailable. One-request rows give the context directly: prefill
+    reads ``total_kv_read_tokens`` and adds ``total_prefill_tokens``; decode reads ``total_kv_read_tokens``.
+    """
+
+    import pyarrow.parquet as pq
+
+    extent: dict[str, Any] = {"context_length": request.search.context_length}
+    for phase in ("prefill", "decode"):
+        extent[phase] = {"max_request_context_tokens": None, "max_total_kv_read_tokens": None}
+    deployment = request.profile_deployment()
+    if deployment is None:
+        extent["unavailable"] = "no FPM profile deployment identifies the replayed cell"
+        return extent
+    requested = tuple(deployment.match_identity())
+    if deployment.execution_profile is not None:
+        requested += tuple(deployment.execution_identity(request.fpm_profile.model_revision))
+    path = plan.joinpath(
+        "systems/data", deployment.system, deployment.backend, deployment.backend_version, "fpm_forward_perf.parquet"
+    )
+    if not path.is_file():
+        return extent
+    try:
+        rows = pq.read_table(path).to_pylist()
+    except (OSError, ValueError) as error:
+        # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
+        extent["unavailable"] = f"the published FPM rows could not be read: {error}"
+        return extent
+    for row in rows:
+        if row["model_path"] != request.identity.model or not _selects_row(row, requested):
+            continue
+        if row.get("kv_seed_regime") == "fake_fallback":
+            # Direct replay omits fabricated-KV rows from both timing indexes (load_pair in fpm_forward.rs).
+            continue
+        phase = extent.get(row["workload_kind"])
+        if phase is None:
+            continue
+        total = row["total_kv_read_tokens"]
+        phase["max_total_kv_read_tokens"] = max(phase["max_total_kv_read_tokens"] or 0, total)
+        if row["batch_size"] == 1:
+            context = total + (row["total_prefill_tokens"] if row["workload_kind"] == "prefill" else 0)
+            phase["max_request_context_tokens"] = max(phase["max_request_context_tokens"] or 0, context)
+    return extent
+
+
+def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
+    """Mark whether each phase reaches the reviewed context; return notes for the phases that do not.
+
+    The replay coverage report remains the pass criterion: the trace decides which contexts are queried. Engine limits
+    and block alignment keep the longest point below the context by at most one scheduled chunk.
+    """
+
+    if "unavailable" in extent:
+        return [f"the context extent is unavailable: {extent['unavailable']}"]
+    floor = request.search.context_length - request.scheduler_limits()["max_batched_tokens"]
+    notes = []
+    for phase in request.collection_phases:
+        value = extent[phase]["max_request_context_tokens"]
+        extent[phase]["reaches_context"] = value is not None and value >= floor
+        if not extent[phase]["reaches_context"]:
+            notes.append(
+                f"{phase} rows reach a one-request context of {value} tokens, short of the reviewed "
+                f"{request.search.context_length}-token context; longer trace requests cannot be interpolated"
+            )
+    return notes
+
+
 def _prediction_config(request: SupportRequest, plan: Path, trace: Path) -> dict[str, Any]:
     """Retain the reviewed deployment and replace only evaluation inputs."""
 
@@ -230,6 +320,10 @@ def run_validation(args: argparse.Namespace) -> int:
         report["agentic_model_projection"] = replay.get("agentic_model_projection")
     else:
         issues.append("no completed prediction report was produced")
+    extent = _context_extent(request, plan)
+    report["context_extent"] = extent
+    for note in _mark_extent(request, extent):
+        print(f"FPM context extent: {note}")
     if not coverage or coverage.get("status") != "covered":
         issues.append(
             "native direct-FPM query coverage did not pass; inspect the coverage report for missing coordinates"

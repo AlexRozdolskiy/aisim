@@ -278,7 +278,7 @@ def test_guided_setup_recovers_numeric_input_and_shared_field_validation(tmp_pat
 @pytest.mark.parametrize(
     ("changes", "answers", "expected"),
     [
-        ({"attention_data_parallel": 2}, ["unknown-option", "--attention-data-parallel", "1"], "TP, DEP, or TEP"),
+        ({"attention_data_parallel": 2}, ["unknown-option", "--attention-data-parallel", "1"], "TP, DEP, TEP or TDEP"),
         ({"context_length": 100}, ["context-length", "4096"], "context_length"),
         ({"concurrency": 8}, ["request-count", "8"], "request_count"),
     ],
