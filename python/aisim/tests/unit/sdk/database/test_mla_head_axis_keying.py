@@ -365,6 +365,9 @@ _DSA_MODEL_NATIVE_HEADS = {
     "zai-org/GLM-5-FP8": 64,
     "nvidia/GLM-5-NVFP4": 64,
     "nvidia/GLM-5.2-NVFP4": 64,
+    # VR NVL72 SGLang records 64/32/16/8 local heads at TP1/2/4/8.
+    # vLLM sweeps the same head counts with tp_size fixed at 1.
+    "nvidia/GLM-5.3-NVFP4": 64,
     # SM90 skip-indexer probe collection (pipelines 62700025/62872230,
     # 2026-08-14..15) ships rows for the zai GLM-5.2 artifacts; same
     # 64-head geometry as the NVFP4 sibling above.

@@ -450,7 +450,12 @@ def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transpor
     if not system or not backend:
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out)
-    versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
+    # An isolated calibration's catalog suffix is not a queryable backend version.
+    versions = {
+        (e.identity.hardware, e.identity.framework, e.identity.framework_version)
+        for e in index.entries
+        if not e.identity.effective_settings.get("operator_profile")
+    }
     out.config["backend_version"] = _slot_version(system, backend, requested, versions, query_versions)
 
 
@@ -1179,6 +1184,8 @@ def _shared_layer_sources(
         identity = entry.identity
         if entry.configuration_id in chosen or identity.hardware != system:
             continue
+        if identity.effective_settings.get("operator_profile"):
+            continue  # Profile-specific measurements cannot fill gaps in the default database.
         earlier = identity.framework == backend and _version_sort_tuple(
             identity.framework_version
         ) < _version_sort_tuple(version)

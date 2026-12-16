@@ -110,6 +110,183 @@ def _support_declaration(root, change):
     dataset_path.write_text(json.dumps(dataset))
 
 
+@pytest.mark.parametrize("complete", [None, False, True])
+@pytest.mark.parametrize("dimension,degree", [("moe_tp", 1), ("tp", 1), ("tp", 2)])
+def test_profile_rejects_explicit_tp_conflicts_before_normalization(published, complete, dimension, degree):
+    from aisim_core.data import Identity
+
+    _, out = published
+    identity = op_latency_entries(out)[0].identity.model_dump()
+    dims = {"tp": 4, "moe_tp": 4}
+    dims[dimension] = degree
+    identity.update(
+        effective_settings={"operator_profile": "dsv41", "tp_size": 4},
+        parallelism={"aggregated": dims},
+        parallelism_complete=complete,
+    )
+    with pytest.raises(ValueError, match="profile identity"):
+        Identity.model_validate(identity)
+    # Other categories keep their versioned identity hash and normal degree-one normalization.
+    identity["effective_settings"] = {}
+    normalized = Identity.model_validate(identity)
+    assert normalized.parallelism["aggregated"] == {name: value for name, value in dims.items() if value != 1}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "swap_profiles",
+        "wrong_tp",
+        "wrong_system",
+        "wrong_sidecar",
+        "missing_identity",
+        "unknown_profile",
+        "unsupported_tp",
+        "missing_version",
+        "non_string_version",
+        "complete_missing_degree",
+    ],
+)
+def test_profile_destinations_must_match_identity_even_with_valid_digests(published, tmp_path, change):
+    from copy import deepcopy
+
+    from aisim_core.data import Identity, configuration_id
+
+    _, out = published
+
+    def publish_profiles(index):
+        template = next(e for e in index["entries"] if e["identity"]["operation_family"] == "gemm")
+        index["entries"] = []
+        for profile, other in (("full", "decoder_bounded"), ("decoder_bounded", "full")):
+            entry = deepcopy(template)
+            ref = entry["manifest"]
+            manifest = json.loads((out / ref["path"]).read_bytes())
+            identity = manifest["identity"]
+            identity["framework_version"] = f"1.0-dsv41-tp4-{profile.replace('_', '-')}"
+            identity["effective_settings"] = {
+                "operator_profile": "dsv41",
+                "execution_profile": profile,
+                "tp_size": 4,
+                "runtime_version": "1.0",
+            }
+            if change == "missing_identity":
+                del identity["effective_settings"]["operator_profile"]
+            if change == "unknown_profile":
+                identity["effective_settings"]["execution_profile"] = "unknown"
+            if change == "unsupported_tp":
+                identity["effective_settings"]["tp_size"] = 8
+            if change == "missing_version":
+                del identity["effective_settings"]["runtime_version"]
+            if change == "non_string_version":
+                identity["effective_settings"]["runtime_version"] = 123
+            if change == "complete_missing_degree":
+                identity["parallelism_complete"] = True
+                identity["parallelism"] = {"aggregated": {"tp": 4}}
+            entry["identity"] = identity
+            entry["configuration_id"] = manifest["configuration_id"] = configuration_id(
+                "op-latency", entry["purpose"], Identity.model_validate(identity)
+            )
+            for artifact in manifest["artifacts"]:
+                if not (relative := artifact.get("runtime_path")):
+                    continue
+                target = profile
+                if change == "swap_profiles" or (change == "wrong_sidecar" and relative.endswith(".yaml")):
+                    target = other
+                if change == "wrong_tp":
+                    target = f"tp2/{profile}"
+                if change == "wrong_system":
+                    relative = relative.replace("h200_sxm", "b300_sxm")
+                artifact["runtime_path"] = f"op-profiles/dsv41/{target}/{relative}"
+            ref["path"] = f"{profile}.json"
+            path = out / ref["path"]
+            path.write_text(json.dumps(manifest))
+            ref.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
+            index["entries"].append(entry)
+
+    _support_declaration(out, publish_profiles)
+    if change == "valid":
+        result = load_op_latency_tree(out, tmp_path / "root", packaged_systems=None)
+        assert len(result.profile_sha256) == 4
+        return
+    with pytest.raises(LoaderError, match="profile identity"):
+        load_op_latency_tree(out, tmp_path / "root", packaged_systems=None)
+    assert not (tmp_path / "root").exists()
+
+
+def _isolate_profile(published, *, conflicting_spec=False):
+    systems, out = published
+    profile = "example/tp2/full"
+    spec = systems / "profiles" / profile / "h200_sxm.yaml"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("data_dir: data/h200_sxm\n")
+    (systems / spec.name).write_text("data_dir: different\n")
+
+    def isolate(index):
+        for entry in index["entries"]:
+            ref = entry["manifest"]
+            path = out / ref["path"]
+            manifest = json.loads(path.read_bytes())
+            for artifact in manifest["artifacts"]:
+                if runtime_path := artifact.get("runtime_path"):
+                    if conflicting_spec and runtime_path.endswith("/collection_meta.yaml"):
+                        runtime_path = spec.name
+                    artifact["runtime_path"] = f"op-profiles/{profile}/{runtime_path}"
+            path.write_text(json.dumps(manifest))
+            ref.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
+
+    _support_declaration(out, isolate)
+    return profile, spec
+
+
+def test_default_cache_records_manifest_paths_and_hashes_for_isolated_profiles(published, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from aisim_core.data import default_systems
+    from aisim_core.data.op_tree import read_entry_manifest
+
+    _, out = published
+    _isolate_profile(published)
+    monkeypatch.setenv(default_systems.LOCAL_ENV, str(out))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    root = Path(default_systems.default_systems_path())
+    hashes = json.loads((root / default_systems.MARKER).read_bytes())["profile_sha256"]
+    expected = {
+        artifact.runtime_path: artifact.sha256
+        for entry in op_latency_entries(out)
+        for artifact in read_entry_manifest(out, entry).artifacts
+        if artifact.runtime_path
+    }
+    assert hashes == expected
+    prefix = "op-profiles/example/tp2/full/data/h200_sxm/gemm/vllm/1.0/"
+    for name in ("gemm_perf.parquet", "collection_meta.yaml"):
+        assert hashes[prefix + name] == hashlib.sha256((root / prefix / name).read_bytes()).hexdigest()
+
+
+def test_dataset_cannot_overwrite_packaged_profile_spec(published, tmp_path):
+    systems, out = published
+    _isolate_profile(published, conflicting_spec=True)
+    with pytest.raises(LoaderError, match="conflicts with packaged profile spec"):
+        load_op_latency_tree(out, tmp_path / "root", packaged_systems=systems)
+    assert not (tmp_path / "root").exists()
+
+
+def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, tmp_path):
+    from aisim_core.data.op_tree import composed_root_matches, read_entry_manifest
+
+    systems, out = published
+    profile, spec = _isolate_profile(published)
+    result = load_op_latency_tree(out, tmp_path / "root", packaged_systems=systems)
+    isolated = result.root / "op-profiles" / profile
+    assert (isolated / spec.name).read_bytes() == spec.read_bytes()
+    assert (result.root / spec.name).read_bytes() == (systems / spec.name).read_bytes()
+    assert not (result.root / "data").exists()
+    manifests = [read_entry_manifest(out, e) for e in op_latency_entries(out)]
+    assert composed_root_matches(result.root, out, manifests, systems)
+    (isolated / spec.name).write_text("changed")
+    assert not composed_root_matches(result.root, out, manifests, systems)
+
+
 @pytest.mark.parametrize("name", ["perf_data_reuse_manifest", "query_versions"])
 @pytest.mark.parametrize("declaration", ["empty", "partial"])
 def test_declared_support_rejects_unpinned_lookups_in_validation_and_materialization(

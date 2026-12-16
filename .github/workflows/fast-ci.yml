@@ -92,6 +92,10 @@ jobs:
         run: |
           python scripts/ci/check_copyright.py
           python scripts/ci/check_packaged_legal_files.py
+      - name: Check operation data packaging
+        run: |
+          python -m pytest -c /dev/null scripts/ci/test_measure_wheel_data.py -q \
+            -p no:cacheprovider --override-ini="addopts=" --override-ini="filterwarnings=error"
       - name: Check bundled configuration provenance
         run: |
           python -m pytest -c /dev/null tests/test_bundled_configs.py -q \

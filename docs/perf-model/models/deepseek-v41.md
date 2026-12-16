@@ -113,11 +113,12 @@ combine existing measured/empirical
 BF16 GEMM, MoE, and collective data with **SOL** contributions for CSA2, Engram,
 single-pass mHC, and 32x32-block FP8 shared-expert projections; those new components are uncalibrated. SILICON fails for missing
 V4.1 data and never substitutes V4 attention or mHC tables. EMPIRICAL similarly
-requires a V4.1 anchor. The packaged
-[GB300 SILICON operator databases](../../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
-provide separate `full` and `decoder_bounded` systems roots for the measured
-SGLang runtime. Select the root matching `decoder_replay`; the flag does not
-automatically select a table.
+requires a V4.1 anchor. For the optional
+[B300 and GB300 SILICON operator databases](../../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md),
+import `dsv41_systems_path` from `aisim_core.data.dsv41` and pass
+`systems_path=str(dsv41_systems_path(tp_size=tp, decoder_replay=replay))`
+to the prediction configuration. The first call populates the default operation
+cache. Use the same TP size and replay setting in the prediction.
 
 The independent FPM consumer uses the same model descriptor, resident inventory,
 execution profile, and Rust `f64` SOL methods. Its checkpoint/profile/residency
