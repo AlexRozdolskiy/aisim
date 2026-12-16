@@ -528,6 +528,24 @@ impl PerfDatabase {
         // `resolver.sources_for` call resolves the actual per-file location.
         if resolver.is_live() {
             reject_backend_first_op_data(&system_data_root, backend)?;
+            // A marker applies to the directory even when none of this
+            // load's tables exist there. Validate all requested family dirs
+            // once, before per-table resolution can turn them into misses
+            // or borrow from siblings. Fixed, explicit test sources retain
+            // their direct-directory semantics.
+            if let Ok(entries) = std::fs::read_dir(&system_data_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || KNOWN_BACKEND_DIRS.contains(&name.as_ref()) {
+                        continue;
+                    }
+                    let version_dir = entry.path().join(backend).join(version);
+                    if version_dir.is_dir() {
+                        reject_retired_markers(&version_dir)?;
+                    }
+                }
+            }
         }
         // External FPM cells do not need op data. This allowance is separate
         // from estimate-only tolerance, so external tables remain memoized.
@@ -1693,6 +1711,84 @@ node:
             );
             std::fs::remove_file(op_dir.join("gemm_perf.parquet")).unwrap();
             load_live(systems_root, system, "1.2.3").expect("loads again once the table is gone");
+        }
+    }
+
+    #[test]
+    fn load_rejects_retired_markers_without_requested_tables() {
+        use energy_test_fixtures::{Col, write_energy_systems_root, write_parquet};
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_energy_systems_root(tmp.path());
+        let data = tmp.path().join("data");
+        let sibling = data.join("gemm/vllm/0.9");
+        std::fs::create_dir_all(&sibling).unwrap();
+        // A real, queryable older sibling: removing the marker must restore
+        // legitimate shared-layer fill, including its fixture latency.
+        write_parquet(
+            &sibling.join("gemm_perf.parquet"),
+            &[
+                Col::Str("gemm_dtype", vec!["bfloat16"]),
+                Col::I64("m", vec![128]),
+                Col::I64("n", vec![1024]),
+                Col::I64("k", vec![1024]),
+                Col::F64("latency", vec![1.0]),
+            ],
+        );
+        let load = |shared, tolerant| {
+            PerfDatabase::load_resolved(
+                tmp.path(),
+                "testsys",
+                "vllm",
+                "1.0",
+                shared,
+                false,
+                tolerant,
+            )
+        };
+        // Hidden families and other backends are outside this request.
+        for ignored in [".staging/vllm/1.0", "unused/sglang/1.0"] {
+            let dir = data.join(ignored);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("INCOMPLETE.txt"), b"").unwrap();
+        }
+        for family in ["gemm", "unloaded_family"] {
+            let requested = data.join(family).join("vllm/1.0");
+            std::fs::create_dir_all(&requested).unwrap();
+            for (marker, replacement) in [
+                ("INCOMPLETE.txt", "collection_meta.yaml"),
+                ("SHARED_LAYER_REUSE.txt", "reuse.yaml"),
+            ] {
+                std::fs::write(requested.join(marker), b"").unwrap();
+                for shared in [false, true] {
+                    for tolerant in [false, true] {
+                        let message = match load(shared, tolerant) {
+                            Err(AicError::InvalidPerfData(message)) => message,
+                            Err(other) => panic!("expected InvalidPerfData, got {other:?}"),
+                            Ok(_) => {
+                                panic!("marker-only {} must fail the load", requested.display())
+                            }
+                        };
+                        assert!(
+                            message.starts_with(&format!(
+                                "{}: {marker} is a retired marker file",
+                                requested.display()
+                            )),
+                            "{message}"
+                        );
+                        assert!(message.contains(replacement), "{message}");
+                    }
+                }
+                std::fs::remove_file(requested.join(marker)).unwrap();
+                let db = load(true, false).expect("removing the marker must restore sibling fill");
+                assert_eq!(
+                    db.gemm
+                        .query(GemmQuantMode::Bfloat16, 128, 1024, 1024)
+                        .unwrap()
+                        .latency,
+                    1.0, // exact row from the synthetic sibling above, in milliseconds
+                );
+            }
         }
     }
 

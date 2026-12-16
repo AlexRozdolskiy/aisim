@@ -169,23 +169,27 @@ def resolve_op_data_path(system_data_root: str, backend: str, version: str, op_f
     their missing-file semantics.
 
     Raises ``RetiredPerfDataLayoutError`` when the operation table does exist
-    in the backend-first directory, or when the family directory that holds
-    it carries a retired marker file.
+    in the backend-first directory, or when any family directory for the
+    requested backend/version carries a retired marker file, even without
+    the requested table.
     """
     op_filename = str(op_filename)
     try:
         entries = os.listdir(system_data_root)
     except Exception:
         entries = []
+    version_dirs = []
     for entry in entries:
         if entry.startswith(".") or entry in _KNOWN_BACKEND_DIRS:
             continue
         version_dir = os.path.join(system_data_root, entry, backend, version)
         if not os.path.isdir(version_dir):
             continue
+        _reject_retired_markers(version_dir)
+        version_dirs.append(version_dir)
+    for version_dir in version_dirs:
         candidate = _resolve_perf_data_path(os.path.join(version_dir, op_filename))
         if os.path.exists(candidate):
-            _reject_retired_markers(version_dir)
             return candidate
     backend_first_dir = os.path.join(system_data_root, backend, version)
     backend_first = _resolve_perf_data_path(os.path.join(backend_first_dir, op_filename))

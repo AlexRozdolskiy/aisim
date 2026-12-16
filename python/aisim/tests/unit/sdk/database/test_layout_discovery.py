@@ -187,12 +187,14 @@ def test_fpm_layout_does_not_hide_operation_data(systems_root, op_file, op_versi
     [("INCOMPLETE.txt", "collection_meta.yaml"), ("SHARED_LAYER_REUSE.txt", "reuse.yaml")],
 )
 @pytest.mark.parametrize("with_replacement", [False, True], ids=["marker-only", "next-to-its-yaml"])
-def test_retired_marker_files_are_rejected(systems_root, marker, replacement, with_replacement):
+@pytest.mark.parametrize("with_table", [False, True], ids=["table-absent", "table-present"])
+def test_retired_marker_files_are_rejected(systems_root, marker, replacement, with_replacement, with_table):
     """``INCOMPLETE.txt`` used to hide a directory and ``SHARED_LAYER_REUSE.txt``
     used to declare a version. A directory that still carries one is an error
     that names the directory, the file and the YAML file that replaces it."""
     _write(systems_root, "data/h200_sxm/gemm/sglang/0.5.14/gemm_perf.parquet")
-    _write(systems_root, "data/h200_sxm/attention/sglang/0.5.14/context_attention_perf.parquet")
+    if with_table:
+        _write(systems_root, "data/h200_sxm/attention/sglang/0.5.14/context_attention_perf.parquet")
     assert get_supported_databases(str(systems_root))["h200_sxm"]["sglang"] == ["0.5.14"]
 
     marker_dir = systems_root / "data/h200_sxm/attention/sglang/0.5.14"
@@ -212,6 +214,7 @@ def test_retired_marker_files_are_rejected(systems_root, marker, replacement, wi
         lambda: resolve_op_data_path(
             str(systems_root / "data/h200_sxm"), "sglang", "0.5.14", "context_attention_perf.parquet"
         ),
+        lambda: resolve_op_data_path(str(systems_root / "data/h200_sxm"), "sglang", "0.5.14", "gemm_perf.parquet"),
     ]
     for lookup in lookups:
         with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
@@ -220,7 +223,16 @@ def test_retired_marker_files_are_rejected(systems_root, marker, replacement, wi
         assert message.startswith(f"{marker_dir}: {marker} is a retired marker file")
         assert f"record the same state in {replacement} and delete {marker}" in message
 
-    # A table in a directory without the file still resolves.
+    # Other backends/versions remain ordinary misses. Removing the marker
+    # restores resolution, including a table in another family directory.
+    root = str(systems_root / "data/h200_sxm")
+    assert resolve_op_data_path(root, "vllm", "0.5.14", "gemm_perf.parquet") == str(
+        systems_root / "data/h200_sxm/vllm/0.5.14/gemm_perf.parquet"
+    )
+    assert resolve_op_data_path(root, "sglang", "0.5.12", "gemm_perf.parquet") == str(
+        systems_root / "data/h200_sxm/sglang/0.5.12/gemm_perf.parquet"
+    )
+    (marker_dir / marker).unlink()
     assert resolve_op_data_path(str(systems_root / "data/h200_sxm"), "sglang", "0.5.14", "gemm_perf.parquet") == str(
         systems_root / "data/h200_sxm/gemm/sglang/0.5.14/gemm_perf.parquet"
     )
