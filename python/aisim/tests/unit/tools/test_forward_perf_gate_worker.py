@@ -84,10 +84,8 @@ def test_workflow_filters_cover_matrix_dependencies() -> None:
     matches_path = runpy.run_path(str(repo_root / "scripts/performance/select_forward_perf.py"))["matches_path"]
     dependencies = set()
     for case in cases.expand_cases():
+        # AISim distributes no model configuration, so no path in the repository stands for a case's model.
         root = "python/aisim/src/aisim_core"
-        model_config = f"{root}/model_configs/{case['model_path'].replace('/', '--')}_config.json"
-        assert (repo_root / model_config).is_file()
-        dependencies.add(model_config)
         dependencies.add(f"{root}/systems/data/{case['system_name']}/gemm/{case['backend_name']}/data.parquet")
     assert all(matches_path(path) for path in dependencies)
     for unrelated in (

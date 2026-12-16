@@ -192,6 +192,17 @@ The credentialed part of the campaign is a default-branch job, not a PR workflow
   preview results are never published. Evaluated-checkout requirements are installed
   only after the last step that holds the token in the aggregation and qualification
   jobs, so install-time code cannot reach it there.
+- **Model configurations.** The `shards` and `agentx` jobs also receive
+  `AISIM_PRIVATE_TEST_CONFIGS` and its numbered parts, the model configurations,
+  which a wheel does not distribute (see
+  [how tests read them](release.md#tests-read-a-private-copy-from-an-actions-secret)).
+  One step runs `main`'s `scripts/ci/private_test_configs.py` on the trusted
+  interpreter and adds the files to the evaluated wheel's `model_configs`
+  directory, creating it when the wheel has none; it never replaces a file that
+  an older wheel ships. The evaluated code reads
+  those files afterwards, so they have the same residual exposure as the
+  measurement tables. Without the secret the predictors read these configurations
+  from Hugging Face.
 - **Data layout.** Measurements are read through `aisim_core.data`. The pin file
   names the layout: `legacy-inferencex` (the default, today's cache) or `aisim-e2e/v1`
   once the migrated dataset is published and the pin is changed.

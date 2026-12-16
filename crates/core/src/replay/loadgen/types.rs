@@ -626,8 +626,8 @@ pub struct ReadyTurn {
     pub session_id: String,
     pub turn_index: usize,
     pub emit_session_metadata: bool,
-    /// `session_id` was synthesized for a row without one (see
-    /// [`TurnTrace::synthetic_session_id`]); do not route on it as a session.
+    /// The source row supplied no session ID. A snapshot can still carry a
+    /// generated conversation key for placement.
     pub synthetic_session_id: bool,
     pub replay_key: Option<String>,
     pub scheduled_ready_at_ms: f64,

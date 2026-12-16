@@ -150,6 +150,8 @@ def _source_payloads() -> set[str]:
     expected: set[str] = set()
     for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
         _add_source_tree(expected, source_root / package, package)
+    # A model configuration restored into the checkout for the tests is never part of the wheel.
+    expected = {name for name in expected if "/model_configs/" not in name}
     collector_root = Path(__file__).resolve().parents[1] / "collector"
     expected.update({"collector/__init__.py", "collector/model_cases.py", "collector/skips.py"})
     for pattern in ("cases/**/*.yaml", "fpm_forward/**/*.py", "fpm_forward/runtime/fpm_exec.sh"):
@@ -215,13 +217,17 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     if infra:
         raise RuntimeError(f"{wheel.name}: infra-only payload must not be packaged: {infra}")
 
+    # AISim distributes no model configuration. A file restored into a checkout for the tests must never be packaged.
+    configs = sorted(name for name in names if "/model_configs/" in name)
+    if configs:
+        raise RuntimeError(f"{wheel.name}: model configuration files must not be packaged: {configs}")
+
     required = {
         "aisim/__init__.py",
         "aisim_core/__init__.py",
         "aisim/generator/api.py",
         "aisim_core/_native.py",
         "aisim_core/_native.pyi",
-        "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
         "aisim_core/sdk/engine.py",
         "aisim_core/systems/h100_sxm.yaml",
     }

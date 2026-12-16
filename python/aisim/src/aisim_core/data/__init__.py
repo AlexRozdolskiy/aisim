@@ -369,11 +369,11 @@ def prepare_execution_profile(root: Path, manifest_path: str, output_dir: Path) 
 
     output_dir must not exist. Canonical construction validates the compiled
     basis and retained runtime inputs without changing profile bytes or pins.
-    Model metadata must be bundled or in an existing local model directory.
+    Model metadata must already be downloaded or in an existing local model directory.
     Callers keep both the output and any local model directory for later reloads.
     """
     from aisim_core.sdk import RustForwardPassPerfModel
-    from aisim_core.sdk.common import DefaultHFModels
+    from aisim_core.sdk.utils import _load_available_hf_config
 
     root, output_dir = Path(root), Path(output_dir).absolute()
     manifest = check_manifest(root, manifest_path)
@@ -392,9 +392,10 @@ def prepare_execution_profile(root: Path, manifest_path: str, output_dir: Path) 
     if not isinstance(config, dict):
         raise ValueError("predictor config must be a JSON object")
     model = config.get("model")
-    if isinstance(model, str) and model not in DefaultHFModels and not Path(model).is_dir():
+    if isinstance(model, str) and not Path(model).is_dir() and _load_available_hf_config(model) is None:
         raise ValueError(
-            "offline profile preparation requires bundled model metadata or an existing local model directory"
+            "offline profile preparation requires model metadata that is already downloaded "
+            f"(`aisim data fetch --category model-config --model {model}`) or an existing local model directory"
         )
     selection = config
     for key in ("estimator_config", "op_level", "execution_profile"):

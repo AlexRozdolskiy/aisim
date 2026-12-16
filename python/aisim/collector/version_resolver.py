@@ -20,6 +20,8 @@ from packaging.version import InvalidVersion, Version
 from collector.registry_types import OpEntry
 
 _FRAMEWORK_PREFIX_RE = re.compile(r"^[a-zA-Z_]+")
+_NEMOTRON_SHORTCUT_OPS = frozenset({"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"})
+_NEMOTRON_SHORTCUT_VERSION = "1.4.0rc7.dev202612120007"
 
 
 def _strip_local_metadata(v: str) -> str:
@@ -152,9 +154,25 @@ def build_collections(
         from collector.sglang.registry import require_kimi_k31_runtime
 
         require_kimi_k31_runtime(runtime_version, set(ops))
+    if (
+        backend_name == "trtllm"
+        and ops
+        and set(ops) & _NEMOTRON_SHORTCUT_OPS
+        and not _check_compat(f"trtllm=={_NEMOTRON_SHORTCUT_VERSION}", runtime_version)
+    ):
+        raise RuntimeError(
+            f"Nemotron Shortcut requires TensorRT-LLM {_NEMOTRON_SHORTCUT_VERSION}; found {runtime_version}"
+        )
     collections = []
     for entry in registry:
         if ops and entry.op not in ops:
+            continue
+        if (
+            backend_name == "trtllm"
+            and not ops
+            and entry.op in _NEMOTRON_SHORTCUT_OPS
+            and not _check_compat(f"trtllm=={_NEMOTRON_SHORTCUT_VERSION}", runtime_version)
+        ):
             continue
         if backend_name == "sglang" and not ops and entry.op.startswith("kimi_k31_dsa_"):
             from collector.sglang.registry import require_kimi_k31_runtime

@@ -871,11 +871,11 @@ def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_s
     digest = frozen.options.benchmark_points_sha256
     assert digest == hashlib.sha256(frozen.options.benchmark_points_json.encode("utf-8")).hexdigest()
     assert plan_points_source(frozen) == SglangPointsSource("manifest", digest, ONE_POINT_FILE)
-    # A saved plan keeps the points and not their digest, and the text of its points is not the canonical
+    # A saved plan keeps the points and the frozen digest, and the text of its points is not the canonical
     # one. The digest is still the one of the staged file. The same plan read back for vLLM says nothing:
     # the rank files of a vLLM cell are not held against the source of their points.
     saved = saved_plan_identity(json.loads(json.dumps(frozen.to_dict())))
-    assert saved.backend == "sglang" and not hasattr(saved.options, "benchmark_points_sha256")
+    assert saved.backend == "sglang" and saved.options.benchmark_points_sha256 == digest
     assert saved.options.benchmark_points_json != frozen.options.benchmark_points_json
     assert plan_points_source(saved) == SglangPointsSource("manifest", digest, ONE_POINT_FILE)
     assert plan_points_source(saved_plan_identity(json.loads(json.dumps(without.to_dict())))) == SglangPointsSource(

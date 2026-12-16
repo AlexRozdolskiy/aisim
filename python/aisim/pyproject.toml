@@ -140,7 +140,13 @@ python-packages = [
 ]
 abi3 = true
 features = ["extension-module", "jemalloc"]
-exclude = ["**/__pycache__/**", "**/*.pyc"]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    # AISim distributes no model configuration. Full CI restores reviewed copies into this directory for the
+    # tests (scripts/ci/private_test_configs.py); a wheel built from such a tree must not pick them up.
+    "**/aisim_core/model_configs/**",
+]
 include = [
     "src/aisim/replay/dashboard*.html",
     "src/aisim/replay/dashboard.css",
@@ -167,6 +173,8 @@ include = [
     { path = "collector/fpm_forward/runtime/dsv41/LICENSE", format = "wheel" },
     { path = "collector/fpm_forward/runtime/glm53flash/*.json", format = "wheel" },
     { path = "collector/fpm_forward/runtime/glm53flash/LICENSE", format = "wheel" },
+    { path = "collector/fpm_forward/runtime/trtllm/*.json", format = "wheel" },
+    { path = "collector/fpm_forward/trtllm_model_manifest.json", format = "wheel" },
     # Ship estimator models and profiles with their canonical implementation.
     "src/aisim_core/sdk/**/*.md",
     "src/aisim_core/sdk/memory/vllm_text_architectures.txt",
@@ -185,7 +193,6 @@ include = [
     "src/aisim_core/systems/**/*.parquet",
     "src/aisim_core/systems/profiles/**/*.yaml",
     "src/aisim_core/systems/profiles/**/*.md",
-    "src/aisim_core/model_configs/*.json",
 ]
 
 [tool.ruff]

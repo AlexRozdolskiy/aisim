@@ -53,11 +53,44 @@ class _PlannerVersion(IntEnum):
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
     BEFORE_COLD_REASON = auto()
     BEFORE_NATIVE_GEOMETRY_CHECK = auto()
+    BEFORE_OFFLINE_HARDWARE = auto()
+    BEFORE_CAMPAIGN_HARDWARE = auto()
     CURRENT = auto()
 
 
 class _PoolRefusal(ValueError):
-    """The planner's refusal of a pool that cannot hold the grouped cache peak of one request."""
+    """The planner's refusal of a cache pool that cannot hold one full-context request."""
+
+
+class _MissingLegacyHardware(ValueError):
+    """The original SDK hardware source is unavailable for historical verification."""
+
+
+def _pool_refusal(exc: ValueError) -> bool:
+    # Native sizing may refuse the budget before the planner can compare its
+    # token capacity, including an observed allocation exceeding that budget.
+    # Other validation errors must not trigger compatibility retries.
+    return (
+        isinstance(exc, _PoolRefusal)
+        or str(exc).startswith("no KV budget:")
+        or str(exc) == "invalid engine config: no KV budget after non-KV resources and CUDA graphs"
+        or str(exc)
+        == "invalid engine config: GPU memory budget is smaller than the recorded runtime KV cache allocation"
+    )
+
+
+def _legacy_hardware_path(request: SupportRequest) -> Path:
+    """Locate the hardware used by the pre-offline planner, without composing op data."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths
+
+    roots = explicit_systems_paths()
+    roots = [str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
+    for directory in roots:
+        path = Path(directory) / f"{request.identity.gpu}.yaml"
+        if path.is_file():
+            return path.resolve()
+    raise _MissingLegacyHardware(f"legacy plan hardware specification for {request.identity.gpu!r} is missing")
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -329,11 +362,16 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
 
 
 def _commands(
-    request: SupportRequest, root: Path, recommendation_names: list[str], *, legacy_cli: bool = False
+    request: SupportRequest,
+    root: Path,
+    recommendation_names: list[str],
+    *,
+    legacy_cli: bool = False,
+    bind_hardware: bool = True,
 ) -> dict[str, Any]:
     command_name = "aisimulate" if legacy_cli else "aisim"
     commands = {
-        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True),
+        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True, bind_hardware=bind_hardware),
         "fpm_run_local": [
             command_name,
             "onboard",
@@ -401,12 +439,36 @@ def _commands(
     return commands
 
 
+def _planner_configs(request: SupportRequest, root: Path, planner: _PlannerVersion):
+    """Render replay inputs independently of historical collection admission."""
+    grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
+    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
+        deployment = request.profile_deployment()
+        # These were the releases supported by the original grouped planner.
+        release = _evidence_version(request, deployment)
+        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
+            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
+            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
+        )
+    return (
+        _configs(
+            request,
+            root,
+            grouped_cold=grouped_cold,
+            restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+        ),
+        grouped_cold,
+    )
+
+
 def _plan_documents(
     request: SupportRequest,
     root: Path,
     *,
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
+    memory_system_spec: dict[str, Any] | None = None,
+    refresh_validation: bool = False,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     spec_name = f"{request.identity.gpu}.yaml"
     if request.system_spec is None:
@@ -423,22 +485,23 @@ def _plan_documents(
     legacy_cli = planner == _PlannerVersion.BEFORE_CLI_RENAME
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
-    grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
-    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
-        deployment = request.profile_deployment()
-        # These were the releases supported by the original grouped planner.
-        release = _evidence_version(request, deployment)
-        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
-            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
-            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
-        )
-    prediction, recommendations, presets, reason = _configs(
+    replay_planner = _PlannerVersion.CURRENT if refresh_validation else planner
+    configs, grouped_cold = _planner_configs(request, root, replay_planner)
+    prediction, recommendations, presets, reason = configs
+    validation_changed = (
+        refresh_validation
+        and planner != _PlannerVersion.CURRENT
+        and request.fpm_profile is not None
+        and request.profile_deployment().resources.cache_layout == "grouped"
+        and configs != _planner_configs(request, root, planner)[0]
+    )
+    commands = _commands(
         request,
         root,
-        grouped_cold=grouped_cold,
-        restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+        list(recommendations),
+        legacy_cli=legacy_cli,
+        bind_hardware=planner > _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE,
     )
-    commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
     runtime_prerequisite = (
         "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible "
         "Dynamo self-benchmark runtime. At collection, choose Kubernetes with the packaged Generator and "
@@ -517,7 +580,11 @@ def _plan_documents(
             "systems_root": str(root / "systems"),
         },
     }
-    if reason is not None and (planner == _PlannerVersion.CURRENT or recorded_reason is not None):
+    if validation_changed:
+        # Distinguish an explicit replay refresh from an edited historical plan
+        # combining a warm pilot with a collection bound that only existed cold.
+        plan["validation_planner"] = "current"
+    if reason is not None and (replay_planner == _PlannerVersion.CURRENT or recorded_reason is not None):
         # check_plan passes the reason text of a saved plan, which this rendering keeps only when it records a reason.
         plan["fpm"]["prefix_caching_reason"] = reason if recorded_reason is None else recorded_reason
     elif (
@@ -540,6 +607,20 @@ def _plan_documents(
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
+        capacity = None
+        if deployment.resources.memory_ready:
+            if memory_system_spec is not None:
+                spec = memory_system_spec
+            elif request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
+                # Older v2 plans used SDK overrides or the composed default,
+                # whose hardware was packaged. The environment hardware root
+                # was not consulted. Reproduce that without composing op data.
+                spec = yaml.safe_load(_legacy_hardware_path(request).read_text())
+            else:
+                spec = yaml.safe_load(
+                    request.system_spec if request.system_spec is not None else source_spec.read_text()
+                )
+            capacity = spec["gpu"]["mem_capacity"]
         estimate = (
             estimate_kv_cache(
                 request.identity.model,
@@ -557,9 +638,9 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
-                gpu_memory_capacity_bytes_override=(
-                    yaml.safe_load(request.system_spec)["gpu"]["mem_capacity"] if request.system_spec else None
-                ),
+                # Price memory against the exact hardware definition this plan saves. No operation-data lookup is
+                # needed when creating or verifying an FPM-only plan on an offline host.
+                gpu_memory_capacity_bytes_override=capacity,
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready
@@ -603,11 +684,13 @@ def _plan_documents(
         elif deployment.resources.memory_source == "runtime":
             # vLLM starts when one full-context request fills the observed capacity exactly.
             if estimate["total_kv_size_tokens"] < request.search.context_length:
-                raise ValueError(
+                raise _PoolRefusal(
                     "observed FPM resources leave insufficient rank-local KV capacity for the runtime context"
                 )
         elif estimate["total_kv_size_tokens"] <= request.search.context_length:
-            raise ValueError("declared FPM resources leave insufficient rank-local KV capacity for the runtime context")
+            raise _PoolRefusal(
+                "declared FPM resources leave insufficient rank-local KV capacity for the runtime context"
+            )
         plan["resources"] = estimate
         plan["search"]["baseline_rule"] = (
             "Selected profile deployment; declared topology and rank-local resource bounds pass CPU admission. "
@@ -851,24 +934,110 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> None:
-    """Verify saved identity before collecting or reusing any local output.
+def _collection_hardware_spec(
+    hardware: Path, system: str, *, system_spec: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Use the collector's owned JSON mapping and effective node size."""
+    from aisim.generator.naive import _get_system_config
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
 
-    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
-    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
-    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
-    The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
-    takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
-    is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
-    computes no reason, so a plan that was saved cold with its reason verifies when this planner plans its profile
-    with prefix caching on.
+    spec = json.loads(json.dumps(parse_system_spec_yaml(hardware.read_bytes()) if system_spec is None else system_spec))
+    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(system, system_spec=spec)["gpus_per_node"]
+    return spec
+
+
+def _retained_collector_hardware_matches(
+    root: Path,
+    hardware: Path,
+    checkpoint_dir: Path,
+    *,
+    system: str,
+    system_spec: dict[str, Any] | None = None,
+    cell_limit: int | None = None,
+) -> bool | None:
+    """Compare hardware with hashed collector admission and retained placement.
+
+    Collector admission records capacity even for pending-memory profiles;
+    retained renders also distinguish equal-capacity hardware with different
+    placement. Selection here does not replace the collector's full resume gate.
     """
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
+    from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
+
+    spec = _collection_hardware_spec(hardware, system, system_spec=system_spec)
+    verified = False
+    formal_cell_ids = set()
+    # A committed formal publication closes the campaign, including smoke.
+    # Check it before asking for placement files that may already be pruned.
+    for name in ("fpm_forward.json", "fpm_forward_smoke.json"):
+        checkpoint = checkpoint_dir / name
+        if not checkpoint.exists():
+            continue
+        saved = json.loads(checkpoint.read_text())
+        digest = saved.get("plan_sha256")
+        if (
+            saved.get("schema") != CHECKPOINT_SCHEMA
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid retained collector checkpoint identity")
+        campaign = root / "fpm-artifacts" / digest[:16]
+        if checkpoint.name == "fpm_forward_smoke.json":
+            campaign /= "smoke"
+        plan = load_repeatability_source(campaign)
+        if plan.sha256 != digest:
+            raise ValueError("retained collector plan differs from its checkpoint")
+        if plan.system_spec is not None and plan.system_spec != spec:
+            return False
+        capacities = {
+            estimate.gpu_capacity_bytes
+            for decision in plan.topology_memory_admission
+            for estimate in decision.estimates
+        }
+        if not capacities or None in capacities:
+            raise ValueError("retained collector admission has no verifiable GPU capacity")
+        if capacities != {spec["gpu"]["mem_capacity"]}:
+            return False
+        terminal = checkpoint.name == "fpm_forward.json" and _validated_terminal_database(plan, saved)
+        if checkpoint.name == "fpm_forward.json":
+            formal_cell_ids = set(saved.get("cells", {}))
+        # Onboarding smoke without a limit selects every cell. A bounded smoke
+        # must not require placement evidence for cells it will not reuse.
+        for cell in plan.cells[:cell_limit]:
+            if checkpoint.name == "fpm_forward_smoke.json" and cell.cell_id in formal_cell_ids:
+                continue  # Formal attempts supersede smoke placement, including failed attempts.
+            entry = saved.get("cells", {}).get(cell.cell_id)
+            if entry is None:
+                continue
+            manifest = campaign / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+            if terminal and not manifest.exists():
+                continue  # Published campaigns can reclaim their cell manifests.
+            if entry.get("status") != "passed" and not manifest.exists():
+                continue  # The attempt was checkpointed before rendering.
+            if _rendered_node_layout(cell.topology.total_gpus, manifest) != _node_layout(
+                cell.topology.total_gpus, spec
+            ):
+                return False
+        if terminal:
+            # Use retained formal placement when available, but do not reopen
+            # smoke or require reclaimed evidence after verified publication.
+            return True
+        verified = True
+    return True if verified else None
+
+
+def _verified_plan_documents(
+    request: SupportRequest, root: Path, *, allow_missing: bool = False
+) -> tuple[SupportRequest, dict[str, Any], dict[Path, bytes], _PlannerVersion]:
+    """Return the complete matched rendering after verifying retained inputs."""
 
     _check_paths(root)
+    matched_planner = _PlannerVersion.CURRENT
     if allow_missing and not (root / "support-plan.json").exists():
-        _, documents = _plan_documents(request, root)
+        plan, documents = _plan_documents(request, root)
         _check_interrupted_plan(request, root, documents)
-        return
+        return request, plan, documents, matched_planner
     try:
         prior = json.loads((root / "support-plan.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -895,26 +1064,40 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     try:
         expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
         refusal, completed = None, True
-    except _PoolRefusal as exc:
+    except ValueError as exc:
+        if not _pool_refusal(exc):
+            raise
         expected, refusal, completed = None, exc, False
     if prior != expected:
         # Validate the entire original presentation, including its generated-file
         # hashes. Do not rewrite saved commands/evidence or ignore differing fields.
         # A plan saved before replay modeled grouped prefix caching keeps its
         # grouped replay cold until `onboard plan --overwrite` writes it again.
+        # A plan saved before hardware was priced from the saved YAML may need
+        # its original SDK capacity to fit even one full-context request.
         # A plan saved before the peak bound counted vLLM's startup blocks keeps
         # its value until `onboard plan --overwrite` writes it again. When its
         # pool is too small for the plan of this checkout, it keeps its value,
         # because the planner refuses to write it again. Only the pool refusal of
         # a rendering is caught; every other error of a rendering is raised.
-        # Only combinations that one planner could have produced are valid.
+        # Match either the historical writer or its supported overwrite: current
+        # replay pilots with the same historical collection inputs and admission.
         for planner in reversed(tuple(_PlannerVersion)[:-1]):
             try:
-                expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
-            except _PoolRefusal:
+                expected, documents = _plan_documents(
+                    saved,
+                    root,
+                    planner=planner,
+                    recorded_reason=recorded_reason,
+                    refresh_validation=prior.get("validation_planner") == "current",
+                )
+            except ValueError as exc:
+                if not _pool_refusal(exc):
+                    raise
                 continue
             completed = True
             if prior == expected:
+                matched_planner = planner
                 break
         else:
             # The pool refusal stands only when every rendering refused the pool.
@@ -938,6 +1121,172 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     from .finalization import verify_finalized_data
 
     verify_finalized_data(saved, root)
+    return saved, prior, documents, matched_planner
+
+
+def check_plan(
+    request: SupportRequest,
+    root: Path,
+    *,
+    allow_missing: bool = False,
+    for_collection: bool = False,
+    checkpoint_dir: Path | None = None,
+    smoke: bool = False,
+    cell_limit: int | None = None,
+) -> Path | None:
+    """Verify saved identity and optionally select the hardware source for collection.
+
+    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
+    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
+    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
+    The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
+    takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
+    is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
+    computes no reason, so a plan that was saved cold with its reason verifies when this planner plans its profile
+    with prefix caching on.
+    """
+
+    saved, prior, documents, matched_planner = _verified_plan_documents(request, root, allow_missing=allow_missing)
+    if allow_missing or not for_collection:
+        # Plain archive verification does not select worker hardware. Overwrite
+        # separately checks retained admission before repairing generated files.
+        return None
+    selected = _verified_collection_hardware(
+        saved,
+        root,
+        prior,
+        documents,
+        matched_planner,
+        checkpoint_dir or root / "fpm-checkpoint",
+        cell_limit=cell_limit if smoke else None,
+    )
+    return selected[0] if selected is not None else None
+
+
+def _verified_collection_hardware(
+    saved: SupportRequest,
+    root: Path,
+    prior: dict[str, Any],
+    documents: dict[Path, bytes],
+    matched_planner: _PlannerVersion,
+    checkpoint_dir: Path,
+    *,
+    cell_limit: int | None = None,
+    require_unambiguous: bool = True,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Select collection hardware from a fully verified rendering, including during repair."""
+    recorded_reason = prior.get("fpm", {}).get("prefix_caching_reason")
+    if not isinstance(recorded_reason, str):
+        recorded_reason = None
+    if saved.fpm_profile is not None and saved.system_spec is None:
+        from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+        campaign_hardware = root / "systems" / f"{saved.identity.gpu}.yaml"
+        # The verified generated bytes remain available when overwrite repairs
+        # a missing YAML. Never substitute the collector's SDK override for them.
+        campaign_spec = parse_system_spec_yaml(documents[campaign_hardware.relative_to(root)])
+        if matched_planner <= _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE:
+            # Capacity-only historical renderings cannot distinguish node layouts.
+            # Vary the source within the matched presentation: a CLI rename or
+            # an older cache bound must not hide an otherwise matching candidate.
+            # Retained collection placement, then verified probe placement,
+            # disambiguates otherwise matching sources.
+            candidates = []
+            for planner in (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE):
+                try:
+                    hardware = (
+                        _legacy_hardware_path(saved)
+                        if planner == _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+                        else campaign_hardware
+                    )
+                except _MissingLegacyHardware:
+                    # This is an alternative to an already verified rendering.
+                    # Required legacy sources still fail during verification above.
+                    continue
+                try:
+                    spec = campaign_spec
+                    if hardware != campaign_hardware:
+                        spec = parse_system_spec_yaml(hardware.read_bytes())
+                except ValueError:
+                    continue  # Duplicate keys cannot qualify an alternative hardware candidate.
+                try:
+                    rendered, _ = _plan_documents(
+                        saved,
+                        root,
+                        planner=matched_planner,
+                        recorded_reason=recorded_reason,
+                        memory_system_spec=spec,
+                        refresh_validation=prior.get("validation_planner") == "current",
+                    )
+                except ValueError as exc:
+                    if not _pool_refusal(exc):
+                        raise
+                    continue
+                if rendered == prior:
+                    from collector.fpm_forward.runtime_probe import _node_layout
+
+                    try:
+                        _node_layout(
+                            saved.worker_gpus, _collection_hardware_spec(hardware, saved.identity.gpu, system_spec=spec)
+                        )
+                    except ValueError:
+                        continue  # A capacity match may still be impossible to place.
+                    retained = _retained_collector_hardware_matches(
+                        root,
+                        hardware,
+                        checkpoint_dir,
+                        system=saved.identity.gpu,
+                        system_spec=spec,
+                        cell_limit=cell_limit,
+                    )
+                    if retained is False or (
+                        retained is None
+                        and not saved.profile_deployment().resources.memory_ready
+                        and hardware != campaign_hardware
+                    ):
+                        continue
+                    candidates.append((hardware, spec))
+            if not candidates:
+                raise ValueError("no hardware candidate matches the retained legacy collection")
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) == 2:
+                layouts = [
+                    _node_layout(
+                        saved.worker_gpus, _collection_hardware_spec(path, saved.identity.gpu, system_spec=spec)
+                    )
+                    for path, spec in candidates
+                ]
+                if layouts[0] != layouts[1]:
+                    if not require_unambiguous:
+                        # Repair keeps the verified generated bytes and never
+                        # launches workers. Either archive-compatible source
+                        # suffices after a publication reclaims its placement.
+                        return candidates[0]
+                    from collector.fpm_forward.runtime_probe import probe_node_layout
+
+                    from .runtime import runtime_probe_manifest, verify_runtime_profile
+
+                    manifest = runtime_probe_manifest(saved)
+                    result = verify_runtime_profile(saved) if manifest is not None else None
+                    if result is None:
+                        raise ValueError(
+                            "legacy plan hardware node layout is ambiguous; accept a matching runtime probe "
+                            "or regenerate in a new output directory"
+                        )
+                    layout = probe_node_layout(
+                        result["provenance"], Path(manifest["observations_index"]).parent, saved.worker_gpus
+                    )
+                    if layout not in layouts:
+                        raise ValueError("legacy plan hardware node layout differs from the accepted runtime probe")
+                    return candidates[layouts.index(layout)]
+        if (
+            matched_planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+            and saved.profile_deployment().resources.memory_ready
+        ):
+            hardware = _legacy_hardware_path(saved)
+            return hardware, parse_system_spec_yaml(hardware.read_bytes())
+        return campaign_hardware, campaign_spec
 
 
 def _check_interrupted_plan(request: SupportRequest, root: Path, documents: dict[Path, bytes]) -> None:
@@ -959,15 +1308,68 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
     """Write a plan or safely refresh validation inputs for the same collection."""
 
     root = Path(output_dir).expanduser().resolve()
-    plan, documents = _plan_documents(request, root)
+    # Validate a fresh request before creating any output. Existing campaigns
+    # must first identify their historical rendering, which may fit an older bound.
+    fresh = _plan_documents(request, root) if not root.exists() else None
     root.mkdir(parents=True, exist_ok=True)
     with plan_lock(root):
         _check_paths(root)
         nonempty = any(path.name != _LOCK_NAME for path in root.iterdir())
+        checkpoint_dirs = set()
+        planner = _PlannerVersion.CURRENT
         if nonempty:
             if not overwrite:
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
-            check_plan(request, root, allow_missing=True)
+            saved, prior, verified_documents, matched_planner = _verified_plan_documents(
+                request, root, allow_missing=True
+            )
+            checkpoints = root / "fpm-checkpoint"
+            checkpoint_dirs = {
+                checkpoint.parent
+                for name in ("fpm_forward.json", "fpm_forward_smoke.json")
+                for checkpoint in checkpoints.rglob(name)
+                if checkpoint.is_file()
+            }
+            if checkpoint_dirs:
+                # Retain collection admission and command encoding, while replay
+                # pilots use the current validation rules on every overwrite.
+                planner = matched_planner
+        plan, documents = (
+            fresh if fresh is not None else _plan_documents(request, root, planner=planner, refresh_validation=True)
+        )
+        if checkpoint_dirs:
+            hardware = Path("systems") / f"{request.identity.gpu}.yaml"
+            if yaml.safe_load(verified_documents[hardware]) != yaml.safe_load(documents[hardware]):
+                raise ValueError(
+                    "overwrite would change the hardware or memory binding of retained collection; "
+                    "keep the saved plan or choose a new output directory"
+                )
+            archives = root / "fpm-artifacts"
+            has_archive = any(archives.glob("*/collection-plan.json")) or any(
+                archives.glob("*/smoke/collection-plan.json")
+            )
+            if request.fpm_profile is not None and has_archive:
+                for checkpoint_dir in sorted(checkpoint_dirs):
+                    selected = _verified_collection_hardware(
+                        saved,
+                        root,
+                        prior,
+                        verified_documents,
+                        matched_planner,
+                        checkpoint_dir,
+                        require_unambiguous=False,
+                    )
+                    hardware_path, spec = selected or (root / hardware, yaml.safe_load(documents[hardware]))
+                    if (
+                        _retained_collector_hardware_matches(
+                            root, hardware_path, checkpoint_dir, system=request.identity.gpu, system_spec=spec
+                        )
+                        is False
+                    ):
+                        raise ValueError(
+                            "overwrite would change the hardware binding of retained collection; "
+                            "keep the saved plan or choose a new output directory"
+                        )
         # Inspect every generated file before writing any file. Existing data,
         # checkpoints and results are never replaced or deleted. Only verified
         # generated inputs may change after an evaluation-only request edit.

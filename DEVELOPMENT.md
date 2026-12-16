@@ -166,6 +166,11 @@ The [CI guide](docs/ci/README.md) explains the Fast/Full/Nightly workflows, code
 the complete application test inventory, and manual coverage exceptions. The
 local marker subset above does not reproduce all Full CI validation.
 
+AISim distributes no model configuration, so a checkout holds none. Tests that
+read one are skipped locally with a reason that names the file. Full CI restores
+the files from Actions secrets; see
+[Tests read a private copy from an Actions secret](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret).
+
 On macOS, pass `-p no:timeout` if pytest-timeout's `SIGALRM` triggers a crash
 reporter dialog. Keep the timeout enabled when running CI.
 
@@ -201,7 +206,13 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
 
 ## License
 
-This project is licensed under Apache 2.0. All contributions must include SPDX license headers and DCO sign-off.
+AISim uses Apache 2.0. All contributions require DCO sign-off.
+
+Use the standard `SPDX-FileCopyrightText: Copyright (c)` prefix for NVIDIA source headers. Keep upstream attribution intact and describe modifications in a separate comment.
+
+In HTML and CSS, put both SPDX tags in leading comments. If the page declares a doctype, put the header immediately after it. Use `#` comments for `requirements.in` and `*_requirements.in` files.
+
+Run `python3 scripts/ci/check_copyright.py` from the repository root to check tracked sources.
 
 ## Slack review digest and weekly PIC
 

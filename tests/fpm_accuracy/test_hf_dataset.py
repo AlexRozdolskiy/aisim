@@ -30,6 +30,7 @@ CONFIGURATION_PATH = "data/Org--Model/h100-sxm/vllm/1.0/single"
 SNAPSHOT_ID = "aisim-commit-aaaaaaaa"
 MEASUREMENT_POLICY_ID = "aisim-fpm/forward-pass-measurement-v1/max-rank-v3"
 POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
+TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
 
 
 def _sha256(path: Path) -> str:
@@ -54,7 +55,11 @@ def _build_dataset(
     framework: str = "vllm",
     fpm_schema_version: int = 6,
     selector_extensions: dict | None = None,
+    power_policy: str | None = None,
 ) -> HfDataset:
+    power_policy = power_policy or (
+        TRTLLM_POWER_MEASUREMENT_POLICY if framework == "trtllm" else POWER_MEASUREMENT_POLICY
+    )
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -139,7 +144,7 @@ def _build_dataset(
                 partition_policy=["balanced_v1"],
                 latency_ms=[10.0],
                 kv_seed_regime=["real_kv"],
-                measurement_policy=[POWER_MEASUREMENT_POLICY],
+                measurement_policy=[power_policy],
                 power_w=pa.array([300.0], type=pa.float64()),
             )
         fpm_relative = f"{CONFIGURATION_PATH}/fpm/fpm.parquet"
@@ -157,7 +162,7 @@ def _build_dataset(
                 "schema_version": fpm_schema_version,
                 **(
                     {
-                        "measurement_policy": POWER_MEASUREMENT_POLICY,
+                        "measurement_policy": power_policy,
                         "coordinate_system": "iteration_totals_balanced_v1",
                         "system": "h100_sxm",
                         "backend": framework,
@@ -1502,7 +1507,7 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
     else:
         metadata["measurement_policy"] = policy
     _write_json(metadata_path, metadata)
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1510,7 +1515,7 @@ def test_schema_eight_rejects_non_vllm_power_artifacts(tmp_path):
     dataset = _build_dataset(
         tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework="sglang"
     )
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1524,7 +1529,7 @@ def test_schema_eight_requires_vllm_sidecar_backend(tmp_path, backend):
     else:
         metadata["backend"] = backend
     _write_json(metadata_path, metadata)
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1538,6 +1543,65 @@ def test_schema_eight_rejects_mismatched_selector_policy(tmp_path, policy):
         selector_extensions={"measurement_policy": policy},
     )
     with pytest.raises(DataError, match="invalid v7 selector field 'measurement_policy'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework="trtllm",
+        selector_extensions={"measurement_policy": TRTLLM_POWER_MEASUREMENT_POLICY},
+    )
+    case = dataset.measurement_case(CONFIGURATION_PATH)
+    assert [artifact.row_count for artifact in case.fpm_artifacts] == [1]
+
+
+_CROSSED_POWER_POLICIES = [
+    ("vllm", TRTLLM_POWER_MEASUREMENT_POLICY),
+    ("trtllm", POWER_MEASUREMENT_POLICY),
+]
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_a_sidecar_policy_of_another_backend(tmp_path, framework, policy):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework=framework,
+        power_policy=policy,
+    )
+    with pytest.raises(DataError, match=f"requires the power policy of the configuration's backend '{framework}'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_a_selector_policy_of_another_backend(tmp_path, framework, policy):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework=framework,
+        selector_extensions={"measurement_policy": policy},
+    )
+    with pytest.raises(DataError, match="invalid v7 selector field 'measurement_policy'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_row_policies_of_another_backend(tmp_path, framework, policy):
+    _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework=framework)
+    table = pq.read_table(tmp_path / CONFIGURATION_PATH / "fpm/fpm.parquet")
+    table = table.set_column(
+        table.schema.get_field_index("measurement_policy"), "measurement_policy", pa.array([policy], pa.string())
+    )
+    dataset = _rewrite_fpm_pair(tmp_path, table)
+    with pytest.raises(DataError, match="different configuration.*measurement_policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 

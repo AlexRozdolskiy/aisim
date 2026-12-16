@@ -21,6 +21,7 @@ import pytest
 
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from tests.private_configs import require_model_config
 
 from .test_external_execution_profile import profile  # noqa: F401
 
@@ -515,6 +516,7 @@ def _scale_gemm_latency(root: Path, factor: float) -> None:
 
 @pytest.mark.integration
 def test_native_models_never_adopt_tables_parsed_before_their_fingerprint(tmp_path):
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     from aisim_core.sdk.engine import EngineHandle
 
     queries = _queries()

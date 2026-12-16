@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.private_configs import require_model_config
 from tools.support_matrix.qualify_fpe_support_matrix import qualify
 from tools.verify_installed_package_layers import _exercise_fpe_matrix, _verify_fpe_probe_results
 
@@ -240,6 +241,7 @@ def test_source_provenance_uses_checkout_instead_of_dispatch_event(monkeypatch):
 
 
 def test_installed_native_fpe_ignores_source_package_on_pythonpath(tmp_path, monkeypatch):
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     shadow = tmp_path / "shadow"
     package = shadow / "aisim"
     package.mkdir(parents=True)

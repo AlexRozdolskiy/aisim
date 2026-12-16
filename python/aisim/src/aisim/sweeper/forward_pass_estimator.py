@@ -18,6 +18,7 @@ from aisim_core.sdk import (
 )
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
+from ..config.engine import SPECULATION_ADAPTER
 from ..estimator_readiness import unready_estimator_message
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SearchSpace
 from .deploy import _role_hardware_sku
@@ -211,8 +212,8 @@ class ForwardPassEstimatorResolver:
             cp_size=cp_size if cp_size != 1 else None,
             nextn=int(nextn or 0),
             **{name: getattr(self._search_space, name) for name in ENGINE_MODEL_CONTROL_FIELDS},
-            speculation=self._search_space.speculation.cost_config()
-            if self._search_space.speculation is not None
+            speculation=SPECULATION_ADAPTER.validate_python(sample["speculation"]).cost_config()
+            if sample.get("speculation") is not None
             else None,
             kv_block_size=int(block_size),
             estimation_mode=controls.get("estimation_mode", self._search_space.estimation_mode),
@@ -262,6 +263,16 @@ class ForwardPassEstimatorResolver:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            provenance = diagnostics.get("provenance")
+            hardware_facts = None
+            if (
+                diagnostics.get("readiness") == "ready"
+                and isinstance(provenance, dict)
+                and provenance.get("selected_systems_root")
+            ):
+                # Read the selected engine's owned hardware before closing it.
+                # Python's hardware cache can predate native model construction.
+                hardware_facts = {"sm_version": model.gpu_sm_version()}
             if (
                 warm_decode
                 and request_payload.get("fpm_profile") is not None
@@ -282,7 +293,6 @@ class ForwardPassEstimatorResolver:
             if model is not None:
                 model.close()
 
-        provenance = diagnostics.get("provenance")
         if not isinstance(provenance, dict) or not isinstance(provenance.get("config"), dict):
             raise ForwardPassEstimatorResolutionError(
                 f"Core returned no resolved provenance for {request.system}/{request.backend}/{role}"
@@ -328,6 +338,7 @@ class ForwardPassEstimatorResolver:
             config=resolved_config,
             options=None,
             diagnostics=diagnostics,
+            hardware_facts=hardware_facts,
         )
         self._resolved[cache_key] = deepcopy(spec)
         return spec

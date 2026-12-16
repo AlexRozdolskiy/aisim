@@ -327,5 +327,5 @@ def test_main_writes_cancellation_summary_without_executing_watched_code(tmp_pat
 
 def test_fast_ci_runs_controller_regression_tests():
     policy = load_workflow("fast-ci.yml")["jobs"]["policy"]
-    commands = "\n".join(step.get("run", "") for step in policy["steps"])
-    assert "tests/test_full_ci_fail_fast.py" in commands
+    step = next(step for step in policy["steps"] if step.get("name") == "Check active workflow contracts")
+    assert "tests/test_full_ci_fail_fast.py" in step["env"]["WORKFLOW_CONTRACT_TESTS"].split()

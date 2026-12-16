@@ -1651,13 +1651,19 @@ def test_collector_cache_layout_markers_match_config_intake_for_packaged_configs
         else:
             # The rule for unrecognized architectures stays in intake; AIC model families handle them here.
             assert capability.template_id != GENERIC_RUNTIME_TEMPLATE_ID, name
+    # AISim does not distribute the Kimi-K3 and MiniMax-M3 configurations: they count where they were restored.
+    present = {path.name.removesuffix("_config.json") for path in _MODEL_CONFIGS.glob("*_config.json")}
     assert {
         "zai-org--GLM-5.3-Flash",
         "moonshotai--Kimi-K3",
         "nvidia--NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
         "Qwen--Qwen3.5-27B",
-    } <= detected
-    assert {"Qwen--Qwen3-VL-8B-Instruct", "XiaomiMiMo--MiMo-7B-Base", "MiniMaxAI--MiniMax-M3"} <= unrecognized_only
+    } & present <= detected
+    assert {
+        "Qwen--Qwen3-VL-8B-Instruct",
+        "XiaomiMiMo--MiMo-7B-Base",
+        "MiniMaxAI--MiniMax-M3",
+    } & present <= unrecognized_only
 
 
 def _packaged_config(name):
@@ -2049,18 +2055,19 @@ def _gemma4_without_decoder_layers():
     ("document", "problem"),
     [
         (
-            {**_packaged_config("google--gemma-4-26B-A4B"), "vision_config": "x"},
+            lambda: {**_packaged_config("google--gemma-4-26B-A4B"), "vision_config": "x"},
             "Gemma4ForConditionalGeneration: ValueError: Expected 'vision_config' to be a dict for "
             "architecture Gemma4ForConditionalGeneration, got str",
         ),
         (
-            {**_packaged_config("meta-llama--Llama-4-Scout-17B-16E-Instruct"), "vision_config": {}},
+            # Read inside the test: AISim does not distribute this configuration, so it may be absent.
+            lambda: {**_packaged_config("meta-llama--Llama-4-Scout-17B-16E-Instruct"), "vision_config": {}},
             "Llama4ForConditionalGeneration: ValueError: Llama 4 vision_config is missing required fields: "
             "hidden_size, num_hidden_layers, num_attention_heads, num_channels, intermediate_size, image_size, "
             "patch_size, pixel_shuffle_ratio, projector_input_dim, projector_output_dim, vision_output_dim",
         ),
         (
-            _gemma4_without_decoder_layers(),
+            _gemma4_without_decoder_layers,
             "Gemma4ForConditionalGeneration: ValueError: Model config must define 'num_hidden_layers' or "
             "a parseable layer pattern.",
         ),
@@ -2073,7 +2080,7 @@ def test_render_refuses_a_registered_wrapper_that_the_parser_refuses_with_the_pa
     # The parser reads the wrapper with its vision fields. In the two vision cases the decoder alone would parse, or
     # fail for another field; in the third case the decoder alone fails for the same field.
     path = tmp_path / "config.json"
-    path.write_text(json.dumps(document))
+    path.write_text(json.dumps(document()))
     with pytest.raises(ValueError) as error:
         load_model_config(str(path)).parsed_payload()
     assert str(error.value) == f"the config parser refuses the HF config of the supported architecture {problem}"
@@ -3838,6 +3845,44 @@ def _args_plan():
             prefill_sampling=PrefillSamplingProfile.build(max_isl=8192, max_batch_size=None),
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "architecture,disabled",
+    [("Qwen3_5ForConditionalGeneration", False), ("Qwen3_5ForCausalLM", False), ("LlamaForCausalLM", True)],
+)
+@pytest.mark.parametrize("worker_type", [None, "aggregated", "prefill", "decode"])
+def test_v033_dense_decode_cache_layout(architecture, disabled, worker_type):
+    from dataclasses import replace
+
+    from collector.fpm_forward.config import collection_phases
+    from collector.fpm_forward.runner import _cell_generator_overrides, _configured_sampling_metadata
+
+    plan = _args_plan()
+    plan.capability = SimpleNamespace(architecture=architecture)
+    plan.runtime_backend_version = "0.33.0"
+    plan.options.worker_type = worker_type
+    disabled = disabled or worker_type in ("prefill", "decode")
+    for phase in collection_phases(worker_type):
+        cell = _args_cell(phase, "tp")
+        args = _cell_generator_overrides(plan, cell, {})["params"]["agg"]["extra_cli_args"]
+        assert ("--no-enable-prefix-caching" in args) == (phase == "decode" and disabled)
+        if phase == "decode":
+            assert _configured_sampling_metadata(plan, cell, smoke=False)["decode_prefix_caching"] == (
+                "disabled" if disabled else "enabled"
+            )
+            if worker_type == "decode":
+                policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+                explicit = replace(cell, backend_policy=BackendPolicy("explicit", policy, {}))
+                assert (
+                    "--no-enable-prefix-caching"
+                    in _cell_generator_overrides(plan, explicit, {})["params"]["agg"]["extra_cli_args"]
+                )
+        if not disabled:
+            policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+            cell = replace(_args_cell(phase, "tp"), backend_policy=BackendPolicy("explicit", policy, {}))
+            with pytest.raises(ValueError, match="native cache layout"):
+                _cell_generator_overrides(plan, cell, {})
 
 
 def _cell_cli_args(workload_kind: str, parallel_strategy: str = "tep") -> list[str]:

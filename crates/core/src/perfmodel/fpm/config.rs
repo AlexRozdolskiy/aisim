@@ -789,6 +789,52 @@ impl ForwardPassPerfModelConfig {
             return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
         }
         crate::perfmodel::execution_profile::validate_config(self)?;
+        crate::perfmodel::config::validate_cuda_graph_batch_sizes(
+            &self.estimator_config.op_level.cuda_graph_batch_sizes,
+            &self.backend,
+            self.nextn,
+        )?;
+        let op = &self.estimator_config.op_level;
+        crate::perfmodel::config::validate_trtllm_op_controls(
+            op.sparse_kv_offload.as_ref(),
+            op.spec_state_mode,
+            &self.backend,
+            self.nextn,
+        )?;
+        if op.sparse_kv_offload.is_some() || op.spec_state_mode.is_some() {
+            if !matches!(
+                self.estimation_mode,
+                EstimationMode::Auto | EstimationMode::OpLevel
+            ) || self.fpm_profile.is_some()
+            {
+                return Err(invalid_config(
+                    "op_level sparse_kv_offload and spec_state_mode require op_level estimation",
+                ));
+            }
+        }
+        if op.sparse_kv_offload.is_some()
+            && self.speculation.as_ref().is_some_and(|s| s.kind != "none")
+        {
+            return Err(invalid_config(
+                "sparse_kv_offload does not support speculative decoding",
+            ));
+        }
+        if !self
+            .estimator_config
+            .op_level
+            .cuda_graph_batch_sizes
+            .is_empty()
+            && matches!(
+                self.estimation_mode,
+                EstimationMode::FpmInterpolation
+                    | EstimationMode::FpmRegression
+                    | EstimationMode::FpmLearned
+            )
+        {
+            return Err(invalid_config(
+                "estimator_config.op_level.cuda_graph_batch_sizes requires op_level or auto estimation_mode",
+            ));
+        }
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto
                 || self.fallback_policy != ForwardPassFallbackPolicy::Deny)
@@ -2409,5 +2455,73 @@ mod tests {
         cfg.validate().unwrap();
         cfg.fmha_quant_mode = Some("bfloat16".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cuda_graph_batch_sizes_round_trips_and_validates() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 2, 4, 8, 16]}}
+        }));
+        cfg.validate().unwrap();
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: ForwardPassPerfModelConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
+
+        for bad in [
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [0, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [4, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [8, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "vllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "sglang", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn trtllm_sparse_and_spec_state_controls_round_trip_and_validate() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm", "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.25},
+                "spec_state_mode": "state_replay"
+            }}
+        }));
+        cfg.validate().unwrap();
+        let restored: ForwardPassPerfModelConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+
+        config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "speculation": {"kind": "none"},
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.25, "fetch_overlap": 0.5}
+            }}
+        }))
+        .validate()
+        .unwrap();
+
+        for bad in [
+            serde_json::json!({"backend": "vllm", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "nextn": 2, "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": -0.1, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 1.1}}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
+        let mut nan = cfg.clone();
+        nan.estimator_config
+            .op_level
+            .sparse_kv_offload
+            .as_mut()
+            .unwrap()
+            .miss_rate = f64::NAN;
+        assert!(nan.validate().is_err());
     }
 }

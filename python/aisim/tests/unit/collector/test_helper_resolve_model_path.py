@@ -17,7 +17,8 @@ import pytest
 _COLLECTOR_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "collector")
 sys.path.insert(0, os.path.abspath(_COLLECTOR_DIR))
 
-from helper import _resolve_local_model_path, config_norm_cache_key
+from aisim_core.sdk.hf_model_files import ModelFileCache
+from helper import _resolve_local_model_path, config_norm_cache_key, missing_model_configs, model_config_path
 
 pytestmark = pytest.mark.unit
 
@@ -312,3 +313,89 @@ class TestBundledConfigRefresh:
         assert len(set(results)) == 1  # all threads converge on one snapshot
         with open(os.path.join(results[0], "config.json")) as f:
             assert json.load(f)["rev"] == 1
+
+
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _download(model_id, files, absent=()):
+    """Cache a model's files as ``aisim data fetch --category model-config`` does, through the SDK's own writer."""
+    cache = ModelFileCache()
+    for name, document in files.items():
+        cache.write(model_id, _COMMIT, name, json.dumps(document).encode())
+    for name in absent:
+        cache.mark_absent(model_id, _COMMIT, name)
+    cache.pin(model_id, "main", _COMMIT)
+    return cache.repo_dir(model_id) / _COMMIT
+
+
+class TestModelConfigPath:
+    """A model AISim does not distribute: the checkout's copy first, then the downloaded one."""
+
+    @pytest.fixture
+    def checkout(self, tmp_path, monkeypatch):
+        directory = tmp_path / "model_configs"
+        directory.mkdir()
+        monkeypatch.setattr("helper._AIC_MODEL_CONFIG_DIR", str(directory))
+        return directory
+
+    def test_neither_copy_gives_the_checkout_path_that_does_not_exist(self, checkout):
+        assert model_config_path("org/model") == str(checkout / "org--model_config.json")
+        assert model_config_path("org/model", "hf_quant_config") == str(checkout / "org--model_hf_quant_config.json")
+        # A local directory is not a Hugging Face ID, so no download is looked for.
+        assert model_config_path("/models/org/model") == str(checkout / "--models--org--model_config.json")
+
+    def test_the_download_is_read_when_the_checkout_has_no_copy(self, checkout):
+        downloaded = _download("org/model", {"config.json": {"hidden_size": 8}, "hf_quant_config.json": {}})
+        assert model_config_path("org/model") == str(downloaded / "config.json")
+        assert model_config_path("org/model", "hf_quant_config") == str(downloaded / "hf_quant_config.json")
+        # Another directory holds no copy either; a module passes its own.
+        other = checkout.parent / "other"
+        assert model_config_path("org/model", directory=other) == str(downloaded / "config.json")
+
+    def test_every_file_of_a_model_comes_from_one_place(self, checkout):
+        _download("org/model", {"config.json": {"hidden_size": 8}, "hf_quant_config.json": {"quant": "nvfp4"}})
+        (checkout / "org--model_config.json").write_text("{}")
+        assert model_config_path("org/model") == str(checkout / "org--model_config.json")
+        # The checkout's model has no side-car, so the downloaded side-car is not attached to it.
+        assert model_config_path("org/model", "hf_quant_config") == str(checkout / "org--model_hf_quant_config.json")
+
+    def test_a_download_records_that_the_model_has_no_side_car(self, checkout):
+        _download("org/model", {"config.json": {}}, absent=["hf_quant_config.json"])
+        assert model_config_path("org/model", "hf_quant_config") == str(checkout / "org--model_hf_quant_config.json")
+
+    def test_a_download_that_does_not_say_whether_a_side_car_exists_raises(self, checkout):
+        _download("org/model", {"config.json": {}})
+        with pytest.raises(FileNotFoundError, match="aisim data fetch --category model-config --model org/model"):
+            model_config_path("org/model", "hf_quant_config")
+
+    def test_a_download_without_a_full_commit_or_a_config_is_not_used(self, checkout):
+        cache = ModelFileCache()
+        (cache.repo_dir("org/branch") / "refs").mkdir(parents=True)
+        (cache.repo_dir("org/branch") / "refs" / "main").write_text("main")
+        (cache.repo_dir("org/branch") / "main").mkdir()
+        (cache.repo_dir("org/branch") / "main" / "config.json").write_text("{}")
+        _download("org/sidecar-only", {"hf_quant_config.json": {}})
+        for model in ("org/branch", "org/sidecar-only"):
+            assert model_config_path(model) == str(checkout / f"{model.replace('/', '--')}_config.json")
+
+    def test_the_error_names_the_models_both_places_and_the_download(self, checkout):
+        message = str(missing_model_configs(["org/b", "org/a"]))
+        assert "org/a, org/b" in message
+        assert str(checkout) in message and str(ModelFileCache().root) in message
+        assert "`aisim data fetch --category model-config`" in message
+
+    def test_a_collector_resolves_a_downloaded_model_without_the_network(self, checkout, isolated_tmp):
+        _download(
+            "org/model",
+            {
+                "config.json": {"model_type": "fake", "auto_map": {"AutoConfig": "x.Y"}},
+                "hf_quant_config.json": {"q": 1},
+            },
+        )
+        with patch.dict(sys.modules, {"huggingface_hub": None}):  # an import of the Hub client would raise
+            result = _resolve_local_model_path("org/model")
+        with open(os.path.join(result, "config.json")) as f:
+            assert json.load(f) == {"model_type": "fake"}
+        with open(os.path.join(result, "hf_quant_config.json")) as f:
+            assert json.load(f) == {"q": 1}

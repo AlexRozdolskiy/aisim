@@ -70,6 +70,7 @@ UTIL_EMPIRICAL_PUBLIC_SURFACE = {
 # innocent name.
 OPERATIONS_DEF_INVENTORY = {
     "__init__.py": frozenset(),
+    "nvsa.py": frozenset(),
     "attention.py": frozenset(
         {
             "ContextAttention.clear_cache",

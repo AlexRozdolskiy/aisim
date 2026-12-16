@@ -353,6 +353,27 @@ def test_context_length_max_reads_the_decoder_that_fpm_intake_reads(tmp_path, do
     assert aic.resolve_model_context_length(str(tmp_path)) == expected
 
 
+@pytest.mark.parametrize("primary", [-1, 0, True, False, "64", 64.5, [], {}])
+@pytest.mark.parametrize("nested", [False, True])
+def test_context_length_max_rejects_invalid_primary_before_alias(tmp_path, primary, nested):
+    decoder = {"max_position_embeddings": primary, "model_max_length": 64}
+    # A wrapper ceiling must not hide an invalid decoder declaration either.
+    document = {"max_position_embeddings": 128, "text_config": decoder} if nested else decoder
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="max_position_embeddings must be a positive integer"):
+        aic.resolve_model_context_length(str(tmp_path))
+
+
+@pytest.mark.parametrize("alias", ["model_max_length", "max_sequence_length", "seq_length", "n_positions"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("primary", [{}, {"max_position_embeddings": None}])
+def test_context_length_max_uses_alias_when_primary_is_absent_or_null(tmp_path, alias, nested, primary):
+    decoder = {**primary, alias: 64}
+    document = {"max_position_embeddings": 128, "text_config": decoder} if nested else decoder
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    assert aic.resolve_model_context_length(str(tmp_path)) == 64
+
+
 @pytest.mark.parametrize(
     "document,problem",
     [

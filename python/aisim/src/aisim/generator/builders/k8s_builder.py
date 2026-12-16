@@ -370,7 +370,17 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -379,18 +389,14 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [
@@ -670,7 +676,17 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -679,18 +695,14 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [
@@ -1055,7 +1067,17 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -1064,18 +1086,14 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [

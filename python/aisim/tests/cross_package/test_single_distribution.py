@@ -144,5 +144,6 @@ def test_resource_paths_belong_to_the_canonical_core() -> None:
 
     core = files("aisim_core")
     assert (core / "systems" / "h200_sxm.yaml").is_file()
-    assert (core / "model_configs").is_dir()
+    # AISim distributes no model configuration: the list of what to download is the packaged resource.
+    assert (core / "data" / "hf_model_manifest.json").is_file()
     assert (files("aisim") / "generator" / "config" / "deployment_config.yaml").is_file()

@@ -579,6 +579,8 @@ pub enum ModelFamily {
     Qwen3VlMoe,
     DeepSeekV41,
     Glm53Flash,
+    #[serde(rename = "NEMOTRONSHORTCUT")]
+    NemotronShortcut,
 }
 
 impl ModelFamily {
@@ -597,6 +599,7 @@ impl ModelFamily {
             Self::KimiK25 => "KIMIK25",
             Self::NemotronNas => "NEMOTRONNAS",
             Self::NemotronH => "NEMOTRONH",
+            Self::NemotronShortcut => "NEMOTRONSHORTCUT",
             Self::HybridMoe => "HYBRIDMOE",
             Self::Qwen35 => "QWEN35",
             Self::Gemma4Mix => "GEMMA4MIX",
@@ -654,6 +657,9 @@ pub enum PerfDataFilename {
     Dsv4MegamoeModule,
     MoeA2a,
     MoeExpertCompute,
+    Gdp,
+    NvsaContextModule,
+    NvsaGenerationModule,
 }
 
 impl PerfDataFilename {
@@ -693,6 +699,9 @@ impl PerfDataFilename {
             Self::Dsv4MegamoeModule => "dsv4_megamoe_module_perf.parquet",
             Self::MoeA2a => "moe_a2a_perf.parquet",
             Self::MoeExpertCompute => "moe_expert_compute_perf.parquet",
+            Self::Gdp => "gdp_perf.parquet",
+            Self::NvsaContextModule => "nvsa_context_module_perf.parquet",
+            Self::NvsaGenerationModule => "nvsa_generation_module_perf.parquet",
         }
     }
 }
@@ -815,6 +824,16 @@ mod tests {
         assert_eq!(ModelFamily::Qwen3VlMoe.as_str(), "QWEN3VL_MOE");
         assert_eq!(ModelFamily::DeepSeekV32.as_str(), "DEEPSEEKV32");
         assert_eq!(ModelFamily::KimiK25.as_str(), "KIMIK25");
+        let shortcut = ModelFamily::NemotronShortcut;
+        assert_eq!(shortcut.as_str(), "NEMOTRONSHORTCUT");
+        assert_eq!(
+            serde_json::to_string(&shortcut).unwrap(),
+            "\"NEMOTRONSHORTCUT\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelFamily>("\"NEMOTRONSHORTCUT\"").unwrap(),
+            shortcut
+        );
     }
 
     #[test]
@@ -836,6 +855,15 @@ mod tests {
         assert_eq!(
             PerfDataFilename::Dsv4HcaGenerationModule.as_str(),
             "dsv4_hca_generation_module_perf.parquet"
+        );
+        assert_eq!(PerfDataFilename::Gdp.as_str(), "gdp_perf.parquet");
+        assert_eq!(
+            PerfDataFilename::NvsaContextModule.as_str(),
+            "nvsa_context_module_perf.parquet"
+        );
+        assert_eq!(
+            PerfDataFilename::NvsaGenerationModule.as_str(),
+            "nvsa_generation_module_perf.parquet"
         );
     }
 }

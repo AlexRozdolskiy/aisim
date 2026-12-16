@@ -48,8 +48,8 @@ use crate::operators::attention::default_lane_order;
 use crate::operators::dsa::DsaProjectionQuants;
 use crate::operators::{
     ContextAttentionOp, ContextMlaOp, CustomAllReduceOp, ElementwiseOp, EmbeddingOp,
-    EncoderAttentionOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, MhcModuleOp, MlaBmmOp,
-    MlaModuleOp, NcclOp, Op, P2POp,
+    EncoderAttentionOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp,
+    MhcModuleOp, MlaBmmOp, MlaModuleOp, NcclOp, Op, P2POp,
 };
 
 // ---------------------------------------------------------------------------
@@ -132,6 +132,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
     match &op {
         Op::Gemm(_) => wrap!(PyGemm),
         Op::Embedding(_) => wrap!(PyEmbedding),
+        Op::HostEmbedding(_) => wrap!(PyHostEmbedding),
         Op::Elementwise(_) => wrap!(PyElementWise),
         Op::ContextAttention(_) => wrap!(PyContextAttention),
         Op::GenerationAttention(_) => wrap!(PyGenerationAttention),
@@ -158,6 +159,9 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         Op::Mamba2(_) => wrap!(PyMamba2Kernel),
         Op::Gdn(_) => wrap!(PyGDNKernel),
         Op::Kda(_) => wrap!(PyKDAKernel),
+        Op::Gdp(_) => wrap!(PyGDPKernel),
+        Op::NvsaContext(_) => wrap!(PyContextNVSAModule),
+        Op::NvsaGeneration(_) => wrap!(PyGenerationNVSAModule),
         Op::WideEpContextMla(_) => wrap!(PyWideEPContextMLA),
         Op::WideEpGenerationMla(_) => wrap!(PyWideEPGenerationMLA),
         Op::Overlap(_) => wrap!(PyOverlapOp),
@@ -230,6 +234,13 @@ inner_accessor!(
     Embedding,
     EmbeddingOp,
     "Embedding"
+);
+inner_accessor!(
+    host_embedding,
+    host_embedding_mut,
+    HostEmbedding,
+    HostEmbeddingOp,
+    "HostEmbedding"
 );
 inner_accessor!(
     elementwise,
@@ -495,7 +506,10 @@ impl PyGemm {
 
 /// Embedding lookup. `empirical_bw_scaling_factor` is accepted for calling-
 /// shape compatibility and dropped (its math retired with the Python query
-/// stack); the engine types the quant as bfloat16 (memory-only op).
+/// stack). `quant_mode` defaults to BF16, which is what every table stored at
+/// the model-wide dtype is; a checkpoint that quantizes the table itself (an
+/// FP8 n-gram table) passes its own mode so the lookup prices the dtype the
+/// runtime reads.
 #[pyclass(extends = PyOperation, subclass, name = "Embedding", module = "aisim_core._native")]
 pub struct PyEmbedding;
 
@@ -510,7 +524,7 @@ impl PyEmbedding {
     const _ENGINE_QUERY_SHAPE: &'static str = "tokens";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, row_size, column_size, empirical_bw_scaling_factor=0.3, *, seq_split=1))]
+    #[pyo3(signature = (name, scale_factor, row_size, column_size, empirical_bw_scaling_factor=0.3, *, seq_split=1, quant_mode=None))]
     fn new(
         name: String,
         scale_factor: f64,
@@ -518,6 +532,7 @@ impl PyEmbedding {
         column_size: u32,
         empirical_bw_scaling_factor: f64,
         seq_split: u32,
+        quant_mode: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let _ = empirical_bw_scaling_factor;
         let inner = Op::Embedding(EmbeddingOp {
@@ -525,7 +540,10 @@ impl PyEmbedding {
             scale_factor,
             vocab_size: row_size,
             hidden_size: column_size,
-            quant_mode: GemmQuantMode::Bfloat16,
+            quant_mode: match quant_mode {
+                Some(mode) => gemm_quant(mode)?,
+                None => GemmQuantMode::Bfloat16,
+            },
             seq_split,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyEmbedding))
@@ -540,7 +558,17 @@ impl PyEmbedding {
             (o.name.clone(), o.scale_factor, o.vocab_size, o.hidden_size).into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("seq_split", o.seq_split)?;
+        kwargs.set_item("quant_mode", enum_token(&o.quant_mode))?;
         Ok((args, kwargs))
+    }
+
+    #[getter(_quant_mode)]
+    fn quant_mode<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py_enum_member(
+            py,
+            "GEMMQuantMode",
+            &enum_token(&slf.as_super().embedding()?.quant_mode),
+        )
     }
 
     #[getter(_row_size)]
@@ -561,6 +589,93 @@ impl PyEmbedding {
     #[setter(_seq_split)]
     fn set_seq_split(mut slf: PyRefMut<'_, Self>, value: u32) -> PyResult<()> {
         slf.as_super().embedding_mut()?.seq_split = value;
+        Ok(())
+    }
+}
+
+/// Pinned-host embedding gather: zero GPU resident weights, host-interconnect bandwidth.
+#[pyclass(
+    extends = PyOperation,
+    subclass,
+    name = "HostEmbedding",
+    module = "aisim_core._native"
+)]
+pub struct PyHostEmbedding;
+
+#[pymethods]
+impl PyHostEmbedding {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _CP_AWARE: bool = true;
+
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "tokens";
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, row_size, column_size, *, seq_split=1, quant_mode=None))]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        row_size: u32,
+        column_size: u32,
+        seq_split: u32,
+        quant_mode: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let inner = Op::HostEmbedding(HostEmbeddingOp {
+            name,
+            scale_factor,
+            vocab_size: row_size,
+            hidden_size: column_size,
+            quant_mode: match quant_mode {
+                Some(mode) => gemm_quant(mode)?,
+                None => GemmQuantMode::Bfloat16,
+            },
+            seq_split,
+        });
+        Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyHostEmbedding))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().host_embedding()?;
+        let args =
+            (o.name.clone(), o.scale_factor, o.vocab_size, o.hidden_size).into_pyobject(py)?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("seq_split", o.seq_split)?;
+        kwargs.set_item("quant_mode", enum_token(&o.quant_mode))?;
+        Ok((args, kwargs))
+    }
+
+    #[getter(_quant_mode)]
+    fn quant_mode<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py_enum_member(
+            py,
+            "GEMMQuantMode",
+            &enum_token(&slf.as_super().host_embedding()?.quant_mode),
+        )
+    }
+
+    #[getter(_row_size)]
+    fn row_size(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.vocab_size)
+    }
+
+    #[getter(_column_size)]
+    fn column_size(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.hidden_size)
+    }
+
+    #[getter(_seq_split)]
+    fn seq_split(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().host_embedding()?.seq_split)
+    }
+
+    #[setter(_seq_split)]
+    fn set_seq_split(mut slf: PyRefMut<'_, Self>, value: u32) -> PyResult<()> {
+        slf.as_super().host_embedding_mut()?.seq_split = value;
         Ok(())
     }
 }
@@ -2799,6 +2914,239 @@ inner_accessor!(
 );
 inner_accessor!(gdn, gdn_mut, Gdn, crate::operators::GdnOp, "GDNKernel");
 inner_accessor!(kda, kda_mut, Kda, crate::operators::KdaOp, "KDAKernel");
+inner_accessor!(gdp, gdp_mut, Gdp, crate::operators::GdpOp, "GDPKernel");
+
+impl PyOperation {
+    fn nvsa(&self) -> PyResult<&crate::operators::NvsaModuleOp> {
+        match &self.inner {
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => Ok(o),
+            _ => Err(PyTypeError::new_err("not an NVSA module")),
+        }
+    }
+}
+
+macro_rules! nvsa_class {
+    ($class:ident, $name:literal, $variant:ident, $context:literal) => {
+        #[pyclass(extends = PyOperation, subclass, name = $name, module = "aisim_core._native")]
+        pub struct $class;
+
+        #[pymethods]
+        impl $class {
+            #[classattr]
+            #[allow(non_upper_case_globals)]
+            const _CP_AWARE: bool = false;
+
+            #[classattr]
+            #[allow(non_upper_case_globals)]
+            const _ENGINE_QUERY_SHAPE: &'static str = if $context { "context" } else { "generation" };
+
+            #[new]
+            #[pyo3(signature = (name, scale_factor, architecture, num_heads, num_kv_heads, head_dim, index_n_heads, index_kv_heads, index_head_dim, index_topk, kv_cache_dtype, fmha_quant_mode, verify_width=1, sparse_kv_offload=false, sparse_kv_miss_rate=0.0, sparse_kv_fetch_overlap=0.0, seq_split=1))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                name: String, scale_factor: f64, architecture: String, num_heads: u32,
+                num_kv_heads: u32, head_dim: u32, index_n_heads: u32,
+                index_kv_heads: u32, index_head_dim: u32, index_topk: u32,
+                kv_cache_dtype: &Bound<'_, PyAny>, fmha_quant_mode: &Bound<'_, PyAny>,
+                verify_width: u32, sparse_kv_offload: bool, sparse_kv_miss_rate: f64,
+                sparse_kv_fetch_overlap: f64, seq_split: u32,
+            ) -> PyResult<PyClassInitializer<Self>> {
+                cp_audit_gate($name, false, seq_split)?;
+                let inner = Op::$variant(crate::operators::NvsaModuleOp {
+                    name, scale_factor, architecture, num_heads, num_kv_heads, head_dim,
+                    index_n_heads, index_kv_heads, index_head_dim, index_topk,
+                    kv_cache_dtype: kv_quant(kv_cache_dtype)?, fmha_quant_mode: fmha_quant(fmha_quant_mode)?,
+                    verify_width, sparse_kv_offload, sparse_kv_miss_rate, sparse_kv_fetch_overlap,
+                });
+                Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass($class))
+            }
+
+            fn __getnewargs_ex__<'py>(
+                slf: PyRef<'py, Self>, py: Python<'py>,
+            ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+                let o = slf.as_super().nvsa()?;
+                let args = (o.name.clone(), o.scale_factor, o.architecture.clone(), o.num_heads,
+                    o.num_kv_heads, o.head_dim, o.index_n_heads, o.index_kv_heads,
+                    o.index_head_dim, o.index_topk).into_pyobject(py)?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("kv_cache_dtype", o.kv_cache_dtype.name())?;
+                kwargs.set_item("fmha_quant_mode", o.fmha_quant_mode.name())?;
+                kwargs.set_item("verify_width", o.verify_width)?;
+                kwargs.set_item("sparse_kv_offload", o.sparse_kv_offload)?;
+                kwargs.set_item("sparse_kv_miss_rate", o.sparse_kv_miss_rate)?;
+                kwargs.set_item("sparse_kv_fetch_overlap", o.sparse_kv_fetch_overlap)?;
+                Ok((args, kwargs))
+            }
+
+            #[getter(_architecture)]
+            fn architecture(slf: PyRef<'_, Self>) -> PyResult<String> { Ok(slf.as_super().nvsa()?.architecture.clone()) }
+            #[getter(_num_heads)]
+            fn num_heads(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.num_heads) }
+            #[getter(_num_kv_heads)]
+            fn num_kv_heads(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.num_kv_heads) }
+            #[getter(_head_dim)]
+            fn head_dim(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.head_dim) }
+            #[getter(_index_n_heads)]
+            fn index_n_heads(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.index_n_heads) }
+            #[getter(_index_kv_heads)]
+            fn index_kv_heads(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.index_kv_heads) }
+            #[getter(_index_head_dim)]
+            fn index_head_dim(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.index_head_dim) }
+            #[getter(_index_topk)]
+            fn index_topk(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.index_topk) }
+            #[getter(_verify_width)]
+            fn verify_width(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.verify_width) }
+            #[getter(_sparse_kv_offload)]
+            fn sparse_kv_offload(slf: PyRef<'_, Self>) -> PyResult<bool> { Ok(slf.as_super().nvsa()?.sparse_kv_offload) }
+            #[getter(_sparse_kv_miss_rate)]
+            fn sparse_kv_miss_rate(slf: PyRef<'_, Self>) -> PyResult<f64> { Ok(slf.as_super().nvsa()?.sparse_kv_miss_rate) }
+            #[getter(_sparse_kv_fetch_overlap)]
+            fn sparse_kv_fetch_overlap(slf: PyRef<'_, Self>) -> PyResult<f64> { Ok(slf.as_super().nvsa()?.sparse_kv_fetch_overlap) }
+            #[getter(_kv_cache_dtype)]
+            fn kv_cache_dtype<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                py_enum_member(py, "KVCacheQuantMode", slf.as_super().nvsa()?.kv_cache_dtype.name())
+            }
+            #[getter(_fmha_quant_mode)]
+            fn fmha_quant_mode<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                py_enum_member(py, "FMHAQuantMode", slf.as_super().nvsa()?.fmha_quant_mode.name())
+            }
+        }
+    };
+}
+nvsa_class!(PyContextNVSAModule, "ContextNVSAModule", NvsaContext, true);
+nvsa_class!(
+    PyGenerationNVSAModule,
+    "GenerationNVSAModule",
+    NvsaGeneration,
+    false
+);
+
+#[pyclass(extends = PyOperation, subclass, name = "GDPKernel", module = "aisim_core._native")]
+pub struct PyGDPKernel;
+
+#[pymethods]
+impl PyGDPKernel {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _CP_AWARE: bool = false;
+
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "module";
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, d_conv, num_heads, num_groups, head_v_dim, head_k_dim, num_householder, verify_width=0, write_intermediate_state=false, seq_split=1))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        kernel_source: String,
+        phase: String,
+        d_model: u32,
+        d_conv: u32,
+        num_heads: u32,
+        num_groups: u32,
+        head_v_dim: u32,
+        head_k_dim: u32,
+        num_householder: u32,
+        verify_width: u32,
+        write_intermediate_state: bool,
+        seq_split: u32,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        cp_audit_gate("GDPKernel", false, seq_split)?;
+        let inner = Op::Gdp(crate::operators::GdpOp {
+            name,
+            scale_factor,
+            kernel_source,
+            phase,
+            d_model,
+            d_conv,
+            num_heads,
+            num_groups,
+            head_v_dim,
+            head_k_dim,
+            num_householder,
+            verify_width,
+            write_intermediate_state,
+        });
+        Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyGDPKernel))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().gdp()?;
+        let args = (
+            o.name.clone(),
+            o.scale_factor,
+            o.kernel_source.clone(),
+            o.phase.clone(),
+            o.d_model,
+            o.d_conv,
+            o.num_heads,
+            o.num_groups,
+            o.head_v_dim,
+            o.head_k_dim,
+            o.num_householder,
+        )
+            .into_pyobject(py)?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("verify_width", o.verify_width)?;
+        kwargs.set_item("write_intermediate_state", o.write_intermediate_state)?;
+        Ok((args, kwargs))
+    }
+
+    #[getter(_kernel_source)]
+    fn kernel_source(slf: PyRef<'_, Self>) -> PyResult<String> {
+        Ok(slf.as_super().gdp()?.kernel_source.clone())
+    }
+    #[getter(_phase)]
+    fn phase(slf: PyRef<'_, Self>) -> PyResult<String> {
+        Ok(slf.as_super().gdp()?.phase.clone())
+    }
+    #[setter(_phase)]
+    fn set_phase(mut slf: PyRefMut<'_, Self>, value: String) -> PyResult<()> {
+        slf.as_super().gdp_mut()?.phase = value;
+        Ok(())
+    }
+    #[getter(_d_model)]
+    fn d_model(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.d_model)
+    }
+    #[getter(_d_conv)]
+    fn d_conv(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.d_conv)
+    }
+    #[getter(_num_heads)]
+    fn num_heads(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.num_heads)
+    }
+    #[getter(_num_groups)]
+    fn num_groups(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.num_groups)
+    }
+    #[getter(_head_v_dim)]
+    fn head_v_dim(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.head_v_dim)
+    }
+    #[getter(_head_k_dim)]
+    fn head_k_dim(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.head_k_dim)
+    }
+    #[getter(_num_householder)]
+    fn num_householder(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.num_householder)
+    }
+    #[getter(_verify_width)]
+    fn verify_width(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdp()?.verify_width)
+    }
+    #[getter(_write_intermediate_state)]
+    fn write_intermediate_state(slf: PyRef<'_, Self>) -> PyResult<bool> {
+        Ok(slf.as_super().gdp()?.write_intermediate_state)
+    }
+}
 
 /// Single Mamba2 kernel (conv1d or SSM). `seq_split` is accepted for
 /// calling-shape compatibility but gated: the family never opted into CP.
@@ -3452,7 +3800,7 @@ macro_rules! msa_class {
                 if $is_context { "context" } else { "generation" };
 
             #[new]
-            #[pyo3(signature = (name, scale_factor, num_heads, num_kv_heads, hidden_size, head_dim, v_head_dim, index_n_heads, index_head_dim, index_topk, block_size, kvcache_quant_mode, fmha_quant_mode, gemm_quant_mode, dsa_architecture="GlmMoeDsaForCausalLM", dsa_scale_k=1.0))]
+            #[pyo3(signature = (name, scale_factor, num_heads, num_kv_heads, hidden_size, head_dim, v_head_dim, index_n_heads, index_head_dim, index_topk, block_size, kvcache_quant_mode, fmha_quant_mode, gemm_quant_mode, dsa_architecture="GlmMoeDsaForCausalLM", dsa_scale_k=1.0, architecture="MiniMaxM3ForCausalLM", output_gate_dim=0, indexer_k_dim=0))]
             #[allow(clippy::too_many_arguments)]
             fn new(
                 name: String,
@@ -3471,10 +3819,14 @@ macro_rules! msa_class {
                 gemm_quant_mode: &Bound<'_, PyAny>,
                 dsa_architecture: &str,
                 dsa_scale_k: f64,
+                architecture: &str,
+                output_gate_dim: u32,
+                indexer_k_dim: u32,
             ) -> PyResult<PyClassInitializer<Self>> {
                 let module = crate::operators::MsaModuleOp {
                     name,
                     scale_factor,
+                    architecture: architecture.to_string(),
                     num_heads,
                     num_kv_heads,
                     hidden_size,
@@ -3484,6 +3836,8 @@ macro_rules! msa_class {
                     index_head_dim,
                     index_topk,
                     block_size,
+                    output_gate_dim,
+                    indexer_k_dim,
                     kv_cache_dtype: kv_quant(kvcache_quant_mode)?,
                     fmha_quant_mode: fmha_quant(fmha_quant_mode)?,
                     gemm_quant_mode: gemm_quant(gemm_quant_mode)?,
@@ -3518,6 +3872,9 @@ macro_rules! msa_class {
                 kwargs.set_item("gemm_quant_mode", enum_token(&o.gemm_quant_mode))?;
                 kwargs.set_item("dsa_architecture", o.dsa_architecture.clone())?;
                 kwargs.set_item("dsa_scale_k", o.dsa_scale_k)?;
+                kwargs.set_item("architecture", o.architecture.clone())?;
+                kwargs.set_item("output_gate_dim", o.output_gate_dim)?;
+                kwargs.set_item("indexer_k_dim", o.indexer_k_dim)?;
                 Ok((args, kwargs))
             }
 
@@ -3583,6 +3940,16 @@ macro_rules! msa_class {
                 Ok(slf.as_super().msa()?.block_size)
             }
 
+            #[getter(_output_gate_dim)]
+            fn output_gate_dim(slf: PyRef<'_, Self>) -> PyResult<u32> {
+                Ok(slf.as_super().msa()?.output_gate_dim)
+            }
+
+            #[getter(_indexer_k_dim)]
+            fn indexer_k_dim(slf: PyRef<'_, Self>) -> PyResult<u32> {
+                Ok(slf.as_super().msa()?.indexer_k_dim)
+            }
+
             #[getter(_kvcache_quant_mode)]
             fn kvcache_quant_mode<'py>(
                 slf: PyRef<'py, Self>,
@@ -3597,6 +3964,11 @@ macro_rules! msa_class {
                 py: Python<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
                 py_enum_member(py, "FMHAQuantMode", &enum_token(&slf.as_super().msa()?.fmha_quant_mode))
+            }
+
+            #[getter(_architecture)]
+            fn architecture(slf: PyRef<'_, Self>) -> PyResult<String> {
+                Ok(slf.as_super().msa()?.architecture.clone())
             }
 
             #[getter(_dsa_architecture)]
@@ -4466,6 +4838,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOperation>()?;
     m.add_class::<PyGemm>()?;
     m.add_class::<PyEmbedding>()?;
+    m.add_class::<PyHostEmbedding>()?;
     m.add_class::<PyElementWise>()?;
     m.add_class::<PyContextAttention>()?;
     m.add_class::<PyGenerationAttention>()?;
@@ -4491,6 +4864,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMamba2Kernel>()?;
     m.add_class::<PyGDNKernel>()?;
     m.add_class::<PyKDAKernel>()?;
+    m.add_class::<PyGDPKernel>()?;
+    m.add_class::<PyContextNVSAModule>()?;
+    m.add_class::<PyGenerationNVSAModule>()?;
     m.add_class::<PyCustomAllReduce>()?;
     m.add_class::<PyNCCL>()?;
     m.add_class::<PyP2P>()?;

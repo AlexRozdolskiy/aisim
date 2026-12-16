@@ -70,7 +70,8 @@ def dataset(tmp_path, monkeypatch, request):
     if getattr(request, "param", "bundled") == "local":
         local = tmp_path / "local-model"
         local.mkdir()
-        config = Path(engine_module.__file__).parents[1] / "model_configs" / f"{model.replace('/', '--')}_config.json"
+        # The directory the loader reads: Full CI restores this configuration there, not into the installed package.
+        config = Path(str(utils._get_model_config_path())) / f"{model.replace('/', '--')}_config.json"
         shutil.copyfile(config, local / "config.json")
         model = str(local)
     basis = json.loads(

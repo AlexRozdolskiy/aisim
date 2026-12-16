@@ -57,6 +57,20 @@ _MSA_MODULE_OPS = ["msa_context_module", "msa_generation_module"]
 _ATTENTION_OPS = ["attention_context", "attention_generation"]
 
 SKIPS: list[dict] = [
+    # Modeling V2 Nemotron Shortcut targets SM100/103:
+    # nemotron_shortcut/ops/ssm/gdp.py GdpDecode.ARCHS at 4b604a2.
+    {
+        "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],
+        "sm_except": [100, 103],
+    },
+    # Nemotron Shortcut native op collectors (collector/trtllm/collect_{gdp,nvsa_module,
+    # nemotron_shortcut_moe}.py) are TRT-LLM-only; vLLM refuses op-level modeling
+    # (sdk/models/nemotron_shortcut.py OP_LEVEL_REFUSAL) and SGLang has no implementation.
+    {
+        "backend": ["vllm", "sglang"],
+        "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],
+    },
+    {"backend": ["vllm", "sglang"], "model": "Nemotron4ForConditionalGeneration"},
     # The native launcher rejects all other physical SMs before spawning TP ranks
     # (sglang/collect_kimi_k31_dsa_v1.py). Every case in that block would fail.
     {
@@ -503,6 +517,12 @@ SKIPS: list[dict] = [
             "sgl-project/DeepSeek-V4-Pro-FP8",
         ],
     },
+    # TRT-LLM has no Qwen4-Exp model class, so it plans no op for Qwen3.8-Flash-Next
+    # (its MoE lane would otherwise price a model the framework cannot serve).
+    {"backend": "trtllm", "model": "Qwen4ExpForConditionalGeneration"},
+    # SGLang times Qwen3.8-Flash-Next's QSA as its own module table, not as an
+    # MSA module row; this collector has no SGLang QSA builder.
+    {"backend": "sglang", "op": _MSA_MODULE_OPS, "model": "Qwen4ExpForConditionalGeneration"},
 ]
 
 _RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except"))

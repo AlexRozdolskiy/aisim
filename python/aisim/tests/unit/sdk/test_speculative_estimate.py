@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from aisim_core.sdk.speculation import SpeculationConfig
+from tests.private_configs import require_model_config
 
 from .estimate_support import speculative_estimate
 
@@ -151,6 +152,7 @@ def hybrid_warning_systems(tmp_path):
 
 @pytest.mark.parametrize("mode", ["static_gen", "agg"])
 def test_hybrid_warning_is_visible_with_default_filters(hybrid_warning_systems, mode):
+    require_model_config("Qwen/Qwen3-8B")  # a child process loads it
     # A subprocess avoids pytest's warning filters and the modules that this session
     # already imported. The estimate imports its own modules before it builds the model.
     script = """

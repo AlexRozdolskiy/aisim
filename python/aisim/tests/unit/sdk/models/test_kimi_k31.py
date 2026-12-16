@@ -117,6 +117,11 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     ]
     components = fused["Fallback"]["fallback"]
     assert len(components) == 7
+    for phase, ops in (("context", wire["context_ops"]), ("generation", components)):
+        (pre_dispatch,) = [
+            op["MoeDispatch"] for op in ops if op.get("MoeDispatch", {}).get("name") == f"{phase}_moe_pre_dispatch"
+        ]
+        assert pre_dispatch["attn_ar_modeled"] is True
     cells = fused["Fallback"]["primary"]["KimiK31FusedAllReduce"]["cells"]
     assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
     profile = Path("profiles/kimi_k31/gb300/sglang/0.5.21/kimi_k31_fused_allreduce_graph.json")

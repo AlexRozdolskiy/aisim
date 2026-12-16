@@ -331,7 +331,8 @@ def _force_disable_allreduce_fusion(args: list[str]) -> None:
 
 
 def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[str]) -> dict[str, int]:
-    total_gpus = _worker_gpu_limit(worker.resources)
+    # The DGD GPU limit is per Pod; a multinode worker runs one Pod per node.
+    gpus_per_node = _worker_gpu_limit(worker.resources)
     multinode = worker.multinode
     if multinode is None:
         node_count = 1
@@ -345,9 +346,7 @@ def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[st
     else:
         raise TypeError("FPM worker.multinode must be a mapping")
 
-    if total_gpus % node_count:
-        raise ValueError("FPM total GPU count must be divisible by node count")
-    gpus_per_node = total_gpus // node_count
+    total_gpus = gpus_per_node * node_count
     configured_gpus_per_node = int((context.get("NodeConfig") or {}).get("num_gpus_per_node") or gpus_per_node)
     if node_count > 1 and gpus_per_node > configured_gpus_per_node:
         raise ValueError("FPM per-node GPU count exceeds NodeConfig.num_gpus_per_node")

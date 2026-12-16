@@ -23,6 +23,8 @@ from collector.case_generator import (
 from collector.helper import _AIC_MODEL_CONFIG_DIR, _resolve_local_model_path
 from collector.op_plans import OP_PLANS, AttentionCase, _attention_points, plan
 
+from tests.private_configs import require_private_configs
+
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -348,6 +350,7 @@ def test_vllm_gemma_4_rows_name_the_gemma_4_models():
 
 def test_vllm_rows_name_an_architecture_that_is_its_models_own():
     """The worker gates on the architecture: it must be the one in the model's config."""
+    require_private_configs()  # AISim distributes no model configuration: the check needs the restored copies
     configs = Path(_AIC_MODEL_CONFIG_DIR)
     named = {
         tuple(pair)

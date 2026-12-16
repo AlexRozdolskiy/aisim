@@ -293,7 +293,7 @@ class _Rank:
         external, _ = self._scheduler.get_num_new_matched_tokens(request, local)
         return external, self._scheduler._lmcache_engine.load_specs[request_id].lmcache_cached_tokens
 
-    def schedule(self, step: dict) -> bytes:
+    def schedule(self, step: dict) -> tuple[bytes, bool]:
         output = self._vllm.SchedulerOutput.make_empty()
         for request_id in step["finished"]:
             request = self._requests.pop(request_id)
@@ -320,7 +320,8 @@ class _Rank:
         for name in ("new", "resumed", "running"):
             for entry in step[name]:
                 output.num_scheduled_tokens[entry["id"]] = entry["scheduled"]
-        return pickle.dumps(self._scheduler.build_connector_meta(output))
+        metadata = self._scheduler.build_connector_meta(output)
+        return pickle.dumps(metadata), any(map(_moves_kv, metadata.requests))
 
     # Worker role (every rank): what vLLM's model runner does around the forward.
 
@@ -451,6 +452,14 @@ class _Rank:
                 return objs
 
             nixl.mem_to_storage, nixl.storage_to_mem = mem_to_storage, storage_to_mem
+
+
+def _moves_kv(request) -> bool:
+    """Whether the worker loads or saves for a request of the step's metadata, as LMCache decides it."""
+    load, save = request.load_spec, request.save_spec
+    # The adapter skips a save whose tokens are all saved already, which an empty range is.
+    saves = save is not None and save.can_save and save.skip_leading_tokens < len(request.token_ids)
+    return (load is not None and load.can_load) or saves
 
 
 def _geometry(options, torch) -> tuple:

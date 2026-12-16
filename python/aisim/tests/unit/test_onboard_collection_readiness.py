@@ -263,7 +263,7 @@ def test_resolved_smoke_defaults_cover_all_cells_without_assuming_order(quality_
     case = quality_case
     # A generic plan can have multiple prefill cells before any decode cell.
     plan = replace(case["plan"], cells=case["plan"].cells + case["plan"].cells)
-    monkeypatch.setattr(entry, "resolve_run_inputs", lambda *_: (plan, {}))
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *_: (plan, {}))
     command = fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False, smoke=True)
     args, _ = fpm._resolve_execution(command)
     assert args.limit == 4
@@ -347,6 +347,479 @@ def test_fresh_full_collection_requires_saved_readiness(quality_case, monkeypatc
     monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, (case["plan"], {})))
     monkeypatch.setattr(entry, "run_resolved", lambda *_: pytest.fail("must smoke before full collection"))
     assert fpm.run_fpm(case["request"], output_dir=case["root"], execute=True) == 1
+
+
+@pytest.mark.parametrize("change", [None, "revision", "placement"])
+@pytest.mark.parametrize("partial_formal", [False, True])
+def test_first_formal_collection_verifies_legacy_smoke_compatibility(quality_case, monkeypatch, change, partial_formal):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.database import aggregate_cell, write_formal_database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    current = case["plan"]
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["root"] / "fpm-artifacts" / historical.sha256[:16] / "smoke"
+    checkpoint = case["checkpoint"].with_name("fpm_forward_smoke.json")
+    _synthetic_campaign(smoke, checkpoint, historical, attempt_id="old-smoke", generator_overrides=overrides)
+    if partial_formal:
+        formal = json.loads(case["checkpoint"].read_text())
+        formal.pop("database", None)
+        del formal["cells"][current.cells[-1].cell_id]
+        case["checkpoint"].write_text(json.dumps(formal))
+        shutil.rmtree(case["campaign"] / "cells" / current.cells[-1].cell_id)
+    else:
+        shutil.rmtree(case["campaign"])
+        case["checkpoint"].unlink()
+    shutil.rmtree(case["root"] / "systems/data")
+    (case["root"] / "systems/data").mkdir()
+    retained = {path: path.read_bytes() for path in smoke.rglob("*") if path.is_file()}
+    retained[checkpoint] = checkpoint.read_bytes()
+    if not partial_formal:
+        assert _read(case)["ready_for_full_collection"]
+    if change == "revision":
+        current = replace(current, aic_revision="different-collector-revision")
+    elif change == "placement":
+        spec = current.system_spec
+        spec["node"]["num_gpus_per_node"] = 1
+        current = replace(current, _system_spec_json=json.dumps(spec))
+    # Keep collector revision and all measured inputs fixed except the selected
+    # negative control. Cover both the first formal run and resumption after
+    # one formal cell finished, before the other was attempted.
+    args = (
+        __import__("collector.fpm_forward.cli", fromlist=["_parser"])
+        ._parser()
+        .parse_args(
+            fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False, resume=partial_formal)[3:]
+        )
+    )
+    assert args.resume == partial_formal and case["checkpoint"].exists() == partial_formal
+    monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, (current, overrides)))
+    launches = []
+
+    def collect(_args, resolved):
+        plan, deployment = resolved
+        launches.append(plan.sha256)
+        assert plan.sha256 == case["plan"].sha256
+        # A synthetic formal producer exercises publication and post-run readiness.
+        _synthetic_campaign(
+            case["campaign"], case["checkpoint"], plan, attempt_id="first-formal", generator_overrides=deployment
+        )
+        rows = [
+            row
+            for cell in plan.cells
+            for row in aggregate_cell(
+                plan, cell, case["campaign"] / "cells" / cell.cell_id, expected_attempt_id="first-formal"
+            )
+        ]
+        parquet, metadata, skipped = write_formal_database(plan, rows, systems_root=case["root"] / "systems/data")
+        payload = json.loads(case["checkpoint"].read_text())
+        payload["database"] = {
+            "status": "passed",
+            "missing_cells": [],
+            "plan_cells": len(plan.cells),
+            "skipped_first_publisher_wins": list(skipped),
+            "parquet": str(parquet),
+            "metadata": str(metadata),
+        }
+        case["checkpoint"].write_text(json.dumps(payload))
+        return []
+
+    monkeypatch.setattr(entry, "run_resolved", collect)
+    assert fpm.run_fpm(case["request"], output_dir=case["root"], execute=True, resume=partial_formal) == (
+        0 if change is None else 1
+    )
+    assert launches == ([current.sha256] if change is None else [])
+    assert {path: path.read_bytes() for path in retained} == retained
+
+
+@pytest.mark.parametrize("change", [None, "revision", "placement"])
+@pytest.mark.parametrize("pruned_smoke_cell", [None, "superseded", "selected"])
+@pytest.mark.parametrize("legacy_source", ["smoke", "formal"])
+def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resolution(
+    quality_case, monkeypatch, capsys, change, pruned_smoke_cell, legacy_source
+):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = case["plan"].to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["root"] / "fpm-artifacts" / historical.sha256[:16] / "smoke"
+    formal = case["plan"].to_dict()
+    if change == "revision":
+        formal["aic_revision"] = "different-collector-revision"
+    elif change == "placement":
+        formal["system_spec"]["node"]["num_gpus_per_node"] = 1
+    formal["sha256"] = saved_plan_sha256(formal)
+    current = repeatability.load_repeatability_source(case["campaign"], saved_plan=formal)
+    smoke_plan, formal_plan = (historical, current) if legacy_source == "smoke" else (current, historical)
+    smoke = case["root"] / "fpm-artifacts" / smoke_plan.sha256[:16] / "smoke"
+    _synthetic_campaign(
+        smoke,
+        case["checkpoint"].with_name("fpm_forward_smoke.json"),
+        smoke_plan,
+        attempt_id="old-smoke",
+        generator_overrides=overrides,
+    )
+    campaign = case["root"] / "fpm-artifacts" / formal_plan.sha256[:16]
+    _synthetic_campaign(
+        campaign, case["checkpoint"], formal_plan, attempt_id="partial-formal", generator_overrides=overrides
+    )
+    checkpoint = json.loads(case["checkpoint"].read_text())
+    del checkpoint["cells"][current.cells[-1].cell_id]
+    case["checkpoint"].write_text(json.dumps(checkpoint))
+    shutil.rmtree(campaign / "cells" / current.cells[-1].cell_id)
+    if pruned_smoke_cell is not None:
+        cell = current.cells[0] if pruned_smoke_cell == "superseded" else current.cells[-1]
+        (smoke / "cells" / cell.cell_id / runner.FPM_MANIFEST_FILENAME).unlink()
+    before = {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()}
+    monkeypatch.setattr(planner, "build_collection_plan", lambda **kwargs: pytest.fail("must not resolve models"))
+    # Current smoke binds its hardware in the plan hash. Only a legacy smoke
+    # archive needs a retained manifest to establish selected-cell placement.
+    missing_placement = legacy_source == "smoke" and pruned_smoke_cell == "selected"
+    assert cli.main(
+        [
+            "onboard",
+            "collect-fpm",
+            "-c",
+            str(case["root"] / "request.yaml"),
+            "--output-dir",
+            str(case["root"]),
+            "--check-readiness",
+        ]
+    ) == (0 if change is None and not missing_placement else 1)
+    report = json.loads(capsys.readouterr().out)
+    assert report["ready_for_full_collection"] == (change is None and not missing_placement)
+    assert {item["plan_sha256"] for item in report["selected_cells"]} == {historical.sha256, current.sha256}
+    if change is not None and not missing_placement:
+        assert ("runtime/launch plan" if change == "revision" else "node layout differs") in " ".join(
+            report["blockers"]
+        )
+    if missing_placement and change != "revision":
+        assert "node layout cannot be verified" in " ".join(report["blockers"])
+    assert {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("pruned_smoke_cell", ["superseded", "selected"])
+def test_legacy_hardware_selection_checks_only_contributing_smoke_cells(quality_case, pruned_smoke_cell):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from aisim.support import plan as support_plan
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    # Exercise the historical support-plan rendering that must disambiguate
+    # hardware using retained collector placement before entering readiness.
+    _, documents = support_plan._plan_documents(
+        case["request"], case["root"], planner=support_plan._PlannerVersion.BEFORE_CAMPAIGN_HARDWARE
+    )
+    for relative, content in documents.items():
+        destination = case["root"] / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+    saved = case["plan"].to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    campaign = case["root"] / "fpm-artifacts" / historical.sha256[:16]
+    _synthetic_campaign(campaign, case["checkpoint"], historical, attempt_id="formal", generator_overrides=overrides)
+    smoke = campaign / "smoke"
+    _synthetic_campaign(
+        smoke,
+        case["checkpoint"].with_name("fpm_forward_smoke.json"),
+        historical,
+        attempt_id="smoke",
+        generator_overrides=overrides,
+    )
+    checkpoint = json.loads(case["checkpoint"].read_text())
+    del checkpoint["cells"][historical.cells[-1].cell_id]
+    case["checkpoint"].write_text(json.dumps(checkpoint))
+    cell = historical.cells[0] if pruned_smoke_cell == "superseded" else historical.cells[-1]
+    (smoke / "cells" / cell.cell_id / runner.FPM_MANIFEST_FILENAME).unlink()
+    before = {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()}
+    if pruned_smoke_cell == "selected":
+        with pytest.raises(OSError, match="k8s_deploy.yaml"):
+            support_plan.check_plan(case["request"], case["root"], for_collection=True)
+    else:
+        hardware = support_plan.check_plan(case["request"], case["root"], for_collection=True)
+        assert hardware.is_file()
+        assert _read(case)["ready_for_full_collection"]
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_guided_legacy_formal_resume_uses_current_smoke_comparison(quality_case, monkeypatch):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.database import aggregate_cell, write_formal_database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    current = case["plan"]
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["campaign"] / "smoke"
+    _synthetic_campaign(
+        smoke,
+        case["checkpoint"].with_name("fpm_forward_smoke.json"),
+        current,
+        attempt_id="current-smoke",
+        generator_overrides=overrides,
+    )
+    campaign = case["root"] / "fpm-artifacts" / historical.sha256[:16]
+    _synthetic_campaign(campaign, case["checkpoint"], historical, attempt_id="partial", generator_overrides=overrides)
+    checkpoint = json.loads(case["checkpoint"].read_text())
+    del checkpoint["cells"][current.cells[-1].cell_id]
+    case["checkpoint"].write_text(json.dumps(checkpoint))
+    (smoke / "cells" / current.cells[0].cell_id / runner.FPM_MANIFEST_FILENAME).unlink()
+    before_smoke = {path: path.read_bytes() for path in smoke.rglob("*") if path.is_file()}
+    args = (
+        __import__("collector.fpm_forward.cli", fromlist=["_parser"])
+        ._parser()
+        .parse_args(fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False, resume=True)[3:])
+    )
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *_: (current, overrides))
+    resolved = entry.resolve_run_inputs(args, None)
+    assert resolved[0].sha256 == historical.sha256
+    assert _read(case)["ready_for_full_collection"]
+    monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, resolved))
+    launches = []
+
+    def collect(_args, resolved):
+        plan, deployment = resolved
+        launches.append(plan.sha256)
+        assert plan.to_dict() == saved
+        _synthetic_campaign(campaign, case["checkpoint"], plan, attempt_id="finished", generator_overrides=deployment)
+        rows = [
+            row
+            for cell in plan.cells
+            for row in aggregate_cell(plan, cell, campaign / "cells" / cell.cell_id, expected_attempt_id="finished")
+        ]
+        # Publish into a fresh output so the fixture's earlier current-hash rows
+        # cannot stand in for the resumed legacy plan's publication.
+        shutil.rmtree(case["root"] / "systems/data")
+        parquet, metadata, _ = write_formal_database(plan, rows, systems_root=case["root"] / "systems/data")
+        payload = json.loads(case["checkpoint"].read_text())
+        payload["database"] = {"status": "passed", "parquet": str(parquet), "metadata": str(metadata)}
+        case["checkpoint"].write_text(json.dumps(payload))
+        return []
+
+    monkeypatch.setattr(entry, "run_resolved", collect)
+    assert fpm.run_fpm(case["request"], output_dir=case["root"], execute=True, resume=True) == 0
+    assert launches == [historical.sha256]
+    assert {path: path.read_bytes() for path in before_smoke} == before_smoke
+
+
+@pytest.mark.parametrize("partial_formal", [False, True])
+@pytest.mark.parametrize("smoke_placement", ["missing", "different"])
+def test_guided_formal_resume_checks_only_selected_smoke_placement(
+    quality_case, monkeypatch, capsys, partial_formal, smoke_placement
+):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    current = case["plan"]
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["root"] / "fpm-artifacts" / historical.sha256[:16] / "smoke"
+    smoke_checkpoint = case["checkpoint"].with_name("fpm_forward_smoke.json")
+    _synthetic_campaign(
+        smoke,
+        smoke_checkpoint,
+        historical,
+        attempt_id="old-smoke",
+        generator_overrides=overrides,
+    )
+    for manifest in smoke.rglob(runner.FPM_MANIFEST_FILENAME):
+        if smoke_placement == "missing":
+            manifest.unlink()
+        else:
+            # Two one-GPU nodes contradict the fixture's single-node TP2 launch.
+            manifest.write_text("kind: LeaderWorkerSet\nspec: {replicas: 1, leaderWorkerTemplate: {size: 2}}\n")
+    if partial_formal:
+        checkpoint = json.loads(case["checkpoint"].read_text())
+        checkpoint.pop("database", None)
+        del checkpoint["cells"][current.cells[-1].cell_id]
+        case["checkpoint"].write_text(json.dumps(checkpoint))
+    before = {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()}
+    assert _read(case)["ready_for_full_collection"] == (not partial_formal)
+    assert {path: path.read_bytes() for path in before} == before
+    retained_smoke = {path: data for path, data in before.items() if path.is_relative_to(smoke)}
+    retained_smoke[smoke_checkpoint] = before[smoke_checkpoint]
+    args = (
+        __import__("collector.fpm_forward.cli", fromlist=["_parser"])
+        ._parser()
+        .parse_args(fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False, resume=True)[3:])
+    )
+    # The fixture's bounded synthetic grid is already frozen and published.
+    monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, (current, overrides)))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a, **kw: pytest.fail("must not launch workers"))
+    assert cli.main(
+        [
+            "onboard",
+            "collect-fpm",
+            "-c",
+            str(case["root"] / "request.yaml"),
+            "--output-dir",
+            str(case["root"]),
+            "--execute",
+            "--resume",
+        ]
+    ) == (1 if partial_formal else 0)
+    capsys.readouterr()
+    report = json.loads((case["root"] / "fpm-readiness.json").read_text())
+    assert report["ready_for_full_collection"] == (not partial_formal)
+    if partial_formal:
+        assert report["collector_exit_status"] is None
+        assert any("smoke:" in reason and "node layout" in reason for reason in report["blockers"])
+    else:
+        assert report["collector_exit_status"] == 0
+        assert report["recovery_only"]
+        assert all(item["campaign"] == "formal" for item in report["selected_cells"])
+    assert {path: path.read_bytes() for path in retained_smoke} == retained_smoke
+
+
+@pytest.mark.parametrize("publication", ["valid", "corrupt", "nonterminal"])
+@pytest.mark.parametrize("checkpoint_location", ["default", "selected"])
+def test_guided_legacy_terminal_resume_after_cell_reclamation(
+    quality_case, tmp_path, monkeypatch, capsys, publication, checkpoint_location
+):
+    from pathlib import Path
+
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.database import aggregate_cell, validate_formal_database_commit, write_formal_database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from aisim.support import plan as support_plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.sdk import perf_database
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    payload = case["request"].model_dump(mode="json")
+    for deployment in payload["fpm_profile"]["deployments"]:
+        for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+            deployment["resources"].pop(key, None)
+    request = SupportRequest.model_validate(payload)
+    assert not request.profile_deployment().resources.memory_ready
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    # Supply local synthetic metadata to the real public collector resolver.
+    Path(request.identity.model, "config.json").write_text(json.dumps(case["plan"].capability.model_config.payload))
+    root = tmp_path / "legacy-terminal"
+    _, documents = support_plan._plan_documents(
+        request, root, planner=support_plan._PlannerVersion.BEFORE_CAMPAIGN_HARDWARE
+    )
+    for relative, content in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True)
+    _, (current, overrides) = fpm._resolve_execution(command)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    campaign = root / "fpm-artifacts" / historical.sha256[:16]
+    checkpoint_dir = root / "fpm-checkpoint"
+    if checkpoint_location == "selected":
+        checkpoint_dir /= "selected"
+    checkpoint_path = checkpoint_dir / "fpm_forward.json"
+    _synthetic_campaign(campaign, checkpoint_path, historical, attempt_id="published", generator_overrides=overrides)
+    rows = [
+        row
+        for cell in historical.cells
+        for row in aggregate_cell(historical, cell, campaign / "cells" / cell.cell_id, expected_attempt_id="published")
+    ]
+    parquet, metadata, skipped = write_formal_database(historical, rows, systems_root=root / "systems/data")
+    committed = validate_formal_database_commit(parquet, metadata, historical)
+    validate_formal_database_commit(
+        parquet,
+        metadata,
+        historical,
+        expected_attempt_ids=dict.fromkeys((cell.cell_id for cell in historical.cells), "published"),
+        expected_cell_rows=committed["cell_rows"],
+    )
+    checkpoint = json.loads(checkpoint_path.read_text())
+    if publication != "nonterminal":
+        checkpoint["database"] = {
+            "status": "passed",
+            "plan_cells": len(historical.cells),
+            "missing_cells": [],
+            "parquet": str(parquet),
+            "metadata": str(metadata),
+            "skipped_first_publisher_wins": list(skipped),
+            "cell_rows": committed["cell_rows"],
+        }
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    # Only the selected directory's exact smoke/formal filenames belong to
+    # this resume. Retired siblings and similarly named backups are unrelated.
+    unrelated = [root / "fpm-checkpoint/old-run/fpm_forward.json", checkpoint_dir / "fpm_forward_backup.json"]
+    if checkpoint_location == "selected":
+        unrelated.append(root / "fpm-checkpoint/fpm_forward.json")
+    for path in unrelated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schema": "retired-checkpoint"}))
+    shutil.rmtree(campaign / "cells")
+    if publication == "corrupt":
+        parquet.write_bytes(b"corrupt publication")
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a, **kw: pytest.fail("must not launch workers"))
+    if publication != "valid":
+        with pytest.raises((OSError, ValueError), match="k8s_deploy.yaml"):
+            fpm.run_fpm(request, output_dir=root, execute=True, resume=True, checkpoint_dir=checkpoint_dir)
+        assert not (root / "fpm-readiness.json").exists()
+        return
+    # Recovery validates the publication, then reports missing raw readiness
+    # evidence honestly. A blocked readiness result does not reopen collection.
+    assert (
+        cli.main(
+            [
+                "onboard",
+                "collect-fpm",
+                "-c",
+                str(root / "request.yaml"),
+                "--output-dir",
+                str(root),
+                "--execute",
+                "--resume",
+                "--checkpoint-dir",
+                str(checkpoint_dir),
+            ]
+        )
+        == 1
+    )
+    report = json.loads((root / "fpm-readiness.json").read_text())
+    assert report["collector_exit_status"] == 0
+    assert report["recovery_only"]
+    assert not report["ready_for_full_collection"]
+    assert "execution_error" not in report
+    assert not (campaign / "cells").exists()
+    assert json.loads((campaign / "run-manifest.json").read_text())["attempts"] == []
 
 
 def test_approved_legacy_tp_skip_retains_formal_consumer_eligibility(quality_case):
@@ -479,7 +952,7 @@ def _write_bounded_native(plan, root, overrides, *, smoke):
 def test_public_smoke_covers_both_phases_then_matching_full_collection_can_start(quality_case, tmp_path, monkeypatch):
     request, root, plan, overrides = _bounded_source(quality_case, tmp_path)
     calls = []
-    monkeypatch.setattr(entry, "resolve_run_inputs", lambda *_: (plan, overrides))
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *_: (plan, overrides))
 
     def synthetic_collection(args, resolved):
         calls.append((args.smoke, args.limit))
