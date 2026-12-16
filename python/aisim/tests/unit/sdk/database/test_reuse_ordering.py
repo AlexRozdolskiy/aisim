@@ -37,7 +37,12 @@ from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import common
 from aisim_core.sdk.engine_table_view import fetch_table_view
 from aisim_core.sdk.operations.base import resolve_op_data_path
-from aisim_core.sdk.perf_database import PerfDatabase, RetiredPerfDataLayoutError, get_database
+from aisim_core.sdk.perf_database import (
+    PerfDatabase,
+    RetiredPerfDataLayoutError,
+    clear_database_runtime_caches,
+    get_database,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -213,13 +218,23 @@ def test_operation_table_next_to_fpm_table_is_an_error(systems_root: Path, share
     assert "gemm_perf.parquet" not in db.data_provenance
 
 
-@pytest.mark.parametrize("channel", ["declared_reuse", "fallback", "cross_backend"])
-def test_backend_first_donor_table_is_an_error(systems_root: Path, channel: str) -> None:
+@pytest.mark.parametrize(
+    ("channel", "donor_backend", "donor_version"),
+    [
+        ("declared_reuse", "trtllm", "0.9.0"),
+        ("declared_reuse", "trtllm", "_snapshot"),
+        ("declared_reuse", "trtllm", ".snapshot"),
+        ("fallback", "trtllm", "0.9.0"),
+        ("cross_backend", "sglang", "0.5.14"),
+    ],
+)
+def test_backend_first_donor_table_is_an_error(
+    systems_root: Path, channel: str, donor_backend: str, donor_version: str
+) -> None:
     """A table in ``<backend>/<version>`` used to fill gaps through every
     reuse channel. It is an error wherever it would have been a source."""
     backend, requested = "trtllm", "1.0.0"
     _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
-    donor_backend, donor_version = ("sglang", "0.5.14") if channel == "cross_backend" else (backend, "0.9.0")
     if channel == "declared_reuse":
         _write_yaml(
             systems_root,
@@ -863,10 +878,10 @@ def test_data_provenance_populated_per_op_file(systems_root: Path) -> None:
     assert set(db.data_provenance.keys()) == {"gemm_perf.parquet", "moe_perf.parquet"}
 
 
-def test_retired_marker_fails_the_engine_view(systems_root: Path) -> None:
-    """End to end through the engine: a primary directory with a retired
-    marker file fails the table fetch. It must neither load the rows as if
-    the file were absent nor answer with an empty table."""
+@pytest.mark.parametrize("retired", ["marker", "declared-donor"])
+def test_retired_source_fails_the_engine_view(systems_root: Path, retired: str) -> None:
+    """A retired primary marker or explicitly selected backend-first donor
+    fails the live table fetch instead of loading or silently omitting rows."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -917,10 +932,34 @@ def test_retired_marker_fails_the_engine_view(systems_root: Path) -> None:
     view = fetch_table_view(db, "_gemm_data")
     assert view[common.GEMMQuantMode.bfloat16][128][256][512]["latency"] == 7.25
 
-    (version_dir / "INCOMPLETE.txt").write_text("partial collection\n")
+    if retired == "marker":
+        (version_dir / "INCOMPLETE.txt").write_text("partial collection\n")
+        expected = f"{version_dir}: INCOMPLETE.txt is a retired marker file"
+    else:
+        donor_dir = systems_root / "data/h100_sxm/trtllm/_snapshot"
+        donor_dir.mkdir(parents=True)
+        # The synthetic donor supplies a coordinate absent from the primary.
+        donor_table = pq.read_table(version_dir / "gemm_perf.parquet")
+        donor_table = donor_table.set_column(donor_table.schema.get_field_index("m"), "m", pa.array([256]))
+        pq.write_table(donor_table, donor_dir / "gemm_perf.parquet")
+        (version_dir / "reuse.yaml").write_text(yaml.safe_dump({"reuse": [_reuse_entry("gemm_perf", "_snapshot")]}))
+        expected = _retired_layout_message(systems_root, "trtllm", "_snapshot")
     db = _build_db(systems_root, backend="trtllm", version="1.0.0")
-    with pytest.raises(ValueError, match=r"1\.0\.0: INCOMPLETE\.txt is a retired marker file"):
+    with pytest.raises(ValueError) as excinfo:
         fetch_table_view(db, "_gemm_data")
+    assert expected in str(excinfo.value)
+
+    if retired == "declared-donor":
+        family_donor_dir = version_dir.parent / "_snapshot"
+        donor_dir.rename(family_donor_dir)
+        # The initial successful fetch cached the primary-only table. Reload
+        # after changing the data tree, using the supported cache-clear boundary.
+        clear_database_runtime_caches("h100_sxm", "trtllm", "1.0.0")
+        db = _build_db(systems_root, backend="trtllm", version="1.0.0")
+        view = fetch_table_view(db, "_gemm_data")[common.GEMMQuantMode.bfloat16]
+        # These are the stored fixture rows, with no interpolation or timing math.
+        assert view[128][256][512]["latency"] == 7.25
+        assert view[256][256][512]["latency"] == 7.25
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")

@@ -1192,10 +1192,23 @@ fn resolve_one_with_docs(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            check_version_dir_for_request(&donor_dir, ctx.strict, docs, &mut warnings)?;
-            if op_file_location_from_path(&donor_path, &ctx.system_data_root)
-                .is_some_and(|location| location.family.is_some())
+            let donor_location = op_file_location_from_path(&donor_path, &ctx.system_data_root);
+            let donor_in_family = donor_location
+                .as_ref()
+                .is_some_and(|location| location.family.is_some());
+            if donor_location.is_some()
+                && !donor_in_family
+                && op_file_basename != FPM_FORWARD_BASENAME
             {
+                // Explicit declarations can name versions skipped by discovery.
+                return Err(retired_layout_error(
+                    &donor_dir,
+                    &ctx.system_data_root,
+                    &backend_lower,
+                ));
+            }
+            check_version_dir_for_request(&donor_dir, ctx.strict, docs, &mut warnings)?;
+            if donor_in_family {
                 check_strict_provenance_coverage(
                     &donor_dir,
                     ctx.strict,
@@ -1685,6 +1698,54 @@ mod tests {
         write(&data.join("gemm/trtllm/1.0.0/gemm_perf.parquet"), "stub");
         let report = resolve_one(&ctx(root, "trtllm", "1.0.0"), "gemm_perf.parquet", None).unwrap();
         assert_eq!(channels(&report), ["primary", "fallback", "cross_backend"]);
+    }
+
+    #[test]
+    fn explicit_donor_layout_is_checked_even_when_discovery_skips_its_version() {
+        for donor_version in ["_snapshot", ".snapshot"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let data = root.join("data");
+            let primary_dir = data.join("gemm/vllm/1.0.0");
+            write(&primary_dir.join("gemm_perf.parquet"), "stub");
+            write(
+                &primary_dir.join("reuse.yaml"),
+                &format!(
+                    "reuse:\n  - {{table: gemm_perf, from_version: '{donor_version}', reason: r, approved_by: a}}\n"
+                ),
+            );
+            let meta = "tables:\n  gemm_perf: {status: complete}\n";
+            write(&primary_dir.join("collection_meta.yaml"), meta);
+            let donor_dir = data.join("vllm").join(donor_version);
+            write(&donor_dir.join("gemm_perf.parquet"), "stub");
+
+            for strict in [false, true] {
+                let mut c = ctx(root, "vllm", "1.0.0");
+                c.strict = strict;
+                let error = resolve_one(&c, "gemm_perf.parquet", None).unwrap_err();
+                assert!(matches!(error, AicError::InvalidPerfData(_)), "{error:?}");
+                assert!(error.to_string().contains(&donor_dir.display().to_string()));
+                assert!(error.to_string().contains("<family>/vllm/<version>/"));
+            }
+
+            // Explicit declarations may still name non-discoverable versions
+            // when the donor is stored in the supported family layout.
+            std::fs::remove_dir_all(&donor_dir).unwrap();
+            let family_donor_dir = data.join("gemm/vllm").join(donor_version);
+            write(&family_donor_dir.join("gemm_perf.parquet"), "stub");
+            write(&family_donor_dir.join("collection_meta.yaml"), meta);
+            for strict in [false, true] {
+                let mut c = ctx(root, "vllm", "1.0.0");
+                c.strict = strict;
+                let report = resolve_one(&c, "gemm_perf.parquet", None).unwrap();
+                assert_eq!(channels(&report), ["primary", "declared_reuse"]);
+                assert_eq!(versions(&report), ["1.0.0", donor_version]);
+                assert_eq!(
+                    report.records[1].path,
+                    family_donor_dir.join("gemm_perf.parquet").to_string_lossy()
+                );
+            }
+        }
     }
 
     #[test]
