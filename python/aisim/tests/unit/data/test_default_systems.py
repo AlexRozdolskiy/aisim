@@ -1761,6 +1761,43 @@ def test_default_policy_read_is_bound_to_captured_local_catalog(
         assert ds.default_backend_version("h200_sxm", "vllm", "current", **kwargs) == "2.0"
 
 
+@pytest.mark.parametrize("default_first", [False, True])
+def test_mixed_default_next_refreshes_custom_fleet_per_request(tree, tmp_path, monkeypatch, default_first):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.version_policy import resolve_estimator_policy_alias
+
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '1.0', previous: null}}\noverrides: {}\n"
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (custom / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    roots = ["default", str(custom)] if default_first else [str(custom), "default"]
+    perf_database._derive_fleet_next.cache_clear()
+
+    def resolve():
+        config = {"system": "h200_sxm", "backend": "vllm", "backend_version": "next", "systems_paths": roots}
+        resolve_estimator_policy_alias(config, "decode")
+        return config["backend_version"]
+
+    def measure(version):
+        path = custom / "data/h200_sxm/gemm/vllm" / version / "gemm_perf.parquet"
+        path.parent.mkdir(parents=True)
+        path.touch()  # Fleet presence only; these synthetic tables are never priced.
+
+    measure("9.0")
+    assert resolve() == "9.0"
+    with data_download_budget():
+        assert resolve() == "9.0"
+        measure("10.0")
+        # Nested resolution must retain the enclosing request's evidence.
+        assert resolve() == "9.0"
+    assert resolve() == "10.0"
+
+
 @pytest.mark.parametrize("same_source", [False, True])
 @pytest.mark.parametrize("clear_memory_cache", [False, True])
 def test_legacy_local_policy_cannot_reuse_a_different_composed_lookup(

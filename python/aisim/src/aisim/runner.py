@@ -1017,11 +1017,11 @@ def _materialize_deployment_role(
         and all(
             identity.get("estimation_mode") == "fpm_learned"
             and identity.get("system") not in {None, UNKNOWN_IDENTITY}
-            and not identity.get("systems_paths")
+            and not policy_roots[other_role]
             and not _names_systems_paths(identity)
             and not identity.get("estimator_config", {}).get("state_snapshot")
             and identity.get("backend_version") == deployment.backend_version
-            for identity in identities.values()
+            for other_role, identity in identities.items()
         )
     )
     materialized_roles[role] = _materialize_engine_role(
@@ -1765,6 +1765,10 @@ def _materialize_engine_role(
                 )
                 if name in request
             }
+            # Use the same legacy-field lowering as final AIC construction:
+            # parquet/interpolation controls belong in estimator_config, and
+            # an ordered systems_paths list supersedes systems_path.
+            request = canonical_performance_config(request, worker_type=role)
             perf = RustForwardPassPerfModel.best_available(request)
             try:
                 diagnostics = perf.diagnostics()

@@ -74,7 +74,7 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
 
 def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardware_paths: tuple[str, ...] = ()) -> None:
     """Resolve a self-contained estimator's version; fallback hardware never supplies fleet policy or data."""
-    from aisim_core.data.ensure import MissingVersionSlotError
+    from aisim_core.data.ensure import MissingVersionSlotError, data_download_budget
     from aisim_core.sdk.perf_database import NoQueryableVersionsError
 
     policy = config
@@ -82,7 +82,11 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwar
         roots = config["systems_path"]
         policy = {**config, "systems_paths": [roots] if isinstance(roots, str) else roots}
     try:
-        _resolve_estimator_policy_alias(policy, role, hardware_paths=hardware_paths)
+        # Direct replay/SDK calls also need fresh policy and fleet evidence,
+        # including mixed default/custom next discovery. Nested prediction
+        # calls retain the enclosing request's cache and download accounting.
+        with data_download_budget():
+            _resolve_estimator_policy_alias(policy, role, hardware_paths=hardware_paths)
     except MissingVersionSlotError as exc:
         raise NoQueryableVersionsError(str(exc)) from exc
     if policy is not config and "backend_version" in policy:
@@ -214,15 +218,7 @@ def _resolve_estimator_policy_alias(config: dict[str, Any], role: str, *, hardwa
             ]
         )
     )
-    from aisim_core.data.ensure import data_download_budget
-
-    # Direct replay/SDK checks can run outside Predict's request scope. They
-    # still need fresh policy and fleet evidence rather than ordinary SDK
-    # discovery's process cache. Nested prediction requests retain their cache.
-    with data_download_budget():
-        slots = (
-            get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
-        )
+    slots = get_version_slots(system, backend, lookup_roots, snapshot_backed=True, hardware_paths=hardware_roots) or {}
     if alias not in slots:
         raise NoQueryableVersionsError(
             f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}"

@@ -4364,6 +4364,48 @@ def test_multi_root_sweep_sizes_roles_with_external_fpm_files(tmp_path, monkeypa
     replayed = _replay(candidate.prediction_config)
     assert replayed.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
     if tensor == 1:
+        # Exercise legacy Runner inputs directly, before compiler migration.
+        # Both ordered roots and a redundant singular root are supported by
+        # AIC lowering. The alias must replay like its concrete release even
+        # when the external parquet path is authored on the rank.
+        spec = prediction_to_replay_spec(_alias_prediction(raw))
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            for singular_root in (False, True):
+                overrides = {}
+                for role in ("prefill", "decode"):
+                    args = deepcopy(getattr(spec.backend_deployment, f"{role}_engine_args"))
+                    config = args["timing_model"]["config"]
+                    for field in (
+                        "backend_version",
+                        "estimation_mode",
+                        "estimator_config",
+                        "gpu_memory_utilization",
+                        "cuda_graph_reserved_bytes",
+                    ):
+                        config.pop(field, None)
+                    config["forward_model"] = "fpm"
+                    config["systems_paths"] = [str(tmp_path / f"{role}-empty"), str(tmp_path / role)]
+                    if singular_root:
+                        config["systems_path"] = "default"
+                    args["aic_fpm_parquet_path"] = paths[role]
+                    overrides[f"{role}_engine_args"] = args
+                original = deepcopy(overrides)
+                reports = []
+                for version in ("1.0", "current"):
+                    report = runner.run(
+                        replace(
+                            spec,
+                            backend_deployment=replace(spec.backend_deployment, backend_version=version, **overrides),
+                        )
+                    )
+                    assert report.metrics["completed_requests"] == 8
+                    reports.append(report)
+                for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+                    assert reports[1].metrics[metric] == reports[0].metrics[metric]
+                assert overrides == original
+        finally:
+            runner.close()
         raw["engine"]["backend_version"] = "1.0"
         [literal] = _planner_run(raw).selected_candidates
         assert literal.metrics["completed_requests"] == 8
@@ -6313,6 +6355,95 @@ def test_nested_learned_capacity_resolves_singular_timing_policy(tmp_path):
     config = actual["spec"]["engine"]["rank"]["timing_model"]["config"]
     assert config["backend_version"] == "current"
     assert config["capacity_backend_version"] == "0.32.0"
+
+
+@pytest.mark.parametrize("root_field", ["systems_path", "systems_paths"])
+@pytest.mark.parametrize("disagree", [False, True])
+def test_nested_learned_replay_compares_effective_policy_roots(tmp_path, root_field, disagree):
+    from aisim.runner import _materialize_engine_execution_spec
+
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="0.32.0")
+    for role, worker in raw["engine"]["workers"].items():
+        artifact = _frozen_forest(tmp_path / f"{role}.json", role)
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+            },
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
+    overrides = {}
+    for role in ("prefill", "decode"):
+        policy = _policy_root(tmp_path / role, current="0.30.0" if role == "prefill" and disagree else "0.32.0")
+        rank = wire["spec"]["engine"][role]["rank"]
+        timing = rank["timing_model"]["config"]
+        timing.pop("systems_paths", None)
+        timing.update(
+            backend_version="current", **{root_field: str(policy) if root_field == "systems_path" else [str(policy)]}
+        )
+        overrides[f"{role}_engine_args"] = {"rank": rank}
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="current", **overrides))
+    original = deepcopy(spec)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        if disagree:
+            with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions across roles"):
+                runner.run(spec)
+        else:
+            assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    assert spec == original
+
+
+@pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
+@pytest.mark.parametrize("fixed_snapshot_capacity", [False, True])
+def test_external_snapshot_enumeration_sizes_both_orientations(tmp_path, snapshot_role, fixed_snapshot_capacity):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, snapshot_role, "0.32.0", backend="vllm")
+    policy = _policy_root(tmp_path / "policy", current="0.32.0")
+    companion = "decode" if snapshot_role == "prefill" else "prefill"
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": model,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "current",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": [str(policy)],
+            **({f"{snapshot_role}_num_gpu_blocks": 1024} if fixed_snapshot_capacity else {}),
+            f"{snapshot_role}_timing_model": {
+                "type": "external",
+                "provider": "aic",
+                "config": {**_snapshot_config(snapshot), "systems_paths": [str(policy)]},
+            },
+            f"{companion}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_independent_by_mode": {
+                "disagg": {
+                    f"{role}_{field}": [1]
+                    for role in ("prefill", "decode")
+                    for field in ("tp", "attention_dp", "moe_tp", "moe_ep", "replicas")
+                }
+            },
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+    )
+    [branch] = enumerate_branches(config)
+    [pair] = branch.parallel_configs
+    assert pair.prefill.shape.tp == pair.decode.shape.tp == 1
+    assert pair.prefill.replicas == pair.decode.replicas == 1
 
 
 @pytest.mark.parametrize("disagree", [False, True])

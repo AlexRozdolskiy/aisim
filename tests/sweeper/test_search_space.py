@@ -373,14 +373,10 @@ def test_canonical_capacity_keeps_shape_rejections_local(tmp_path, monkeypatch, 
     monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
     monkeypatch.setattr(search_space_module, "parallel_configs_for", enumerate_role)
     monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_tokens", lambda *args, **kwargs: 1024)
-    if "MoE" in shape_error:
-        assert search_space_module._heterogeneous_disagg_configs(
-            config.search_space, backend="trtllm", max_seq_len=None
-        ) == [_DISAGG_DP1_CFG]
-        assert visited == [(role, shape) for role in ("prefill", "decode") for shape in (rejected, _AGG_CFG.shape)]
-    else:
-        with pytest.raises(NoPerfDatabase, match=shape_error):
-            search_space_module._heterogeneous_disagg_configs(config.search_space, backend="trtllm", max_seq_len=None)
+    assert search_space_module._heterogeneous_disagg_configs(
+        config.search_space, backend="trtllm", max_seq_len=None
+    ) == [_DISAGG_DP1_CFG]
+    assert visited == [(role, shape) for role in ("prefill", "decode") for shape in (rejected, _AGG_CFG.shape)]
 
 
 def test_heterogeneous_disagg_filters_authored_pairs_without_rebuilding_them(
@@ -2914,6 +2910,54 @@ def test_canonical_capacity_keeps_shape_that_fits_a_later_block_size(tmp_path, m
         _DISAGG_DP1_CFG
     ]
     assert visited == [(role, block) for role in ("prefill", "decode") for block in (32, 64)]
+
+
+def test_multiroot_shape_timing_failure_keeps_viable_siblings(tmp_path, monkeypatch, dp1_only_builder):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    for root in roots:
+        Path(root).mkdir()
+    monkeypatch.setattr(search_space_module, "resolve_backend_version", lambda *a, **k: "0.32.0")
+    monkeypatch.setattr("aisim_core.sdk.perf_database.resolve_query_version", lambda *a, **k: "0.32.0")
+    visited = []
+
+    def resolve(self, backend, role, shape, block_size):
+        visited.append((role, shape.tp))
+        if shape.tp > 1:
+            raise ForwardPassEstimatorResolutionError("missing required table custom_allreduce_perf.parquet")
+        return SimpleNamespace(backend_version="0.32.0", systems_paths=roots)
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_shape", resolve)
+    common = dict(
+        model_name="model",
+        hardware_sku="h200_sxm",
+        backend=["vllm"],
+        deployment_mode=["disagg"],
+        backend_version="current",
+        gpu_budget=3,
+        systems_paths=roots,
+        role_estimator_controls={"prefill": {"systems_paths": roots}, "decode": {"systems_paths": roots[:1]}},
+        parallel_independent_by_mode={
+            "disagg": {
+                "prefill_tp": [1, 2],
+                "prefill_attention_dp": [1],
+                "prefill_moe_tp": [1, 2],
+                "prefill_moe_ep": [1],
+                "prefill_replicas": [1],
+                "decode_tp": [1],
+                "decode_attention_dp": [1],
+                "decode_moe_tp": [1],
+                "decode_moe_ep": [1],
+                "decode_replicas": [1],
+            }
+        },
+    )
+    [branch] = enumerate_branches(_config(**common))
+    assert list(branch.parallel_configs) == [_DISAGG_DP1_CFG]
+    assert ("prefill", 2) in visited
 
 
 def test_canonical_capacity_defers_large_block_ranges_without_expanding_them(tmp_path, monkeypatch):

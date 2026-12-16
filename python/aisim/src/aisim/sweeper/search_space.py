@@ -649,6 +649,7 @@ def _heterogeneous_disagg_configs(
     refusals always propagate.
     """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
+    external_snapshots = _known_external_snapshots(search_space, "prefill")
     # A saved snapshot keeps its own role policy and hardware. Otherwise roles
     # that share hardware and roots resolve their data once, from the prefill
     # role, exactly as the single-call search does without role presets.
@@ -656,6 +657,7 @@ def _heterogeneous_disagg_configs(
         role_hardware["prefill"] == role_hardware["decode"]
         and search_space.systems_paths_for("prefill") == search_space.systems_paths_for("decode")
         and not any(search_space.state_snapshot_role(role) is not None for role in role_hardware)
+        and not external_snapshots
     )
 
     @cache
@@ -706,6 +708,7 @@ def _heterogeneous_disagg_configs(
                 # select their own root and compare concrete releases later.
                 continue
             snapshot = search_space.state_snapshot_role(role)
+            external = external_snapshots.get(role)
             if snapshot is not None and snapshot.identity["backend_version"] == "unknown":
                 # Unknown fitted identities leave release policy to known roles.
                 continue
@@ -715,7 +718,7 @@ def _heterogeneous_disagg_configs(
             if version in {"current", "previous", "next"}:
                 controls = search_space.role_estimator_controls.get(role, {})
                 mode = controls.get("estimation_mode", search_space.estimation_mode)
-                if snapshot is not None or mode in {"fpm_learned", "fpm_regression"}:
+                if snapshot is not None or external is not None or mode in {"fpm_learned", "fpm_regression"}:
                     from .forward_pass_estimator import resolve_estimator_policy_alias
 
                     policy = {
@@ -728,12 +731,18 @@ def _heterogeneous_disagg_configs(
                         "estimation_mode": mode,
                         "estimator_config": controls.get("estimator_config", search_space.estimator_config),
                     }
+                    if external is not None:
+                        policy.update(external, backend_version=version)
+                        if not (external.get("systems_paths") or external.get("systems_path")):
+                            policy["systems_paths"] = role_roots(role)["systems_paths"]
+                        if policy.get("system") == "unknown":
+                            policy["system"] = hardware
                     from aisim_core.sdk.perf_database import NoQueryableVersionsError, UnlistedQueryVersionError
 
                     try:
                         resolve_estimator_policy_alias(policy, role)
                     except (NoQueryableVersionsError, UnlistedQueryVersionError) as exc:
-                        if snapshot is not None:
+                        if snapshot is not None or external is not None:
                             raise
                         raise NoPerfDatabase(str(exc)) from exc
                     version = policy["backend_version"]
@@ -863,7 +872,10 @@ def _heterogeneous_disagg_configs(
                         # Slot availability is backend-local, including when
                         # discovered by the diagnostic rather than preflight.
                         raise NoPerfDatabase(str(unavailable)) from probe_error
-                    raise NoPerfDatabase(str(exc)) from exc
+                    # Memory can be supported while this shape's timing is
+                    # missing (for example a TP collective table). Keep viable
+                    # sibling shapes and try any remaining block sizes.
+                    continue
             return max(capacities, default=0)
 
     pinned_roles = search_space.parallel_custom_configs_by_mode.get("disagg", {})
@@ -1306,6 +1318,7 @@ def _legal_parallel_configs(
         # A self-contained snapshot can select hardware-only roots while its
         # ordinary companion still needs operation-backed capacity preflight.
         or any(search_space.state_snapshot_role(role) is not None for role in ("prefill", "decode"))
+        or bool(_known_external_snapshots(search_space, "prefill"))
         or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(
