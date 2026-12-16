@@ -4528,3 +4528,25 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 <!-- END native wheel notices -->
+
+### vLLM 0.35.0 grouped cache and NIXL pull
+
+The grouped probe and import files in
+`python/aisim/collector/fpm_forward/` (`runtime/fpm_memory_observer.py`,
+`runtime/instrumentation/observer.py`, `runtime_evidence.py`,
+`runtime_memory.py`, and `runtime_observations.py`) adapt the cache manager,
+checkpoint, block-pool, and NIXL region rules from
+[vLLM v0.35.0](https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914).
+The source paths are `vllm/v1/kv_cache_interface.py`,
+`vllm/v1/core/{kv_cache_utils,kv_cache_coordinator,single_type_kv_cache_manager}.py`,
+`vllm/v1/core/sched/scheduler.py`, and
+`vllm/distributed/kv_transfer/kv_connector/v1/nixl/{base_scheduler,base_worker}.py`.
+AISim also applies these release rules in `crates/core/src/engine/config.rs`,
+`crates/core/src/engine/kv_manager/grouped_prefix.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager/align.rs`,
+`crates/core/src/perfmodel/fpm/nixl.rs`,
+`crates/core/src/perfmodel/fpm/nixl/roster.rs`, and
+`python/aisim/src/aisim/config/engine.py`.
+Copyright contributors to the vLLM project. AISim modifies these rules for
+simulation and observation. Licensed under the
+[Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/LICENSE).

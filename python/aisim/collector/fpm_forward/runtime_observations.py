@@ -42,16 +42,24 @@ from aisim_core.sdk.perf_database import load_system_spec
 from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
 from . import runtime_evidence, runtime_memory
+from .bundled_instrumentation import bundled_instrumentation
 from .capabilities import bfloat16_kv_cache, checkpoint_fmha_quant_mode, has_checkpoint_fmha
 from .config import PrefillSamplingProfile, collection_phases
 from .model_capability import ResolvedModelConfig, _attach_modelopt_sidecar, kimi_k31_native_attention_backend
 from .planner import BackendPolicy, FPMCell
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
+    _MAMBA_MANAGER,
     _MAMBA_SPEC,
+    _RING_MANAGER,
     _SPEC_MODULE,
     _WINDOW_SPECS,
+    EXECUTION_SUPPORTED_VERSIONS,
+    GROUPED_CACHE_RELEASE,
+    GROUPED_CACHE_REVISION,
     HYBRID_EVIDENCE_VERSION,
+    HYBRID_EVIDENCE_VERSIONS,
+    NIXL_035_SOURCE_HASHES,
     NIXL_TRANSFER_SOURCE_HASHES,
     audited_release,
 )
@@ -99,6 +107,7 @@ _HYBRID_RAW_WRITER_IMPORTS = {
 # These observer revisions write the complete v0.33 allocation plan. The K3.1 adapter
 # selects its own layout only on its pinned development version.
 _HYBRID_RAW_OBSERVERS = {
+    "773258f389fd224db43655a5088ac3888fd3512c43ce6032d0ca7c78eef07128",
     "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
     "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
     "2c2c0605c441d5b8d0a44666aebc8ec00bd1063bf0e47c7e1dff58782c2e0a0f",
@@ -396,9 +405,11 @@ def _validate_record(
         {**bundle.manifest["runtime"], "image": launch["deployment"]["image"]},
         "runtime build/source",
     )
-    # The hybrid rules of this import follow vLLM 0.33.0 exactly; a patch release or another version gets none.
+    # Grouped observations require an exact audited release.
     version = record["runtime"]["version"]
-    if runtime_memory._hybrid_evidence(record.get("cache")) and version != HYBRID_EVIDENCE_VERSION:
+    if version == GROUPED_CACHE_RELEASE and not runtime_memory._hybrid_evidence(record.get("cache")):
+        raise ValueError("vLLM 0.35.0 requires grouped probe evidence")
+    if runtime_memory._hybrid_evidence(record.get("cache")) and version not in HYBRID_EVIDENCE_VERSIONS:
         raise ValueError(
             f"hybrid cache evidence requires vLLM {HYBRID_EVIDENCE_VERSION}; the record names vLLM {version}"
         )
@@ -909,7 +920,7 @@ def _layer_views(
                 raise ValueError(f"layer view shape contradicts its sparse MLA kernel states: {name}")
         elif (
             layer == "vllm.models.glm5next.common.attention.Glm5NextTailCache"
-            and spec.get("spec_type") == _RING_SPEC
+            and (spec.get("spec_type") == _RING_SPEC or group.get("manager_type") == _RING_MANAGER)
             and (
                 len(entries) != 1
                 or len(shape) != 4
@@ -1100,7 +1111,7 @@ def _physical_views(
     # A vLLM 0.33.0 scheduler reserves only the null block (runtime/instrumentation/observer.py _reservations).
     if hybrid and reserved != [scheduled["null_block_id"]]:
         raise ValueError("additional initialized reservations lack an audited permanent-reservation mapping")
-    groups = runtime_memory._normalized_groups(cache, scheduled, page, context=context)
+    groups = runtime_memory._normalized_groups(cache, scheduled, page, context=context, backend_version=runtime_version)
     from .runtime_k31 import LAYOUT, LEGACY_SOURCE_REVISION, validate_views
 
     if cache.get("allocation_layout") == LAYOUT:
@@ -1964,7 +1975,7 @@ def _validate_startup_concurrency(record: dict[str, Any]) -> None:
             if type(startup) is not int or startup != expected:
                 raise ValueError("runtime Mamba startup blocks_per_request contradicts its scheduler cache mode")
             blocks += startup
-        elif spec in _ONE_BLOCK_SPECS:
+        elif spec in _ONE_BLOCK_SPECS or group.get("manager_type") == _RING_MANAGER:
             blocks += 1
         elif spec.removeprefix(_SPEC_MODULE) in _WINDOW_SPECS:
             return
@@ -1980,7 +1991,7 @@ def _validate_startup_concurrency(record: dict[str, Any]) -> None:
         )
 
 
-def _mode_free(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _mode_free(groups: list[dict[str, Any]], *, grouped_release: bool = False) -> list[dict[str, Any]]:
     """Cache groups without the parts of a state group that follow the prefix-caching mode.
 
     A Mamba block holds the hybrid block in align mode and max_model_len in none mode
@@ -1994,6 +2005,12 @@ def _mode_free(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(group.get("state"), dict):
                 group["state"].pop("mamba_cache_mode", None)
                 group["state"].pop("startup_blocks_per_request", None)
+                if grouped_release:
+                    group["state"].pop("num_prefill_checkpoint_blocks", None)
+                    group["state"].pop("prefill_checkpoint_alignment", None)
+            if grouped_release:
+                group.pop("prefill_checkpoint_blocks", None)
+                group.pop("prefill_checkpoint_alignment", None)
     return result
 
 
@@ -2125,6 +2142,8 @@ def _transfer_outcome(cache: dict[str, Any], runtime_version: str) -> list[int] 
     gives _TRANSFER_PHASE_REFUSAL before the other conditions, so that the merge of a role takes its value from the
     phases with prefix caching alone.
     """
+    if runtime_version == GROUPED_CACHE_RELEASE:
+        return _grouped_release_transfer(cache)
     if not _hybrid_record(cache, runtime_version):
         return _TRANSFER_HYBRID_REFUSAL
     if _record_prefix_caching(cache) is False:
@@ -2136,6 +2155,67 @@ def _transfer_outcome(cache: dict[str, Any], runtime_version: str) -> list[int] 
 def _nonnegative_int(value: Any) -> bool:
     """Whether a record value is an integer of zero or more."""
     return type(value) is int and value >= 0
+
+
+def _grouped_release_transfer(cache: dict[str, Any]) -> list[int] | str:
+    """Derive group-local bytes for block-row NIXL pull with matching TP."""
+    if _record_prefix_caching(cache) is not True:
+        return _TRANSFER_PHASE_REFUSAL
+    evidence = cache.get("nixl_transfer", {})
+    if not isinstance(evidence, dict) or evidence.get("source_files") != NIXL_035_SOURCE_HASHES:
+        return "the worker lacks matching hashes for the audited vLLM 0.35.0 NIXL transfer sources"
+    layers = _transfer_layers(cache)
+    if isinstance(layers, str):
+        return layers
+    storages = cache.get("storages", [])
+    strides = {item["block_stride"] for item in cache["tensor_allocations"]}
+    if (
+        len(storages) != 1
+        or len(strides) != 1
+        or storages[0]["size_bytes"] != cache["num_blocks"] * next(iter(strides))
+    ):
+        return "vLLM 0.35.0 transfer sizing requires whole block rows in one storage"
+    row_stride = next(iter(strides))
+    widths = []
+    for group in cache["groups"]:
+        names = group["layer_names"]
+        state = group.get("state", {})
+        if group["manager_type"] == _MAMBA_MANAGER:
+            if evidence.get("conv_state_layout") != "DS":
+                return _TRANSFER_LAYOUT_REFUSAL
+            sizes = _state_sizes(state)
+            if (
+                sizes is None
+                or "error" in evidence
+                or evidence.get("conv_shape") != state["shapes"][0]
+                or evidence.get("state_bytes") != sizes
+            ):
+                return _TRANSFER_SPLIT_REFUSAL
+            widths.append(len(names) * sum(sizes))
+        else:
+            # The connector can register alternate kernel-row layouts. Price only
+            # a contiguous page per layer, with one kernel block per manager block.
+            for name in names:
+                _, spec = layers[name]
+                views = cache["layer_tensors"][name]
+                if len(views) != 1 or views[0].get("kernel_block_size_tokens") != group["block_size_tokens"]:
+                    return "vLLM 0.35.0 transfer sizing requires one kernel block per manager block"
+                view = views[0]
+                # NIXL checks cache[0].is_contiguous(). A permuted page can
+                # occupy contiguous bytes and still register the whole row.
+                width = view["element_size_bytes"]
+                for size, stride in reversed(list(zip(view["shape"][1:], view["stride_bytes"][1:], strict=True))):
+                    if size > 1 and stride != width:
+                        return "vLLM 0.35.0 transfer sizing requires a contiguous payload for each layer page"
+                    width *= size
+                if (
+                    view.get("kernel_block_stride") != 0
+                    or view["stride_bytes"][0] != row_stride
+                    or width != spec["page_size_bytes"]
+                ):
+                    return "vLLM 0.35.0 transfer sizing requires a contiguous payload for each layer page"
+            widths.append(sum(layers[name][1]["page_size_bytes"] for name in names))
+    return widths
 
 
 def _transfer_layers(cache: Any) -> dict[str, tuple[int, dict[str, Any]]] | str:
@@ -2320,9 +2400,12 @@ def _configuration(
     if not bundle.manifest.get("source_notes") or not bundle.manifest["runtime"].get("source_files"):
         raise ValueError("runtime source mapping requires hashed source_notes and runtime.source_files")
     bulk_import = phase is None
-    # The probe/import adapters have their own audit scope. vLLM 0.35.0 only has collection hooks.
     runtime_version = bundle.manifest["runtime"]["version"]
-    release = audited_release(runtime_version, ("0.27.0", "0.28.0", "0.32.0", "0.33.0"))
+    release = audited_release(runtime_version, EXECUTION_SUPPORTED_VERSIONS)
+    if release == GROUPED_CACHE_RELEASE:
+        stock = bundled_instrumentation(GROUPED_CACHE_RELEASE)
+        if stock is None or bundle.manifest["runtime"] != stock.manifest["runtime"]:
+            raise ValueError(f"vLLM 0.35.0 grouped import requires the audited source map at {GROUPED_CACHE_REVISION}")
     from .runtime_k31 import LEGACY_SOURCE_REVISION, is_audited_runtime
 
     is_k31_runtime = is_audited_runtime(bundle.manifest["runtime"])
@@ -2344,6 +2427,9 @@ def _configuration(
     geometry_differences: list[str] = []
     transfer_outcomes: list[list[int] | str] = []
     used_paths: set[str] = set()
+    grouped_release = release == GROUPED_CACHE_RELEASE
+    warm_geometry = None
+    warm_phase = None
     for phase in required_phases:
         checkpoint_config = None
         result = phases[phase]
@@ -2526,8 +2612,16 @@ def _configuration(
             if canonical_geometry is None:
                 canonical_geometry, normalized = geometry, groups
             else:
-                _same(_mode_free(geometry), _mode_free(canonical_geometry), "cache geometry across phases/ranks")
-                _same(_mode_free(groups), _mode_free(normalized), "physical page cost across phases/ranks")
+                _same(
+                    _mode_free(geometry, grouped_release=grouped_release),
+                    _mode_free(canonical_geometry, grouped_release=grouped_release),
+                    "cache geometry across phases/ranks",
+                )
+                _same(
+                    _mode_free(groups, grouped_release=grouped_release),
+                    _mode_free(normalized, grouped_release=grouped_release),
+                    "physical page cost across phases/ranks",
+                )
                 for group, first in zip(groups, normalized, strict=True):
                     if group["block_size_tokens"] != first["block_size_tokens"]:
                         difference = (
@@ -2550,8 +2644,14 @@ def _configuration(
             # do not bind the selected builder. Physical allocation and budget bounds apply to both.
             runtime_evidence.validate_rank_block_counts(phase, workers, schedulers)
         prefix_caching[phase] = _phase_prefix_caching(phase, workers, schedulers)
-        # Only vLLM 0.33.0 records hold prefix-caching evidence and the startup concurrency.
+        # Grouped records hold prefix-caching evidence and the startup concurrency.
         if prefix_caching[phase] is not None:
+            if grouped_release and prefix_caching[phase]["enable_prefix_caching"]:
+                if warm_geometry is None:
+                    warm_phase, warm_geometry = phase, phase_geometry
+                else:
+                    _same(phase_geometry, warm_geometry, "cache geometry across warm phases")
+                    _same(prefix_caching[phase], prefix_caching[warm_phase], "prefix caching across warm phases")
             for _, scheduler in sorted(schedulers.items()):
                 _validate_startup_concurrency(scheduler)
             # The evidence checks of a vLLM 0.33.0 phase run after the checks above, so a refusal of one of those
@@ -2565,6 +2665,8 @@ def _configuration(
             _validate_raw_cache(worker)
     # The import of one phase writes the transfer bytes only for a phase with prefix caching. Another record gets no
     # value, and the result gives the reason in its own key, outside the provenance and the profile.
+    if warm_geometry is not None:
+        normalized = warm_geometry[1]
     transfer_bytes = _merged_transfer_bytes(transfer_outcomes)
     # The writer never makes an import fail: values that do not cover each cache group once give no value.
     if not isinstance(transfer_bytes, str) and len(transfer_bytes) != len(normalized):
@@ -2573,8 +2675,8 @@ def _configuration(
         for group, value in zip(normalized, transfer_bytes, strict=True):
             group["transfer_bytes_per_block"] = value
     # The record holds the prefix-caching values of the role's first collection phase that this validation covers.
-    record_phase = next(item for item in collection_phases(launch.get("worker_type")) if item in required_phases)
-    # Only vLLM 0.33.0 evidence adds these keys. Its records carry prefix caching, which every
+    record_phase = warm_phase or required_phases[0]
+    # Older non-hybrid records do not carry these keys. Every
     # hybrid record must. The cache geometry comparison across phases includes layer_specs, so every phase
     # agrees on hybrid evidence. The provenance of a vLLM 0.27.0 or 0.28.0 import stays as it was, because
     # finalized campaigns compare it byte for byte.

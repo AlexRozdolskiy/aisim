@@ -308,6 +308,19 @@ def test_preview_requires_no_cache_geometry_and_never_imports_bundle(tmp_path, m
                 assert graph["max_cudagraph_capture_size"] == 512
 
 
+def test_v035_bundled_probe_renders_a_supported_cache_policy(tmp_path):
+    from collector.fpm_forward.runtime_probe import probe_runtime
+
+    launch, _, _ = _inputs(tmp_path)
+    launch["identity"]["framework_version"] = "0.35.0"
+    result = probe_runtime({"release": launch}, output_dir=tmp_path / "probe")
+    assert result["status"] == "preview", result
+    for phase in result["configurations"]["release"]["phases"].values():
+        args = json.loads(Path(phase["generator_request"]).read_text())["params"]["agg"]["extra_cli_args"]
+        assert "--no-enable-extensible-kv-cache" in args
+        assert "--prefix-cache-retention-interval=None" in args
+
+
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
 def test_multinode_preview_labels_every_resource(tmp_path, monkeypatch, executor):
     from collector.fpm_forward import runner, runtime_probe

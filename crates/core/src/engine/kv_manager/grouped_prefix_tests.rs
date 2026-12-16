@@ -5524,6 +5524,7 @@ fn startup_blocks_equal_the_pages_of_the_profile_peak_bound() {
         (VllmRuleVersion::V0_31_0, &[(false, 13)][..]),
         (VllmRuleVersion::V0_32_0, &[(false, 13), (true, 17)][..]),
         (VllmRuleVersion::V0_33_0, &[(false, 13), (true, 17)][..]),
+        (VllmRuleVersion::V0_35_0, &[(false, 13), (true, 17)][..]),
     ] {
         for &(checkpoint, blocks) in checkpoints {
             let peak: u64 = groups_glm(checkpoint)
@@ -5922,7 +5923,9 @@ fn block_with_the_key_of_the_prompt_tail_takes_its_full_key_when_a_later_chunk_f
         // and v0.33.0, and g1{16 .. 128} on all three.
         let wide_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![64, 112, 128]
+            }
         };
         // A computes 120 and 8 at a budget of 120, and 128 at a budget of
         // 512.
@@ -6249,7 +6252,9 @@ fn full_attention_keys_of_several_groups_wait_for_the_scheduler_block() {
         coordinator.finalize(pool, &mut a, &request, 128, 128, &cold, None);
         let wide = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![64, 112, 128]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 128),
@@ -6564,7 +6569,9 @@ fn convolution_group_keeps_one_block_before_the_replay_boundary() {
         assert_eq!(ends, [32, 64], "{version:?}");
         let full_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![16, 32, 48, 64],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![16, 32, 48, 60, 64],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![16, 32, 48, 60, 64]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 64),

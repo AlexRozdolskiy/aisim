@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +121,9 @@ def _worker_cache(owner: Any) -> dict:
     return cache
 
 
-def _raw_cache(config: Any, *, hybrid_evidence: bool = False, kimi_k31: bool = False) -> dict:
+def _raw_cache(
+    config: Any, *, hybrid_evidence: bool = False, kimi_k31: bool = False, grouped_release: bool = False
+) -> dict:
     fields = (
         "block_size",
         "storage_block_size",
@@ -180,15 +183,26 @@ def _raw_cache(config: Any, *, hybrid_evidence: bool = False, kimi_k31: bool = F
         keys = uniform_fields if name == legacy._UNIFORM_SPEC else fields
         return {"spec_type": name, **{key: _json(getattr(spec, key)) for key in keys if hasattr(spec, key)}}
 
+    def raw_group(group):
+        if not grouped_release:
+            return {"layer_names": list(group.layer_names), **spec_fields(group.kv_cache_spec)}
+        return {
+            "layer_names": list(group.layer_names),
+            "manager_type": f"{group.manager_cls.__module__}.{group.manager_cls.__qualname__}",
+            "manager_params": _json(asdict(group.manager_config.params)),
+            "manager_prefix_cacheable": group.prefix_cacheable,
+            "block_size": group.block_size,
+            "host_resident": group.host_resident,
+            "enable_kv_transfer": group.enable_kv_transfer,
+            "role": _json(group.role),
+            "layer_specs": {name: spec_fields(spec) for name, spec in group.kv_cache_specs.items()},
+        }
+
+    if grouped_release:
+        tensor_fields += ("host_resident",)
     record = {
         "num_blocks": config.num_blocks,
-        "groups": [
-            {
-                "layer_names": list(group.layer_names),
-                **spec_fields(group.kv_cache_spec),
-            }
-            for group in config.kv_cache_groups
-        ],
+        "groups": [raw_group(group) for group in config.kv_cache_groups],
         "tensor_allocations": [
             {key: _json(getattr(tensor, key)) for key in tensor_fields if hasattr(tensor, key)}
             for tensor in config.kv_cache_tensors
@@ -205,22 +219,24 @@ def _layer_specs(spec: Any) -> list[Any]:
     return list(spec.kv_cache_specs.values()) if legacy._class_name(spec) == legacy._UNIFORM_SPEC else [spec]
 
 
-def _nixl_transfer(owner: Any, config: Any) -> dict:
+def _nixl_transfer(owner: Any, config: Any, version: str = legacy.HYBRID_EVIDENCE_VERSION) -> dict:
     """Observe the native DS convolution split without initializing a connector or allocating a KV cache."""
     evidence = {}
     try:
+        grouped_release = version == legacy.GROUPED_CACHE_RELEASE
         specs = {
             spec
             for group in config.kv_cache_groups
-            for spec in _layer_specs(group.kv_cache_spec)
+            for spec in (group.kv_cache_specs.values() if grouped_release else _layer_specs(group.kv_cache_spec))
             if legacy._class_name(spec) == legacy._MAMBA_SPEC
         }
-        if not specs:
+        if not specs and not grouped_release:
             return evidence
+        expected = legacy.NIXL_035_SOURCE_HASHES if grouped_release else legacy.NIXL_TRANSFER_SOURCE_HASHES
         sources = evidence["source_files"] = {}
-        for name in legacy.NIXL_TRANSFER_SOURCE_HASHES:
+        for name in expected:
             sources[name] = hashlib.sha256(legacy._installed_file(name).read_bytes()).hexdigest()
-        if sources != legacy.NIXL_TRANSFER_SOURCE_HASHES:
+        if sources != expected or not specs:
             return evidence
         from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 
@@ -284,6 +300,10 @@ def _block_pool_groups(cache: dict, config: Any, pool_id: str) -> None:
 
 
 def _groups(cache: dict, config: Any, version: str, pool_id: str) -> None:
+    if version == legacy.GROUPED_CACHE_RELEASE:
+        for group in cache["groups"]:
+            group.update(pool_id=pool_id, extra_retained_tokens=0, attention_chunk_size=None)
+        return
     if version == legacy.HYBRID_EVIDENCE_VERSION:
         _block_pool_groups(cache, config, pool_id)
         return
@@ -401,7 +421,7 @@ def _layer_views(owner: Any, cache: dict, source_files: dict, version: str) -> N
         for group in attention_groups:
             spec = group.kv_cache_spec
             kernel = kernel_block_sizes[group.kv_cache_group_id]
-            if version == legacy.HYBRID_EVIDENCE_VERSION:
+            if version in legacy.HYBRID_EVIDENCE_VERSIONS:
                 block = cache["groups"][group.kv_cache_group_id]["block_size_tokens"]
                 kernel, stride = _view_kernel_block(group, spec, kernel, block)
             else:
@@ -421,7 +441,7 @@ def _layer_views(owner: Any, cache: dict, source_files: dict, version: str) -> N
             backend_source = backend.__module__.replace(".", "/") + ".py"
             if backend_source not in source_files:
                 raise ValueError(f"selected backend source has not been audited: {backend_source}")
-            if version != legacy.HYBRID_EVIDENCE_VERSION:
+            if version not in legacy.HYBRID_EVIDENCE_VERSIONS:
                 axis = backend.get_kv_cache_block_dim(kernel, spec.num_kv_heads, spec.head_size, cache_dtype_str=dtype)
                 if type(axis) is not int or axis < 0:
                     raise ValueError("backend returned an invalid cache block dimension")
@@ -433,14 +453,14 @@ def _layer_views(owner: Any, cache: dict, source_files: dict, version: str) -> N
                     "layer_names": list(group.layer_names),
                 }
             )
-            if version == legacy.HYBRID_EVIDENCE_VERSION:
+            if version in legacy.HYBRID_EVIDENCE_VERSIONS:
                 groups[-1].update(
                     kernel_block_size=group.kernel_block_size, kernel_block_stride=group.kernel_block_stride
                 )
             for name in group.layer_names:
                 if name in views:
                     raise ValueError(f"duplicate attention group layer: {name}")
-                if version == legacy.HYBRID_EVIDENCE_VERSION:
+                if version in legacy.HYBRID_EVIDENCE_VERSIONS:
                     views[name] = _block_first_views(
                         name, layers[name].kv_cache, storage_ids, kernel, stride, block, cache["num_blocks"]
                     )
@@ -524,13 +544,31 @@ def _hardware(owner: Any, gpu: str) -> dict:
     }
 
 
+def _grouped_release_options(owner: Any, payload: dict, cache: dict) -> None:
+    settings = owner.vllm_config.cache_config
+    options = {
+        "mamba_cache_mode": legacy.grouped_release_mamba_mode(cache["groups"]),
+        "prefix_cache_retention_interval": settings.prefix_cache_retention_interval,
+        "enable_mamba_shared_prefix_checkpoint": settings.enable_mamba_shared_prefix_checkpoint,
+        "enable_extensible_kv_cache": settings.enable_extensible_kv_cache,
+        "prefill_schedule_interval": owner.vllm_config.scheduler_config.prefill_schedule_interval,
+    }
+    cache["release_options"] = options
+    payload["resolved_config"]["cache_config"].update(options)
+
+
 def _prefix_caching(owner: Any, cache: dict, kind: str) -> dict:
     """The vLLM 0.33.0 prefix-caching settings of one process; None where absent.
 
     The scheduler adds its block size and hash block size (core/sched/scheduler.py:218, :348-350).
     """
     settings = owner.vllm_config.cache_config
-    value = {key: _json(getattr(settings, key, None)) for key in ("enable_prefix_caching", "mamba_cache_mode")}
+    value = {
+        "enable_prefix_caching": _json(getattr(settings, "enable_prefix_caching", None)),
+        "mamba_cache_mode": cache.get("release_options", {}).get(
+            "mamba_cache_mode", getattr(settings, "mamba_cache_mode", None)
+        ),
+    }
     if kind == "scheduler":
         value.update(block_size=cache.get("block_size"), hash_block_size=cache.get("hash_block_size"))
     return value
@@ -591,8 +629,10 @@ def observe(
         from fpm_runtime_instrumentation import observed_binding
 
         capture("instrumentation_binding", lambda: payload.update(instrumentation_binding=observed_binding()))
-    # Only vLLM 0.33.0 records carry the hybrid cache evidence; older records keep their keys.
-    hybrid = version == legacy.HYBRID_EVIDENCE_VERSION
+    # Keep the historical record format for non-hybrid releases.
+    hybrid = version in legacy.HYBRID_EVIDENCE_VERSIONS
+    grouped_release = version == legacy.GROUPED_CACHE_RELEASE
+    backend_version = version if grouped_release else None
     capture("runtime", lambda: _runtime(payload, manifest, version))
     capture("model_config_sha256", lambda: _loaded_config(owner, payload))
     capture("resolved_config", lambda: payload.update(resolved_config=_resolved(owner, hybrid_evidence=hybrid)))
@@ -609,7 +649,12 @@ def observe(
             capture("cache", lambda: payload.update(cache=kimi_k31.worker_memory(owner)))
             capture("initialized_moe", lambda: payload.update(initialized_moe=kimi_k31.initialized_moe(owner)))
         elif hybrid:
-            capture("cache", lambda: payload.update(cache=legacy.worker_memory(owner, hybrid_evidence=True)))
+            capture(
+                "cache",
+                lambda: payload.update(
+                    cache=legacy.worker_memory(owner, hybrid_evidence=True, backend_version=backend_version)
+                ),
+            )
         else:
             capture("cache", lambda: payload.update(cache=_worker_cache(owner)))
         config = getattr(getattr(owner, "model_runner", None), "kv_cache_config", None)
@@ -619,20 +664,31 @@ def observe(
             capture("cache", lambda: payload.update(cache=kimi_k31.scheduler_memory(owner, config)))
         else:
             capture(
-                "cache", lambda: payload.update(cache=legacy.scheduler_memory(owner, config, hybrid_evidence=hybrid))
+                "cache",
+                lambda: payload.update(
+                    cache=legacy.scheduler_memory(
+                        owner, config, hybrid_evidence=hybrid, backend_version=backend_version
+                    )
+                ),
             )
     capture(
         "raw_cache_config",
-        lambda: payload.update(raw_cache_config=_raw_cache(config, hybrid_evidence=hybrid, kimi_k31=native_k31)),
+        lambda: payload.update(
+            raw_cache_config=_raw_cache(
+                config, hybrid_evidence=hybrid, kimi_k31=native_k31, grouped_release=grouped_release
+            )
+        ),
     )
     if "cache" in payload:
         cache = payload["cache"]
         cache["pool_id"] = pool_id
+        if grouped_release:
+            capture("cache.release_options", lambda: _grouped_release_options(owner, payload, cache))
         if hybrid:
             capture("cache.prefix_caching", lambda: cache.update(prefix_caching=_prefix_caching(owner, cache, kind)))
         capture("cache.groups", lambda: _groups(cache, config, version, pool_id))
         if kind == "worker":
-            if hybrid and (transfer := _nixl_transfer(owner, config)):
+            if hybrid and (transfer := _nixl_transfer(owner, config, version)):
                 cache["nixl_transfer"] = transfer
             capture("cache.semantics", lambda: _semantics(owner, payload))
             if native_k31:

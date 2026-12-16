@@ -348,7 +348,11 @@ fn indexed_pool(worker: &Value, scheduler: &Value) -> Result<(), AicError> {
     Ok(())
 }
 
-fn check_scheduler_groups(groups: &[Value], scheduler: &Value) -> Result<(), AicError> {
+fn check_scheduler_groups(
+    groups: &[Value],
+    scheduler: &Value,
+    grouped_release: bool,
+) -> Result<(), AicError> {
     let scheduled = scheduler["groups"]
         .as_array()
         .filter(|s| s.len() == groups.len())
@@ -365,9 +369,12 @@ fn check_scheduler_groups(groups: &[Value], scheduler: &Value) -> Result<(), Aic
             .collect();
         expected.remove("kind");
         expected.remove("layer_classes");
-        if group["spec_type"]
-            .as_str()
-            .is_some_and(|s| s.ends_with(".UniformTypeKVCacheSpecs"))
+        // v0.35.0 generate_scheduler_kv_cache_config retains the per-layer
+        // specs on its copy of each worker group.
+        if !grouped_release
+            && group["spec_type"]
+                .as_str()
+                .is_some_and(|s| s.ends_with(".UniformTypeKVCacheSpecs"))
         {
             let names = group["layer_names"]
                 .as_array()
@@ -1104,7 +1111,8 @@ fn stock_raw_writer(record: &Value) -> bool {
         && matches!(
             binding["imports"]["instrumentation.observer"]["sha256"].as_str(),
             Some(
-                "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839"
+                "773258f389fd224db43655a5088ac3888fd3512c43ce6032d0ca7c78eef07128"
+                    | "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839"
                     | "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116"
                     // The K3.1 observer at 5d7bff794 keeps the v0.33 raw cache fields.
                     | "2c2c0605c441d5b8d0a44666aebc8ec00bd1063bf0e47c7e1dff58782c2e0a0f"
@@ -1325,7 +1333,8 @@ fn stock_cache_normalizer(record: &Value) -> bool {
     matches!(
         record["instrumentation_binding"]["imports"]["fpm_memory_observer"]["sha256"].as_str(),
         Some(
-            "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+            "388ec2843f5806ecd0f3887519145ecca17ec0fe03fe7f0240faea6fa1e1993f"
+                | "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
                 | "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
                 | "1f7acf72410b8b95a2f590f398c43f05458b1e602ed8dd127b4c0882e75bdb88"
                 | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
@@ -1337,11 +1346,47 @@ fn stock_cache_normalizer(record: &Value) -> bool {
     )
 }
 
+fn check_release_group(raw: &Value, group: &Value) -> Result<(), AicError> {
+    let specs = group["layer_specs"]
+        .as_object()
+        .ok_or_else(capacity_conflict)?;
+    let raw_specs = raw["layer_specs"]
+        .as_object()
+        .ok_or_else(capacity_conflict)?;
+    if !group["manager_prefix_cacheable"].is_boolean()
+        || !group["manager_type"].is_string()
+        || raw["manager_type"] != group["manager_type"]
+        || raw["manager_prefix_cacheable"] != group["manager_prefix_cacheable"]
+        || raw["layer_names"] != group["layer_names"]
+        || raw["block_size"] != group["block_size_tokens"]
+        || raw_specs.len() != specs.len()
+        || specs.iter().any(|(name, bound)| {
+            raw_specs.get(name).is_none_or(|spec| {
+                spec["block_size"] != raw["block_size"]
+                    || [
+                        "spec_type",
+                        "page_size_bytes",
+                        "dtype",
+                        "tokens_per_state",
+                        "cache_role",
+                    ]
+                    .iter()
+                    .any(|key| spec[*key] != bound[*key])
+            })
+        })
+    {
+        return Err(capacity_conflict());
+    }
+    Ok(())
+}
+
 fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(), AicError> {
     let cache = &record["cache"];
     let raw = &record["raw_cache_config"];
     pool_field("num_blocks", &[cache, raw])?;
-    if stock
+    let grouped_release =
+        record["runtime"]["version"] == "0.35.0" && record["schema_version"] == INDEXED_SCHEMA;
+    if (stock || grouped_release)
         && (!raw["num_blocks"].is_u64()
             || raw["num_blocks"] != cache["num_blocks"]
             || raw.get("groups").is_none())
@@ -1357,6 +1402,9 @@ fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(),
             .filter(|rows| rows.len() == groups.len())
             .ok_or_else(capacity_conflict)?;
         for (original, group) in saved.iter().zip(groups) {
+            if grouped_release {
+                check_release_group(original, group)?;
+            }
             if stock
                 && (original["layer_names"].as_array().is_none_or(|names| {
                     names.is_empty() || names.iter().any(|n| n.as_str().is_none_or(str::is_empty))
@@ -1777,9 +1825,10 @@ fn rank_limits(entry: &Value, mut page: Option<u64>) -> Result<(Option<u64>, boo
                 );
             }
             Some("scheduler") => {
-                if stock_raw_writer(record) {
+                let stock = stock_raw_writer(record);
+                if stock || (indexed && record["runtime"]["version"] == "0.35.0") {
                     let groups = cache["groups"].as_array().ok_or_else(capacity_conflict)?;
-                    check_raw_groups(record, groups, true)?;
+                    check_raw_groups(record, groups, stock)?;
                 } else {
                     pool_field("num_blocks", &[cache, &record["raw_cache_config"]])?;
                 }
@@ -1793,7 +1842,11 @@ fn rank_limits(entry: &Value, mut page: Option<u64>) -> Result<(Option<u64>, boo
         if indexed || record["schema_name"] == "aisimulate_fpm_runtime_memory" {
             let groups = worker["groups"].as_array().ok_or_else(capacity_conflict)?;
             if let Some(scheduler) = schedulers.get(key) {
-                check_scheduler_groups(groups, scheduler)?;
+                check_scheduler_groups(
+                    groups,
+                    scheduler,
+                    record["runtime"]["version"] == "0.35.0",
+                )?;
                 if indexed {
                     indexed_pool(worker, scheduler)?;
                 }
@@ -3594,7 +3647,7 @@ mod tests {
             "storages":[{"storage_id":"s","size_bytes":9600}],"model_runner":{"kernel_block_sizes":[4]},
             "tensor_allocations":[{"layers":["a"],"layer_stride":96,"block_stride":96,"offset":0,"storage_id":"s","size":9600}]});
         let groups = [group];
-        check_scheduler_groups(&groups, &scheduler).unwrap();
+        check_scheduler_groups(&groups, &scheduler, false).unwrap();
         let measured = [
             json!({"block_size_tokens":8,"layer_names":["a"],"layer_specs":{"a":{"tokens_per_state":2,"page_size_bytes":96}}}),
         ];
@@ -3652,7 +3705,7 @@ mod tests {
             assert!(check_raw_geometry(&bad, &measured).is_err(), "{path}");
         }
         scheduler["groups"][0]["block_size_tokens"] = json!(16);
-        assert!(check_scheduler_groups(&groups, &scheduler).is_err());
+        assert!(check_scheduler_groups(&groups, &scheduler, false).is_err());
         worker["num_blocks"] = json!(200);
         assert!(check_tensor_blocks(&json!({"cache": worker}), &measured, None).is_err());
         assert!(

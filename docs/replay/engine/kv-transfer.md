@@ -235,6 +235,13 @@ logged at start and a reading of the connector code, checked against that sum
 and the descriptor counts. The evidence folder
 [`nixl-pd-transfer-bytes-20261115`](../../../benchmarks/evidence/nixl-pd-transfer-bytes-20261115/README.md)
 holds the numbers and the reading.
+For vLLM 0.35.0, grouped P/D keeps the one-token Mamba backoff and
+transfers the ring's one state block. Use the same TP and cache geometry on
+both ranks and leave NIXL `mamba_checkpoint_backoff` disabled. The probe
+imports connector widths for contiguous whole block rows with an audited
+NIXL source map and DS Mamba state. It leaves widths unset for split kernel
+rows or unsupported state layouts.
+
 A later run on vLLM 0.33.0 measured the bytes of each group with a log of the
 connector. They equal the values of vLLM 0.32.0. The evidence folder
 [`nixl-pd-transfer-bytes-20261117`](https://github.com/ai-dynamo/aisim/blob/e347f817d4921f99010298cd9a0a63a4d395c092/benchmarks/evidence/nixl-pd-transfer-bytes-20261117/README.md)

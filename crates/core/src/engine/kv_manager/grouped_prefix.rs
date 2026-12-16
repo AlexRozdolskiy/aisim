@@ -54,6 +54,7 @@ pub(crate) enum VllmRuleVersion {
     V0_31_0,
     V0_32_0,
     V0_33_0,
+    V0_35_0,
 }
 
 impl VllmRuleVersion {
@@ -62,8 +63,13 @@ impl VllmRuleVersion {
             "0.31.0" => Some(Self::V0_31_0),
             "0.32.0" => Some(Self::V0_32_0),
             "0.33.0" => Some(Self::V0_33_0),
+            "0.35.0" => Some(Self::V0_35_0),
             _ => None,
         }
+    }
+
+    pub(crate) fn requires_unit_prefill_interval(self) -> bool {
+        matches!(self, Self::V0_33_0 | Self::V0_35_0)
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -71,6 +77,7 @@ impl VllmRuleVersion {
             Self::V0_31_0 => "0.31.0",
             Self::V0_32_0 => "0.32.0",
             Self::V0_33_0 => "0.33.0",
+            Self::V0_35_0 => "0.35.0",
         }
     }
 }
@@ -339,7 +346,7 @@ impl GroupedPrefixRules {
                 );
                 None
             }
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => {
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
                 ensure!(
                     checkpoints.iter().all(|(blocks, _)| blocks.is_some()),
                     "kv_cache_groups with vllm_version={} require prefill_checkpoint_blocks on every prefix-cacheable state group; set the field (0 or 1) on each such group",

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
-# Modified grouped handoff validation follows vLLM's NIXL handshake at v0.31.0, v0.32.0 and v0.33.0.
+# Modified grouped handoff validation follows vLLM's NIXL handshake at v0.31.0, v0.32.0, v0.33.0 and v0.35.0.
 # https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
 # https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
 # https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
@@ -1914,16 +1914,13 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 if engine.nextn or engine.speculation is not None:
                     raise ValueError("grouped FPM cache supports only vLLM without speculative decoding")
                 cache = worker.kv_cache
-                # vLLM 0.33.0 holds prefills at attention DP size 1 too, with prefix caching on or off. A prefill or
-                # decode rank gets the P/D text first, as the Rust gate gives it, whose remedy holds with prefix
-                # caching off too.
-                if (
-                    pd_pair
-                    and role != "aggregated"
-                    and backend_version == "0.33.0"
+                # These releases also throttle prefills at attention DP size 1.
+                interval_unsupported = (
+                    backend_version in GROUPED_UNIT_INTERVAL_VERSIONS
                     and worker.scheduler.prefill_schedule_interval != 1
-                ):
-                    raise ValueError(GROUPED_PD_INTERVAL_TEXT)
+                )
+                if pd_pair and role != "aggregated" and interval_unsupported:
+                    raise ValueError(GROUPED_PD_INTERVAL_TEXT.format(version=backend_version))
                 if cache.prefix_caching:
                     grouped_prefix_caching_requirements(
                         deployment,
@@ -1933,10 +1930,11 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                         max_batched_tokens=worker.scheduler.max_batched_tokens,
                         pd_rank=pd_pair and role != "aggregated",
                     )
-                    if backend_version == "0.33.0" and worker.scheduler.prefill_schedule_interval != 1:
+                    if interval_unsupported:
                         raise ValueError(
-                            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 "
-                            "holds prefills at attention DP size 1 too, and replay does not model that"
+                            f"grouped prefix caching on vLLM {backend_version} requires prefill_schedule_interval=1; "
+                            f"vLLM {backend_version} holds prefills at attention DP size 1 too, "
+                            "and replay does not model that"
                         )
                 if cache.host_offload is not None or cache.g3_offload is not None:
                     raise ValueError("grouped FPM cache supports only HBM; host and G3 offload are unsupported")
@@ -1985,7 +1983,7 @@ def require_runtime_version(memory, *, backend_version: str | None, feature: str
 
 
 # The vLLM versions whose grouped prefix-caching rules the Rust rule table holds.
-GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
+GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0", "0.35.0")
 
 
 class GroupedTransferUnsupported(ValueError):
@@ -2038,7 +2036,7 @@ def grouped_prefix_caching_requirements(
     if memory is None or memory.enable_prefix_caching is not True or memory.hash_block_size_tokens is None:
         raise GroupedPrefixEvidenceError(f"grouped FPM cache requires {field}=false for cold replay")
     if backend_version not in GROUPED_PREFIX_CACHING_VERSIONS:
-        raise ValueError("grouped FPM cache prefix caching is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only")
+        raise ValueError("grouped FPM cache prefix caching is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only")
     if any(group.prefix_cacheable is None for group in groups):
         raise GroupedPrefixEvidenceError(
             "grouped FPM cache prefix caching requires every cache group to declare prefix_cacheable; "
@@ -2096,10 +2094,11 @@ def grouped_prefix_caching_requirements(
     return hash_block
 
 
-GROUPED_PD_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
-GROUPED_PD_VERSION_TEXT = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
+GROUPED_PD_VERSIONS = ("0.31.0", "0.32.0", "0.33.0", "0.35.0")
+GROUPED_PD_VERSION_TEXT = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only"
+GROUPED_UNIT_INTERVAL_VERSIONS = ("0.33.0", "0.35.0")
 GROUPED_PD_INTERVAL_TEXT = (
-    "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
+    "grouped FPM cache P/D on vLLM {version} requires prefill_schedule_interval=1; vLLM {version} holds prefills at "
     "attention DP size 1 too, and replay does not model that"
 )
 GROUPED_PD_REPLAY_WINDOW_TEXT = (

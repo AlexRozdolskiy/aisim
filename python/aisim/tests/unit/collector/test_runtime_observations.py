@@ -769,6 +769,9 @@ def observation_fixture(
                 # The layer-strided control of the attention layout records the runner of gpu_model_runner.py.
                 runtime_sources["vllm/v1/worker/gpu_model_runner.py"] = "e" * 64
     manifest["runtime"]["source_files"] = runtime_sources
+    if version == "0.35.0":
+        release = Path(legacy.__file__).with_name("vllm-0.35.0.json")
+        manifest["runtime"] = json.loads(release.read_text())["runtime"]
     path.write_text(json.dumps(manifest))
     bundle = load_instrumentation(path)
     model = root / "model.json"
@@ -3013,6 +3016,106 @@ def test_mamba_hybrid_observations_import_state_groups(tmp_path):
     assert result["resources"]["runtime_memory"]["kv_cache_bytes"] == 9 * 16_384
 
 
+@pytest.mark.parametrize("retention,permuted", [(None, False), (None, True), (0, False)])
+def test_v035_grouped_probe_import(tmp_path, retention, permuted):
+    path, launches = observation_fixture(tmp_path, layout="block_outer_short", version="0.35.0", dense=True)
+
+    def release_record(record):
+        cache = record["cache"]
+        options = {
+            "mamba_cache_mode": cache["prefix_caching"]["mamba_cache_mode"],
+            "prefix_cache_retention_interval": retention,
+            "enable_mamba_shared_prefix_checkpoint": False,
+            "enable_extensible_kv_cache": False,
+            "prefill_schedule_interval": 1,
+        }
+        cache["release_options"] = options
+        record["resolved_config"]["cache_config"].update(options)
+        _add_startup_blocks(record)
+        raw = record["raw_cache_config"]
+        for group, entry in zip(cache["groups"], raw["groups"], strict=True):
+            names = group["layer_names"]
+            state = group.get("state")
+            if state:
+                manager, kind = legacy._MAMBA_MANAGER, "MambaSpec"
+                params = {
+                    "enable_prefix_caching": True,
+                    **{
+                        key: state[key]
+                        for key in (
+                            "num_speculative_blocks",
+                            "num_prefill_checkpoint_blocks",
+                            "prefill_checkpoint_alignment",
+                        )
+                    },
+                }
+            else:
+                manager, kind, params = legacy._FULL_MANAGER, "AttentionSpec", {}
+                # v0.35.0 retains the worker's per-layer specs on the scheduler.
+                if record["kind"] == "scheduler":
+                    group["layer_specs"] = {
+                        name: dict(
+                            group["layer_specs"][name], page_size_bytes=4096 if name.startswith("attn.") else 1024
+                        )
+                        for name in names
+                    }
+                group.update(spec_type=legacy._UNIFORM_SPEC, spec_page_size_bytes=10_240, dtype=None)
+            if state:
+                group.update(spec_type=legacy._MAMBA_SPEC, spec_page_size_bytes=5120)
+            group.update(manager_type=manager, manager_prefix_cacheable=True)
+            for name, original in group["layer_specs"].items():
+                group["layer_specs"][name] = dict(original, spec_type=legacy._SPEC_MODULE + kind)
+            entry.clear()
+            entry.update(
+                layer_names=names,
+                manager_type=manager,
+                manager_prefix_cacheable=True,
+                manager_params=params,
+                block_size=group["block_size_tokens"],
+                layer_specs={
+                    name: dict(
+                        spec,
+                        block_size=group["block_size_tokens"],
+                        **({key: state[key] for key in ("shapes", "dtypes")} if state else {}),
+                    )
+                    for name, spec in group["layer_specs"].items()
+                },
+            )
+        if record["kind"] == "worker":
+            if permuted:
+                cache["layer_tensors"]["attn.0"][0].update(shape=[10, 2, 64, 16], stride_bytes=[10_240, 32, 64, 2])
+            cache["nixl_transfer"] = {
+                "source_files": legacy.NIXL_035_SOURCE_HASHES,
+                "conv_state_layout": "DS",
+                "conv_shape": [4, 100],
+                "state_bytes": [800, 4096],
+            }
+
+    _mutate(path, release_record, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if retention == 0:
+        assert result["status"] == "incomplete"
+        assert "requires dense checkpoint retention" in str(result["diagnostics"])
+    else:
+        assert result["status"] == "complete", result["diagnostics"]
+        resources = result["resources"]
+        assert resources["runtime_memory"]["runtime_framework_version"] == "0.35.0"
+        assert [group["kind"] for group in resources["cache_groups"]] == ["attention", "state", "state"]
+        if permuted:
+            assert all("transfer_bytes_per_block" not in group for group in resources["cache_groups"])
+        else:
+            assert [group["transfer_bytes_per_block"] for group in resources["cache_groups"]] == [10_240, 9792, 4896]
+            from aisim import _runtime
+
+            memory = resources["runtime_memory"]
+            _runtime.GroupedPdObservation(
+                "prefill",
+                (memory["provenance"], None, "auto"),
+                tp_size=2,
+                groups=json.dumps(resources["cache_groups"]),
+            )
+
+
 def _add_startup_blocks(record):
     for group in record["cache"]["groups"]:
         state = group.get("state", {})
@@ -3869,7 +3972,7 @@ def test_import_keeps_plain_records_of_a_patch_release(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "version", ["0.26.0", "0.28.1", "0.31.0", "0.34.0", "0.35.0", "0.33.0rc1", "0.33.0.dev1", "0.33.0+custom"]
+    "version", ["0.26.0", "0.28.1", "0.31.0", "0.34.0", "0.35.1", "0.33.0rc1", "0.33.0.dev1", "0.33.0+custom"]
 )
 def test_import_refuses_unaudited_runtime_even_when_bundle_and_launch_agree(tmp_path, version):
     path, launches = observation_fixture(tmp_path, version=version)

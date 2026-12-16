@@ -109,7 +109,7 @@ note = "Kimi K3 and DeepSeek V4 state in G1, aggregated and P/D; prefix reuse re
 name = "Grouped FPM cache"
 doc = "replay/engine/kv-cache.md#other-cache-modes"
 cells = ["limited", "not_supported", "not_supported"]
-note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 0.31.0, 0.32.0 and 0.33.0 with equal TP, identical groups and per-group connector bytes. vLLM 0.33.0 requires prefill_schedule_interval=1 on both roles with prefix caching on or off. An attention group with sliding_window and prefix_cacheable: false supports only aggregated replay with prefix caching off."
+note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 with equal TP, identical groups and per-group connector bytes. vLLM 0.33.0 and 0.35.0 require prefill_schedule_interval=1 on both roles with prefix caching on or off. An attention group with sliding_window and prefix_cacheable: false supports only aggregated replay with prefix caching off."
 
 [[sections.rows]]
 name = "Frontend tokenization cost"

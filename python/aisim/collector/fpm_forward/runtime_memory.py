@@ -30,10 +30,13 @@ from .runtime.fpm_memory_observer import (
     _ATTENTION_SPEC,
     _FULL_MANAGER,
     _LEGACY_SPECS,
+    _MAMBA_MANAGER,
     _MAMBA_SPEC,
+    _RING_MANAGER,
     _SPEC_MODULE,
     _UNIFORM_SPEC,
     _WINDOW_SPECS,
+    GROUPED_CACHE_RELEASE,
     MEMORY_SUPPORTED_VERSIONS,
     SCHEMA_NAME,
     SCHEMA_VERSION,
@@ -619,7 +622,7 @@ def _scheduler_copy(group: dict[str, Any]) -> dict[str, Any]:
     without its kind and layer classes.
     """
     expected = {key: value for key, value in group.items() if key not in {"kind", "layer_classes"}}
-    if _uniform(group):
+    if _uniform(group) and "manager_type" not in group:
         names, specs = group.get("layer_names"), group.get("layer_specs")
         first = (
             specs.get(names[0])
@@ -673,7 +676,8 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
     A vLLM 0.33.0 probe record keeps each layer's spec in ``layer_specs``; other records have none.
     """
     spec = group.get("spec_type")
-    if spec not in _SPEC_TYPES:
+    allowed = _SPEC_TYPES | {_ATTENTION_SPEC} if "manager_type" in group else _SPEC_TYPES
+    if spec not in allowed:
         raise ValueError(f"unsupported runtime cache spec: {spec!r}")
     uniform = spec == _UNIFORM_SPEC
     specs = group.get("layer_specs")
@@ -692,7 +696,8 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
             or (
                 hybrid
                 and item.get("spec_type") == _SPEC_MODULE + "MLAAttentionSpec"
-                and item.get("cache_role") not in ("SPARSE", "INDEXER")
+                and item.get("cache_role")
+                not in (("SPARSE", "INDEXER", None) if "manager_type" in group else ("SPARSE", "INDEXER"))
             )
             for item in specs.values()
         )
@@ -702,7 +707,7 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
         return [spec]
     classes = sorted({item.get("spec_type") for item in specs.values()}, key=str)
     for value in classes:
-        if value not in _SPEC_TYPES or value == _UNIFORM_SPEC:
+        if value not in allowed or value == _UNIFORM_SPEC:
             raise ValueError(f"unsupported runtime cache spec: {value!r}")
     return classes
 
@@ -746,12 +751,20 @@ def _normalized_groups(
         kind, spec = group.get("kind"), group.get("spec_type")
         if kind not in {"attention", "convolution", "state"}:
             raise ValueError(f"runtime cache group kind is unsupported: {kind!r} ({spec})")
-        if backend_version == "0.35.0":
-            # AttentionSpec alone no longer identifies retention. Verify the worker and
-            # scheduler agreed on the audited manager before accepting a full-history group.
-            if hybrid or kind != "attention" or spec != _ATTENTION_SPEC or group.get("manager_type") != _FULL_MANAGER:
-                raise ValueError("vLLM 0.35.0 requires full-attention cache manager and spec evidence")
-            spec_classes = [spec]
+        if backend_version == GROUPED_CACHE_RELEASE:
+            manager = group.get("manager_type")
+            spec_classes = _spec_classes(group, names, hybrid)
+            allowed = {
+                (_FULL_MANAGER, "attention"): {_ATTENTION_SPEC, _SPEC_MODULE + "MLAAttentionSpec"},
+                (_MAMBA_MANAGER, "state"): {_MAMBA_SPEC},
+                (_RING_MANAGER, "state"): {_ATTENTION_SPEC},
+            }
+            if not set(spec_classes) <= allowed.get((manager, kind), set()) or (
+                not hybrid and (manager != _FULL_MANAGER or spec != _ATTENTION_SPEC)
+            ):
+                raise ValueError("vLLM 0.35.0 requires audited cache manager and spec evidence")
+            if hybrid and group.get("manager_prefix_cacheable") is not (manager != _RING_MANAGER):
+                raise ValueError("vLLM 0.35.0 cacheability contradicts the cache manager")
         else:
             spec_classes = _spec_classes(group, names, hybrid)
             # The shared class table gives the kind; Inkling convolution layers use a sliding-window spec.
@@ -865,7 +878,9 @@ def _normalized_groups(
         # never takes part (:998-1000), and a SlidingWindowMLASpec takes part unless it replays a bounded window
         # (:1027-1029), which no record holds, so the marker of such a group stays out. Only a vLLM 0.33.0 record
         # gets the marker.
-        if hybrid and _SPEC_MODULE + "SlidingWindowMLASpec" not in spec_classes:
+        if hybrid and backend_version == GROUPED_CACHE_RELEASE:
+            normalized["prefix_cacheable"] = group["manager_prefix_cacheable"]
+        elif hybrid and _SPEC_MODULE + "SlidingWindowMLASpec" not in spec_classes:
             normalized["prefix_cacheable"] = not any(value in _NO_PREFIX_CACHING_SPECS for value in spec_classes)
         groups.append(normalized)
     return groups

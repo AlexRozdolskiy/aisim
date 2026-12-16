@@ -339,7 +339,7 @@ _PD_MARKERS = (
     "set both on each cache group of the profile, with the transfer_bytes_per_block from evidence for each group, "
     "for the deployment's vLLM version"
 )
-_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
+_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only"
 _PD_INTERVAL = (
     "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
     "attention DP size 1 too, and replay does not model that"
@@ -2628,7 +2628,7 @@ def test_grouped_prediction_whose_roles_do_not_fit_its_mode_keeps_the_role_error
         assert _PD_REPLAY_WINDOW not in str(refused.value), (mode, role)
 
 
-@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0", "0.35.0"])
 def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, version):
     profile, root = grouped_case
     profile = _with_transfer_markers(_with_state_group(profile, blocks_per_request=1), version=version)
@@ -5736,7 +5736,7 @@ def _prefix_search(profile, root, version):
         ),
         ("vllm_0320", None),
         ("vllm_0330", None),
-        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"),
+        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only"),
         ("unequal_pages", "requires equal page_size_bytes across cache groups"),
         (
             "other_unit",
@@ -5997,8 +5997,7 @@ def test_grouped_plan_without_the_probe_hash_block_stays_cold(grouped_case, tmp_
 
 @pytest.mark.parametrize("version", ["0.30.0", "0.25.1"])
 def test_grouped_plan_on_an_unmodeled_vllm_version_stays_cold(grouped_case, tmp_path, monkeypatch, version):
-    # Replay models grouped prefix caching for vLLM 0.31.0, 0.32.0 and 0.33.0 only, so a hand-made profile of another
-    # version with evidence and markers plans the cold replay that it planned before.
+    # A profile from an unmodeled release plans cold replay even with prefix-caching evidence.
     profile, _root = grouped_case
     profile = _with_prefix_evidence(profile, version=version)
     plan, output = _plan_and_validate_weka(profile, tmp_path, monkeypatch, version=version, context_length=1024)
@@ -7907,7 +7906,7 @@ def _glm_shaped_profile(profile, version):
     return profile
 
 
-@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0", "0.35.0"])
 def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
     grouped_case, tmp_path, monkeypatch, supervised_child_budget, version
 ):

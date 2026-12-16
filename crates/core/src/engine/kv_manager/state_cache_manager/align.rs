@@ -84,9 +84,9 @@ impl StateAlignRules {
 
     pub(crate) fn partial_tail(self, prompt: usize) -> usize {
         let tokens = match self.layout {
-            Layout::Grouped(VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0) => {
-                prompt.saturating_sub(1)
-            }
+            Layout::Grouped(
+                VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0,
+            ) => prompt.saturating_sub(1),
             _ => prompt,
         };
         let tail = tokens / self.hash * self.hash;

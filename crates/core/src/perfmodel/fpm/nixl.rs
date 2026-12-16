@@ -2466,7 +2466,11 @@ impl NixlIdentity {
             "kind":g["kind"], "num_layers":g["layer_names"].as_array().map(Vec::len),
             "block_size_tokens":g["block_size_tokens"], "page_size_bytes":page,
             "sliding_window":g["sliding_window"], "blocks_per_request":g["state"]["blocks_per_request"],
-            "prefix_cacheable":version.filter(|v| v.split('+').next() == Some("0.33.0")).and_then(|_| layout::prefix_cacheable(g)),
+            "prefix_cacheable":match version.and_then(|v| v.split('+').next()) {
+                Some("0.33.0") => layout::prefix_cacheable(g),
+                Some("0.35.0") => g["manager_prefix_cacheable"].as_bool(),
+                _ => None,
+            },
             "prefill_checkpoint_blocks":g["state"]["num_prefill_checkpoint_blocks"],
             "prefill_checkpoint_alignment":g["state"]["prefill_checkpoint_alignment"],
         })).collect();

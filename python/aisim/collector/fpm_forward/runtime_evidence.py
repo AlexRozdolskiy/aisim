@@ -13,7 +13,14 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .runtime.fpm_memory_observer import _MAMBA_SPEC, _SPEC_MODULE, _UNIFORM_SPEC, _WINDOW_SPECS
+from .runtime.fpm_memory_observer import (
+    _MAMBA_MANAGER,
+    _MAMBA_SPEC,
+    _SPEC_MODULE,
+    _UNIFORM_SPEC,
+    _WINDOW_SPECS,
+    GROUPED_CACHE_RELEASE,
+)
 from .runtime_instrumentation import canonical_json
 
 
@@ -42,7 +49,10 @@ def validate_phase(
             else [worker for (rank, _), worker in sorted(workers.items()) if rank == record["dp_rank"]],
         )
     for _, record in (*sorted(schedulers.items()), *sorted(workers.items())):
-        _check_mamba_pages(record)
+        if record["runtime"]["version"] == GROUPED_CACHE_RELEASE:
+            _check_grouped_release_options(record)
+        else:
+            _check_mamba_pages(record)
 
 
 # hf_overrides is a launch argument with the default {} (vLLM 0.33.0 config/model.py:348, engine/arg_utils.py:1035),
@@ -225,6 +235,9 @@ def _check_raw_cache_config(record: dict[str, Any], workers: Sequence[dict[str, 
     for index, (entry, group) in enumerate(zip(groups, cache["groups"], strict=True)):
         if not isinstance(entry, dict):
             raise refuse(f"group {index} layer_names")
+        if record["runtime"]["version"] == GROUPED_CACHE_RELEASE:
+            _check_grouped_release_raw_group(entry, group, refuse)
+            continue
         for field, value in (
             ("layer_names", group["layer_names"]),
             ("spec_type", group["spec_type"]),
@@ -291,3 +304,70 @@ def _check_mamba_pages(record: dict[str, Any]) -> None:
             for spec in specs
         ):
             raise ValueError(f"Mamba layers of one cache group disagree on their page: {group['layer_names']}")
+
+
+def _check_grouped_release_raw_group(entry, group, refuse) -> None:
+    for field, expected in (
+        ("layer_names", group["layer_names"]),
+        ("manager_type", group["manager_type"]),
+        ("manager_prefix_cacheable", group["manager_prefix_cacheable"]),
+        ("block_size", group["block_size_tokens"]),
+    ):
+        if canonical_json(entry.get(field)) != canonical_json(expected):
+            raise refuse(field)
+    raw_specs = entry.get("layer_specs")
+    if not isinstance(raw_specs, dict) or set(raw_specs) != set(group["layer_names"]):
+        raise refuse("layer specs")
+    for name, spec in group["layer_specs"].items():
+        raw = raw_specs[name]
+        if (
+            not isinstance(raw, dict)
+            or raw.get("block_size") != group["block_size_tokens"]
+            or any(canonical_json(raw.get(key)) != canonical_json(value) for key, value in spec.items())
+        ):
+            raise refuse(f"layer spec {name}")
+    if group["manager_type"] == _MAMBA_MANAGER:
+        state = group["state"]
+        for name, spec in raw_specs.items():
+            if any(canonical_json(spec.get(key)) != canonical_json(state[key]) for key in ("shapes", "dtypes")):
+                raise refuse(f"Mamba state for {name}")
+        params = entry.get("manager_params")
+        if (
+            not isinstance(params, dict)
+            or params.get("enable_prefix_caching") is not (state["mamba_cache_mode"] == "align")
+            or any(
+                key not in params or canonical_json(params[key]) != canonical_json(state[key])
+                for key in ("num_speculative_blocks", "num_prefill_checkpoint_blocks", "prefill_checkpoint_alignment")
+            )
+        ):
+            raise refuse("Mamba manager parameters")
+
+
+def _check_grouped_release_options(record: dict[str, Any]) -> None:
+    options = record["cache"].get("release_options")
+    settings = record["resolved_config"]["cache_config"]
+    expected = {
+        "mamba_cache_mode",
+        "prefix_cache_retention_interval",
+        "enable_mamba_shared_prefix_checkpoint",
+        "enable_extensible_kv_cache",
+        "prefill_schedule_interval",
+    }
+    if (
+        not isinstance(options, dict)
+        or set(options) != expected
+        or any(key not in settings or canonical_json(settings[key]) != canonical_json(options[key]) for key in expected)
+    ):
+        raise ValueError("vLLM 0.35.0 grouped evidence requires complete resolved cache and scheduler options")
+    if (
+        options["enable_mamba_shared_prefix_checkpoint"] is not False
+        or options["enable_extensible_kv_cache"] is not False
+        or canonical_json(options["prefill_schedule_interval"]) != "1"
+    ):
+        raise ValueError("unsupported vLLM 0.35.0 grouped cache or scheduler options")
+    if (
+        settings["enable_prefix_caching"]
+        and options["mamba_cache_mode"] == "align"
+        and options["prefix_cache_retention_interval"] is not None
+    ):
+        raise ValueError("vLLM 0.35.0 grouped Mamba prefix replay requires dense checkpoint retention")

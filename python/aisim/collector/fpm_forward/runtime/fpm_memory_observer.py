@@ -74,8 +74,10 @@ SCHEMA_NAME = "aisimulate_fpm_runtime_memory"
 SCHEMA_VERSION = 1
 MEMORY_SUPPORTED_VERSIONS = ("0.27.0", "0.32.0", "0.33.0", "0.35.0")
 EXECUTION_SUPPORTED_VERSIONS = ("0.27.0", "0.28.0", "0.32.0", "0.33.0", "0.35.0")
-# The one vLLM version whose probe records carry the hybrid cache evidence. The probe compares the exact string.
 HYBRID_EVIDENCE_VERSION = "0.33.0"
+GROUPED_CACHE_RELEASE = "0.35.0"
+GROUPED_CACHE_REVISION = "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
+HYBRID_EVIDENCE_VERSIONS = (HYBRID_EVIDENCE_VERSION, GROUPED_CACHE_RELEASE)
 # Audited release to {path relative to the installation root: SHA-256}. Made by vllm_source_manifest.py.
 SOURCE_MANIFESTS: dict[str, dict[str, str]] = {
     "0.32.0": {
@@ -171,6 +173,19 @@ NIXL_TRANSFER_SOURCE_HASHES = {
     "vllm/model_executor/layers/mamba/mamba_utils.py": "9fddeca9fe0ebdde3ca718d11d31aaba68a09eba8ce2d2ea9c7c922f16f02439",  # noqa: E501
     "vllm/envs.py": "a9f665c49da1d8852c19a192f5d5848f0e38f4f56c76b5fafe0c17398945b357",
     **{path: SOURCE_MANIFESTS["0.33.0"][path] for path in ("vllm/v1/worker/utils.py", "vllm/v1/kv_cache_interface.py")},
+}
+
+NIXL_035_SOURCE_HASHES = {
+    _NIXL_V1 + "nixl/base_scheduler.py": "d8ab5b4f52317fc3b6f1a9b3170b4116a6a81fc01c1cb3e979eac2123226729d",
+    _NIXL_V1 + "nixl/base_worker.py": "2b513ba6cc4f21f8e94ab8b76ba89837402dfd8da4fde116af3c015079c2cb0a",
+    _NIXL_V1 + "nixl/connector.py": "20acec5b58c28cf96bd62a8297fe4aa1e05421c7c171de8de0ff61f641203f32",
+    _NIXL_V1 + "nixl/pull_scheduler.py": "02b2179346073444fb9af5463c8444f647eb9e434f7d02318e230302c2eb4a11",
+    _NIXL_V1 + "nixl/pull_worker.py": "252ab7040b028ae37f526e7ebe8c76bbedcc46fa676351a9595b0312023aeb2c",
+    _NIXL_V1 + "nixl/tp_mapping.py": "92c04bd9818eb6e88becdc5ab4e5e4b9f0a947922a249124f31846b65f0261f6",
+    _NIXL_V1 + "nixl/utils.py": "626cd8f969696ac33623cfdf37d6ab0a32d4fc1b6cb982cccfc5e7226ef264a8",
+    _NIXL_V1 + "ssm_conv_transfer_utils.py": "929b56759670a019d4e2b0daf5a76a28c35232f124ae337d4e0cb35ea95f8299",
+    "vllm/model_executor/layers/mamba/mamba_utils.py": "983b052772469ed8b3264db8ed823f17675ebf94ae14384e9b17957e33d6f24f",  # noqa: E501
+    "vllm/envs.py": "991a87d8b37aa28be30925be2aa3300119ce2c2da09ff5c17b658d3beb1ce605",
 }
 
 _SOURCE_PROBLEMS: dict[str, str | None] = {}
@@ -289,7 +304,10 @@ def _runtime_source(payload: dict, pinned: dict, version: str) -> None:
 RESULTS_DIR = Path("/results")
 _SPEC_MODULE = "vllm.v1.kv_cache_interface."
 _ATTENTION_SPEC = _SPEC_MODULE + "AttentionSpec"
-_FULL_MANAGER = "vllm.v1.core.single_type_kv_cache_manager.FullAttentionManager"
+_MANAGER_MODULE = "vllm.v1.core.single_type_kv_cache_manager."
+_FULL_MANAGER = _MANAGER_MODULE + "FullAttentionManager"
+_MAMBA_MANAGER = _MANAGER_MODULE + "MambaManager"
+_RING_MANAGER = _MANAGER_MODULE + "CircularBufferManager"
 _UNIFORM_SPEC = _SPEC_MODULE + "UniformTypeKVCacheSpecs"
 _MAMBA_SPEC = _SPEC_MODULE + "MambaSpec"
 _CONV_CLASS = "vllm.models.inkling.nvidia.sconv_swa_attn.InklingConvState"
@@ -901,6 +919,61 @@ def _full_attention_group(group: Any, names: list[str]) -> dict[str, Any]:
     }
 
 
+def _grouped_release_group(group: Any, names: list[str], vllm_config: Any) -> dict[str, Any]:
+    """Map an audited v0.35.0 manager policy and its per-layer specs."""
+    manager = f"{group.manager_cls.__module__}.{group.manager_cls.__qualname__}"
+    specs = group.kv_cache_specs
+    block = _positive(group.block_size, "cache block size")
+    if list(specs) != names or any(spec.block_size != block for spec in specs.values()):
+        raise ValueError("cache group and layer specs disagree")
+    layer_specs = {name: _layer_spec(spec) for name, spec in specs.items()}
+    spec_type = _shared([spec["spec_type"] for spec in layer_specs.values()], "spec type")
+    if group.host_resident or not group.enable_kv_transfer:
+        raise ValueError("grouped cache requires transferable device groups")
+    if manager == _FULL_MANAGER and spec_type in {_ATTENTION_SPEC, _SPEC_MODULE + "MLAAttentionSpec"}:
+        kind = "attention"
+    elif (manager, spec_type) in {(_MAMBA_MANAGER, _MAMBA_SPEC), (_RING_MANAGER, _ATTENTION_SPEC)}:
+        kind = "state"
+    else:
+        raise ValueError(f"unsupported vLLM 0.35.0 cache manager/spec pair: {manager}, {spec_type}")
+    first = next(iter(layer_specs.values()))
+    mixed_specs = any(spec != first for spec in layer_specs.values())
+    if mixed_specs and kind == "state":
+        raise ValueError("vLLM 0.35.0 grouped probe requires homogeneous state specs")
+    result = {
+        "layer_names": names,
+        "spec_type": _UNIFORM_SPEC if mixed_specs else spec_type,
+        "manager_type": manager,
+        "block_size_tokens": block,
+        "spec_page_size_bytes": group.page_size_bytes if mixed_specs else first["page_size_bytes"],
+        "sliding_window": None,
+        "dtype": None if mixed_specs else first["dtype"],
+        "kind": kind,
+        "layer_specs": layer_specs,
+        "manager_prefix_cacheable": group.prefix_cacheable,
+    }
+    if manager == _RING_MANAGER:
+        result["state"] = {"blocks_per_request": 1}
+    if manager == _MAMBA_MANAGER:
+        params = group.manager_config.params
+        result["state"] = {
+            "mamba_cache_mode": "align" if params.enable_prefix_caching else "none",
+            "num_speculative_blocks": params.num_speculative_blocks,
+            "num_prefill_checkpoint_blocks": params.num_prefill_checkpoint_blocks,
+            "prefill_checkpoint_alignment": params.prefill_checkpoint_alignment,
+            "blocks_per_request": 1 + params.num_speculative_blocks,
+            "startup_blocks_per_request": group.max_allocated_blocks_per_request(vllm_config),
+            **_shared(
+                [
+                    {key: _json_value(getattr(spec, key)) for key in ("shapes", "dtypes", "real_page_size_bytes")}
+                    for spec in specs.values()
+                ],
+                "state evidence",
+            ),
+        }
+    return result
+
+
 def cache_groups(
     cache_config: Any, *, hybrid_evidence: bool = False, vllm_config: Any = None, backend_version: str | None = None
 ) -> list[dict[str, Any]]:
@@ -933,8 +1006,11 @@ def cache_groups(
         if len(names) != len(set(names)) or all_names.intersection(names):
             raise ValueError("runtime cache group layer aliases are unsupported")
         all_names.update(names)
-        if backend_version == "0.35.0":
-            groups.append(_full_attention_group(group, names))
+        if backend_version == GROUPED_CACHE_RELEASE:
+            if hybrid_evidence:
+                groups.append(_grouped_release_group(group, names, vllm_config))
+            else:
+                groups.append(_full_attention_group(group, names))
             continue
         spec = group.kv_cache_spec
         spec_type = _class_name(spec)
@@ -1245,6 +1321,11 @@ def worker_memory(worker: Any, *, hybrid_evidence: bool = False, backend_version
     }
 
 
+def grouped_release_mamba_mode(groups: list[dict[str, Any]]) -> str:
+    modes = [group["state"]["mamba_cache_mode"] for group in groups if "mamba_cache_mode" in group.get("state", {})]
+    return _shared(modes, "Mamba cache mode") if modes else "none"
+
+
 def scheduler_memory(
     scheduler: Any, config: Any, *, hybrid_evidence: bool = False, backend_version: str | None = None
 ) -> dict[str, Any]:
@@ -1287,7 +1368,11 @@ def scheduler_memory(
         record.update(
             block_size=_json_value(getattr(scheduler, "block_size", None)),
             hash_block_size=_json_value(hash_block_size),
-            mamba_cache_mode=_json_value(getattr(cache, "mamba_cache_mode", None)),
+            mamba_cache_mode=(
+                grouped_release_mamba_mode(record["groups"])
+                if backend_version == GROUPED_CACHE_RELEASE
+                else _json_value(getattr(cache, "mamba_cache_mode", None))
+            ),
             # The engine core sets the startup capacity before it builds the scheduler (engine/core.py:352).
             kv_cache_size_tokens=_json_value(getattr(cache, "kv_cache_size_tokens", None)),
             kv_cache_max_concurrency=_json_value(getattr(cache, "kv_cache_max_concurrency", None)),

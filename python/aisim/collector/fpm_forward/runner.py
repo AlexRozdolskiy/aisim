@@ -1857,6 +1857,9 @@ def _cell_generator_overrides(
         workload_args = _FPM_VLLM_PREFILL_ARGS
         if k31_native_state:
             workload_args = (*workload_args, "--no-enable-prefix-caching")
+    if instrumentation is not None and instrumentation.manifest["runtime"]["version"] == "0.35.0":
+        # This grouped observer reads fixed allocations and dense Mamba checkpoints.
+        workload_args = (*workload_args, "--no-enable-extensible-kv-cache", "--prefix-cache-retention-interval=None")
     resolved_args = [*_FPM_VLLM_RUNTIME_ARGS, *workload_args, *model_args, *policy_args]
     has_benchmark_timeout = any(
         str(argument) == "--benchmark-timeout" or str(argument).startswith("--benchmark-timeout=")

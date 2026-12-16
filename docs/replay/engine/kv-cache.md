@@ -1296,6 +1296,12 @@ full-state scratch count.
 - **Observed Mamba pools.** An FPM profile with `cache_layout: mamba_align`
   supplies the shared pool and state reservations for aggregated vLLM; see
   [memory accounting](../../perf-model/memory.md#observed-mamba-align-pools).
+- For vLLM 0.35.0, the probe reads cache retention from each group's manager.
+  Warm Mamba replay requires dense checkpoint retention
+  (`prefix_cache_retention_interval=None`). The default sparse retention and
+  shared partial checkpoints require separate rules. Use
+  `scheduler.prefill_schedule_interval: 1`.
+
 - **Grouped caches.** Some whole-forward (FPM) profiles describe several KV
   groups, such as sliding-window and full attention, sharing one byte budget.
   Replay then allocates each group separately. A `state` group holds a fixed
@@ -1336,7 +1342,7 @@ full-state scratch count.
   Grouped caches run with prefix caching on only under these conditions,
   which prediction, recommendation and planning check. Planning tests the
   vLLM version of the evidence, as the next paragraph says. The profile
-  deployment's `backend_version` is `0.31.0`, `0.32.0` or `0.33.0`, and its
+  deployment's `backend_version` is `0.31.0`, `0.32.0`, `0.33.0`, or `0.35.0`, and its
   runtime memory records `enable_prefix_caching: true` and
   `hash_block_size_tokens`.
   Every group declares `prefix_cacheable`. A `convolution` group has
