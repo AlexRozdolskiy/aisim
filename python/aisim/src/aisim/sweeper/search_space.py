@@ -529,8 +529,13 @@ def _capacity_version(search_space, role: str, requested: str | None) -> str | N
     # Packed roots need not include the policy that validated the alias.
     # Ordinary estimators still resolve the request under their own policy.
     if requested in ("current", "previous", "next"):
+        # A mixed search may retain the alias for an ordinary aggregate.
+        # A fixed or polynomial P/D role sizes memory at its peer's release.
+        fixed = role in ("prefill", "decode") and getattr(search_space, f"{role}_timing_model") is not None
+        if fixed:
+            role = "decode" if role == "prefill" else "prefill"
         snapshot = search_space.state_snapshot_role(role)
-        if snapshot is not None and snapshot.packed_root is not None:
+        if snapshot is not None and (fixed or snapshot.packed_root is not None):
             saved = snapshot.identity.get("backend_version")
             if saved not in (None, "unknown"):
                 return saved

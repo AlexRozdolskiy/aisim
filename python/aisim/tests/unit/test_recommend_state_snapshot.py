@@ -914,13 +914,7 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
         _space(raw)
 
 
-@pytest.mark.parametrize(
-    ("release", "expected", "unversioned_prefill"),
-    [("0.32.0", 8192, False), ("0.26.0", 2048, False), ("0.26.0", 2048, True)],
-)
-def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
-    tmp_path, release, expected, unversioned_prefill
-):
+def _gemma_decode_request(tmp_path, release):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     # Gemma 4 has release-dependent cache geometry. Fixed prefill contributes
@@ -962,8 +956,23 @@ def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
     workers["decode"]["timing"].update(
         estimation_mode="fpm_regression", fallback_policy="deny", systems_paths=[str(hardware)]
     )
+    return raw, hardware
+
+
+@pytest.mark.parametrize(
+    ("release", "expected", "unversioned_prefill"),
+    [("0.32.0", 8192, False), ("0.26.0", 2048, False), ("0.26.0", 2048, True)],
+)
+def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
+    tmp_path, release, expected, unversioned_prefill
+):
+    raw, hardware = _gemma_decode_request(tmp_path, release)
+    engine = raw["engine"]
+    workers = engine["workers"]
     if unversioned_prefill:
-        prefill = _planner("prefill", kinds=("prefill",), model=name, system=_SYSTEM, tp=1, pp=1, attention_dp=1)
+        prefill = _planner(
+            "prefill", kinds=("prefill",), model=engine["model"], system=_SYSTEM, tp=1, pp=1, attention_dp=1
+        )
         path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
         workers["prefill"]["timing"] = {
             "estimation_mode": "fpm_regression",
@@ -988,6 +997,54 @@ def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
         for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
             assert args["kv_transfer_bytes_per_token"] == expected
             assert args["kv_cache_bytes_per_token"] == expected
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    release = "0.26.0"
+    raw, _ = _gemma_decode_request(tmp_path, release)
+    engine = raw["engine"]
+    # The engine policy would select a newer release than the decode snapshot.
+    root = tmp_path / "engine"
+    root.mkdir()
+    for entry in Path(default_systems_path()).iterdir():
+        if entry.name != "query_versions.yaml":
+            (root / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    policy = {"defaults": {"vllm": {"current": "0.32.0", "previous": release}}}
+    (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    engine.update(context_length=512, systems_paths=[str(root)])
+    raw["traffic"]["source"]["input_tokens"] = 384
+    workers = engine["workers"]
+    if timing == "polynomial":
+        workers["prefill"]["timing"] = {"type": "polynomial"}
+    for worker in workers.values():
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+    # At this fraction the wrong release leaves too little KV for a single input.
+    workers["prefill"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.03002}}
+    workers["decode"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+
+    blocks = []
+    for version in (release, "current"):
+        engine["backend_version"] = version
+        prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        blocks.append(deployment.prefill_engine_args["num_gpu_blocks"])
+        assert _replay(prediction).metrics["completed_requests"] == 8
+        recommendation = deepcopy(raw)
+        for worker in recommendation["engine"]["workers"].values():
+            worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        assert _planner_run(recommendation).counts.feasible == 1
+
+        # An ordinary aggregate keeps its own alias in a mixed search.
+        mixed = recommendation["engine"]
+        mixed["mode"] = {"choices": ["aggregated", "disaggregated"]}
+        mixed["workers"]["aggregated"] = {"parallelism": deepcopy(_DECODE_SHAPE)}
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(recommendation))
+        assert config.search_space.requested_backend_version("vllm") == version
+        assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
+    assert blocks[1] == blocks[0]
 
 
 def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):

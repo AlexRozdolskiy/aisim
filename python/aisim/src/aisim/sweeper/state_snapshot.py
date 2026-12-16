@@ -746,9 +746,10 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     roots=_SYSTEMS_ROOTS.validate_python(role_roots) if role_roots is not None else None,
                     role=snapshot.role,
                 )
-            # A non-snapshot estimator must resolve the alias under its own
-            # policy. resolve_candidate already checks that both releases agree.
-            if _active_roles(value) - {snapshot.role for snapshot in snapshots}:
+            # Fixed and polynomial peers size memory at the validated release.
+            # Ordinary estimators and AFD pools still check their own policies.
+            peers = _active_roles(value) - {snapshot.role for snapshot in snapshots}
+            if any(value.get(f"{role}_timing_model") is None for role in peers):
                 version = current
         elif current is not None and current != version:
             raise _conflict(owner, "engine.backend_version", current, version)

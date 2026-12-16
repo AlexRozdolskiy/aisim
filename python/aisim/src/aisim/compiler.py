@@ -1331,6 +1331,9 @@ def _worker_engine_args(
         payload["timing_model"] = {"type": "polynomial"}
     if worker.timing.type != "default":
         if capacity.type == "default" and cache.state_cache is None:
+            # Fixed and polynomial timing have no estimator to pin this release.
+            if engine.backend_version is not None:
+                payload["aic_backend_version"] = _kv_geometry_version(engine)
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
