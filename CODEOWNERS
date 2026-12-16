@@ -214,6 +214,7 @@
 /tests/test_traffic.py                                 @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/Cargo.toml                                @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/perfmodel/                                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
+/crates/core/src/fleet/                                @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/lib.rs                                @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/engine/                               @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/src/replay/                               @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain

@@ -334,6 +334,8 @@ shared:
     owners: [sweeper, maintainers]
   - glob: tests/test_recommend_tokenization.py
     owners: [sweeper, maintainers]
+  - glob: crates/core/src/fleet/
+    owners: [replay, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]
   - glob: crates/core/examples/
