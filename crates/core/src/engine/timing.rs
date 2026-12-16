@@ -1253,8 +1253,8 @@ pub struct MixedPassMs {
 
 /// The prefill one attention-DP rank computes in a forward pass.
 ///
-/// Providers read it; fields may be added, so it is not built by literal
-/// outside this crate.
+/// Schedulers build it with [`Self::new`] and providers read it. Fields may
+/// be added, so it is not built by literal outside this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PrefillWork {
@@ -1267,11 +1267,18 @@ pub struct PrefillWork {
     pub requests: Vec<(usize, usize, usize)>,
 }
 
+impl PrefillWork {
+    /// Describe a prefill batch with its exact totals and per-request shapes.
+    pub fn new(totals: PrefillTotals, requests: Vec<(usize, usize, usize)>) -> Self {
+        Self { totals, requests }
+    }
+}
+
 /// The decode batch one attention-DP rank computes in a forward pass, in the
 /// scheduler's terms. Lengths include each request's current input token.
 ///
-/// Providers read it; fields may be added, so it is not built by literal
-/// outside this crate.
+/// Schedulers build it with [`Self::new`] and providers read it. Fields may
+/// be added, so it is not built by literal outside this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodeWork {
@@ -1295,6 +1302,30 @@ pub struct DecodeWork {
     /// Tokens each request verifies in this forward: one plus the configured
     /// speculative (MTP) depth, or one without speculation.
     pub verify_width: usize,
+}
+
+impl DecodeWork {
+    /// Describe a decode batch with its scheduler totals, KV bound and
+    /// per-request context lengths and query widths.
+    pub fn new(
+        batch_size: usize,
+        active_kv_tokens: usize,
+        mean_context_length: usize,
+        kv_bound_tokens: usize,
+        lengths: Vec<usize>,
+        widths: Vec<usize>,
+        verify_width: usize,
+    ) -> Self {
+        Self {
+            batch_size,
+            active_kv_tokens,
+            mean_context_length,
+            kv_bound_tokens,
+            lengths,
+            widths,
+            verify_width,
+        }
+    }
 }
 
 /// One attention-DP rank's model work in a group forward pass. An idle rank,

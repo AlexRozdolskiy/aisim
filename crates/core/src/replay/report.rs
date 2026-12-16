@@ -730,6 +730,7 @@ struct TraceRequestStats {
     /// trace source carries it (e.g., multi-turn Mooncake). `None` for raw
     /// single-shot request lists.
     session_id: Option<String>,
+    synthetic_session_id: bool,
     turn_index: Option<usize>,
     authored_id: Option<String>,
     play_id: Option<String>,
@@ -1406,6 +1407,7 @@ impl TraceCollector {
                 prefill_worker_idx: None,
                 decode_worker_idx: None,
                 session_id: None,
+                synthetic_session_id: false,
                 turn_index: None,
                 authored_id: None,
                 play_id: None,
@@ -1422,6 +1424,39 @@ impl TraceCollector {
                     .then(|| Box::new(PerRequestDetail::default())),
             },
         );
+    }
+
+    pub(crate) fn running_session_key(
+        &self,
+        uuid: &Uuid,
+    ) -> Option<super::telemetry::RunningSessionKey<'_>> {
+        let request = self.requests.get(uuid)?;
+        if request.synthetic_session_id {
+            return None;
+        }
+        if let Some(id) = &request.agentic {
+            let conversation_id = id.conversation_id.trim();
+            return Some((
+                id.lane_id.as_deref(),
+                Some(&id.play_id),
+                (!conversation_id.is_empty()).then_some(conversation_id)?,
+            ));
+        }
+        Some((
+            None,
+            request.play_id.as_deref(),
+            request
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?,
+        ))
+    }
+
+    pub(crate) fn mark_synthetic_session(&mut self, uuid: Uuid) {
+        if let Some(request) = self.requests.get_mut(&uuid) {
+            request.synthetic_session_id = true;
+        }
     }
 
     /// Attach session/turn metadata to a request. Called by the disagg/agg

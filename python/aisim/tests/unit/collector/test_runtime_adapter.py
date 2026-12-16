@@ -1,5 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SM90 fixture geometry is informed by vllm-project/vllm at
+# 4ba787ec9959e566d3b587a796dff07673324da5, Apache-2.0,
+# Copyright contributors to the vLLM project; modified for synthetic CPU tests.
+# Source: https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
+# See THIRD_PARTY_NOTICES.md for the complete source mapping.
 
 from __future__ import annotations
 
@@ -563,7 +568,7 @@ def _v033_runtime(storage, layout, blocks):
         layers[indexers[position]] = layer(
             "vllm.models.glm5next.common.attention",
             "Glm5NextIndexerCache",
-            View([43_827_217, 32, 132], [4224, 132, 1], 1, position * 71_808),
+            View([(blocks - 1) * 3200 + 17, 32, 132], [4224, 132, 1], 1, position * 71_808),
         )
         layers[latents[position]] = layer(
             "vllm.model_executor.layers.attention.mla_attention",
@@ -624,7 +629,15 @@ def _v033_runtime(storage, layout, blocks):
 
 
 def _fake_campaign(
-    tmp_path, monkeypatch, *, packed=False, planar=False, version="0.28.0", runner_version=1, layout="attention"
+    tmp_path,
+    monkeypatch,
+    *,
+    packed=False,
+    planar=False,
+    version="0.28.0",
+    runner_version=1,
+    layout="attention",
+    gpu="gb300",
 ):
     """Synthetic vendor files and GPU objects; verifies mapping, never GPU support.
 
@@ -669,12 +682,22 @@ def _fake_campaign(
     config.quant_config = None
     # GLM: the 13,697 pool blocks of 13,516,800 bytes of the live record, which runs a 1,048,576-token context.
     blocks, page = {"glm_tp4": (13_697, 13_516_800), "kernel_view": (8, 4096)}.get(layout, (10, 4096))
+    if gpu == "h200_sxm":
+        # Synthetic capacity, not an H200 measurement. The pinned SM90 backend's
+        # get_kv_cache_shape supports [B, N, 512] FP8 views at any block stride;
+        # get_supported_kernel_block_sizes requires N % 64 == 0 (2176 / 64 = 34).
+        # Its customize_spec -> sparse_utils.align_blocks_to_rows requires a
+        # 512-byte row alignment: 13,516,800 / 512 = 26,400. Thus the same per-page
+        # geometry is valid on Hopper, with a smaller synthetic pool of 1024 blocks.
+        blocks = 1024
     context = 1_048_576 if layout == "glm_tp4" else 4096
     config.model_config.max_model_len = context
     storage = _Storage(1024, blocks * page * (2 if packed else 1))
     # The profiled allowance of the live GLM record. Otherwise the largest allowance that holds exactly the allocated
     # blocks: vLLM sets the count of one worker to its allowance over the block bytes.
     available = 185_140_872_090 if layout == "glm_tp4" else storage.size + page - 1
+    if gpu == "h200_sxm":
+        available = storage.size + page - 1
 
     class Tensor:
         def __init__(self, offset=0):
@@ -730,7 +753,7 @@ def _fake_campaign(
         # align mode (kv_cache_utils.py:1076-1087). Otherwise one request counts 4096 / block_size blocks of the one
         # attention group.
         concurrency, size_tokens = (
-            (27.67070707070707, 29_014_839)
+            (blocks / 495, int(blocks / 495 * context))
             if layout == "glm_tp4"
             else (blocks / (4096 // block_size), int(blocks / (4096 // block_size) * 4096))
         )
@@ -854,11 +877,15 @@ def _fake_campaign(
     )
     sys.modules["torch"].cuda = SimpleNamespace(
         get_device_properties=lambda _device: SimpleNamespace(
-            # The device memory of the live GLM record holds its pool.
-            name="NVIDIA GB300",
-            major=10,
-            minor=3,
-            total_memory=297_020_948_480 if layout == "glm_tp4" else 1_000_000_000,
+            # Keep the live GB300 capacity; H200 uses a synthetic capacity above its fixture pool.
+            name="NVIDIA H200" if gpu == "h200_sxm" else "NVIDIA GB300",
+            major=9 if gpu == "h200_sxm" else 10,
+            minor=0 if gpu == "h200_sxm" else 3,
+            total_memory=141_000_000_000
+            if gpu == "h200_sxm"
+            else 297_020_948_480
+            if layout == "glm_tp4"
+            else 1_000_000_000,
         )
     )
     old_version = importlib.metadata.version
@@ -873,9 +900,9 @@ def _fake_campaign(
             "model_kind": "dense",
             "framework": "vllm",
             "framework_version": version,
-            "gpu": "gb300",
+            "gpu": gpu,
             "interconnect": "nvlink",
-            "sm": 103,
+            "sm": 90 if gpu == "h200_sxm" else 103,
         },
         "topology": {"tp": 1, "pp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1, "cp": 1},
         "precision": {
@@ -1436,12 +1463,29 @@ def test_probe_refuses_a_hub_config_without_commit_hash_and_without_a_pinned_rev
     assert lookups == []
 
 
-def _glm_campaign(tmp_path, monkeypatch):
-    return _fake_campaign(tmp_path, monkeypatch, version="0.33.0", runner_version=2, layout="glm_tp4")
+def _glm_campaign(tmp_path, monkeypatch, *, hopper=False):
+    campaign = _fake_campaign(
+        tmp_path,
+        monkeypatch,
+        version="0.33.0",
+        runner_version=2,
+        layout="glm_tp4",
+        gpu="h200_sxm" if hopper else "gb300",
+    )
+    if hopper:
+        groups = campaign.adapter.ObservedWorker().model_runner.attn_groups
+        backend = next(
+            g.backend for group in groups for g in group if g.backend.__module__.endswith("flashinfer_mla_sparse")
+        )
+        backend.__module__ = "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90"
+        backend.__qualname__ = "FlashInferMLASparseSM90Backend"
+        backend.get_name = staticmethod(lambda: "FLASHINFER_MLA_SPARSE_SM90")
+    return campaign
 
 
-def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch):
-    campaign = _glm_campaign(tmp_path, monkeypatch)
+@pytest.mark.parametrize("hopper", [False, True])
+def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch, hopper):
+    campaign = _glm_campaign(tmp_path, monkeypatch, hopper=hopper)
     for phase in ("prefill", "decode"):
         records = campaign.run(phase)
         assert len(records) == 2
@@ -1475,8 +1519,12 @@ def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch):
         # MLA and the indexer bind 3-D views: their bind_kv_cache squeezes H.
         prefix = "language_model.model.layers.3.self_attn"
         latent, indexer = views[prefix + ".attn"][0], views[prefix + ".indexer.k_cache"][0]
-        assert (latent["shape"], latent["stride_bytes"]) == ([13_697, 2176, 512], [13_516_800, 512, 1])
-        assert (indexer["shape"], indexer["stride_bytes"]) == ([43_827_217, 32, 132], [4224, 132, 1])
+        blocks = 1024 if hopper else 13_697
+        assert (latent["shape"], latent["stride_bytes"]) == ([blocks, 2176, 512], [13_516_800, 512, 1])
+        assert (indexer["shape"], indexer["stride_bytes"]) == (
+            [(blocks - 1) * 3200 + 17, 32, 132],
+            [4224, 132, 1],
+        )
         # The SSM state starts after the 36,864-byte convolution state of the page.
         assert [view["storage_offset_bytes"] for view in views["language_model.model.layers.0.self_attn"]] == [
             0,
@@ -1530,26 +1578,40 @@ def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch):
             "hash_block_size": 2176,
         }
         # The startup capacity is engine-core evidence of the scheduler record only.
-        assert (scheduler["cache"]["kv_cache_size_tokens"], scheduler["cache"]["kv_cache_max_concurrency"]) == (
-            29_014_839,
-            27.67070707070707,
-        )
+        assert scheduler["cache"]["kv_cache_size_tokens"] == int(blocks / 495 * 1_048_576)
+        assert scheduler["cache"]["kv_cache_max_concurrency"] == blocks / 495
         # As with the multiprocess executor of the live run, the scheduler keeps the Mamba block size of configuration
         # time, and the worker has the enlarged block.
         assert scheduler["resolved_config"]["cache_config"]["mamba_block_size"] == 16
         assert worker["resolved_config"]["cache_config"]["mamba_block_size"] == 2176
 
 
-def test_v033_glm_records_import_complete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hopper", [False, True])
+def test_v033_glm_records_import_complete(tmp_path, monkeypatch, hopper):
     from collector.fpm_forward.runtime_observations import validate_observations
 
     from .test_runtime_observations import glm_tp4_cache_groups
 
     # The records that the 0.33.0 adapter writes go through the importer unchanged.
-    campaign = _glm_campaign(tmp_path, monkeypatch)
+    campaign = _glm_campaign(tmp_path, monkeypatch, hopper=hopper)
     for phase in ("prefill", "decode"):
         records = campaign.run(phase)
         assert all(record["unresolved_fields"] == [] for record in records), [record.get("error") for record in records]
+        worker = next(record for record in records if record["kind"] == "worker")
+        assert worker["hardware"]["gpu"] == ("h200_sxm" if hopper else "gb300")
+        assert worker["hardware"]["sm"] == (90 if hopper else 103)
+        sparse_backend = "FLASHINFER_MLA_SPARSE_SM90" if hopper else "FLASHINFER_MLA_SPARSE"
+        assert set(worker["attention_backend"]) == {
+            "GDN_ATTN",
+            "DEEPSEEK_V32_INDEXER",
+            sparse_backend,
+            "KPOOL_TAIL",
+        }
+        module = "flashinfer_mla_sparse_sm90" if hopper else "flashinfer_mla_sparse"
+        backend_class = "FlashInferMLASparseSM90Backend" if hopper else "FlashInferMLASparseTRTLLMBackend"
+        assert f"vllm.v1.attention.backends.mla.{module}.{backend_class}" in {
+            group["backend_class"] for group in worker["attention_groups"]
+        }
         for record in records:
             states = [group["state"] for group in record["cache"]["groups"][:4]]
             assert [state["startup_blocks_per_request"] for state in states] == [3] * 4
@@ -1562,7 +1624,7 @@ def test_v033_glm_records_import_complete(tmp_path, monkeypatch):
     assert result["resources"]["cache_groups"] == expected
     assert "source" in result["transfer_bytes_reason"]
     memory = result["resources"]["runtime_memory"]
-    assert memory["kv_cache_bytes"] == 13_696 * 13_516_800
+    assert memory["kv_cache_bytes"] == (1023 if hopper else 13_696) * 13_516_800
     assert (memory["enable_prefix_caching"], memory["mamba_cache_mode"], memory["hash_block_size_tokens"]) == (
         True,
         "align",

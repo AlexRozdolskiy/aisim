@@ -61,9 +61,10 @@ _SDK_CONFIGS = Path(__file__).resolve().parents[3] / "src" / "aisim_core" / "mod
 
 
 def _bundled_fallback(repo: str, configs: Path, reason: str) -> dict | None:
-    """Gated or vanished repos: this checkout ships the SDK's copy of the HF
-    config (src/aisim_core/model_configs/<org>--<name>_config.json, plus
-    the hf_quant config when the artifact has one). Use it, say so in
+    """Gated or vanished repos: use the copy of the HF config restored into
+    this checkout (src/aisim_core/model_configs/<org>--<name>_config.json,
+    plus the hf_quant config when the artifact has one; AISim distributes
+    none, see docs/ci/release.md), when there is one. Say so in
     configs/aux_files/<tag>/PROVENANCE.json, and leave the tokenizer to
     dummies.py (targets `tokenizer_from` / a sibling artifact) — every
     Blackwell box without an HF token staged meta-llama by hand from exactly

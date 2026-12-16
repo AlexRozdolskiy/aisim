@@ -85,6 +85,7 @@ class ModelConfig:
     # Internal provenance carried through dataclasses.replace() during sweeps.
     # None preserves the legacy direct-caller rule (non-None mode is explicit).
     _gemm_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _moe_quant_mode_is_explicit: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
     # Set when a data-driven FMHA fallback chose this fmha_quant_mode because the
     # reachable context table has no fp8 slice; the runtime resolvers then leave it alone.
     _fmha_quant_mode_from_data: bool | None = field(default=None, repr=False, compare=False, kw_only=True)
@@ -154,6 +155,8 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    sparse_kv_offload: dict[str, float] | None = field(default=None, kw_only=True)
+    spec_state_mode: str | None = field(default=None, kw_only=True)
     enable_eplb: bool = False  # Expert Parallel Load Balancing
     wideep_num_slots: int = None  # EPLB num_slots, defaults to num_experts if None
     # Forward-pass modeling switch. "op_level" (default) keeps the granular op

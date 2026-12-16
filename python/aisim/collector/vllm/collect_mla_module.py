@@ -103,15 +103,14 @@ if "glm_moe_dsa" not in _CONFIG_REGISTRY:
 # Local model config resolution — avoid HuggingFace Hub downloads
 # ═══════════════════════════════════════════════════════════════════════
 
-# Pre-cached HF configs ship with AISim as "<org>--<model>_config.json".
-# The directory is helper.py's constant — never recomputed here, so a
-# package rename cannot silently strand this lane (the aiconfigurator ->
-# aisim consolidation did exactly that to a hand-built copy of it).
+# A model config restored into the checkout is "<org>--<model>_config.json".
+# The lookup is helper.py's — never recomputed here, so a package rename
+# cannot silently strand this lane (the aiconfigurator -> aisim
+# consolidation did exactly that to a hand-built copy of it). With no
+# restored copy, it finds the one `aisim data fetch` downloaded.
 # vLLM's ModelConfig accepts a local directory containing config.json, so
 # we create a temp dir with a symlink when the cached file exists.
-from collector.helper import _AIC_MODEL_CONFIG_DIR as _AIS_MODEL_CONFIG_DIR
-
-_MODEL_CONFIGS_DIR = Path(_AIS_MODEL_CONFIG_DIR)
+from collector.helper import model_config_path
 
 # Cache of model_name -> temp dir path (created once per process).
 _local_config_cache: dict[str, str] = {}
@@ -122,7 +121,7 @@ def _resolve_model_path(model_name: str) -> str:
     if model_name in _local_config_cache:
         return _local_config_cache[model_name]
 
-    config_file = _MODEL_CONFIGS_DIR / f"{model_name.replace('/', '--')}_config.json"
+    config_file = Path(model_config_path(model_name)).resolve()
     if not config_file.exists():
         return model_name
 
@@ -145,7 +144,7 @@ def _resolve_model_path(model_name: str) -> str:
             json.dump(config_data, f)
 
     # Also symlink hf_quant_config.json if present (used by quantized models).
-    quant_file = _MODEL_CONFIGS_DIR / f"{model_name.replace('/', '--')}_hf_quant_config.json"
+    quant_file = Path(model_config_path(model_name, "hf_quant_config")).resolve()
     if quant_file.exists():
         os.symlink(quant_file, os.path.join(tmp_dir, "hf_quant_config.json"))
 
@@ -319,7 +318,7 @@ def _install_rope_missing_key_shims(attn_module) -> tuple[list[str], list[str]]:
 def _model_max_position_embeddings(model_id: str) -> int | None:
     """The model's max context length from its cached config (same file the
     sglang module collector reads); None when unavailable (no cap applied)."""
-    config_file = os.path.join(_AIS_MODEL_CONFIG_DIR, f"{model_id.replace('/', '--')}_config.json")
+    config_file = model_config_path(model_id)
     if not os.path.exists(config_file):
         return None
     try:

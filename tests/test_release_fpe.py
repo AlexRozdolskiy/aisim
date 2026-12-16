@@ -278,35 +278,51 @@ def test_discovery_does_not_silently_truncate_releases(tmp_path):
 
 
 @pytest.mark.parametrize("layout", ["aisim", "aisimulate", "compatibility-symlink"])
-def test_harness_uses_release_inventory_and_current_probe_code(tmp_path, layout):
+@pytest.mark.parametrize("resolver_layout", ["in-wheel", "in-inventory"])
+def test_harness_uses_release_inventory_and_current_probe_code(tmp_path, layout, resolver_layout):
     source = tmp_path / "release"
     project = source / "python" / ("aisim" if layout == "compatibility-symlink" else layout)
     inventory = project / "tools/support_matrix/support_matrix.py"
     inventory.parent.mkdir(parents=True)
-    inventory.write_text("release inventory\n")
+    # Older inventories import the resolver from the installed SDK; new ones
+    # carry it themselves so inventory-only qualification tooling keeps working.
+    installed = tmp_path / "installed"
+    sdk = installed / "aisim/sdk"
+    sdk.mkdir(parents=True)
+    (sdk.parent / "__init__.py").touch()
+    (sdk / "__init__.py").touch()
+    (sdk / "moe_comm_resolver.py").write_text("identity = 'release inventory'\n")
+    inventory.write_text(
+        "from aisim.sdk.moe_comm_resolver import identity\n"
+        if resolver_layout == "in-wheel"
+        else "identity = 'release inventory'\n"
+    )
     if layout == "compatibility-symlink":
         project.with_name("aisimulate").symlink_to("aisim", target_is_directory=True)
     destination = RELEASE.prepare_harness(source, tmp_path / "harness")
     copied = destination / "tools/support_matrix"
-    assert (copied / "support_matrix.py").read_text() == "release inventory\n"
+    assert (copied / "support_matrix.py").read_bytes() == inventory.read_bytes()
     assert (copied / "fpe_support_matrix.py").read_bytes() == (
         ROOT / RELEASE.PROBES / "fpe_support_matrix.py"
     ).read_bytes()
     assert not (copied / "src").exists()
     # A release that still ships the AIC SDK has no resolver beside its inventory.
     assert not (copied / "moe_comm_resolver.py").exists()
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "from tools.support_matrix.support_matrix import identity; assert identity == 'release inventory'",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(destination), str(installed)))},
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
     with pytest.raises(ValueError, match="already exist"):
         RELEASE.prepare_harness(source, destination)
-
-
-def test_harness_copies_the_moe_resolver_of_a_release_without_the_aic_sdk(tmp_path):
-    release = tmp_path / "release/python/aisim/tools/support_matrix"
-    release.mkdir(parents=True)
-    (release / "support_matrix.py").write_text("release inventory\n")
-    (release / "moe_comm_resolver.py").write_text("release resolver\n")
-    copied = RELEASE.prepare_harness(tmp_path / "release", tmp_path / "harness") / "tools/support_matrix"
-    assert (copied / "support_matrix.py").read_text() == "release inventory\n"
-    assert (copied / "moe_comm_resolver.py").read_text() == "release resolver\n"
 
 
 @pytest.mark.parametrize("branch", ["feature/test", "release/../main", "release/", "release/a/b"])

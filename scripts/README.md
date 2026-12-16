@@ -24,7 +24,6 @@ the repository root unless a script documents another working directory.
 | `performance/` | Forward/simulation performance selection and wheel provenance |
 | `prediction_regression/` | Numerical sentinels and trace replay qualification |
 | `notifications/` | Accuracy and review digests |
-| `aic_sync/` | Upstream synchronization patch generation and its ledger |
 
 Keep shared code with its owning job family; consumers import it instead of
 copying it. Colocated fixtures and small script tests move with their scripts.

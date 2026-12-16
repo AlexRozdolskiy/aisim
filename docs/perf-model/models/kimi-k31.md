@@ -146,6 +146,10 @@ The paired `kimi_k31_fused_moe_graph.json` card uses native MXFP4 expert timings
 The packaged 0.5.21 profile reads these timings from the shared data layer.
 Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/blob/dbefe703be8b380798515e3358a1f4aa7ca68220/benchmarks/evidence/collector/kimi-k31-moe-gb300-tp8/gb300-tp8-graph-refresh.json)
 
+AISim #436 stopped charging a duplicate attention all-reduce before MoE dispatch.
+The correction changed the compiled inventory hash. Both profiles still use
+the six measured shapes from CUDA Graph collection job 2576267.
+
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
 measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32
 recurrent state. SOL transfer requires evidence of FP32 recurrence for every

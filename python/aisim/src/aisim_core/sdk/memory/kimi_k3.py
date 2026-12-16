@@ -44,16 +44,24 @@ def kimi_k3_state_cache(
     kvcache_quant_mode: str | None,
     mamba_cache_dtype: str,
     num_speculative_tokens: int,
+    dcp_size: int = 1,
 ) -> dict[str, Any]:
-    """Per-rank MLA token bytes and one KDA state, padded to the resolved block."""
+    """Per-rank MLA token bytes and one KDA state, padded to the resolved block.
+
+    Under decode CP, ``block_size`` is the logical block: vLLM widens the page
+    by ``dcp_size`` and each rank stores ``block_size / dcp_size`` of its tokens.
+    """
     from ..config_builders import build_model_config
     from ..models import get_model
 
+    if tp_size % dcp_size:
+        raise ValueError("dcp_size must divide tp_size")
     if block_size is None:
-        block_size = 64
+        block_size = 64 * dcp_size
     _integer("block_size", block_size, 2)
-    if block_size % 16:
-        raise ValueError("K3 automatic block_size requires a multiple of 16 tokens")
+    if block_size % (16 * dcp_size):
+        scope = "" if dcp_size == 1 else f" on each of {dcp_size} decode context ranks"
+        raise ValueError(f"K3 automatic block_size requires a multiple of 16 tokens{scope}")
     if mamba_cache_dtype not in ("auto", "float16", "float32"):
         raise ValueError("mamba_cache_dtype must be auto, float16 or float32")
     try:
@@ -76,6 +84,11 @@ def kimi_k3_state_cache(
         raise ValueError("K3 state sizing requires both MLA and KDA layers")
     if kv_bytes_per_token is None:
         kv_bytes_per_token = int(model.get_kvcache_elements_per_token() * model.config.kvcache_quant_mode.value.memory)
+        # Decode CP stripes the MLA token KV, so a rank holds 1/dcp of every
+        # logical token. The KDA state below is rank-local and is not striped.
+        if kv_bytes_per_token % dcp_size:
+            raise ValueError("K3 token KV bytes must divide evenly across decode context ranks")
+        kv_bytes_per_token //= dcp_size
     _integer("kv_bytes_per_token", kv_bytes_per_token, 1)
     if kv_bytes_per_token % attention_layers:
         raise ValueError("kv_bytes_per_token must divide evenly across MLA layers")
@@ -110,4 +123,6 @@ def kimi_k3_state_cache(
         "ssm_dtype": "float32",
         "num_speculative_tokens": num_speculative_tokens,
         "backend_revision": VLLM_REVISION,
+        # Absent at DCP1, so an existing report keeps its shape.
+        **({"dcp_size": dcp_size} if dcp_size != 1 else {}),
     }

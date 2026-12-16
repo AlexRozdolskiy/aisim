@@ -5,6 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # vLLM 0.33.0 source mapping
 
+On Hopper, the BF16 sparse MLA backend returns a block-first cache view with
+shape `(num_blocks, block_size, head_size)`. The observer checks that selected
+backend's file digest before recording its view of the actual allocation.
+[FlashInfer sparse MLA SM90](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py)
+
 Read [the common field and lifecycle contract](README.md) with this version-specific audit. The manifest pins vLLM tag `v0.33.0`, commit `4ba787ec9959e566d3b587a796dff07673324da5`, and Dynamo commit `9abd2ef0d908c4bb323e1b8956ea76a5772a1d41` on `release/1.7.0` through exact installation-file hashes. The source notes and adapter files are hashed into each campaign bundle. The bundle serves every model on the probe route, a plain attention model as well as a hybrid model. Every probe record of vLLM 0.33.0 carries the full cache evidence: the cache group kinds, the layer specs, the state evidence and the prefix-caching settings.
 
 For an optional NIXL pull-transfer estimate the worker hashes the installed connector, TP mapping, layout and state-split sources against the file digests in `NIXL_TRANSFER_SOURCE_HASHES`. It reads the resolved convolution layout and runs vLLM's native split on the actual Mamba specs at the worker's TP size. The worker records the split dimensions and state sizes for DS. A missing or different connector, SD layout, or rejected split leaves the physical memory probe usable. See the [NIXL worker's layout check and split call](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L699-L720) and the [native split](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py#L107-L219).

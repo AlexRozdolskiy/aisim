@@ -38,10 +38,13 @@ def test_cli_logging_setup_under_capsys_does_not_leak_into_later_tests(tmp_path)
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "test_inner.py").write_text(_INNER_TESTS)
 
+    # The conftest imports its hooks from the tests package, which the copy does not sit in.
+    package_root = str(Path(__file__).parents[2])
+    python_path = os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(tmp_path)],
         cwd=tmp_path,
-        env={**os.environ, "PYTEST_ADDOPTS": ""},
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTHONPATH": python_path},
         capture_output=True,
         text=True,
         timeout=120,

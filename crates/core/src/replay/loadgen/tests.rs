@@ -263,6 +263,45 @@ fn test_trace_validate_rejects_programmatic_output_token_length_mismatch() {
 }
 
 #[test]
+fn anonymous_mooncake_rows_remain_independent_of_explicit_session_names() {
+    let row = |timestamp, session| {
+        serde_json::json!({
+            "session_id": session, "timestamp": timestamp, "output_length": 1, "hash_ids": [1]
+        })
+    };
+    let file = write_trace(&[
+        row(0, None),
+        row(100, Some("request_1")),
+        row(200, Some("request_1_")),
+        row(300, Some("request_1")),
+        row(400, Some("request_6")),
+        row(500, None),
+    ]);
+    let trace = Trace::from_mooncake(file.path(), 4).unwrap();
+    let sessions = trace
+        .sessions
+        .iter()
+        .map(|s| {
+            (
+                s.session_id.as_str(),
+                s.turns.len(),
+                s.first_arrival_timestamp_ms,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sessions,
+        vec![
+            ("request_1__", 1, Some(0.0)),
+            ("request_1", 2, Some(100.0)),
+            ("request_1_", 1, Some(200.0)),
+            ("request_6", 1, Some(400.0)),
+            ("request_6_", 1, Some(500.0)),
+        ]
+    );
+}
+
+#[test]
 fn test_from_mooncake_multi_turn_uses_session_id_and_delay() {
     let file = write_trace(&[
         serde_json::json!({

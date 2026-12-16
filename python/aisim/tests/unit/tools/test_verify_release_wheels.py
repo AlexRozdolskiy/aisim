@@ -175,7 +175,6 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
             "aisim/generator/api.py",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
-            "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
             "aisim_core/sdk/engine.py",
             "aisim_core/systems/h100_sxm.yaml",
             "aisim/_runtime.abi3.so",
@@ -195,7 +194,7 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
     wheel = _release_wheel(
         tmp_path,
         verifier,
-        extra=["aisim/config_adapter/__init__.py", "aisim/config_adapter/schema.py"],
+        extra=["aisim/config_adapter.py", "aisim/config_adapter/config/server_knob_groups.yaml"],
     )
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
@@ -233,6 +232,14 @@ def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch,
     wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/systems/data/h200_sxm/gemm/vllm/1/gemm_perf.parquet"])
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     with pytest.raises(RuntimeError, match="must come from the pinned dataset"):
+        verifier._verify_wheel(wheel, set())
+
+
+def test_release_verifier_rejects_a_packaged_model_configuration(verifier, monkeypatch, tmp_path):
+    # A file restored into a checkout for the tests (scripts/ci/private_test_configs.py) must never reach a wheel.
+    wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/model_configs/org--model_config.json"])
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="model configuration files must not be packaged"):
         verifier._verify_wheel(wheel, set())
 
 

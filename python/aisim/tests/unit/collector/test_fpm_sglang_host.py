@@ -255,6 +255,79 @@ def test_a_backend_other_than_vllm_and_sglang_is_still_refused(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_profile_free_collection_renders_without_operation_data(tmp_path, monkeypatch, backend):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-operation-cache"))
+    plan = build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
+    assert plan.fpm_profile is None and plan.system_spec is None
+    before = plan.to_dict()
+    for cell in plan.cells:
+        directory = tmp_path / cell.cell_id
+        directory.mkdir()
+        runner._render_cell(plan, cell, directory, {"K8sConfig": {"k8s_image": "example.invalid/collection:test"}})
+        assert runner._expected_nodes(directory / "k8s_deploy.yaml") == 1
+        assert "export FPM_NODE_COUNT=1" in (directory / "fpm_env.sh").read_text()
+    assert plan.to_dict() == before
+
+
+def test_private_attempt_keeps_public_placement_when_hardware_changes(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    hardware = tmp_path / f"{SYSTEM}.yaml"
+    hardware.write_text("gpu: {mem_capacity: 100000000000}\nnode: {num_gpus_per_node: 2}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    overrides = {
+        "K8sConfig": {
+            "k8s_image": "example.invalid/sglang:0.5.23",
+            "extra_env": [{"name": "PRIVATE_INPUT", "value": "test-only-private-input"}],
+        }
+    }
+    plan = build_collection_plan(
+        **_plan_inputs(
+            tmp_path,
+            backend="vllm",
+            options=_options(fpm_gpu_counts=[2], fpm_parallel_presets=["tp"]),
+            generator_overrides=overrides,
+        )
+    )
+    original_plan = plan.to_dict()
+    render = runner._render_cell
+    layouts = []
+
+    def render_then_edit(*args, **kwargs):
+        artifacts = render(*args, **kwargs)
+        if kwargs.get("resolve_environment") is False:
+            layouts.append([runner._expected_nodes(args[2] / "k8s_deploy.yaml")])
+            hardware.write_text("gpu: {mem_capacity: 100000000000}\nnode: {num_gpus_per_node: 1}\n")
+        return artifacts
+
+    def stop_before_execution(_plan, _cell, manifest, _directory):
+        layouts[-1].append(runner._expected_nodes(manifest))
+        raise RuntimeError("synthetic stop before allocation")
+
+    monkeypatch.setattr(runner, "_render_cell", render_then_edit)
+    monkeypatch.setattr(runner, "_cell_runner", stop_before_execution)
+    errors = runner.run_collection(
+        plan,
+        generator_overrides=overrides,
+        checkpoint_dir=str(tmp_path / "checkpoint"),
+        artifact_root=str(tmp_path / "artifacts"),
+        resume=False,
+        retry_failed=False,
+        publish_database=False,
+    )
+    assert layouts == [[1, 1], [2, 2]]
+    assert len(errors) == 2
+    assert all(error["error_message"] == "synthetic stop before allocation" for error in errors)
+    assert plan.to_dict() == original_plan
+
+
 def test_a_dense_tp_plan_builds_and_its_saved_form_is_accepted(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
 

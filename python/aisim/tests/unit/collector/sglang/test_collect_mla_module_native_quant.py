@@ -15,7 +15,9 @@ import types
 from unittest.mock import patch
 
 import pytest
-from collector.helper import PhaseClock, render_phase_totals, run_measurement_subprocess
+from collector.helper import PhaseClock, model_config_path, render_phase_totals, run_measurement_subprocess
+
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -46,6 +48,7 @@ def _mock_helper_imports(monkeypatch):
     fake_helper.benchmark_with_power = lambda **kw: None
     # the collector imports the phase-timing helpers at module load
     fake_helper.PhaseClock = PhaseClock
+    fake_helper.model_config_path = model_config_path
     fake_helper.render_phase_totals = render_phase_totals
     fake_helper.run_measurement_subprocess = run_measurement_subprocess
     monkeypatch.setitem(sys.modules, "helper", fake_helper)
@@ -400,6 +403,7 @@ def test_bundled_glm53_nvfp4_export_selects_the_nvfp4_loader():
     # Reads the bundled files, not tmp_path. The check passes on the pure-NVFP4 copy
     # (top-level quant_algo NVFP4) through the top-level branch, and on the MIXED_PRECISION
     # export only through the mixed rule.
+    require_model_config("nvidia/GLM-5.3-NVFP4")
     mod = _import_module()
     assert mod._model_native_gemm_quant("nvidia/GLM-5.3-NVFP4") == "nvfp4"
 

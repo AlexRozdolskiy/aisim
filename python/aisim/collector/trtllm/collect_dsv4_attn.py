@@ -59,12 +59,12 @@ import torch
 try:
     from registry_types import PerfFile
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 except ModuleNotFoundError:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from registry_types import PerfFile
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 
 
 from collector.op_plans import plan_cases
@@ -163,17 +163,19 @@ def _patched_config_dir(model_path: str, compress_ratio: int, tp_size: int) -> t
     """Write a single-layer DSV4 config with the requested compress ratio and
     TP-local head counts into a temp dir.
 
-    Uses the AIC-packaged config (no HF download / trust_remote_code lock —
-    same rationale as collect_mla_module._resolve_local_model_path).
+    Uses the config restored into the checkout or downloaded by ``aisim data
+    fetch`` (no HF download here / trust_remote_code lock — same rationale as
+    collect_mla_module._resolve_local_model_path).
     ``compress_ratios=[compress_ratio]`` expresses CSA (4) vs HCA (128)
     exactly like the vllm collector (collect_dsv4_attn.py:133);
     ModelConfig.from_pretrained reads it into
     DeepSeekV4SparseAttentionConfig (_torch/model_config.py:1281-1365).
     """
-    cfg_fname = model_path.replace("/", "--") + "_config.json"
-    config_file = os.path.join(_MODEL_CONFIG_DIR, cfg_fname)
+    config_file = model_config_path(model_path, directory=_MODEL_CONFIG_DIR)
     if not os.path.isfile(config_file):
-        raise FileNotFoundError(f"AIC packaged config not found for {model_path!r}: expected {config_file}")
+        raise FileNotFoundError(
+            f"AIC packaged config not found for {model_path!r}: expected {config_file}. {MODEL_CONFIG_FETCH_HINT}"
+        )
     with open(config_file) as f:
         config = json.load(f)
 

@@ -46,6 +46,7 @@ pub struct ReadyArrival<Request, Metadata> {
     pub play_id: Option<String>,
     pub dispatched_at_ms: f64,
     pub session_id: Option<String>,
+    pub(crate) synthetic_session_id: bool,
     pub turn_index: Option<usize>,
 }
 

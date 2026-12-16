@@ -30,7 +30,8 @@ from aisim_core.sdk.models import (
 )
 from aisim_core.sdk.performance_result import PerformanceResult
 from aisim_core.sdk.speculation import SpeculationConfig
-from aisim_core.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
+from tests.private_configs import available_models
 
 pytestmark = pytest.mark.unit
 
@@ -173,6 +174,8 @@ class TestSupportedModels:
             "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
             "Qwen/Qwen3.8-2.4T-A95B",
             "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "Qwen/Qwen3.8-Flash-Next",
+            "Qwen/Qwen3.8-Flash-Next-FP8",
         ],
     )
     def test_specific_models_are_in_default_list(self, hf_id):
@@ -221,6 +224,9 @@ class TestSupportedModels:
             ("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8", True),  # Has 'E' in derived pattern
             ("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4", True),  # Has 'E' in derived pattern
             ("nvidia/Nemotron-H-56B-Base-8K", False),  # No 'E' in pattern (only M, *, -)
+            # Qwen3.8-Flash-Next: 512 experts, top-10 routed + 1 shared.
+            ("Qwen/Qwen3.8-Flash-Next", True),
+            ("Qwen/Qwen3.8-Flash-Next-FP8", True),
         ],
     )
     def test_model_moe_detection(self, hf_id, is_moe_expected):
@@ -2160,8 +2166,9 @@ class TestBundledModelConfigsOffline:
             assert model_config.kvcache_quant_mode == common.KVCacheQuantMode[kv]
 
     def test_glm53_registered_identifiers_match_the_published_repositories(self):
-        assert "zai-org/GLM-5.3-BF16" in common.DefaultHFModels
-        assert "zai-org/GLM-5.3-FP8" not in common.DefaultHFModels
+        supported = common.DefaultHFModels
+        assert "zai-org/GLM-5.3-BF16" in supported
+        assert "zai-org/GLM-5.3-FP8" not in supported
 
     def test_qwen38max_loads_from_bundle_with_gdn_and_moe_fields(self, monkeypatch):
         import aisim_core.sdk.utils as sdk_utils
@@ -2350,7 +2357,8 @@ class TestQwen38MaxRegistration:
 
 # ── DSA and MLA activation width (AISIM-2180) ───────────────────────────────────
 
-_CONFIGS = Path(str(files("aisim_core") / "model_configs"))
+# The directory the loader reads: Full CI restores there the configurations AISim does not distribute.
+_CONFIGS = Path(str(_get_model_config_path()))
 
 _RESIDUAL_WIDTH_CONFIGS = {
     "zai-org/GLM-5": 96,
@@ -2395,7 +2403,8 @@ def test_no_packaged_dsa_or_mla_config_is_missing_from_the_width_table():
         if not path.name.endswith("_hf_quant_config.json")
         and set(json.loads(path.read_text()).get("architectures") or []) & architectures
     }
-    assert packaged == set(_RESIDUAL_WIDTH_CONFIGS)
+    # A configuration AISim does not distribute counts only where it was restored.
+    assert available_models(_RESIDUAL_WIDTH_CONFIGS) <= packaged <= set(_RESIDUAL_WIDTH_CONFIGS)
 
 
 @pytest.mark.parametrize("model", ["zai-org/GLM-5", "zai-org/GLM-5.2"])
@@ -2405,3 +2414,32 @@ def test_dsa_model_activation_width_is_the_residual_width(model):
     model_config = config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1)
     built = get_model(model, model_config, backend_name="sglang")
     assert built._num_heads * built._head_size == 6144
+
+
+# ── Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) constants ────────────
+
+_QWEN38_FLASH_NEXT_ARCH = "Qwen4ExpForConditionalGeneration"
+
+
+class TestQwen38FlashNextRegistration:
+    """Qwen3.8-Flash-Next registers a dedicated QWEN4EXP family.
+
+    It shares the GDN contract with QWEN35 but adds QSA sparse attention,
+    gated-residual branches and an n-gram PLE table, so it must not reuse the
+    QWEN35 family (whose model class would silently drop those ops).
+    """
+
+    def test_architecture_in_model_family_map(self):
+        assert _QWEN38_FLASH_NEXT_ARCH in common.ARCHITECTURE_TO_MODEL_FAMILY
+
+    def test_architecture_maps_to_qwen4exp_family(self):
+        assert common.ARCHITECTURE_TO_MODEL_FAMILY[_QWEN38_FLASH_NEXT_ARCH] == "QWEN4EXP"
+        assert "QWEN4EXP" in common.ModelFamily
+
+    def test_architecture_is_multimodal(self):
+        """The decoder is nested under text_config, unlike Qwen3.8-Max."""
+        assert common.MULTIMODAL_TEXT_CONFIG_KEY[_QWEN38_FLASH_NEXT_ARCH] == "text_config"
+
+    def test_nvfp4_checkpoint_is_not_a_default_model(self):
+        """NVFP4 is Blackwell-only; registering it would advertise an unservable option."""
+        assert not any("Qwen3.8-Flash-Next-NVFP4" in hf_id for hf_id in common.DefaultHFModels)

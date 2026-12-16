@@ -54,6 +54,7 @@ fn raise_if_unclassifiable_layer_family(op: &Op, name: &str) -> Result<(), AicEr
         Op::Mamba2(_) => Some("Mamba"),
         Op::Gdn(_) => Some("GDN"),
         Op::Kda(_) => Some("KDA"),
+        Op::Gdp(_) => Some("GDP"),
         _ => None,
     };
     let family = variant_family.or_else(|| {

@@ -1,0 +1,29 @@
+{
+  "power": {
+    "gpu_energy": [
+      {
+        "energy_wms": 1731693,
+        "gpu_uuid": "gpu-0"
+      },
+      {
+        "energy_wms": 1792257,
+        "gpu_uuid": "gpu-1"
+      }
+    ],
+    "kv_drift_tokens": 0,
+    "status": "measured",
+    "step_wall_times_s": [
+      0.37065613600134384,
+      0.3585950090055121,
+      0.3651546140026767,
+      0.3480522149911849,
+      0.359179885010235,
+      0.3631675799988443,
+      0.35596274699491914
+    ],
+    "unavailable_reason": null,
+    "window_iterations": 7,
+    "window_s": 2.5175212869944517
+  },
+  "publisher_rank": 0
+}

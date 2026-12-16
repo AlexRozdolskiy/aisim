@@ -18,7 +18,11 @@ import sys
 from pathlib import Path
 
 HEADER_LINES = 15
+HTML_SUFFIXES = {".html", ".htm"}
+CSS_SUFFIXES = {".css", ".scss"}
 SOURCE_SUFFIXES = {
+    *HTML_SUFFIXES,
+    *CSS_SUFFIXES,
     ".env",
     ".j2",
     ".js",
@@ -41,8 +45,9 @@ LICENSE_MARKER = re.compile(
     re.MULTILINE,
 )
 COPYRIGHT_MARKER = re.compile(
-    r"SPDX-FileCopyrightText: (?:Modifications )?Copyright \(c\) "
-    r"\d{4}(?:-\d{4})? NVIDIA CORPORATION & AFFILIATES\. All rights reserved\."
+    r"^[ \t]*(?:(?:#|//|/\*+|\*)[ \t]*)?SPDX-FileCopyrightText: Copyright \(c\) "
+    r"\d{4}(?:-\d{4})? NVIDIA CORPORATION & AFFILIATES\. All rights reserved\.[ \t]*(?:\*/)?[ \t]*$",
+    re.MULTILINE,
 )
 
 
@@ -70,7 +75,9 @@ def is_source(path: Path) -> bool:
         # attribution belongs in THIRD_PARTY_NOTICES.md; changing the patch
         # preamble invalidates recorded collection and overlay hashes.
         return False
-    if path.suffix in SOURCE_SUFFIXES or path.name.startswith("Dockerfile"):
+    if path.name == "requirements.in" or path.name.endswith("_requirements.in"):
+        return True
+    if path.suffix.lower() in SOURCE_SUFFIXES or path.name.startswith("Dockerfile"):
         return True
     try:
         with path.open("rb") as handle:
@@ -83,6 +90,32 @@ def has_required_license_identifier(head: str) -> bool:
     """Return whether the header contains one complete Apache-2.0 SPDX tag."""
 
     return LICENSE_MARKER.search(head) is not None
+
+
+def _web_header(head: str, suffix: str) -> str:
+    """Read only leading comments so visible page text cannot satisfy the header check."""
+    if suffix in HTML_SUFFIXES:
+        head = re.sub(r"^\s*<!doctype\s+html\s*>", "", head, flags=re.IGNORECASE)
+        start, end = "<!--", "-->"
+    else:
+        start, end = "/*", "*/"
+
+    comments = []
+    head = head.lstrip()
+    while head.startswith(start):
+        body, closing, head = head[len(start) :].partition(end)
+        if not closing:
+            break
+        comments.append(body)
+        head = head.lstrip()
+    return "\n".join(comments)
+
+
+def has_required_header(path: Path, head: str) -> bool:
+    suffix = path.suffix.lower()
+    if suffix in HTML_SUFFIXES or suffix in CSS_SUFFIXES:
+        head = _web_header(head, suffix)
+    return COPYRIGHT_MARKER.search(head) is not None and has_required_license_identifier(head)
 
 
 def main() -> int:
@@ -102,12 +135,14 @@ def main() -> int:
     sources = [Path(name) for name in tracked if name and name not in VENDORED_FILES and is_source(Path(name))]
 
     missing: list[str] = []
+    checked = 0
     for path in sources:
         if not path.is_file() or path.stat().st_size == 0:
             continue
+        checked += 1
         with path.open(encoding="utf-8", errors="replace") as handle:
             head = "".join(handle.readline() for _ in range(HEADER_LINES))
-        if not has_required_license_identifier(head) or COPYRIGHT_MARKER.search(head) is None:
+        if not has_required_header(path, head):
             missing.append(str(path))
 
     if missing:
@@ -116,7 +151,7 @@ def main() -> int:
             print(f"  {name}")
         return 1
 
-    print(f"all {len(sources)} tracked source files carry the required NVIDIA/Apache-2.0 SPDX header")
+    print(f"all {checked} nonempty tracked source files carry the required NVIDIA/Apache-2.0 SPDX header")
     return 0
 
 

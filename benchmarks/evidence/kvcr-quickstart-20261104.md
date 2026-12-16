@@ -14,8 +14,10 @@ Validated on 2026-11-04, Linux x86-64, Python 3.12.11, CPU-only.
 - AISimulate: `0.13.0.dev202610290000000087`, as pinned by that Dynamo revision.
 - Native runtime: `maturin develop --uv --features ais-forward-pass`, Rust 1.96.1,
   debug build. `uv pip check` passed for all 127 installed packages.
-- Configuration: [dynamo-kvcr-predict.yaml](../../examples/cli/dynamo-kvcr-predict.yaml).
-  Validation used the same parsed configuration with an absolute trace path.
+- Configuration: [dynamo-kvcr-predict.yaml at `f21d5815`](https://github.com/ai-dynamo/aisim/blob/f21d581566310bf4183b7cf493fc6d96a7816cb5/examples/cli/dynamo-kvcr-predict.yaml),
+  which has no `router.policy_config`. Validation used the same parsed configuration
+  with an absolute trace path. The current example and Dynamo 1.8.0 are covered by the
+  [2026-12-11 record](kvcr-quickstart-20261211.md).
 - Trace: unmodified [Dynamo 1,000-request fixture](https://github.com/ai-dynamo/dynamo/blob/280df2a1e4166917a293f3c50d28e54b3ab348ab/lib/bench/testdata/mooncake_trace_1000.jsonl),
   Git blob `ebf55fdabc577f3f486e499b12c6050ce1dbf9f0`, 187,043 bytes.
   It has 59 arrival timestamps spanning approximately 177 seconds.
