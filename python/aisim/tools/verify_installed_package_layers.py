@@ -43,7 +43,12 @@ def _require_distribution_files(name: str, required: tuple[str, ...]) -> None:
 def _forbid_distribution_files(name: str, fragments: tuple[str, ...]) -> None:
     distribution = importlib.metadata.distribution(name)
     files = tuple(str(path) for path in distribution.files or ())
-    forbidden = sorted(path for path in files if any(fragment in path for fragment in fragments))
+    forbidden = sorted(
+        path
+        for path in files
+        if any(fragment in path for fragment in fragments)
+        or (path.startswith("aisim_core/systems/") and path.endswith(".parquet"))
+    )
     if forbidden:
         raise RuntimeError(f"distribution {name!r} contains forbidden files: {forbidden}")
 

@@ -299,7 +299,7 @@ Operation tables are not in the wheel. The default `systems/` root is composed o
 dataset revision pinned in `aisim_core/data/op_latency_pin.json` (a full commit SHA that ships with the
 release): every `op-latency` entry is downloaded into the data cache, hash-verified, and written next to the
 packaged specs, profiles and version tables as one root that later processes reuse. The first use downloads about
-235 MB, under the 256 MiB auto-download threshold (files are fetched concurrently); a warm cache makes no
+241 MiB, under the 256 MiB auto-download threshold (files are fetched concurrently). A warm cache makes no
 network request. Missing, corrupt or offline-uncached operation data raises `missing-data`; there is no
 packaged fallback for operation tables.
 
@@ -344,14 +344,31 @@ from aisim_core.data.default_systems import default_systems_path
 root = default_systems_path()  # then: export AICONFIGURATOR_SYSTEMS_PATH=$root
 ```
 
-The root holds the packaged specs and support files plus copies of the verified pinned `data/` tables (never hard links,
-so editing the root cannot change the cache); it never mixes in packaged tables. The call fails if the destination exists.
+The root holds the packaged specs and support files plus copies of the verified
+`data/` tables. The loader reuses the root on later calls. It keeps isolated
+profiles under `op-profiles/` and records their paths and SHA-256 digests in
+the cache marker for verification on reuse.
+
+For a DeepSeek V4.1 SILICON prediction, unset `AISIM_DATASET` and
+`AISIM_DATA_LOCAL` before selecting an explicit profile. An operation data pin
+from either variable takes precedence over the selected `engine.systems_paths`
+during prediction. Print the root for the required TP size and replay mode.
+For example, this selects TP4 full calibration.
+
+```bash
+python -c "from aisim_core.data.dsv41 import dsv41_systems_path; print(dsv41_systems_path(tp_size=4, decoder_replay=False))"
+```
+
+Use the printed path as the sole entry in `engine.systems_paths` in the
+prediction YAML, or pass its string value as `systems_path` in Python. Match TP,
+`decoder_replay` and the [system's backend version](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+Changing `decoder_replay` alone does not select the corresponding database.
 
 | Consumer | Preparation |
 |---|---|
 | Python predict/recommend/replay | Automatic on first use (above). |
 | Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AICONFIGURATOR_SYSTEMS_PATH`. |
-| Rust `perf_database` crate users | Same root as `systems_paths`/`DataRoots`; no Python at run time. |
+| Rust callers | Prepare the root in advance and pass it explicitly. The Python selector chooses the profile. Rust callers must supply the matching path themselves. |
 | Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 

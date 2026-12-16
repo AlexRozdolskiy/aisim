@@ -98,6 +98,9 @@ from its mutable tag alone.
 
 ### DSA operations
 
+See the [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/314ce55a65a9a6ed4a2e08f6d902bd1d31a57b24/data/op-latency)
+for the current measurements.
+
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at
 TP1/2/4/8, plus B300 TP8. Its 504 new points join the unchanged 72 B300
 TP1/2/4 points: 576 rows across 24 GPU/TP configurations, with 13 context and

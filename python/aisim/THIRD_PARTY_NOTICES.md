@@ -1689,7 +1689,7 @@ The SM90 index-score arithmetic and query-width formulas in
 and `docs/perf-model/models/deepseek-v41.md` are independently expressed, modified
 analytical adaptations of those same pinned BF16 indexer contracts.
 
-The measured operator databases and adjacent documentation under
+The measured operator databases referenced by the documentation under
 `src/aisim_core/systems/profiles/dsv41/` contain AISim timings
 and geometry adapted from the same serving contracts (modified). Their
 README and adjacent provenance identify the immutable collection runtime

@@ -697,6 +697,31 @@ def test_earlier_versions_and_allowed_cross_backend_sources_join_the_root(shared
     assert not any("/vllm/2.0/" in f for f in files)  # newer versions are only reachable through reuse.yaml
 
 
+def test_profile_versions_are_neither_default_slots_nor_shared_layer_donors(two_families, tmp_path, monkeypatch):
+    from aisim_core.data import ensure
+    from aisim_core.data.fetch import Selection
+
+    index = ensure._op_latency_index(two_families)
+    normal = list(index.entries)
+    # An isolated profile can sort on either side of the normal versions.
+    # Neither its latest version nor its earlier tables apply to this root.
+    for version in ("0.8", "9.0"):
+        identity = normal[0].identity.model_copy(
+            update={"framework_version": version, "effective_settings": {"operator_profile": "example"}}
+        )
+        index.entries.append(
+            normal[0].model_copy(update={"identity": identity, "configuration_id": f"profile-{version}"})
+        )
+    monkeypatch.setattr(ensure, "_op_latency_index", lambda root: index)
+    policy = {"defaults": {"vllm": {"current": "2.0"}}}
+    monkeypatch.setattr(ensure, "_version_policy", lambda pin, transport, out: (index, policy))
+    out = ensure.EnsuredData(config={**CONFIG, "backend_version": "next"})
+    ensure._resolve_backend_version(out, _pin(two_families, tmp_path), None)
+    assert out.config["backend_version"] == "2.0"
+    selection = Selection(category="op-latency", hardware="h200_sxm", framework="vllm", framework_version="1.0")
+    assert not ensure._shared_layer_sources(two_families, normal, CONFIG, selection, None)
+
+
 def test_explicitly_disabling_shared_layer_keeps_the_root_to_the_requested_version(shared_layer_tree, tmp_path):
     published = tmp_path / "published"
     _build(shared_layer_tree, published)

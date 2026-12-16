@@ -18,10 +18,9 @@ git clone https://github.com/ai-dynamo/aisim
 cd aisim
 ```
 
-Current performance profiles are checked-in Parquet files. Git LFS is only
-needed when developing against retained legacy `*.txt` perf assets or running
-their compatibility tests; for that work, install Git LFS and run
-`git lfs pull`.
+AISim loads measured operator tables from the pinned Hugging Face dataset.
+Only the retained legacy `*.txt` performance assets and their compatibility
+tests require Git LFS. For that work, install Git LFS and run `git lfs pull`.
 
 ### 2. Install Development Dependencies
 
@@ -45,11 +44,31 @@ To activate the environment:
 source python/aisim/.venv/bin/activate
 ```
 
+### Operation data for offline Python tests
+
+The DeepSeek V4.1 SILICON geometry tests run offline. They require the
+`deepseek-ai/DeepSeek-V4.1-Flash` test configuration and skip if it is absent.
+Full CI restores it automatically. For a standalone run, use a
+[test payload matching this checkout](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret)
+in place of `PAYLOAD`. The compose script populates only the
+[operation cache](docs/reference/cli.md#default-operation-data). Run it while
+connected and keep the same `AISIM_DATA_CACHE` for pytest.
+Use a clean, disposable checkout for these commands. The restore step can
+overwrite local test configurations, and the clean step removes every
+configuration listed in the private test manifest.
+
+```bash
+python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD
+python scripts/ci/compose_systems_root.py
+python -m pytest python/aisim/tests/unit/sdk/models/test_deepseek_v41.py \
+  -k test_model_geometries_hit_pinned_silicon_measurements
+python scripts/ci/private_test_configs.py clean
+```
+
 ### Operation data for Rust tests
 
-Operation tables are not in the repository. Python tests fetch the pinned Hugging Face dataset on first use. Rust
-tests read a systems directory instead; compose it once and export it before `cargo test`
-(about 180 MB downloaded to the data cache on the first run):
+Rust tests read the same systems directory. Export its path before `cargo test`.
+The script reuses the cache or downloads the pinned dataset on first use.
 
 ```bash
 export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
@@ -178,7 +197,7 @@ reporter dialog. Keep the timeout enabled when running CI.
 
 ## Data Collection (Advanced)
 
-Data collection is typically not required for development. The repository includes pre-collected performance databases for supported systems.
+The pinned dataset provides measurements for supported systems, so most development requires no data collection.
 
 If you need to collect new data for a new GPU type or framework version, refer
 to the [Collector README](python/aisim/collector/README.md).
