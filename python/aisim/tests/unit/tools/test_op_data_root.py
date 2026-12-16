@@ -9,6 +9,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,25 @@ def test_environment_root_and_explicit_flag_take_precedence(op_data_root_module,
     monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "env"))
     assert op_data_root_module.op_data_root() == tmp_path / "env" / "data"
     assert op_data_root_module.op_data_root(tmp_path / "flag") == tmp_path / "flag"
+
+
+@pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])
+def test_empty_environment_root_fails_without_fetching_default_data(op_data_root_module, monkeypatch, name):
+    import aisim_core.data.default_systems as default_systems
+
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(name, "")
+
+    def unexpected_default():
+        pytest.fail("an explicitly empty root must not compose or download default data")
+
+    monkeypatch.setattr(default_systems, "default_systems_path", unexpected_default)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        with pytest.raises(ValueError, match="systems path.*empty"):
+            op_data_root_module.op_data_root()
+    assert op_data_root_module.op_data_root("explicit/data") == Path("explicit/data")
 
 
 @pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])

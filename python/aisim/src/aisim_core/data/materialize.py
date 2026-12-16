@@ -26,7 +26,7 @@ from typing import Any
 from aisim_core.data.ensure import DataPin, MissingDataError, ensure_data
 from aisim_core.data.fetch import Transport
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-from aisim_core.sdk.systems_env import SYSTEMS_PATH_ENV
+from aisim_core.sdk.systems_env import DEPRECATED_SYSTEMS_PATH_ENV, SYSTEMS_PATH_ENV
 
 MARKER = ".aisim-systems-root.json"
 # Packaged production op data is the part a later release removes from the wheel; everything
@@ -45,8 +45,11 @@ class MaterializedSystems:
 
     @property
     def env(self) -> dict[str, str]:
-        """Environment for a child process (Rust CLI, sweeper, planner) to use this root."""
-        return {SYSTEMS_PATH_ENV: str(self.root)}
+        """Overlay for a child environment, with matching names during the compatibility window.
+
+        Both keys override inherited roots, including a deprecated root that would otherwise conflict.
+        """
+        return {SYSTEMS_PATH_ENV: str(self.root), DEPRECATED_SYSTEMS_PATH_ENV: str(self.root)}
 
     def to_dict(self) -> dict[str, Any]:
         return {

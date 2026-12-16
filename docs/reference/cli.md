@@ -311,7 +311,7 @@ network request. Missing, corrupt or offline-uncached data raises `missing-data`
 
 | Setting | Effect |
 |---|---|
-| `systems_paths`, `AISIM_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
+| `systems_paths`, `AISIM_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. The operation-data tools reject an empty environment value; unset it to use the default. |
 | `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Read another revision instead of the pin. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Forbid downloads, move the cache, change the auto-download threshold (default 256 MiB). |
@@ -331,6 +331,8 @@ root = default_systems_path()  # then: unset AICONFIGURATOR_SYSTEMS_PATH; export
 
 The root holds the packaged specs and support files plus copies of the verified pinned `data/` tables (never hard links,
 so editing the root cannot change the cache); it never mixes in packaged tables. The call fails if the destination exists.
+`materialize_systems_root(...).env` returns an overlay for a child process's environment. During the compatibility
+window it sets both systems-path names to the composed root, replacing any inherited deprecated root.
 
 | Consumer | Preparation |
 |---|---|

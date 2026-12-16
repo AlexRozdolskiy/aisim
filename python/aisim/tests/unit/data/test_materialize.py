@@ -3,10 +3,13 @@
 
 """materialize_systems_root: a self-contained systems root for non-Python consumers."""
 
+import os
+
 import pytest
 
 from aisim_core.data import materialize as mat
 from aisim_core.data.ensure import DataPin, EnsuredData, MissingDataError
+from aisim_core.sdk.systems_env import systems_path_from_env
 
 pytestmark = pytest.mark.unit
 
@@ -53,7 +56,7 @@ def test_composes_specs_and_pinned_data_without_packaged_tables(tmp_path, layout
     assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").read_bytes() == b"pinned-table"
     assert not (root / "data/h200_sxm/gemm/vllm/0.9").exists()  # packaged op data is never mixed in
     assert (out.data_files, out.data_bytes) == (1, len(b"pinned-table"))
-    assert out.env == {"AISIM_SYSTEMS_PATH": str(root)}
+    assert out.env == {"AISIM_SYSTEMS_PATH": str(root), "AICONFIGURATOR_SYSTEMS_PATH": str(root)}
     assert out.to_dict()["dataset"]["revision"] == "a" * 40
     assert (root / mat.MARKER).is_file()
     assert stub_ensure[0].categories == ("op-latency",)  # forced regardless of the pin
@@ -66,6 +69,19 @@ def test_refuses_existing_destination(tmp_path, layout, stub_ensure):
             CONFIG, DataPin(local_root=tmp_path), tmp_path / "root", packaged_systems=layout[0]
         )
     assert stub_ensure == []  # nothing fetched
+
+
+def test_child_environment_overrides_an_inherited_deprecated_root(tmp_path, layout, stub_ensure, monkeypatch):
+    out = mat.materialize_systems_root(
+        CONFIG, DataPin(local_root=tmp_path), tmp_path / "root", packaged_systems=layout[0]
+    )
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "ambient"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "other"))
+    # A child receives the returned mapping overlaid on its inherited environment.
+    child_env = {**os.environ, **out.to_dict()["env"]}
+    with monkeypatch.context() as child:
+        child.setattr(os, "environ", child_env)
+        assert systems_path_from_env() == str(out.root)
 
 
 def test_missing_data_propagates_and_leaves_no_destination(tmp_path, layout, monkeypatch):

@@ -338,8 +338,9 @@ def test_the_extension_reads_the_named_root_not_the_default(monkeypatch, tmp_pat
 
 def test_the_extension_refuses_two_names_that_disagree(monkeypatch, tmp_path, engine_spec):
     new, old = _disagree(monkeypatch, tmp_path)
-    with _refuses(new, old):
+    with _refuses(new, old) as error:
         EngineHandle(engine_spec)
+    assert isinstance(error.value, ConflictingSystemsPathError)
 
 
 def test_the_extension_and_python_share_one_warning(monkeypatch, engine_spec, linked_root):

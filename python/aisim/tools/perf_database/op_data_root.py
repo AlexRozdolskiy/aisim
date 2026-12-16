@@ -27,7 +27,9 @@ def _environment_root() -> str | None:
 def systems_root() -> Path:
     """The systems root the SDK reads by default (never a path inside the source tree)."""
     configured = _environment_root()
-    if configured:
+    if configured is not None:
+        if not configured:
+            raise ValueError("the configured systems path is empty; unset it to use the default root")
         return Path(configured)
     from aisim_core.data.default_systems import default_systems_path
 

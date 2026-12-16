@@ -279,7 +279,9 @@ pub(crate) fn resolve_systems_root(systems_path: Option<&str>) -> PyResult<PathB
     if let Some(p) = systems_path {
         return Ok(PathBuf::from(p));
     }
-    if let Some(found) = systems_env::systems_path_from_env().map_err(PyValueError::new_err)? {
+    if let Some(found) =
+        systems_env::systems_path_from_env().map_err(conflicting_systems_path_error)?
+    {
         if found.deprecated_name {
             warn_deprecated_systems_path_name()?;
         }
@@ -301,6 +303,20 @@ pub(crate) fn resolve_systems_root(systems_path: Option<&str>) -> PyResult<PathB
              AISIM_SYSTEMS_PATH, install aisim, or run \
              from an AIC checkout",
         )
+    })
+}
+
+fn conflicting_systems_path_error(message: String) -> PyErr {
+    Python::attach(|py| {
+        let class = py
+            .import("aisim_core.sdk.systems_env")
+            .and_then(|helper| helper.getattr("ConflictingSystemsPathError"))
+            .and_then(|class| class.cast_into::<PyType>().map_err(Into::into));
+        match class {
+            Ok(class) => PyErr::from_type(class, message),
+            // Preserve the conflict diagnostic for standalone native consumers without the SDK.
+            Err(_) => PyValueError::new_err(message),
+        }
     })
 }
 
