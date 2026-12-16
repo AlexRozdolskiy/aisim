@@ -682,6 +682,10 @@ def _ensure_category(out: EnsuredData, category: str, pin: DataPin, transport: T
             loader, category, root, entry, out.config, output_dir, isolate_roots="op-latency" in out.datasets
         )
     except (LoaderError, ValueError) as exc:
+        from aisim_core.sdk.systems_env import ConflictingSystemsPathError
+
+        if isinstance(exc, ConflictingSystemsPathError):
+            raise  # conflicting input roots are not a dataset verification failure
         raise MissingDataError(
             f"{category} data {entry.configuration_id} in {where} failed verification: {exc}",
             selection=selection,
