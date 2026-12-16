@@ -28,6 +28,7 @@ from .config_adapter import (
 )
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
+from .state_size import STATE_CACHE_ARCHITECTURES, checkpoint_architecture, estimates_request_state
 from .sweeper.config import SmartSearchConfig
 from .sweeper.forward_pass_estimator import request_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
@@ -123,6 +124,9 @@ def _run_recommendation(
     if config.engine.tokenization is not None and stack != "engine":
         raise ValueError("engine.tokenization requires --stack engine")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
+    estimates_state = _estimates_request_state(config, smart.search_space.backend, runner_factory)
+    # Pruning and candidate materialization follow this one decision.
+    smart.search_space.estimate_request_state = estimates_state
     if config.traffic is None:
         workload = smart.workload
         logging.getLogger(__name__).warning(
@@ -170,7 +174,7 @@ def _run_recommendation(
         providers=compiled_providers,
         show_progress=show_progress,
         prediction_config_factory=lambda sample, spec: _candidate_prediction(
-            config, sample, spec, adapter_sections=adapter_sections
+            config, sample, spec, adapter_sections=adapter_sections, estimates_state=estimates_state
         ),
         fixed_capacity_resolver=_state_capacity_resolver(config, smart),
     )
@@ -198,6 +202,69 @@ def _run_recommendation(
                 )
         raise
     return result
+
+
+def _estimates_request_state(
+    config: CoreRecommendationConfig, backends: list[str], runner_factory: RunnerFactory
+) -> bool:
+    """Whether the search sizes the request state of a recurrent-state model that configures no state cache.
+
+    Native Replay refuses such a model, because a token-only cache does not hold its request state. Where the
+    automatic estimate covers the model, every vLLM candidate gets the state `aisim predict` estimates and a
+    cache pool from the default GPU-memory estimate, and the recommendation says so once. A model that needs
+    request state the estimate cannot size is refused here with its reason, instead of in every replay.
+    An FPM profile, authored state geometry, a custom timing model and an encoder pool keep their own rules.
+    The search needs an absolute traffic load, as a search with an authored state cache does.
+    """
+    engine = config.engine
+    workers = [
+        worker
+        for role in ("aggregated", "prefill", "decode")
+        if (worker := getattr(engine.workers, role)) is not None and not is_afd_worker(worker)
+    ]
+    if (
+        engine.fpm_profile is not None
+        or engine.workers.encoder is not None
+        or not workers
+        or any(worker.kv_cache.state_cache is not None or worker.timing.type != "default" for worker in workers)
+    ):
+        return False
+    architecture = checkpoint_architecture(engine.model)
+    if architecture not in STATE_CACHE_ARCHITECTURES:
+        return False
+    capabilities = runner_factory.capabilities()
+    if not (capabilities.supports_state_cache and capabilities.uses_compiler_state_cache_estimate):
+        # A runner that sizes missing state geometry itself keeps doing so.
+        return False
+    if not any(estimates_request_state(engine.model, backend) for backend in backends):
+        if set(backends) != {"vllm"}:
+            return False
+        raise ValueError(
+            f"{engine.model} ({architecture}) keeps a recurrent state for every request, and AISim cannot size "
+            "that state automatically for this model, so a search cannot replay any candidate. Predict one "
+            "deployment with kv_cache.state_cache, or search with an engine.fpm_profile that records "
+            "per-request state"
+        )
+    if config.traffic is not None and config.traffic.load.type == "kv_capacity_fraction":
+        # The fraction counts tokens only, as it does for an authored state cache.
+        raise ValueError(
+            f"{engine.model} keeps a recurrent state for every request, which a kv_capacity_fraction load does "
+            "not count: a recommendation for this model requires an absolute traffic load"
+        )
+    pool = (
+        ""
+        if any(worker.kv_cache.capacity.type == "fixed" for worker in workers)
+        else " and takes the cache pool that holds state and tokens from the default GPU-memory estimate"
+    )
+    logging.getLogger(__name__).warning(
+        "%s keeps a recurrent state for every request, and this configuration sets no kv_cache.state_cache. "
+        "Every vLLM candidate estimates that state%s. No measurement confirms the estimate, so treat results "
+        "that depend on cache capacity as unverified. Each candidate's performance model metadata records the "
+        "estimated sizes.",
+        engine.model,
+        pool,
+    )
+    return True
 
 
 def _state_capacity_resolver(
@@ -1036,6 +1103,7 @@ def _candidate_prediction(
     replay_spec: ReplaySpec,
     *,
     adapter_sections: Mapping[str, str],
+    estimates_state: bool = False,
 ) -> dict[str, Any]:
     deployment = replay_spec.backend_deployment
     engine: dict[str, Any] = {
@@ -1207,6 +1275,11 @@ def _candidate_prediction(
                 kv_cache.pop("block_size", None)
             if source_cache.get("prefix_match_unit") is not None:
                 kv_cache["prefix_match_unit"] = source_cache["prefix_match_unit"]
+        elif estimates_state and estimates_request_state(sample["model_name"], sample["backend"]):
+            # The estimated state chooses its own page, exactly as an authored `state_cache: {}` does.
+            kv_cache["bytes_per_token"] = source_cache.get("bytes_per_token", "auto")
+            if source_cache.get("block_size") is None:
+                kv_cache.pop("block_size", None)
         worker_config = {
             "parallelism": {
                 "replicas": sample[f"{prefix}replicas"],

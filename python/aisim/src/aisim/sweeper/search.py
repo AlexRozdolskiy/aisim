@@ -28,6 +28,7 @@ import math
 import multiprocessing as mp
 import time
 import uuid
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -761,21 +762,59 @@ def _materialize_one(
             if prediction_config_factory is not None
             else None
         )
-        if (
-            "mtp_depth" in sample
-            and prediction_config is not None
+        from ..state_size import estimates_request_state
+
+        # A recurrent-state model that configures no state cache is sized as prediction sizes it, so the
+        # search does not hand Replay a token-only cache that it refuses. The search decides once whether it
+        # estimates the state, so that pruning and candidates agree.
+        recurrent = (
+            prediction_config is not None
+            and config.search_space.estimate_request_state
+            and estimates_request_state(sample["model_name"], sample["backend"])
+        )
+        configures_state = (
+            prediction_config is not None
+            and ("mtp_depth" in sample or recurrent)
             and any(
                 worker.get("kv_cache", {}).get("state_cache") is not None
                 for worker in prediction_config["engine"]["workers"].values()
                 if worker is not None
             )
-        ):
-            from .. import _runtime
+        )
+        estimates_state = recurrent and not configures_state
+        compiled = None
+        if ("mtp_depth" in sample and configures_state) or estimates_state:
             from ..compiler import prediction_to_replay_spec
             from ..config.cli import CorePredictionConfig
 
             # Predict resolves hybrid state geometry for this topology and draft depth.
-            compiled = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
+            try:
+                with warnings.catch_warnings():
+                    # The recommendation reports the estimate once; each candidate records it in its metadata.
+                    warnings.filterwarnings("ignore", message=".*keeps a recurrent state for every request.*")
+                    compiled = prediction_to_replay_spec(
+                        CorePredictionConfig.model_validate(prediction_config),
+                        estimate_missing_state_cache=estimates_state,
+                    )
+            except ValueError as exc:
+                # The trial's scheduler limits can leave less memory than the topology's pruning estimate.
+                if estimates_state and ("no KV budget" in str(exc) or "state_cache capacity must fit" in str(exc)):
+                    raise InfeasibleKVCapacity(str(exc)) from exc
+                raise
+            if estimates_state and not any(
+                args is not None and args.get("state_cache") is not None
+                for args in (
+                    compiled.backend_deployment.agg_engine_args,
+                    compiled.backend_deployment.prefill_engine_args,
+                    compiled.backend_deployment.decode_engine_args,
+                )
+            ):
+                # The estimate does not apply to this candidate, for example a snapshot that restores an FPM
+                # profile; its own resources decide, as they did before.
+                compiled = None
+        if compiled is not None:
+            from .. import _runtime
+
             deployment = compiled.backend_deployment
             for role, args in (
                 ("aggregated", deployment.agg_engine_args),

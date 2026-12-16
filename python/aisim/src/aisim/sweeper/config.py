@@ -626,6 +626,9 @@ class SearchSpace(BaseModel):
     model_name: str  # HF id or private model name
     hardware_sku: str  # e.g. "h200_sxm"
     fpm_profile: dict[str, Any] | None = None
+    # The search sizes the request state of a recurrent-state model that configures no state cache, as a
+    # prediction does. `aisim recommend` decides this once, so that pruning and candidates agree.
+    estimate_request_state: bool = Field(default=False, strict=True)
     database_mode: Literal["SILICON", "HYBRID", "EMPIRICAL", "SOL"] = "SILICON"
     transfer_policy: str | list[str] | None = None
     systems_paths: list[SystemsRoot] | None = Field(default=None, min_length=1)

@@ -1827,6 +1827,28 @@ def fpm_profile_deployment(engine, worker: WorkerPredictionConfig, role: str):
     )
 
 
+def sizes_pool_from_gpu_memory(engine, worker: WorkerPredictionConfig) -> bool:
+    """Whether a state-cache worker without fixed capacity takes its pool from the default GPU-memory estimate.
+
+    An FPM profile decides instead where the engine has one, or where the worker's state snapshot restores
+    one: its recorded runtime memory is the pool. A custom timing model and an encoder pool have no canonical
+    identity to size GPU memory from, so they keep requiring a fixed capacity.
+    """
+    if (
+        worker.kv_cache.capacity.type == "fixed"
+        or engine.fpm_profile is not None
+        or worker.timing.type != "default"
+        or engine.workers.encoder is not None
+    ):
+        return False
+    from aisim.sweeper.state_snapshot import saved_snapshot_config
+
+    estimator_config = worker.timing.estimator_config
+    if estimator_config is None:
+        estimator_config = engine.estimator_config
+    return saved_snapshot_config(estimator_config).get("fpm_profile") is None
+
+
 def recorded_state_pool(engine, worker: WorkerPredictionConfig, role: str):
     """The runtime memory an FPM profile recorded for a state-cache worker that sets no fixed capacity."""
     from aisim.capacity import DEFAULT_GPU_MEMORY_UTILIZATION
@@ -2617,7 +2639,7 @@ def _validate_prediction_state_cache(engine: EnginePredictionConfig) -> None:
         worker = getattr(engine.workers, role)
         if worker is None or is_afd_worker(worker) or worker.kv_cache.state_cache is None:
             continue
-        if worker.kv_cache.capacity.type != "fixed":
+        if worker.kv_cache.capacity.type != "fixed" and not sizes_pool_from_gpu_memory(engine, worker):
             recorded_state_pool(engine, worker, role)
         roles.append(role)
         depth = worker.kv_cache.state_cache.num_speculative_states

@@ -49,7 +49,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `swa_prefix_tails` | `auto` | fixed | SGLang only. Sequence tails per attention-DP rank that keep their DeepSeek-V4 sliding-window KV; `null` turns it off. `auto` uses four per running request for a DeepSeek-V4 checkpoint and is off for other models. See [DeepSeek-V4 SWA prefix reuse](#deepseek-v4-swa-prefix-reuse). |
 | `decode_radix_cache` | `false` | fixed | SGLang `decode` only. Enables the decode worker's radix cache (`--disaggregation-decode-enable-radix-cache`); requires `prefix_caching: true` and no speculative decoding. See [SGLang decode radix cache](#sglang-decode-radix-cache). |
 | `bytes_per_token` | `auto` | fixed | Token KV bytes per rank, excluding fixed per-request state. `auto` preserves the model, KV precision, attention backend and this role's parallelism. For a worker with `host_offload` or `hicache`, and without an FPM profile and without `state_cache`, it reads the model's `config.json` and fails for a config that the [naive estimate](../../perf-model/memory.md#kv-cache-capacity-reservation) refuses. |
-| `capacity.type` | `default` | fixed | `default` sizes G1 from GPU memory; `fixed` uses `blocks` or `bytes`. |
+| `capacity.type` | `default` | fixed | `default` sizes G1 from GPU memory, also for a [state cache](#state-pool-from-the-default-gpu-memory-estimate); `fixed` uses `blocks` or `bytes`. |
 | `capacity.memory_fraction` | vLLM/TensorRT-LLM `0.9`, SGLang `0.88` | Searchable; fixed by default | In `(0, 1]`. `default` capacity only. Same meaning as vLLM `gpu_memory_utilization`, SGLang `mem_fraction_static`, TensorRT-LLM `free_gpu_memory_fraction`. |
 | `capacity.cuda_graph_reserved_bytes` | `0` | predict only | Bytes held back from G1 for CUDA graphs. `default` capacity only. |
 | `capacity.blocks` | Unset | fixed | G1 blocks per attention-DP rank. `fixed` capacity only. |
@@ -58,7 +58,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `state_cache` | Unset (off; a Kimi K3 prediction or recommendation [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
 | `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
@@ -1112,10 +1112,13 @@ ownership of missing geometry unless they separately opt in through
 [`uses_compiler_state_cache_estimate`](../../adapters/runner-abi.md#capabilities).
 Supporting explicit state-cache geometry alone does not enable the estimate.
 The result is the one `state_cache: {}` resolves,
-and the same rules apply, such as fixed capacity. The prediction then:
+and the same rules apply. A worker that sets no capacity takes its pool from the
+[default GPU-memory estimate](#state-pool-from-the-default-gpu-memory-estimate),
+so a Kimi K3 prediction needs no cache settings. The prediction then:
 
 - prints a warning that names the estimated bytes per request per rank and the
-  blocks they take;
+  blocks they take, and says so when the pool comes from the GPU-memory
+  estimate;
 - reports the geometry in `prediction.json` under `state_cache.<role>`, with
   `source: default_estimate` and the warning text. An authored `state_cache: {}`
   reports `source: inferred`, and authored bytes report `source: overridden`.
@@ -1133,7 +1136,8 @@ this estimate. Treat results that use the estimate and depend on cache capacity,
 such as the admitted concurrency of a full pool, as unverified. To replace the
 estimate, read the state allocation from the running
 engine and set `state_cache.bytes_per_request` with numeric `block_size` and
-`bytes_per_token`. Please contribute a measured allocation, with the deployment
+`bytes_per_token`, and a fixed `capacity` where the pool came from the
+GPU-memory estimate. Please contribute a measured allocation, with the deployment
 it came from, through an AISim issue or pull request
 ([contributing](../../../CONTRIBUTING.md)), so that AISim can publish it with
 the profile.
@@ -1147,13 +1151,70 @@ that profile's cache geometry. In P/D, if only one role restores an FPM profile,
 adding the default estimate to its peer fails validation: `state_cache` must be
 set on both prefill and decode workers. Automatic estimation does not bridge
 this mixed case; configure a supported, compatible cache layout for both roles.
-Other eligible roles use the estimate. Kimi K3.1, another backend, a
-configuration with `engine.fpm_profile` (the profile's memory resources decide),
-and `aisim recommend` keep the existing native checks and geometry requirements.
+Other eligible roles use the estimate. Kimi K3.1, another backend and a
+configuration with `engine.fpm_profile` (the profile's memory resources decide)
+keep the existing native checks and geometry requirements.
 Fixed and polynomial timing skip checkpoint-based state validation and the
 default estimate; they retain their existing cache behavior, including a
 token-only cache when no state geometry is configured. A configuration that the
 estimate cannot size reports the rule it does not meet.
+
+`aisim recommend` applies the same estimate to every vLLM candidate of a Kimi K3
+search that sets no `state_cache`, under the same conditions: default timing, no
+`engine.fpm_profile`, no encoder pool and a runner that opts into compiler
+sizing. The search then needs no cache settings:
+
+- [Shape pruning](../../sweeper/search-space.md#parallelism-search-projection)
+  keeps a shape whose pool holds one request's state and the context length.
+- Each candidate is compiled as its prediction would be, so the state and the
+  pool follow the candidate's parallel shape and scheduler limits.
+- The recommendation logs one warning for the search. Each candidate records
+  its sizes and the warning text in `recommendation.json` under
+  `provenance.runner_metadata.state_cache.<role>`.
+- The saved prediction YAML sets neither a state cache nor a capacity, and
+  `aisim predict` reproduces the candidate from it. Use that YAML: deployment
+  generation cannot express a hybrid cache.
+
+The search needs an absolute traffic load. A `kv_capacity_fraction` load counts
+tokens only, so it is refused, as it is for an authored state cache. A fixed
+`capacity` is kept: the candidates then estimate the state inside that pool.
+
+A vLLM search of a model that native Replay refuses without state geometry and
+that the estimate does not size, such as Kimi K3.1, stops before sampling and
+names the model. An authored `state_cache` in a recommendation keeps its own
+rules: an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth) with
+fixed capacity.
+
+### State pool from the default GPU-memory estimate
+
+A state-cache worker with `capacity.type: default` takes its pool from GPU
+memory, as a token-only worker does. This applies to an estimated state cache
+and to an inferred one (`state_cache: {}`), with default timing, no
+`engine.fpm_profile`, no state snapshot that restores an FPM profile, and no
+encoder pool. Explicit `state_cache.bytes_per_request` keeps requiring fixed
+capacity.
+
+Each rank's byte budget is the one the default estimate gives the same worker
+with a token-only cache: GPU memory times `capacity.memory_fraction`, less
+weights, activations and runtime overhead. The pool is that budget in whole
+blocks of the resolved state geometry:
+`budget // (block_size * bytes_per_token)`. It equals
+`capacity: {type: fixed, bytes: <budget>}`. `prediction.json` reports
+`capacity_source: gpu_memory_estimate` under `state_cache.<role>`.
+
+The pool must hold one request state and one token block. A worker whose
+weights leave no budget fails with `no KV budget`; for example, Kimi K3 needs 16
+ranks on B200.
+
+The default estimate's own token count is not used for a recurrent-state model.
+It reserves a state for every scheduler slot (`scheduler.max_sequences`), which
+leaves Kimi K3 no token capacity at 1024 slots. Replay takes a request's state
+blocks from the shared pool when it admits the request, so the pool is sized in
+bytes and the simulation decides how many requests fit.
+
+A custom timing model and an encoder pool have no identity to size GPU memory
+from, and keep requiring fixed capacity. A role whose state snapshot restores an
+FPM profile keeps that profile's [recorded pool](#state-pool-from-recorded-runtime-memory).
 
 ### State pool from recorded runtime memory
 
@@ -1286,7 +1347,9 @@ RecoverSSM rings or temporary records.
 
 For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
 
-Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
+Rejected: an authored `state_cache` in other recommendation searches (a Kimi K3
+search that sets none uses the [default estimate](#default-estimate-for-kimi-k3)),
+G3 offload, G2 for a recurrent state except as a
 [hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or
 `simple_cpu_v0_32`, and speculative sub-block matching without an explicit
 full-state scratch count.

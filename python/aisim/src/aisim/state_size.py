@@ -5,6 +5,9 @@
 
 from typing import Any
 
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
+from aisim_core.sdk.utils import _load_model_config_from_model_path
+
 from .capacity import estimate_state_cache
 from .config.engine import (
     _PD_CONNECTOR_ERROR,
@@ -14,7 +17,47 @@ from .config.engine import (
     _require_block_drop_off,
     _validate_hybrid_host_offload,
     recorded_state_pool,
+    sizes_pool_from_gpu_memory,
 )
+
+# Checkpoint architectures whose request state the automatic estimate sizes for a worker that configures no
+# state cache.
+DEFAULT_STATE_ESTIMATE_ARCHITECTURES = frozenset({"KimiK3ForConditionalGeneration"})
+# Checkpoint architectures that native Replay refuses without state geometry. Keep this set equal to
+# ``architecture_requires_state_cache`` in crates/core/src/python.rs.
+STATE_CACHE_ARCHITECTURES = frozenset(
+    {"KimiK31ForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiLinearForCausalLM"}
+)
+
+
+def checkpoint_architecture(model: str) -> str | None:
+    """The first architecture a checkpoint declares, or ``None`` when it declares none or cannot be read."""
+    try:
+        raw = _load_model_config_from_model_path(model, include_processor=False)
+    except (OSError, ValueError, KeyError, HuggingFaceDownloadError):
+        return None
+    architectures = raw.get("architectures")
+    if isinstance(architectures, list) and architectures and isinstance(architectures[0], str):
+        return architectures[0]
+    return None
+
+
+def estimates_request_state(model: str, backend: str) -> bool:
+    """Whether a worker of ``model`` that configures no state cache gets the automatic state estimate."""
+    return backend == "vllm" and checkpoint_architecture(model) in DEFAULT_STATE_ESTIMATE_ARCHITECTURES
+
+
+def request_state_capacity_tokens(pool_bytes: int, state: dict[str, Any], *, copies: int = 1) -> int:
+    """Tokens one request can cache per rank beside ``copies`` of its own state in a pool of ``pool_bytes``.
+
+    vLLM takes the request state from the shared block pool as a request runs, so what a request needs is its
+    own state plus its tokens, not a state for every scheduler slot.
+    """
+    block_size, bytes_per_token = state["block_size"], state["kv_bytes_per_token"]
+    state_blocks = StateCacheConfig(bytes_per_request=state["bytes_per_request"]).state_blocks(
+        block_size, bytes_per_token
+    )
+    return max(0, pool_bytes // (block_size * bytes_per_token) - state_blocks * copies) * block_size
 
 
 def resolve_state_size(
@@ -86,6 +129,14 @@ def resolve_state_size(
     size = StateCacheConfig(bytes_per_request=result["bytes_per_request"])
     blocks = size.state_blocks(block_size, bytes_per_token)
     block_bytes = block_size * bytes_per_token
+    if sizes_pool_from_gpu_memory(engine, worker):
+        # The compiler sizes this pool, and checks that it fits, once the worker's timing identity is known.
+        return {
+            **result,
+            "state_blocks": blocks,
+            "allocated_bytes_per_request": blocks * block_bytes,
+            "capacity_source": "gpu_memory_estimate",
+        }
     if cache.capacity.type != "fixed":
         capacity = runtime_memory_blocks(engine, worker, role, block_bytes)
     elif (capacity := cache.capacity.blocks) is None:

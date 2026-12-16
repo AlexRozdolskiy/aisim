@@ -159,6 +159,7 @@ def parallel_configs_for(
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
     pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
+    estimate_request_state: bool = False,
     config_filter: Callable[[ReplicaParallelConfig | DisaggParallelConfig], bool] | None = None,
     shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
@@ -371,6 +372,7 @@ def parallel_configs_for(
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),
+            **({"estimate_request_state": True} if estimate_request_state else {}),
             **(
                 {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
                 if shape_estimates_by_role is not None

@@ -103,7 +103,7 @@ name = "Hybrid KV cache (per-request state)"
 doc = "replay/engine/kv-cache.md#state-cache"
 # config/engine.py: state_cache requires backend=vllm, aggregated or disaggregated; G2 with a vLLM 0.32 connector for a recurrent state, either offloading connector for a sliding-window one.
 cells = ["limited", "not_supported", "not_supported"]
-note = "Kimi K3 and DeepSeek V4 state in G1, aggregated and P/D; prefix reuse resumes from state snapshots. G2 keeps states too: a recurrent state on a local pool that follows a vLLM 0.32 connector, a sliding-window state (DeepSeek V4) under either offloading connector, with vLLM 0.32's rules on a local pool. No G3 or recommend."
+note = "Kimi K3 and DeepSeek V4 state in G1, aggregated and P/D; prefix reuse resumes from state snapshots. G2 keeps states too: a recurrent state on a local pool that follows a vLLM 0.32 connector, a sliding-window state (DeepSeek V4) under either offloading connector, with vLLM 0.32's rules on a local pool. No G3. recommend estimates the state of a Kimi K3 search that sets none; an authored state cache needs an MTP depth search."
 
 [[sections.rows]]
 name = "Grouped FPM cache"

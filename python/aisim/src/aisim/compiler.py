@@ -28,6 +28,7 @@ from aisim_core.sdk.utils import (
 )
 
 from .capacity import (
+    default_kv_pool_bytes,
     estimate_kv_bytes_per_token,
     materialize_aic_num_gpu_blocks,
     reject_pipeline_parallelism,
@@ -48,10 +49,11 @@ from .config.engine import (
     has_afd,
     is_afd_worker,
     resolve_block_size,
+    sizes_pool_from_gpu_memory,
 )
 from .config.traffic import SyntheticSessionSource, SyntheticSource, TraceSource
 from .estimator_readiness import unready_estimator_message
-from .state_size import resolve_state_size, runtime_memory_blocks
+from .state_size import DEFAULT_STATE_ESTIMATE_ARCHITECTURES, resolve_state_size, runtime_memory_blocks
 from .sweeper.afd_parallel import AFDTopology, validate_afd_model
 from .sweeper.kv_estimate import resolve_backend_version
 from .sweeper.model_hw import resolve_model_hardware
@@ -532,7 +534,7 @@ def _deployment(
 # Checkpoint architectures that native Replay refuses without request-state geometry and that
 # ``estimate_state_cache`` sizes. Kimi K3.1 automatic sizing is not qualified, and DeepSeek V4 replays
 # without a state cache unless the configuration asks for one.
-_DEFAULT_STATE_ESTIMATE_ARCHITECTURES = frozenset({"KimiK3ForConditionalGeneration"})
+_DEFAULT_STATE_ESTIMATE_ARCHITECTURES = DEFAULT_STATE_ESTIMATE_ARCHITECTURES
 
 
 def _default_state_cache_error(engine: EnginePredictionConfig, error: ValueError) -> ValueError:
@@ -669,14 +671,23 @@ def _resolve_state_cache(
             raise
         raise _default_state_cache_error(engine, error) from error
     if default_estimate:
+        from_gpu_memory = size.get("capacity_source") == "gpu_memory_estimate"
         warning = (
             f"{engine.model} keeps a recurrent state for every request, and the {role} worker sets no "
             f"kv_cache.state_cache. This prediction estimates state at {size['bytes_per_request']} bytes "
             f"per request per rank and reserves {size['state_blocks']} cache blocks "
-            f"({size['allocated_bytes_per_request']} bytes per request per rank). No measurement of this deployment "
+            f"({size['allocated_bytes_per_request']} bytes per request per rank)."
+            + (
+                " The cache pool that holds state and tokens comes from the default GPU-memory estimate."
+                if from_gpu_memory
+                else ""
+            )
+            + " No measurement of this deployment "
             "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
             "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
-            "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank."
+            "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank"
+            # Explicit state bytes belong to a pool that the configuration also fixes.
+             + (" and a fixed kv_cache.capacity." if from_gpu_memory else ".")
         )
         warnings.warn(warning, UserWarning, stacklevel=2)
         size = {**size, "source": "default_estimate", "warning": warning}
@@ -1293,7 +1304,11 @@ def _worker_engine_args(
             if getattr(cache.state_cache, flag):
                 payload["state_cache"][flag] = True
         payload["kv_cache_bytes_per_token"] = cache.bytes_per_token
-    if capacity.type == "default" and cache.state_cache is not None:
+    state_pool_from_gpu_memory = cache.state_cache is not None and sizes_pool_from_gpu_memory(engine, worker)
+    if state_pool_from_gpu_memory:
+        # Sized below from the default GPU-memory estimate, once this worker's timing identity is known.
+        assert isinstance(cache.bytes_per_token, int)
+    elif capacity.type == "default" and cache.state_cache is not None:
         assert isinstance(cache.bytes_per_token, int)
         # Derived from the profile's recorded pool, so the runner must not treat it as a user-fixed capacity.
         payload["num_gpu_blocks"] = runtime_memory_blocks(engine, worker, role, block_size * cache.bytes_per_token)
@@ -1438,6 +1453,28 @@ def _worker_engine_args(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+        if state_pool_from_gpu_memory:
+            assert memory_fraction is not None and isinstance(cache.bytes_per_token, int)
+            # The byte budget a token-only worker of this identity gets, divided into this worker's blocks.
+            # The count is final here: native sizing of an inferred capacity knows token blocks only.
+            pool_bytes = default_kv_pool_bytes(
+                {
+                    **payload,
+                    {
+                        "vllm": "gpu_memory_utilization",
+                        "sglang": "mem_fraction_static",
+                        "trtllm": "free_gpu_memory_fraction",
+                    }[backend]: memory_fraction,
+                    "cuda_graph_reserved_bytes": capacity.cuda_graph_reserved_bytes,
+                }
+            )
+            blocks = pool_bytes // (block_size * cache.bytes_per_token)
+            if blocks < cache.state_cache.state_blocks(block_size, cache.bytes_per_token) + 1:
+                raise ValueError(
+                    "state_cache capacity must fit one token block and one request state: the default GPU-memory "
+                    f"estimate leaves {pool_bytes} bytes per rank for workers.{role}"
+                )
+            payload["num_gpu_blocks"] = blocks
     if engine.enable_chunked_prefill is not None and role != "decode":
         payload["enable_chunked_prefill"] = engine.enable_chunked_prefill
     if engine.nextn:

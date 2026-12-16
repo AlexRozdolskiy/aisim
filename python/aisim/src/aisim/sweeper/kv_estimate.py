@@ -209,9 +209,16 @@ def estimate_kv_tokens(
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
     context_length: int | None = None,
+    request_state: bool = False,
 ) -> int | None:
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
     shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
+
+    ``request_state`` sizes a recurrent-state model the way its replay does: the
+    capacity is what one request can cache beside its own state in the byte
+    budget, with the state geometry of :func:`aisim.capacity.estimate_state_cache`.
+    The plain token count of such a model reserves a state for every scheduler
+    slot instead, which no single sequence needs.
 
     Raises :class:`IllegalParallelShape` when the model cannot be split or the
     backend cannot size activation memory at ``shape``. Other estimation errors
@@ -252,6 +259,23 @@ def estimate_kv_tokens(
         if _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
         raise
+    if request_state:
+        from ..capacity import estimate_state_cache
+        from ..state_size import request_state_capacity_tokens
+
+        try:
+            state = estimate_state_cache(
+                model_name,
+                backend=backend,
+                tp_size=shape.tp,
+                pp_size=shape.pp,
+                kvcache_quant_mode=(model_controls or {}).get("kvcache_quant_mode"),
+                num_speculative_tokens=nextn,
+            )
+        except ValueError as exc:
+            # The state estimate covers fewer shapes than the memory estimate, for example no pipeline stages.
+            raise IllegalParallelShape(str(exc)) from exc
+        return request_state_capacity_tokens(int(est["total_kv_size_bytes"]), state)
     return int(est["total_kv_size_tokens"])
 
 
@@ -273,6 +297,7 @@ def feasible_shape_tokens(
     model_controls: dict[str, str | int | bool] | None = None,
     nextn: int = 0,
     shape_estimates: ShapeTokenEstimates | None = None,
+    estimate_request_state: bool = False,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
 
@@ -280,6 +305,12 @@ def feasible_shape_tokens(
     that OOM (no KV budget), fall short, or that the model cannot be split into
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
+
+    ``estimate_request_state`` says that the search gives a recurrent-state
+    model the estimated request state
+    (:func:`aisim.state_size.estimates_request_state`). Such a shape counts the
+    tokens one request can cache beside its own state. A search that does not
+    estimate the state, and an FPM profile, keep the plain token count.
 
     ``shape_estimates`` may share raw results across probe groups for one fixed
     role configuration. The caller must keep model, hardware, backend/version,
@@ -310,6 +341,11 @@ def feasible_shape_tokens(
     short: list[ParallelShape] = []
     build_failures: list[ValueError] = []
     estimated = False
+    request_state = False
+    if estimate_request_state and fpm_profile is None:
+        from ..state_size import estimates_request_state
+
+        request_state = estimates_request_state(model_name, backend)
     for shape in dict.fromkeys(shapes):  # dedup, preserve first-seen order
         try:
             if shape_estimates is not None and shape in shape_estimates:
@@ -333,6 +369,7 @@ def feasible_shape_tokens(
                     **({"context_length": max_seq_len} if fpm_profile is not None else {}),
                     **({"model_controls": model_controls} if model_controls else {}),
                     **({"nextn": nextn} if nextn else {}),
+                    **({"request_state": True} if request_state else {}),
                 )
                 if shape_estimates is not None:
                     shape_estimates[shape] = tokens

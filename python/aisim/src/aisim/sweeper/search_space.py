@@ -725,6 +725,7 @@ def _heterogeneous_disagg_configs(
                     else {}
                 ),
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+                **({"estimate_request_state": True} if search_space.estimate_request_state else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,
@@ -1051,6 +1052,7 @@ def _legal_parallel_configs(
             else {}
         ),
         **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+        **({"estimate_request_state": True} if search_space.estimate_request_state else {}),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role, backend),
         **(
@@ -1205,6 +1207,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 if legacy_role != "agg"
                 else None,
                 **_engine_memory_kwargs(ss),
+                **({"estimate_request_state": True} if ss.estimate_request_state else {}),
                 **_estimator_root_kwargs(ss, legacy_role, backend),
                 **({"candidate_configs": pinned} if pinned else {}),
             )

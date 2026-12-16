@@ -780,14 +780,145 @@ def test_default_state_estimate_leaves_other_configurations_unchanged(k3_without
     assert not [warning for warning in recwarn if "state_cache" in str(warning.message)]
 
 
-def test_default_state_estimate_names_the_rule_it_cannot_meet(k3_without_state):
-    # `state_cache: {}` needs a fixed pool, and so does the default that stands in for it.
-    k3_without_state["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "default"}
+def _default_capacity(payload, *, hardware, parallelism):
+    payload["engine"]["hardware"] = hardware
+    worker = payload["engine"]["workers"]["aggregated"]
+    worker["parallelism"] = parallelism
+    worker["kv_cache"]["capacity"] = {"type": "default"}
+    return payload
+
+
+_K3_TP16 = {"tensor": 16, "moe_tensor": 1, "moe_expert": 16}
+
+
+def test_default_capacity_divides_the_gpu_memory_budget_into_state_blocks(k3_without_state):
+    from aisim.sweeper.kv_estimate import memory_fraction_kind, resolve_backend_version
+    from aisim_core.sdk.memory import estimate_kv_cache
+
+    # Neither a state cache nor a pool is configured: the model gives the state and the GPU gives the pool.
+    _default_capacity(k3_without_state, hardware="b200_sxm", parallelism=_K3_TP16)
+    with pytest.warns(UserWarning, match="comes from the default GPU-memory estimate. No measurement of this"):
+        deployment = prediction_to_replay_spec(
+            CorePredictionConfig.model_validate(k3_without_state), estimate_missing_state_cache=True
+        ).backend_deployment
+    args = deployment.agg_engine_args
+    # The byte budget of the same worker with a token-only cache: GPU memory times the fraction, less
+    # weights, activations and runtime overhead.
+    budget = estimate_kv_cache(
+        "moonshotai/Kimi-K3",
+        "b200_sxm",
+        "vllm",
+        backend_version=resolve_backend_version("b200_sxm", "vllm"),
+        max_num_tokens=args["max_num_batched_tokens"],
+        max_batch_size=args["max_num_seqs"],
+        memory_fraction_kind=memory_fraction_kind("vllm"),
+        memory_fraction_value=0.9,
+        tp_size=16,
+        moe_tp_size=1,
+        moe_ep_size=16,
+    )
+    block_bytes = args["block_size"] * args["kv_cache_bytes_per_token"]
+    assert (args["block_size"], args["kv_cache_bytes_per_token"]) == (384, 27648)
+    assert args["num_gpu_blocks"] == budget["total_kv_size_bytes"] // block_bytes == 6231
+    # That estimate's token count reserves a state for each of the 256 scheduler slots; the pool does not.
+    assert budget["total_kv_size_tokens"] < 6231 * 384 // 2
+    # The count is final: native sizing of an inferred capacity knows token blocks only.
+    assert "num_gpu_blocks_is_explicit" not in args
+    info = deployment.performance_model_metadata["aggregated"]["state_cache"]
+    assert (info["source"], info["capacity_source"], info["state_blocks"]) == (
+        "default_estimate",
+        "gpu_memory_estimate",
+        3,
+    )
+
+    # An authored `state_cache: {}` gives the same worker, and so does a fixed pool of the same bytes.
+    authored = copy.deepcopy(k3_without_state)
+    cache = authored["engine"]["workers"]["aggregated"]["kv_cache"]
+    cache["state_cache"] = {}
+    inferred = prediction_to_replay_spec(CorePredictionConfig.model_validate(authored)).backend_deployment
+    assert inferred.agg_engine_args == args
+    inferred_info = inferred.performance_model_metadata["aggregated"]["state_cache"]
+    assert (inferred_info["source"], inferred_info["capacity_source"]) == ("inferred", "gpu_memory_estimate")
+    cache["capacity"] = {"type": "fixed", "bytes": budget["total_kv_size_bytes"]}
+    fixed = prediction_to_replay_spec(CorePredictionConfig.model_validate(authored)).backend_deployment
+    assert fixed.agg_engine_args == args
+    assert "capacity_source" not in fixed.performance_model_metadata["aggregated"]["state_cache"]
+    # The warning's override needs the pool as well: explicit state bytes require fixed capacity.
+    assert "for that rank and a fixed kv_cache.capacity." in info["warning"]
+    cache.update(
+        state_cache={"bytes_per_request": info["bytes_per_request"]},
+        block_size=info["block_size"],
+        bytes_per_token=info["kv_bytes_per_token"],
+        capacity={"type": "default"},
+    )
+    with pytest.raises(ValidationError, match="state_cache requires fixed capacity"):
+        CorePredictionConfig.model_validate(authored)
+    cache["capacity"] = {"type": "fixed", "blocks": args["num_gpu_blocks"]}
+    manual = prediction_to_replay_spec(CorePredictionConfig.model_validate(authored)).backend_deployment
+    assert manual.agg_engine_args == args
+
+
+@pytest.mark.parametrize(
+    "capacity, released",
+    [
+        # A tenth of a 180 GiB B200.
+        ({"memory_fraction": 0.8}, 193273528320 // 10),
+        ({"cuda_graph_reserved_bytes": 4 << 30}, 4 << 30),
+    ],
+)
+def test_default_state_pool_follows_the_capacity_controls(k3_without_state, capacity, released):
+    _default_capacity(k3_without_state, hardware="b200_sxm", parallelism=_K3_TP16)
+    args = _default_estimate(k3_without_state).agg_engine_args
+    k3_without_state["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"].update(capacity)
+    smaller = _default_estimate(k3_without_state).agg_engine_args
+    block_bytes = args["block_size"] * args["kv_cache_bytes_per_token"]
+    # Whole blocks, so the two counts differ by the released bytes to within one block.
+    assert abs((args["num_gpu_blocks"] - smaller["num_gpu_blocks"]) * block_bytes - released) <= block_bytes
+
+
+def test_default_capacity_reports_a_gpu_that_cannot_hold_the_model(k3_without_state):
+    # Eight H200s do not hold the Kimi K3 weights, so there is no pool to divide.
+    _default_capacity(
+        k3_without_state, hardware="h200_sxm", parallelism={"tensor": 8, "moe_tensor": 1, "moe_expert": 8}
+    )
     config = CorePredictionConfig.model_validate(k3_without_state)
-    with pytest.raises(
-        ValueError, match="default estimate.* does not apply to this configuration: state_cache requires fixed capacity"
-    ):
+    with pytest.warns(UserWarning, match="estimates state at"), pytest.raises(ValueError, match="no KV budget"):
         prediction_to_replay_spec(config, estimate_missing_state_cache=True)
+
+
+def test_default_capacity_sizes_an_inferred_dsv4_state_cache(auto_dsv4_payload):
+    from aisim.sweeper.kv_estimate import memory_fraction_kind, resolve_backend_version
+    from aisim_core.sdk.memory import estimate_kv_cache
+
+    worker = auto_dsv4_payload["engine"]["workers"]["aggregated"]
+    worker["timing"] = {"type": "default"}
+    _default_capacity(auto_dsv4_payload, hardware="b200_sxm", parallelism={"tensor": 1})
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(auto_dsv4_payload)).backend_deployment
+    args = deployment.agg_engine_args
+    budget = estimate_kv_cache(
+        FLASH,
+        "b200_sxm",
+        "vllm",
+        backend_version=resolve_backend_version("b200_sxm", "vllm"),
+        max_num_tokens=args["max_num_batched_tokens"],
+        max_batch_size=args["max_num_seqs"],
+        memory_fraction_kind=memory_fraction_kind("vllm"),
+        memory_fraction_value=0.9,
+        tp_size=1,
+    )["total_kv_size_bytes"]
+    assert args["num_gpu_blocks"] == budget // (args["block_size"] * args["kv_cache_bytes_per_token"]) > 0
+    info = deployment.performance_model_metadata["aggregated"]["state_cache"]
+    assert (info["source"], info["capacity_source"]) == ("inferred", "gpu_memory_estimate")
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "bytes": budget}
+    fixed = prediction_to_replay_spec(CorePredictionConfig.model_validate(auto_dsv4_payload)).backend_deployment
+    assert fixed.agg_engine_args == args
+
+
+def test_state_cache_without_a_sizable_pool_still_requires_fixed_capacity():
+    # A user-defined timing model has no checkpoint identity to size GPU memory from.
+    payload = _public(block_size=None, bytes_per_token="auto", capacity={"type": "default"}, state_cache={})
+    with pytest.raises(ValidationError, match="state_cache requires fixed capacity, or an engine.fpm_profile"):
+        CorePredictionConfig.model_validate(payload)
 
 
 def test_run_prediction_replays_k3_natively_on_the_default_estimate(k3_without_state):
@@ -1384,6 +1515,10 @@ def test_default_state_estimate_preserves_snapshot_cache_geometry(
     assert "state_cache" not in args
     assert args["timing_model"]["config"]["estimator_config"] == saved["estimator_config"]
     assert not [warning for warning in recwarn if "default estimate" in str(warning.message)]
+    # The restored profile owns the pool too: an authored state cache does not take one from GPU memory.
+    worker["kv_cache"]["state_cache"] = {}
+    with pytest.raises(ValidationError, match="state_cache requires fixed capacity, or an engine.fpm_profile"):
+        CorePredictionConfig.model_validate(raw)
 
 
 def _save_timing_snapshot(raw, role, path):

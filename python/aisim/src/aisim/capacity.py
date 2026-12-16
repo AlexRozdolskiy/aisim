@@ -361,6 +361,40 @@ def materialize_aic_num_gpu_blocks(
     return finish_lowering(lowered)
 
 
+# Fields of a state-cache worker that describe its own blocks, not the byte budget they divide.
+_STATE_POOL_FIELDS = frozenset(
+    {
+        "block_size",
+        "kv_cache_bytes_per_token",
+        "num_gpu_blocks",
+        "num_gpu_blocks_is_explicit",
+        "prefix_match_unit",
+        "state_cache",
+    }
+)
+
+
+def default_kv_pool_bytes(engine_args: dict[str, Any]) -> int:
+    """Per-rank KV-cache bytes that default capacity sizes from GPU memory for ``engine_args``.
+
+    The arguments carry a memory fraction and no fixed capacity, exactly as a token-only worker's do, so the
+    budget is the one that worker would get: GPU memory times the fraction, less weights, activations and
+    runtime overhead. A state-cache worker divides the bytes into its own blocks, because its block is not the
+    scheduler's token block and the token count of this estimate reserves a state for every scheduler slot.
+    """
+    diagnostics: dict[str, Any] = {}
+    materialize_aic_num_gpu_blocks(
+        {name: value for name, value in engine_args.items() if name not in _STATE_POOL_FIELDS},
+        memory_diagnostics=diagnostics,
+    )
+    if "total_kv_size_bytes" not in diagnostics:
+        raise ValueError(
+            "state_cache requires fixed capacity (blocks or bytes): the default GPU-memory estimate gives this "
+            "worker no single byte budget"
+        )
+    return int(diagnostics["total_kv_size_bytes"])
+
+
 def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str, Any] | None) -> bool:
     """Transport the canonical grouped byte budget without a scalar capacity."""
     profile = raw.get("aic_fpm_profile")
