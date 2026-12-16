@@ -963,10 +963,15 @@ impl AicTimingModel {
             Self::require_fitted_role(config, request.estimation_mode, vision)?;
         }
         config.resolved_memory_fraction()?;
-        // Fitted timings can omit operation roots in their provenance, but
-        // inferred capacity must retain the request's hardware selection.
+        // Keep explicit sizing roots separate from timing. Fall back to the
+        // request before restoration can replace its roots with packed data.
         let requested_systems_paths = request.systems_paths.clone();
-        if request.estimator_config.state_snapshot.is_some() {
+        if request.estimator_config.state_snapshot.is_some()
+            && config
+                .capacity_systems_paths
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+        {
             config.capacity_systems_paths = Some(requested_systems_paths.clone());
         }
         if vision {

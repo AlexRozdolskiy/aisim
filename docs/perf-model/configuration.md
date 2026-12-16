@@ -1722,6 +1722,9 @@ observed response bytes and progress across retries. If the Hub replaces its
 shared client, responses before the replacement is hooked may report only file
 progress; a successful reconnect does not exhaust the allowance by itself. AFD
 companions check both attention and FFN hardware under their worker's roots.
+When an external AIC snapshot omits `timing_model.config.backend_version`,
+the AFD search uses the requested deployment version. If both are omitted,
+the pools must agree on a release. Restoration still validates the saved identity.
 An explicit composed-default root remains that root during both AFD validation
 and replay, even when `AICONFIGURATOR_SYSTEMS_PATH` names another directory.
 The original alias and emitted literal must select the same root for each AFD

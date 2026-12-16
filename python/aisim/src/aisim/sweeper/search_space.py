@@ -733,8 +733,12 @@ def _heterogeneous_disagg_configs(
                     }
                     if external is not None:
                         policy.update(external, backend_version=version)
-                        if not (external.get("systems_paths") or external.get("systems_path")):
-                            policy["systems_paths"] = role_roots(role)["systems_paths"]
+                        if not external.get("systems_paths"):
+                            if external.get("systems_path"):
+                                # The role's singular root takes precedence over inherited roots.
+                                policy.pop("systems_paths", None)
+                            else:
+                                policy["systems_paths"] = role_roots(role)["systems_paths"]
                         if policy.get("system") == "unknown":
                             policy["system"] = hardware
                     from aisim_core.sdk.perf_database import NoQueryableVersionsError, UnlistedQueryVersionError

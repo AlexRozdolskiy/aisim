@@ -5351,15 +5351,16 @@ def test_packed_capacity_diagnostics_honor_flat_hardware_override(packed_capacit
 
 
 @pytest.mark.parametrize("hardware_current", ["0.32.0", "0.35.0"])
+@pytest.mark.parametrize("separate_capacity_roots", [False, True])
 def test_packed_capacity_keeps_policy_separate_from_hardware(
-    packed_capacity_request, tmp_path, monkeypatch, hardware_current
+    packed_capacity_request, tmp_path, monkeypatch, hardware_current, separate_capacity_roots
 ):
     from aisim import _runtime
     from aisim.capacity import materialize_aic_num_gpu_blocks
     from aisim.runner import _materialize_engine_execution_spec
     from aisim_core.sdk import memory
 
-    raw, _ = packed_capacity_request
+    raw, packed = packed_capacity_request
     policy = tmp_path / "policy"
     policy.mkdir()
     (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0'}}\n")
@@ -5373,7 +5374,14 @@ def test_packed_capacity_keeps_policy_separate_from_hardware(
     wire = _materialize_engine_execution_spec(spec, trace_block_size=_BLOCK, record_per_request=True)
     rank = wire["spec"]["engine"]["rank"]
     rank.pop("num_gpu_blocks", None)
-    rank["timing_model"]["config"]["systems_paths"] = roots
+    config = rank["timing_model"]["config"]
+    if separate_capacity_roots:
+        # Native callers may restore the packed half-memory timing root and
+        # separately request full-memory hardware for inferred block counts.
+        config["systems_paths"] = [packed]
+        config["capacity_systems_paths"] = roots
+    else:
+        config["systems_paths"] = roots
     blocks = []
     estimate = memory.estimate_num_gpu_blocks
 
@@ -6407,8 +6415,9 @@ def test_nested_learned_replay_compares_effective_policy_roots(tmp_path, root_fi
 
 @pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
 @pytest.mark.parametrize("fixed_snapshot_capacity", [False, True])
+@pytest.mark.parametrize("root_field", ["singular", "plural", "both"])
 def test_external_snapshot_enumeration_sizes_both_orientations(
-    tmp_path, monkeypatch, snapshot_role, fixed_snapshot_capacity
+    tmp_path, monkeypatch, snapshot_role, fixed_snapshot_capacity, root_field
 ):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search_space import enumerate_branches
@@ -6419,6 +6428,14 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     snapshot = _synthetic_alias_snapshot(tmp_path, model, snapshot_role, "0.32.0", backend="vllm")
     policy = _policy_root(tmp_path / "policy", current="0.32.0")
     common = _policy_root(tmp_path / "common", current="0.35.0")
+    timing = _snapshot_config(snapshot)
+    if root_field == "singular":
+        timing.pop("systems_paths", None)
+        timing["systems_path"] = str(policy)
+    else:
+        timing["systems_paths"] = [str(policy)]
+        if root_field == "both":
+            timing["systems_path"] = str(common)
     versions = []
     build = KVCacheEstimator.from_request
 
@@ -6441,7 +6458,7 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
             f"{snapshot_role}_timing_model": {
                 "type": "external",
                 "provider": "aic",
-                "config": {**_snapshot_config(snapshot), "systems_paths": [str(policy)]},
+                "config": timing,
             },
             f"{companion}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
             "prefill_block_size": _BLOCK,
@@ -7072,7 +7089,13 @@ def test_standalone_fitted_capacity_ignores_flat_hardware_default(tmp_path, monk
 
     model = _synthetic_alias_model(tmp_path)
     artifact = _frozen_forest(tmp_path / "forest.json", "aggregated")
-    for name in ("AISIM_OP_LATENCY_LOCAL", "AISIM_OP_LATENCY_DATASET", "AICONFIGURATOR_SYSTEMS_PATH"):
+    for name in (
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_OP_LATENCY_LOCAL",
+        "AISIM_OP_LATENCY_DATASET",
+        "AICONFIGURATOR_SYSTEMS_PATH",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
@@ -7116,8 +7139,11 @@ def test_standalone_fitted_capacity_ignores_flat_hardware_default(tmp_path, monk
 
 
 @pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
-@pytest.mark.parametrize("requested", [None, "0.5.21", "current"])
-def test_external_snapshot_release_constrains_afd_pools(tmp_path, snapshot_role, requested):
+@pytest.mark.parametrize(
+    ("requested", "omit_external_version"),
+    [(None, False), ("0.5.21", False), ("current", False), ("0.5.21", True)],
+)
+def test_external_snapshot_release_constrains_afd_pools(tmp_path, snapshot_role, requested, omit_external_version):
     from aisim.sweeper.deploy import build_backend_deployment
     from aisim.sweeper.replay import ReplaySpec
     from aisim.sweeper.sample import unroll_sample
@@ -7144,6 +7170,8 @@ def test_external_snapshot_release_constrains_afd_pools(tmp_path, snapshot_role,
         "provider": "aic",
         "config": {**_snapshot_config(snapshot), "systems_paths": [str(policy)]},
     }
+    if omit_external_version:
+        external["config"].pop("backend_version")
     # Lower the AFD topology with a custom timing role, then supply its legacy
     # external AIC timing. It is intentionally outside the estimator map.
     raw["engine"]["workers"][snapshot_role]["timing"] = {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}

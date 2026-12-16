@@ -382,6 +382,10 @@ class ForwardPassEstimatorResolver:
                 and timing.get("provider") == "aic"
                 and (config.get("estimator_config") or {}).get("state_snapshot") is not None
             ):
+                # As in candidate resolution, use the requested release when the
+                # external role omits it. Otherwise let the pools agree on one.
+                if config.get("backend_version") is None:
+                    config = {**config, "backend_version": requested or UNKNOWN_IDENTITY}
                 external_snapshots[role] = config
         if (
             external_snapshots

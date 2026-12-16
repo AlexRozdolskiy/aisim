@@ -66,7 +66,7 @@ inferred capacity:
 | Internal field | Behavior |
 | --- | --- |
 | `capacity_backend_version` | Concrete release agreed for sizing, independent of a saved timing alias. |
-| `capacity_systems_paths` | Hardware/policy roots for snapshot or fitted capacity; excluded from timing-model construction. |
+| `capacity_systems_paths` | Hardware and policy roots for snapshot or fitted capacity. For snapshots, nonempty capacity roots take precedence over the timing request's roots for sizing. |
 
 A flat rank's `systems_path` remains a sizing input for standalone fitted
 timing. When capacity is inferred, lowering carries that choice in
