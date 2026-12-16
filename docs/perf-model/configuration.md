@@ -726,6 +726,10 @@ scope and records one route.
 | `estimator_config.visual_language_steps.path` | required | Local Parquet library. The resolved configuration saves an absolute path. |
 | `estimator_config.visual_language_steps.sha256` | required | SHA-256 of the Parquet file, verified at construction. |
 
+The library carries the measured model revision and execution settings. For
+this estimator, supply the library instead of `fpm_profile` and
+`fpm_checkpoint_source`.
+
 Call `model.estimate_visual_language_step_ms({"scope": scope, "route": route})`
 with the measured scope and route. The route includes the workload cohort,
 conditioning digest, CUDA graph mode, observed padding, and ordered Prefill

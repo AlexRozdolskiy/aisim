@@ -275,8 +275,10 @@ class ForwardPassPerfModelConfig:
             if payload[name] is None:
                 payload.pop(name)
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
-        if resolve_systems_paths and (
-            self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
+        if (
+            resolve_systems_paths
+            and not _uses_visual_language_steps(self.estimator_config)
+            and (self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths)
         ):
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
                 self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
@@ -548,15 +550,21 @@ class RustForwardPassPerfModel:
     def normalize_config(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
         """Validate the Rust-owned configuration.
 
-        Unset data roots expand to the configured roots as before, except under a dataset pin, where they stay unset
-        for dataset selection to fill (expanding them would compose, and on a cold cache fetch, the default dataset).
+        Unset data roots expand to the configured roots except with a dataset pin or a pinned visual language library.
+        These paths select their own performance data.
         """
         import aisim_core
         from aisim_core.data.ensure import pin_from_environment
 
+        estimator_config = (
+            config.estimator_config
+            if isinstance(config, ForwardPassPerfModelConfig)
+            else config.get("estimator_config")
+        )
+        resolve_default = not _uses_visual_language_steps(estimator_config) and pin_from_environment() is None
         return json.loads(
             aisim_core.RustForwardPassPerfModel.normalize_config(
-                _forward_pass_config_json(config, resolve_default_systems_paths=pin_from_environment() is None)
+                _forward_pass_config_json(config, resolve_default_systems_paths=resolve_default)
             )
         )
 
@@ -1084,6 +1092,10 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
     return isinstance(estimator_config, Mapping) and estimator_config.get("state_snapshot") is not None
 
 
+def _uses_visual_language_steps(estimator_config: Any) -> bool:
+    return isinstance(estimator_config, Mapping) and estimator_config.get("visual_language_steps") is not None
+
+
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
@@ -1097,10 +1109,10 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if _carries_state_snapshot(payload.get("estimator_config")):
-        return None  # a snapshot restores its own pinned inputs; a pin selecting other data would only conflict
     estimator = payload.get("estimator_config")
-    if isinstance(estimator, Mapping) and estimator.get("visual_language_steps") is not None:
+    if _carries_state_snapshot(estimator):
+        return None  # a snapshot restores its own pinned inputs; a pin selecting other data would only conflict
+    if _uses_visual_language_steps(estimator):
         if pin is not None:
             raise ValueError("visual_language_steps selects its own pinned local Parquet library")
         return None
@@ -1150,19 +1162,21 @@ def _forward_pass_config_json(
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if resolve_systems_paths and (
-        payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths")
+    estimator_config = payload.get("estimator_config")
+    if (
+        resolve_systems_paths
+        and not _uses_visual_language_steps(estimator_config)
+        and (payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"))
     ):
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(
             tuple(payload.get("systems_paths") or ()),
-            require_directories=not _carries_state_snapshot(payload.get("estimator_config")),
+            require_directories=not _carries_state_snapshot(estimator_config),
             resolve_default=resolve_default_systems_paths,
         )
     if "transfer_policy" in payload:
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(payload["transfer_policy"])
-    estimator_config = payload.get("estimator_config")
     if isinstance(estimator_config, Mapping) and isinstance(estimator_config.get("features"), Mapping):
         features = dict(estimator_config["features"])
         for name in ("attention_kv_weight", "prefill_attention_pair_weight", "ffn_token_weight"):

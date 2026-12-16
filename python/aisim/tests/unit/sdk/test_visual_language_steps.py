@@ -9,7 +9,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from aisim_core.sdk import RustForwardPassPerfModel
+from aisim_core.data import ensure
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, perf_database
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 
 pytestmark = pytest.mark.unit
@@ -81,6 +82,24 @@ def test_pinned_visual_language_routes_round_trip(library):
         assert reopened.estimate_visual_language_step_ms({"scope": scope, "route": route}) == 4.25
 
 
+def test_visual_language_library_does_not_resolve_ambient_data(library, monkeypatch):
+    config, scope, route = library
+
+    def unexpected_data_resolution():
+        pytest.fail("a pinned visual language library must open without ambient performance data")
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "get_systems_paths", unexpected_data_resolution)
+    monkeypatch.setattr(ensure, "pin_from_environment", unexpected_data_resolution)
+    typed_config = ForwardPassPerfModelConfig(**config)
+    assert typed_config.to_dict()["systems_paths"] == []
+    normalized = RustForwardPassPerfModel.normalize_config(typed_config)
+    pinned_library = config["estimator_config"]["visual_language_steps"]
+    assert normalized["estimator_config"]["visual_language_steps"] == pinned_library
+    with closing(RustForwardPassPerfModel.best_available(normalized)) as model:
+        assert model.estimate_visual_language_step_ms({"scope": scope, "route": route}) == 4.25
+
+
 def test_visual_language_route_does_not_alias(library):
     config, scope, route = library
     with closing(RustForwardPassPerfModel.best_available(config)) as model:
@@ -110,6 +129,8 @@ def test_visual_language_selection_rejects_mismatched_config(library):
         RustForwardPassPerfModel.best_available(config | {"tp": 2})
     with pytest.raises(ValueError, match="requires aggregated vLLM DP1"):
         RustForwardPassPerfModel.best_available(config | {"estimation_mode": "auto"})
+    with pytest.raises(ValueError, match="omit fpm_profile"):
+        RustForwardPassPerfModel.best_available(config | {"fpm_profile": {"model": config["model"]}})
     config["estimator_config"]["visual_language_steps"]["sha256"] = "0" * 64
     with pytest.raises(PerfDataNotAvailableError, match="SHA-256"):
         RustForwardPassPerfModel.best_available(config)

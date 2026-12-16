@@ -866,14 +866,6 @@ impl ForwardPassPerfModel {
             let steps = VisualLanguageSteps::from_parquet(&source.path, &source.sha256)?;
             let scope = steps.scope();
             let topology = &scope.topology;
-            let conflicts_with_profile = config.fpm_profile.as_ref().is_some_and(|profile| {
-                profile
-                    .get("model_revision")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(scope.model_revision.as_str())
-                    || profile.get("model").and_then(serde_json::Value::as_str)
-                        != Some(scope.model.as_str())
-            });
             let configured_weight_quantization = config
                 .moe_quant_mode
                 .as_deref()
@@ -881,7 +873,6 @@ impl ForwardPassPerfModel {
             if config.model != scope.model
                 || config.system != scope.system
                 || config.backend_version.as_deref() != Some(scope.backend_version.as_str())
-                || conflicts_with_profile
                 || config.kvcache_quant_mode.as_deref() != Some(scope.kv_cache_dtype.as_str())
                 || configured_weight_quantization != Some(scope.weight_quantization.as_str())
                 || config.tp != topology.tp

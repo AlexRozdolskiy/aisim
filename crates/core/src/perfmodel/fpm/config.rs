@@ -808,6 +808,11 @@ impl ForwardPassPerfModelConfig {
                     "visual_language_steps requires aggregated vLLM DP1, SILICON, explicit direct FPM and no fallback",
                 ));
             }
+            if self.fpm_profile.is_some() || self.fpm_checkpoint_source.is_some() {
+                return Err(invalid_config(
+                    "visual_language_steps requires its measured Parquet scope; omit fpm_profile and fpm_checkpoint_source",
+                ));
+            }
             if self
                 .estimator_config
                 .fpm_interpolation
