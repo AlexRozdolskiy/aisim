@@ -322,15 +322,35 @@ HTTP status or completion timestamp for each unfinished client request.
 Each pool has one `pools[].id`. Routing policy adapters return a
 `FleetPolicyMatch` with a `target_pool_id` and ordered `spillover_pool_ids`.
 Fleet routes to the active generation of that ID. A replacement gets a new
-generation, so earlier generations can finish draining independently.
+generation, so earlier generations can finish draining independently. A
+`routing_policy` document needs a `FleetRoutingPolicy` adapter: the built-in
+`NoOpRoutingPolicy` rejects one. A `FleetRouter` must select one of the
+candidates it receives, or the run fails. A `plan_change` that lists a pool ID
+more than once fails before it changes any pool.
 
 | Pool setting | Behavior |
 | --- | --- |
 | `local_router` | `round_robin` (default) or `kv_router`. KV-aware placement requires a `FleetPoolRunner` adapter. |
 | `relay_report_window_ms` | Positive interval between load reports. Defaults to 1000 ms. |
+| `max_concurrency` | Capacity the pool reports to routers. Defaults to the rank's `max_num_seqs` times its decode workers and attention DP ranks; for SGLang with `max_num_seqs: null`, the request capacity SGLang derives from KV and context size. Required when the rank leaves `max_num_seqs` unbounded for another backend. |
 | `engine.rank` | Optional native `EngineConfig`, replacing the Fleet rank presets. This accepts grouped KV cache geometry. |
 | `engine.kv_transfer_bandwidth` | Optional P/D transfer bandwidth in decimal GB/s, passed to both roles. Unset or zero uses `engine.handoff_latency_ms`. |
 | `engine.kv_transfer_bytes_per_token` | Native linear-cache payload bytes per token. A positive bandwidth requires these bytes or grouped cache geometry on the prefill rank. |
 
 The two transfer settings override the corresponding native rank values when
 provided. Replay validates the rank configuration and owns transfer timing.
+
+Clients reach pools over directional `links`. A link serializes each transfer
+at `bandwidth_gbps`, in arrival order; `per_conn_mbps` caps one transfer's own
+rate without slowing other transfers on the link. A request that the link
+drops fails with status 504 when it would have reached the pool. TTFT uses the
+link delay when the first token left the pool, and a response never arrives
+before its first token. TPOT and response egress count the tokens the pool
+generated, which can be fewer than `output_tokens` when a request reaches the
+context limit.
+
+Scheduled events can overlap. Each `link_degrade` overrides the fields it sets
+until its `duration_ms` ends; the latest active override of a field wins, and
+an unset field keeps an earlier override or the link's value. A pool taken
+down by overlapping `pool_down` or `pool_outage` events restarts when the last
+of them ends; one without a `duration_ms` keeps it down until a `pool_restart`.

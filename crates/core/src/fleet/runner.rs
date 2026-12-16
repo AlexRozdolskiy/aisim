@@ -163,6 +163,9 @@ enum EventKind {
     ResponseArrives {
         client_id: u64,
     },
+    RequestDropped {
+        client_id: u64,
+    },
     RelayTick {
         pool_id: String,
         generation: u64,
@@ -226,12 +229,19 @@ struct PoolState {
     kv_active_blocks: u64,
     kv_total_blocks: u64,
     pending_arrivals: Vec<Arrival>,
+    /// Outages with a duration that have taken this generation down and not
+    /// yet ended.
+    timed_outages: usize,
+    /// An outage without a duration took this generation down.
+    open_ended_outage: bool,
 }
 
 impl PoolState {
+    /// Validated by [`ensure_pool_capacity`] whenever the pool's config changes.
     fn max_concurrency(&self) -> u64 {
         self.max_concurrency_override
-            .unwrap_or_else(|| self.engine.max_concurrency())
+            .or_else(|| self.engine.max_concurrency())
+            .unwrap_or(u64::MAX)
     }
 
     fn is_routable(&self) -> bool {
@@ -279,7 +289,13 @@ struct ActiveRequest {
     pool_generation: u64,
     egress_bytes: u64,
     first_token_at_ms: Option<f64>,
+    /// When the first token reaches the client, fixed by the network state
+    /// when the pool emits it.
+    first_token_client_ms: Option<f64>,
     pool_finished_at_ms: Option<f64>,
+    /// Output tokens the pool actually generated, which a context limit can
+    /// keep below the requested `output_tokens`.
+    generated_tokens: Option<usize>,
     reused_input_tokens: Option<usize>,
     worker_id: Option<usize>,
     status: u16,
@@ -318,6 +334,9 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     in_flight: HashMap<Uuid, ActiveRequest>,
     returning: HashMap<u64, ActiveRequest>,
     records: Vec<RequestRecord>,
+    /// Index into `records` of each request that reached a pool.
+    record_index_by_uuid: HashMap<Uuid, usize>,
+    single_token_ids: HashMap<u64, u32>,
     telemetry: Option<FleetTelemetryCapture>,
     events_executed: Vec<EventExecutionRecord>,
     lifecycle_seq: u64,
@@ -496,6 +515,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             in_flight: HashMap::new(),
             returning: HashMap::new(),
             records: Vec::new(),
+            record_index_by_uuid: HashMap::new(),
+            single_token_ids: HashMap::new(),
             telemetry,
             events_executed: Vec::new(),
             lifecycle_seq: 0,
@@ -600,6 +621,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             "duplicate pool ID {}",
             cfg.id
         );
+        ensure_pool_capacity(cfg)?;
         let runtime_id = self.next_runtime_id;
         self.next_runtime_id += 1;
         let desc = FleetPoolDescriptor {
@@ -651,6 +673,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             kv_active_blocks: 0,
             kv_total_blocks,
             pending_arrivals: Vec::new(),
+            timed_outages: 0,
+            open_ended_outage: false,
         };
         self.pool_peaks.entry(cfg.id.clone()).or_insert(0);
         self.pool_records.push(PoolGenerationRecord {
@@ -704,8 +728,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         self.sync_router_rtts();
     }
 
-    fn emit_record(&mut self, rec: RequestRecord) -> Result<()> {
+    fn emit_record(&mut self, uuid: Option<Uuid>, rec: RequestRecord) -> Result<()> {
         self.completed_count += 1;
+        if let Some(uuid) = uuid {
+            self.record_index_by_uuid.insert(uuid, self.records.len());
+        }
         self.records.push(rec);
         Ok(())
     }
@@ -987,22 +1014,16 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let interval_ms = self.capture_cfg.sample_interval_ms.max(10.0);
         let sim_end_ms = self.now_ms;
 
-        let mut per_req_lookup: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+        // Authored request IDs need not be unique; Replay reports the
+        // fleet-assigned UUID of each request.
         for (_, artifacts, _) in &harvested {
             for pr in &artifacts.per_request {
-                if let Some(req_id) = &pr.request_id {
-                    let worker = pr.decode_worker_idx.or(pr.prefill_worker_idx);
-                    per_req_lookup.insert(req_id.clone(), (pr.reused_input_tokens, worker));
-                }
-            }
-        }
-        if !per_req_lookup.is_empty() {
-            for rec in self.records.iter_mut() {
-                if let Some(req_id) = &rec.request_id
-                    && let Some(&(reused, worker_id)) = per_req_lookup.get(req_id)
+                if let Ok(uuid) = Uuid::parse_str(&pr.uuid)
+                    && let Some(&index) = self.record_index_by_uuid.get(&uuid)
                 {
-                    rec.reused_input_tokens = Some(reused);
-                    rec.worker_id = worker_id;
+                    let rec = &mut self.records[index];
+                    rec.reused_input_tokens = Some(pr.reused_input_tokens);
+                    rec.worker_id = pr.decode_worker_idx.or(pr.prefill_worker_idx);
                 }
             }
         }
@@ -1215,6 +1236,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     && req.first_token_at_ms.is_none()
                 {
                     req.first_token_at_ms = Some(event.at_ms);
+                    req.first_token_client_ms = Some(
+                        event.at_ms + self.net.one_way_ms(&req.pool_region, &req.client_region),
+                    );
                     let req_id = req.request_id.clone();
                     let sess_id = req.session_id.clone();
                     let pool_gen = req.pool_generation;
@@ -1238,6 +1262,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             }
             PoolEventKind::Finished {
                 status,
+                generated_tokens,
                 reused_input_tokens,
                 worker_id,
             } => {
@@ -1257,6 +1282,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     }
                 }
                 req.pool_finished_at_ms = Some(event.at_ms);
+                req.generated_tokens = Some(generated_tokens);
                 req.reused_input_tokens = reused_input_tokens;
                 req.worker_id = worker_id;
                 req.status = match status {
@@ -1278,7 +1304,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     Some(status),
                 )?;
                 let resp_bytes =
-                    (req.output_tokens as u64) * BYTES_PER_TOKEN + RESPONSE_HEADER_BYTES;
+                    (generated_tokens as u64) * BYTES_PER_TOKEN + RESPONSE_HEADER_BYTES;
                 let tx = self.net.transmit(
                     &req.pool_region,
                     &req.client_region,
@@ -1295,7 +1321,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     req.status = 504;
                     req.error = Some("response dropped on inter-region link".into());
                 }
-                let arrives_at = event.at_ms + tx.delay_ms;
+                // A stream delivers in order: the last byte cannot overtake
+                // the first token, even if the link has since become faster.
+                let arrives_at = (event.at_ms + tx.delay_ms)
+                    .max(req.first_token_client_ms.unwrap_or(f64::NEG_INFINITY));
                 let client_id = self.next_client_id;
                 self.next_client_id += 1;
                 self.returning.insert(client_id, req);
@@ -1312,6 +1341,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 turn_idx,
             } => self.on_session_turn(session_idx, turn_idx)?,
             EventKind::ResponseArrives { client_id } => self.on_response_arrives(client_id)?,
+            EventKind::RequestDropped { client_id } => self.on_request_dropped(client_id)?,
             EventKind::RelayTick {
                 pool_id,
                 generation,
@@ -1514,36 +1544,39 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             let meets_sla = sla_tier
                 .as_deref()
                 .and_then(|t| self.sla_by_tier.contains_key(t).then_some(false));
-            self.emit_record(RequestRecord {
-                request_id: Some(request_id.clone()),
-                stream_id,
-                tenant_id,
-                app_id,
-                client_region,
-                model,
-                session_id: session_id.clone(),
-                sla_tier,
-                ok: false,
-                status_code: Some(503),
-                pool_id: None,
-                pool_region: None,
-                matched_rule_id,
-                spilled_over: spilled_over.then_some(true),
-                sent_at_ms,
-                first_token_at_ms: None,
-                completed_at_ms: Some(sent_at_ms),
-                ttft_ms: None,
-                itl_ms: None,
-                tpot_ms: None,
-                e2e_ms: None,
-                meets_sla,
-                input_tokens,
-                output_tokens,
-                reused_input_tokens: None,
-                worker_id: None,
-                egress_bytes: 0,
-                error: Some("no healthy candidate pool".into()),
-            })?;
+            self.emit_record(
+                None,
+                RequestRecord {
+                    request_id: Some(request_id.clone()),
+                    stream_id,
+                    tenant_id,
+                    app_id,
+                    client_region,
+                    model,
+                    session_id: session_id.clone(),
+                    sla_tier,
+                    ok: false,
+                    status_code: Some(503),
+                    pool_id: None,
+                    pool_region: None,
+                    matched_rule_id,
+                    spilled_over: spilled_over.then_some(true),
+                    sent_at_ms,
+                    first_token_at_ms: None,
+                    completed_at_ms: Some(sent_at_ms),
+                    ttft_ms: None,
+                    itl_ms: None,
+                    tpot_ms: None,
+                    e2e_ms: None,
+                    meets_sla,
+                    input_tokens,
+                    output_tokens,
+                    reused_input_tokens: None,
+                    worker_id: None,
+                    egress_bytes: 0,
+                    error: Some("no healthy candidate pool".into()),
+                },
+            )?;
             self.push_lifecycle_event(
                 sent_at_ms,
                 "causal_terminal",
@@ -1558,9 +1591,12 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         };
 
         let pool_id = decision.pool_id;
-        let Some(pool_snapshot) = self.pools.get(&pool_id) else {
-            return Ok(());
-        };
+        anyhow::ensure!(
+            candidate_ids.contains(&pool_id),
+            "fleet router selected pool {pool_id} for request {request_id}, \
+             which is not among its candidates {candidate_ids:?}"
+        );
+        let pool_snapshot = &self.pools[&pool_id];
         let pool_region = pool_snapshot.region.clone();
         let pool_generation = pool_snapshot.generation;
         let dispatched_ms = sent_at_ms + decision.affinity_overhead_ms;
@@ -1579,58 +1615,62 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             self.total_egress_bytes += req_bytes;
             self.total_egress_cost += tx.cost_usd;
         }
+        let pool_arrival_ms = dispatched_ms + tx.delay_ms;
         if tx.dropped {
-            let meets_sla = sla_tier
-                .as_deref()
-                .and_then(|t| self.sla_by_tier.contains_key(t).then_some(false));
-            self.emit_record(RequestRecord {
-                request_id: Some(request_id.clone()),
-                stream_id,
-                tenant_id,
-                app_id,
-                client_region,
-                model,
-                session_id: session_id.clone(),
-                sla_tier,
-                ok: false,
-                status_code: Some(504),
-                pool_id: Some(pool_id.clone()),
-                pool_region: Some(pool_region),
-                matched_rule_id,
-                spilled_over: spilled_over.then_some(true),
-                sent_at_ms,
-                first_token_at_ms: None,
-                completed_at_ms: Some(dispatched_ms + tx.delay_ms),
-                ttft_ms: None,
-                itl_ms: None,
-                tpot_ms: None,
-                e2e_ms: None,
-                meets_sla,
-                input_tokens,
-                output_tokens,
-                reused_input_tokens: None,
-                worker_id: None,
-                egress_bytes,
-                error: Some("request dropped on inter-region link".into()),
-            })?;
-            self.push_lifecycle_event(
-                dispatched_ms + tx.delay_ms,
-                "causal_terminal",
-                uuid,
-                request_id,
-                session_id,
-                Some(pool_id),
-                Some(pool_generation),
-                Some(ReplayTerminalStatus::Failed),
-            )?;
+            // The client learns of the loss at its modeled time, so the fleet
+            // cutoff can still leave the request incomplete.
+            let client_id = self.next_client_id;
+            self.next_client_id += 1;
+            self.returning.insert(
+                client_id,
+                ActiveRequest {
+                    uuid,
+                    source,
+                    request_id,
+                    session_id,
+                    stream_id,
+                    tenant_id,
+                    app_id,
+                    sla_tier,
+                    client_region,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    sent_at_ms,
+                    affinity_overhead_ms: decision.affinity_overhead_ms,
+                    net_req_ms: tx.delay_ms,
+                    pool_arrival_ms,
+                    pool_id,
+                    matched_rule_id,
+                    spilled_over,
+                    pool_region,
+                    pool_generation,
+                    egress_bytes,
+                    first_token_at_ms: None,
+                    first_token_client_ms: None,
+                    pool_finished_at_ms: None,
+                    generated_tokens: None,
+                    reused_input_tokens: None,
+                    worker_id: None,
+                    status: 504,
+                    error: Some("request dropped on inter-region link".into()),
+                    _guard: None,
+                },
+            );
+            self.schedule(pool_arrival_ms, EventKind::RequestDropped { client_id });
             return Ok(());
         }
 
-        let pool_arrival_ms = dispatched_ms + tx.delay_ms;
         let block_tokens = trace_block_size
             .filter(|&v| v > 0)
             .unwrap_or(self.cfg.prefix_block_tokens);
-        let tokens = prompt_tokens(prefix_hashes, input_tokens, block_tokens, req_num);
+        let tokens = prompt_tokens(
+            prefix_hashes,
+            input_tokens,
+            block_tokens,
+            req_num,
+            &mut self.single_token_ids,
+        )?;
         let direct = DirectRequest {
             tokens,
             max_output_tokens: output_tokens.max(1),
@@ -1697,7 +1737,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 pool_generation,
                 egress_bytes,
                 first_token_at_ms: None,
+                first_token_client_ms: None,
                 pool_finished_at_ms: None,
+                generated_tokens: None,
                 reused_input_tokens: None,
                 worker_id: None,
                 status: 200,
@@ -1756,6 +1798,59 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
     }
 
+    fn on_request_dropped(&mut self, client_id: u64) -> Result<()> {
+        let Some(req) = self.returning.remove(&client_id) else {
+            return Ok(());
+        };
+        let meets_sla = req
+            .sla_tier
+            .as_deref()
+            .and_then(|t| self.sla_by_tier.contains_key(t).then_some(false));
+        self.push_lifecycle_event(
+            self.now_ms,
+            "causal_terminal",
+            req.uuid,
+            req.request_id.clone(),
+            req.session_id.clone(),
+            Some(req.pool_id.clone()),
+            Some(req.pool_generation),
+            Some(ReplayTerminalStatus::Failed),
+        )?;
+        self.emit_record(
+            Some(req.uuid),
+            RequestRecord {
+                request_id: Some(req.request_id),
+                stream_id: req.stream_id,
+                tenant_id: req.tenant_id,
+                app_id: req.app_id,
+                client_region: req.client_region,
+                model: req.model,
+                session_id: req.session_id,
+                sla_tier: req.sla_tier,
+                ok: false,
+                status_code: Some(req.status),
+                pool_id: Some(req.pool_id),
+                pool_region: Some(req.pool_region),
+                matched_rule_id: req.matched_rule_id,
+                spilled_over: req.spilled_over.then_some(true),
+                sent_at_ms: req.sent_at_ms,
+                first_token_at_ms: None,
+                completed_at_ms: Some(self.now_ms),
+                ttft_ms: None,
+                itl_ms: None,
+                tpot_ms: None,
+                e2e_ms: None,
+                meets_sla,
+                input_tokens: req.input_tokens,
+                output_tokens: req.output_tokens,
+                reused_input_tokens: None,
+                worker_id: None,
+                egress_bytes: req.egress_bytes,
+                error: req.error,
+            },
+        )
+    }
+
     fn on_response_arrives(&mut self, client_id: u64) -> Result<()> {
         let Some(req) = self.returning.remove(&client_id) else {
             return Ok(());
@@ -1767,12 +1862,19 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .first_token_at_ms
             .map(|t| (t - req.pool_arrival_ms).max(0.0))
             .unwrap_or(pool_e2e_ms);
-        let resp_first_token_net = self.net.one_way_ms(&req.pool_region, &req.client_region);
-        let ttft_ms =
-            req.affinity_overhead_ms + req.net_req_ms + pool_ttft_ms + resp_first_token_net;
+        let ttft_ms = match req.first_token_client_ms {
+            Some(at_ms) => at_ms - req.sent_at_ms,
+            None => {
+                req.affinity_overhead_ms
+                    + req.net_req_ms
+                    + pool_ttft_ms
+                    + self.net.one_way_ms(&req.pool_region, &req.client_region)
+            }
+        };
         let e2e_ms = self.now_ms - req.sent_at_ms;
-        let itl_ms = if req.output_tokens > 1 {
-            Some(((pool_e2e_ms - pool_ttft_ms).max(0.0)) / ((req.output_tokens - 1) as f64))
+        let generated = req.generated_tokens.unwrap_or(req.output_tokens);
+        let itl_ms = if generated > 1 {
+            Some(((pool_e2e_ms - pool_ttft_ms).max(0.0)) / ((generated - 1) as f64))
         } else {
             Some(0.0)
         };
@@ -1802,36 +1904,39 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             }),
         )?;
 
-        self.emit_record(RequestRecord {
-            request_id: Some(req.request_id),
-            stream_id: req.stream_id,
-            tenant_id: req.tenant_id,
-            app_id: req.app_id,
-            client_region: req.client_region,
-            model: req.model,
-            session_id: req.session_id,
-            sla_tier: req.sla_tier,
-            ok,
-            status_code: Some(status),
-            pool_id: Some(req.pool_id),
-            pool_region: Some(req.pool_region),
-            matched_rule_id: req.matched_rule_id,
-            spilled_over: req.spilled_over.then_some(true),
-            sent_at_ms: req.sent_at_ms,
-            first_token_at_ms: req.first_token_at_ms,
-            completed_at_ms: Some(self.now_ms),
-            ttft_ms: ok.then_some(ttft_ms),
-            itl_ms: ok.then_some(itl_ms).flatten(),
-            tpot_ms: ok.then_some(itl_ms).flatten(),
-            e2e_ms: ok.then_some(e2e_ms),
-            meets_sla,
-            input_tokens: req.input_tokens,
-            output_tokens: req.output_tokens,
-            reused_input_tokens: req.reused_input_tokens,
-            worker_id: req.worker_id,
-            egress_bytes: req.egress_bytes,
-            error: req.error,
-        })?;
+        self.emit_record(
+            Some(req.uuid),
+            RequestRecord {
+                request_id: Some(req.request_id),
+                stream_id: req.stream_id,
+                tenant_id: req.tenant_id,
+                app_id: req.app_id,
+                client_region: req.client_region,
+                model: req.model,
+                session_id: req.session_id,
+                sla_tier: req.sla_tier,
+                ok,
+                status_code: Some(status),
+                pool_id: Some(req.pool_id),
+                pool_region: Some(req.pool_region),
+                matched_rule_id: req.matched_rule_id,
+                spilled_over: req.spilled_over.then_some(true),
+                sent_at_ms: req.sent_at_ms,
+                first_token_at_ms: req.first_token_at_ms,
+                completed_at_ms: Some(self.now_ms),
+                ttft_ms: ok.then_some(ttft_ms),
+                itl_ms: ok.then_some(itl_ms).flatten(),
+                tpot_ms: ok.then_some(itl_ms).flatten(),
+                e2e_ms: ok.then_some(e2e_ms),
+                meets_sla,
+                input_tokens: req.input_tokens,
+                output_tokens: req.output_tokens,
+                reused_input_tokens: req.reused_input_tokens,
+                worker_id: req.worker_id,
+                egress_bytes: req.egress_bytes,
+                error: req.error,
+            },
+        )?;
 
         if let RequestSource::Session {
             session_idx,
@@ -1926,12 +2031,21 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         match ev.event_type.as_str() {
             "pool_down" | "pool_outage" => {
                 if let Some(id) = ev.pool_id.as_deref() {
+                    if let Some(pool) = self.pools.get_mut(id) {
+                        // Overlapping outages keep the pool down until the last
+                        // one ends.
+                        outage_generation = Some(pool.generation);
+                        if ev.duration_ms.is_some_and(|dur| dur > 0.0) {
+                            pool.timed_outages += 1;
+                        } else {
+                            pool.open_ended_outage = true;
+                        }
+                    }
                     if let Some(pool) = self.pools.get_mut(id)
                         && pool.status != PoolStatus::Down
                     {
                         pool.status = PoolStatus::Down;
                         let meta = pool.meta_snapshot();
-                        outage_generation = Some(meta.generation);
                         let (tail, artifacts) = pool.replay.finish(self.now_ms)?;
                         self.router.on_pool_retired(id);
                         self.mark_retired(id, meta.generation);
@@ -2109,6 +2223,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     self.net.degrade(
                         a,
                         b,
+                        idx,
                         ev.override_rtt_ms,
                         ev.override_bandwidth_gbps,
                         ev.loss_rate,
@@ -2205,10 +2320,20 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let mut updated = Vec::new();
 
         if let Some(target_pools) = ev.pools.clone() {
-            let target_ids: HashMap<String, PoolConfig> = target_pools
-                .into_iter()
-                .map(|p| (p.id.clone(), p))
-                .collect();
+            let mut target_ids: HashMap<String, PoolConfig> =
+                HashMap::with_capacity(target_pools.len());
+            for target in target_pools {
+                ensure_pool_capacity(&target)?;
+                anyhow::ensure!(
+                    target.relay_report_window_ms > 0,
+                    "pool {}: relay_report_window_ms must be positive",
+                    target.id
+                );
+                if target_ids.contains_key(&target.id) {
+                    bail!("{} lists pool {} more than once", ev.event_type, target.id);
+                }
+                target_ids.insert(target.id.clone(), target);
+            }
 
             let existing_ids: Vec<String> = self.pools.keys().cloned().collect();
             for id in existing_ids {
@@ -2379,17 +2504,18 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         match ev.event_type.as_str() {
             "pool_down" | "pool_outage" => {
                 if let Some(id) = ev.pool_id.as_deref()
-                    && self
-                        .pools
-                        .get(id)
-                        .is_some_and(|pool| Some(pool.generation) == outage_generation)
+                    && let Some(pool) = self.pools.get_mut(id)
+                    && Some(pool.generation) == outage_generation
                 {
-                    self.restart_pool(id, true)?;
+                    pool.timed_outages = pool.timed_outages.saturating_sub(1);
+                    if pool.timed_outages == 0 && !pool.open_ended_outage {
+                        self.restart_pool(id, true)?;
+                    }
                 }
             }
             "link_degrade" => {
                 if let (Some(a), Some(b)) = (ev.from_region.as_deref(), ev.to_region.as_deref()) {
-                    self.net.restore(a, b);
+                    self.net.restore(a, b, idx);
                     self.sync_router_rtts();
                     self.record_executed("link_restore", format!("{a}<->{b} restored"));
                     self.push_timeline_event(
@@ -2504,36 +2630,39 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             Some(req.pool_generation),
             status_code.map(|_| ReplayTerminalStatus::Failed),
         )?;
-        self.emit_record(RequestRecord {
-            request_id: Some(req.request_id),
-            stream_id: req.stream_id,
-            tenant_id: req.tenant_id,
-            app_id: req.app_id,
-            client_region: req.client_region,
-            model: req.model,
-            session_id: req.session_id,
-            sla_tier: req.sla_tier,
-            ok: false,
-            status_code,
-            pool_id: Some(req.pool_id),
-            pool_region: Some(req.pool_region),
-            matched_rule_id: req.matched_rule_id,
-            spilled_over: req.spilled_over.then_some(true),
-            sent_at_ms: req.sent_at_ms,
-            first_token_at_ms: req.first_token_at_ms,
-            completed_at_ms: status_code.map(|_| self.now_ms),
-            ttft_ms: None,
-            itl_ms: None,
-            tpot_ms: None,
-            e2e_ms: None,
-            meets_sla,
-            input_tokens: req.input_tokens,
-            output_tokens: req.output_tokens,
-            reused_input_tokens: req.reused_input_tokens,
-            worker_id: req.worker_id,
-            egress_bytes: req.egress_bytes,
-            error: Some(reason.to_owned()),
-        })
+        self.emit_record(
+            Some(req.uuid),
+            RequestRecord {
+                request_id: Some(req.request_id),
+                stream_id: req.stream_id,
+                tenant_id: req.tenant_id,
+                app_id: req.app_id,
+                client_region: req.client_region,
+                model: req.model,
+                session_id: req.session_id,
+                sla_tier: req.sla_tier,
+                ok: false,
+                status_code,
+                pool_id: Some(req.pool_id),
+                pool_region: Some(req.pool_region),
+                matched_rule_id: req.matched_rule_id,
+                spilled_over: req.spilled_over.then_some(true),
+                sent_at_ms: req.sent_at_ms,
+                first_token_at_ms: req.first_token_at_ms,
+                completed_at_ms: status_code.map(|_| self.now_ms),
+                ttft_ms: None,
+                itl_ms: None,
+                tpot_ms: None,
+                e2e_ms: None,
+                meets_sla,
+                input_tokens: req.input_tokens,
+                output_tokens: req.output_tokens,
+                reused_input_tokens: req.reused_input_tokens,
+                worker_id: req.worker_id,
+                egress_bytes: req.egress_bytes,
+                error: Some(reason.to_owned()),
+            },
+        )
     }
 
     fn sync_router_rtts(&mut self) {
@@ -2547,6 +2676,16 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             self.router.set_region_rtts(src, &map);
         }
     }
+}
+
+/// Routing compares pool capacities, so every pool needs a finite one.
+fn ensure_pool_capacity(cfg: &PoolConfig) -> Result<()> {
+    anyhow::ensure!(
+        cfg.max_concurrency.is_some() || cfg.engine.max_concurrency().is_some(),
+        "pool {}: engine.rank leaves max_num_seqs unbounded; set max_concurrency",
+        cfg.id
+    );
+    Ok(())
 }
 
 fn meta_to_details(meta: Option<Value>) -> BTreeMap<String, Value> {
@@ -2574,14 +2713,17 @@ fn splitmix64(mut x: u64) -> u64 {
 
 /// Prompt tokens for a request: `block_tokens` tokens per entry of
 /// `prefix_hashes` (matching AISim trace replay `input_sequence_hashes` +
-/// `trace_block_size` semantics without a global hash interner map), then
-/// deterministic tokens unique to `req_id` for any uncovered tail.
+/// `trace_block_size` semantics), then deterministic tokens unique to
+/// `req_id` for any uncovered tail. Blocks of two or more tokens carry both
+/// hash halves; a one-token block cannot, so `single_token_ids` assigns each
+/// distinct hash its own token ID for the run.
 pub(crate) fn prompt_tokens(
     prefix_hashes: &[u64],
     input_tokens: usize,
     block_tokens: usize,
     req_id: u64,
-) -> Vec<u32> {
+    single_token_ids: &mut HashMap<u64, u32>,
+) -> Result<Vec<u32>> {
     let len = input_tokens.max(1);
     let block_len = block_tokens.max(1);
     let mut tokens = Vec::with_capacity(len);
@@ -2592,7 +2734,18 @@ pub(crate) fn prompt_tokens(
         }
         let count = remaining.min(block_len);
         if block_len == 1 {
-            tokens.push((hash as u32) ^ ((hash >> 32) as u32));
+            let next_id = single_token_ids.len();
+            let id = match single_token_ids.get(&hash) {
+                Some(&id) => id,
+                None => {
+                    // Above the vocabulary of the unique tail tokens.
+                    let id = u32::try_from(next_id as u64 + VOCAB + 1)
+                        .context("too many distinct one-token prefix blocks")?;
+                    single_token_ids.insert(hash, id);
+                    id
+                }
+            };
+            tokens.push(id);
         } else {
             let lo = hash as u32;
             let hi = (hash >> 32) as u32;
@@ -2615,7 +2768,7 @@ pub(crate) fn prompt_tokens(
             i += 1;
         }
     }
-    tokens
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -2624,21 +2777,40 @@ mod tests {
 
     #[test]
     fn shared_prefix_hashes_give_shared_tokens() {
-        let a = prompt_tokens(&[7, 8], 200, 64, 1);
-        let b = prompt_tokens(&[7, 9], 200, 64, 2);
+        let mut ids = HashMap::new();
+        let a = prompt_tokens(&[7, 8], 200, 64, 1, &mut ids).unwrap();
+        let b = prompt_tokens(&[7, 9], 200, 64, 2, &mut ids).unwrap();
         assert_eq!(a.len(), 200);
         assert_eq!(a[..64], b[..64]);
         assert_ne!(a[64..128], b[64..128]);
         assert_ne!(a[128..], b[128..]);
-        assert_eq!(prompt_tokens(&[7, 8], 100, 64, 1), a[..100]);
+        assert_eq!(
+            prompt_tokens(&[7, 8], 100, 64, 1, &mut ids).unwrap(),
+            a[..100]
+        );
     }
 
     #[test]
     fn high_64bit_prefix_hashes_stay_distinct() {
+        let mut ids = HashMap::new();
         let h1 = 0x1111_0000_0000_0001u64;
         let h2 = 0x2222_0000_0000_0001u64;
-        let a = prompt_tokens(&[h1], 64, 64, 1);
-        let b = prompt_tokens(&[h2], 64, 64, 2);
+        let a = prompt_tokens(&[h1], 64, 64, 1, &mut ids).unwrap();
+        let b = prompt_tokens(&[h2], 64, 64, 2, &mut ids).unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn one_token_blocks_keep_distinct_hashes_distinct() {
+        let mut ids = HashMap::new();
+        // Both halves XOR to the same 32-bit value.
+        let h1 = 0x0000_0001_0000_0001u64;
+        let h2 = 0x0000_0002_0000_0002u64;
+        let a = prompt_tokens(&[h1, h2], 2, 1, 1, &mut ids).unwrap();
+        let b = prompt_tokens(&[h1, h1], 2, 1, 2, &mut ids).unwrap();
+        assert_ne!(a[0], a[1]);
+        assert_eq!(a[0], b[0]);
+        assert_eq!(b[0], b[1]);
+        assert!(a.iter().all(|&t| u64::from(t) > VOCAB));
     }
 }

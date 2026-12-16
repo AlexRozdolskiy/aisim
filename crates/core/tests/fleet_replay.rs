@@ -576,3 +576,232 @@ fn disaggregated_pool_uses_native_bandwidth_validation_and_fixed_delay_fallback(
             .contains("kv_transfer_bandwidth requires kv_transfer_bytes_per_token")
     );
 }
+
+#[test]
+fn ttft_stays_within_e2e_when_the_return_path_recovers() {
+    // The first token leaves the pool while the return path is slow, and the
+    // last one after it recovers; the response cannot overtake its first token.
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 1000.0,
+        "pools": [timed_pool("pool", "local")],
+        "links": [{ "from_region": "remote", "to_region": "local", "rtt_ms": 10.0 }],
+        "requests": [request("r", "remote", 0.0, 20)],
+        "events": [{
+            "at_ms": 6.0, "duration_ms": 4.0, "type": "link_degrade",
+            "from_region": "remote", "to_region": "local", "override_rtt_ms": 400.0
+        }]
+    }))
+    .unwrap();
+    let rec = &run_simulation(cfg).unwrap().records[0];
+    let (ttft, e2e) = (rec.ttft_ms.unwrap(), rec.e2e_ms.unwrap());
+    assert!(ttft > 200.0, "{rec:?}");
+    assert!(ttft <= e2e, "{rec:?}");
+}
+
+#[test]
+fn tpot_and_egress_count_the_tokens_generated() {
+    let run = |context_length: usize| {
+        let mut pool = timed_pool("pool", "local");
+        pool["engine"]["context_length"] = json!(context_length);
+        let mut req = request("r", "remote", 0.0, 100);
+        req["input_tokens"] = json!(60);
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": 1000.0,
+            "pools": [pool],
+            "requests": [req]
+        }))
+        .unwrap();
+        run_simulation(cfg).unwrap().records.remove(0)
+    };
+    let full = run(4096);
+    let stopped = run(64);
+    assert!(stopped.ok, "{stopped:?}");
+    // Both decode at 2 ms per token; the stopped request just stops sooner.
+    for rec in [&full, &stopped] {
+        assert!((rec.tpot_ms.unwrap() - 2.0).abs() < 0.1, "{rec:?}");
+    }
+    assert!(stopped.e2e_ms.unwrap() < full.e2e_ms.unwrap() / 2.0);
+    assert!(stopped.egress_bytes < full.egress_bytes);
+}
+
+#[test]
+fn pool_capacity_follows_the_engine_and_rejects_an_unbounded_rank() {
+    let run = |rank: Value, max_concurrency: Option<u64>| {
+        let mut pool = timed_pool("pool", "local");
+        pool["engine"]["rank"] = rank;
+        if let Some(limit) = max_concurrency {
+            pool["max_concurrency"] = json!(limit);
+        }
+        run_simulation(
+            serde_json::from_value(json!({
+                "duration_ms": 100.0,
+                "pools": [pool],
+                "requests": [request("r", "local", 0.0, 2)]
+            }))
+            .unwrap(),
+        )
+    };
+    let timing = json!({ "type": "fixed", "prefill_ms": 2.0, "decode_ms": 2.0 });
+    // SGLang derives its request capacity when max_num_seqs is null.
+    let sglang = json!({ "backend": "sglang", "max_num_seqs": null, "timing_model": timing });
+    assert!(run(sglang, None).unwrap().records[0].ok);
+    let vllm = json!({ "backend": "vllm", "max_num_seqs": null, "timing_model": timing });
+    let error = run(vllm.clone(), None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("max_num_seqs unbounded; set max_concurrency"),
+        "{error:#}"
+    );
+    assert!(run(vllm, Some(8)).unwrap().records[0].ok);
+}
+
+#[test]
+fn plan_change_rejects_a_pool_listed_twice() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("pool", "local")],
+        "events": [{
+            "at_ms": 2.0, "type": "plan_change",
+            "pools": [timed_pool("new", "local"), timed_pool("new", "local")]
+        }]
+    }))
+    .unwrap();
+    let error = run_simulation(cfg).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("plan_change lists pool new more than once"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_router_must_choose_among_its_candidates() {
+    use aisim_core::fleet::{
+        FleetPoolCandidate, FleetPoolDescriptor, FleetPoolLoad, FleetRouter, FleetRoutingDecision,
+        FleetRoutingRequest, NoOpRoutingPolicy, RegionStats,
+    };
+
+    struct Elsewhere;
+    impl FleetRouter for Elsewhere {
+        fn register_pool(&mut self, _: &FleetPoolDescriptor) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_region_rtts(&mut self, _: &str, _: &BTreeMap<String, f64>) {}
+        fn on_load_report(&mut self, _: &str, _: &str, _: FleetPoolLoad, _: f64) {}
+        fn on_pool_retired(&mut self, _: &str) {}
+        fn on_affinity_store_outage(&mut self, _: Option<&str>, _: bool) {}
+        fn select_pool(
+            &mut self,
+            _: f64,
+            _: &FleetRoutingRequest<'_>,
+            _: &[FleetPoolCandidate<'_>],
+        ) -> Option<FleetRoutingDecision> {
+            Some(FleetRoutingDecision {
+                pool_id: "missing".into(),
+                affinity_overhead_ms: 0.0,
+                in_flight_guard: None,
+            })
+        }
+        fn stats_by_region(&self) -> BTreeMap<String, RegionStats> {
+            BTreeMap::new()
+        }
+    }
+
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [request("r", "local", 0.0, 1)]
+    }))
+    .unwrap();
+    let error = run_simulation_with_adapters(cfg, Elsewhere, NoOpRoutingPolicy).unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("selected pool missing for request r, which is not among its candidates"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_dropped_request_fails_when_it_would_have_arrived() {
+    let run = |duration_ms: f64| {
+        let cfg = serde_json::from_value(json!({
+            "duration_ms": duration_ms,
+            "drain_limit_ms": 0.0,
+            "pools": [timed_pool("pool", "local")],
+            "links": [{
+                "from_region": "remote", "to_region": "local",
+                "rtt_ms": 100.0, "loss_rate": 1.0
+            }],
+            "requests": [request("r", "remote", 0.0, 1)]
+        }))
+        .unwrap();
+        run_simulation(cfg).unwrap().records.remove(0)
+    };
+    let failed = run(200.0);
+    assert_eq!(failed.status_code, Some(504));
+    assert_eq!(failed.completed_at_ms, Some(50.0));
+    let cut_off = run(12.0);
+    assert_eq!(cut_off.status_code, None);
+    assert_eq!(cut_off.error.as_deref(), Some("fleet drain cutoff reached"));
+}
+
+#[test]
+fn overlapping_outages_keep_the_pool_down_until_the_last_ends() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 40.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [
+            request("during-inner", "local", 6.0, 1),
+            request("after-inner", "local", 9.0, 1),
+            request("after-outer", "local", 14.0, 1)
+        ],
+        "events": [
+            { "at_ms": 2.0, "duration_ms": 10.0, "type": "pool_outage", "pool_id": "pool" },
+            { "at_ms": 5.0, "duration_ms": 3.0, "type": "pool_outage", "pool_id": "pool" }
+        ]
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    let status: BTreeMap<_, _> = out
+        .records
+        .iter()
+        .map(|r| (r.request_id.clone().unwrap(), r.status_code))
+        .collect();
+    assert_eq!(status["during-inner"], Some(503));
+    assert_eq!(status["after-inner"], Some(503));
+    assert_eq!(status["after-outer"], Some(200));
+}
+
+#[test]
+fn the_default_routing_policy_rejects_a_policy_document() {
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 20.0,
+        "pools": [timed_pool("pool", "local")],
+        "routing_policy": { "realtime": { "target": "pool" } }
+    }))
+    .unwrap();
+    let error = run_simulation(cfg).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("require a FleetRoutingPolicy adapter"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn per_request_details_follow_each_request_when_ids_repeat() {
+    let mut first = request("dup", "local", 0.0, 1);
+    let mut second = request("dup", "local", 10.0, 1);
+    for req in [&mut first, &mut second] {
+        req["input_tokens"] = json!(128);
+        req["prefix_hashes"] = json!([1, 2]);
+        req["trace_block_size"] = json!(64);
+    }
+    let cfg = serde_json::from_value(json!({
+        "duration_ms": 100.0,
+        "pools": [timed_pool("pool", "local")],
+        "requests": [first, second]
+    }))
+    .unwrap();
+    let out = run_simulation(cfg).unwrap();
+    let reused: Vec<_> = out.records.iter().map(|r| r.reused_input_tokens).collect();
+    assert_eq!(reused[0], Some(0), "{reused:?}");
+    assert!(reused[1].unwrap() > 0, "{reused:?}");
+}

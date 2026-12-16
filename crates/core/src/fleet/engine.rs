@@ -194,19 +194,22 @@ impl PoolEngineConfig {
         }
     }
 
-    /// Sequences the pool can run at once.
-    pub fn max_concurrency(&self) -> u64 {
+    /// Sequences the pool can run at once, or `None` when the native rank
+    /// leaves its scheduler unbounded.
+    pub fn max_concurrency(&self) -> Option<u64> {
         let dp = self
             .parallelism
             .as_ref()
             .map_or(1, |p| p.attention_data.max(1));
-        (self
-            .rank
-            .as_ref()
-            .map_or(self.max_sequences, |rank| rank.max_num_seqs)
-            * self.decode_workers()
-            * dp as usize)
-            .max(1) as u64
+        let per_rank = match &self.rank {
+            Some(rank) => rank.effective_max_num_seqs()?,
+            None => self.max_sequences,
+        };
+        let total = per_rank
+            .saturating_mul(self.decode_workers())
+            .saturating_mul(dp as usize)
+            .max(1);
+        Some(u64::try_from(total).unwrap_or(u64::MAX))
     }
 
     /// KV blocks across the pool's decode (or aggregated) workers.

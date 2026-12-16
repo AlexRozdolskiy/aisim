@@ -1791,6 +1791,23 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// The running-sequence limit one rank's scheduler enforces, or `None`
+    /// when it is unbounded. SGLang derives a finite limit when
+    /// `max_num_seqs` is unset (`usize::MAX`).
+    pub(crate) fn effective_max_num_seqs(&self) -> Option<usize> {
+        if self.max_num_seqs != usize::MAX {
+            return Some(self.max_num_seqs);
+        }
+        (self.backend == Backend::Sglang).then(|| {
+            crate::engine::scheduler::sglang::max_running_requests(
+                self.num_gpu_blocks,
+                self.block_size,
+                self.max_model_len,
+                None,
+            )
+        })
+    }
+
     /// Resolve and validate the configuration consumed by an engine factory.
     /// Keep this runtime value separate from the replay declaration: an absent
     /// AFD context window retains its declared memory reservation there.

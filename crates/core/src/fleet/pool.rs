@@ -4,7 +4,7 @@
 //! One pool generation: an AISim replay on its own thread, advanced in
 //! timestamp order with the fleet.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,8 @@ pub(crate) enum PoolEventKind {
     FirstToken,
     Finished {
         status: ReplayTerminalStatus,
+        /// Output tokens Replay emitted for the request.
+        generated_tokens: usize,
         reused_input_tokens: Option<usize>,
         worker_id: Option<usize>,
     },
@@ -144,8 +146,8 @@ struct FleetWorkloadSource {
     pending: VecDeque<Arrival>,
     origin_ms: f64,
     scale: Arc<ScaleTarget>,
-    /// Requests that have emitted a token and not yet terminated.
-    started: HashSet<Uuid>,
+    /// Output tokens of requests that have emitted one and not yet terminated.
+    generated: HashMap<Uuid, usize>,
 }
 
 impl FleetWorkloadSource {
@@ -204,7 +206,9 @@ impl ReplayWorkloadSource for FleetWorkloadSource {
     }
 
     fn on_output_token(&mut self, uuid: Uuid, _token_id: u32, now_ms: f64) -> Result<()> {
-        if self.started.insert(uuid) {
+        let generated = self.generated.entry(uuid).or_insert(0);
+        *generated += 1;
+        if *generated == 1 {
             self.push(PoolEvent {
                 uuid,
                 at_ms: now_ms,
@@ -220,13 +224,14 @@ impl ReplayWorkloadSource for FleetWorkloadSource {
         now_ms: f64,
         status: ReplayTerminalStatus,
     ) -> Result<()> {
-        self.started.remove(&uuid);
+        let generated_tokens = self.generated.remove(&uuid).unwrap_or(0);
         let obs = self.observations.lock().unwrap().remove(&uuid);
         self.push(PoolEvent {
             uuid,
             at_ms: now_ms,
             kind: PoolEventKind::Finished {
                 status,
+                generated_tokens,
                 reused_input_tokens: obs.and_then(|o| o.reused_input_tokens),
                 worker_id: obs.and_then(|o| o.worker_id),
             },
@@ -437,7 +442,7 @@ fn run_replay(
         pending: VecDeque::new(),
         origin_ms,
         scale: Arc::clone(&scale),
-        started: Default::default(),
+        generated: HashMap::new(),
     };
     let capture_opts = ReplayCaptureOptions {
         capture_per_request: capture.capture_per_request,

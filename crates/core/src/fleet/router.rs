@@ -13,7 +13,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::fleet::output::RegionStats;
@@ -165,13 +165,17 @@ pub trait FleetRoutingPolicy {
 }
 
 /// Default no-op policy: all healthy physical pools matching the requested
-/// model are passed directly to [`FleetRouter::select_pool`].
+/// model are passed directly to [`FleetRouter::select_pool`]. It cannot
+/// apply policy documents, so it rejects them.
 #[derive(Debug, Default)]
 pub struct NoOpRoutingPolicy;
 
 impl FleetRoutingPolicy for NoOpRoutingPolicy {
     fn update_policy(&mut self, _policy: &Value) -> Result<()> {
-        Ok(())
+        bail!(
+            "routing policy documents require a FleetRoutingPolicy adapter; \
+             the built-in NoOpRoutingPolicy cannot apply them"
+        )
     }
 
     fn has_policy(&self) -> bool {

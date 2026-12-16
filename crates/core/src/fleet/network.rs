@@ -35,6 +35,14 @@ impl Rng {
     }
 }
 
+/// A `link_degrade` override that is active until its event ends.
+struct LinkOverride {
+    event_id: usize,
+    rtt_ms: Option<f64>,
+    bandwidth_gbps: Option<f64>,
+    loss_rate: Option<f64>,
+}
+
 /// One direction of a link, with its shared serialization queue.
 struct LinkState {
     base_rtt_ms: f64,
@@ -43,9 +51,9 @@ struct LinkState {
     per_conn_mbps: Option<f64>,
     base_loss_rate: f64,
     egress_cost_per_gb: f64,
-    override_rtt_ms: Option<f64>,
-    override_bandwidth_gbps: Option<f64>,
-    override_loss_rate: Option<f64>,
+    /// Active overrides in the order they started; the latest one that sets
+    /// a field wins.
+    overrides: Vec<LinkOverride>,
     busy_until_ms: f64,
 }
 
@@ -58,23 +66,30 @@ impl LinkState {
             per_conn_mbps: cfg.per_conn_mbps,
             base_loss_rate: cfg.loss_rate,
             egress_cost_per_gb: cfg.egress_cost_per_gb,
-            override_rtt_ms: None,
-            override_bandwidth_gbps: None,
-            override_loss_rate: None,
+            overrides: Vec::new(),
             busy_until_ms: 0.0,
         }
     }
 
-    fn effective_rtt_ms(&self) -> f64 {
-        self.override_rtt_ms.unwrap_or(self.base_rtt_ms)
+    fn latest_override(&self, field: impl Fn(&LinkOverride) -> Option<f64>) -> Option<f64> {
+        self.overrides.iter().rev().find_map(field)
     }
 
-    fn effective_bandwidth_bps(&self) -> f64 {
-        let bw_gbps = self
-            .override_bandwidth_gbps
+    fn effective_rtt_ms(&self) -> f64 {
+        self.latest_override(|o| o.rtt_ms)
+            .unwrap_or(self.base_rtt_ms)
+    }
+
+    fn shared_bandwidth_bps(&self) -> f64 {
+        self.latest_override(|o| o.bandwidth_gbps)
             .unwrap_or(self.base_bandwidth_gbps)
-            .max(0.001);
-        let shared = bw_gbps * 1e9;
+            .max(0.001)
+            * 1e9
+    }
+
+    /// One connection's transfer rate: the link rate, capped per connection.
+    fn connection_bandwidth_bps(&self) -> f64 {
+        let shared = self.shared_bandwidth_bps();
         match self.per_conn_mbps {
             Some(cap_mbps) => shared.min(cap_mbps.max(0.1) * 1e6),
             None => shared,
@@ -82,7 +97,8 @@ impl LinkState {
     }
 
     fn effective_loss(&self) -> f64 {
-        self.override_loss_rate.unwrap_or(self.base_loss_rate)
+        self.latest_override(|o| o.loss_rate)
+            .unwrap_or(self.base_loss_rate)
     }
 
     fn transmit(&mut self, now_ms: f64, bytes: u64, rng: &mut Rng) -> Transmission {
@@ -99,12 +115,17 @@ impl LinkState {
             0.0
         };
         let prop_ms = (self.effective_rtt_ms() * 0.5 + jitter).max(0.05);
-        let ser_ms = ((bytes as f64) * 8.0 / self.effective_bandwidth_bps()) * 1000.0;
+        let bits = (bytes as f64) * 8.0;
+        // The link serializes every transfer at its shared rate; a capped
+        // connection cannot finish sooner than its own rate allows, but its
+        // cap does not slow other connections sharing the link.
+        let link_ser_ms = bits / self.shared_bandwidth_bps() * 1000.0;
+        let conn_ser_ms = bits / self.connection_bandwidth_bps() * 1000.0;
         let queue_start = self.busy_until_ms.max(now_ms);
         let queue_wait_ms = queue_start - now_ms;
-        self.busy_until_ms = queue_start + ser_ms;
+        self.busy_until_ms = queue_start + link_ser_ms;
         Transmission {
-            delay_ms: prop_ms + queue_wait_ms + ser_ms,
+            delay_ms: prop_ms + (queue_wait_ms + link_ser_ms).max(conn_ser_ms),
             dropped: false,
             cost_usd: (bytes as f64 / GIB) * self.egress_cost_per_gb,
         }
@@ -212,12 +233,14 @@ impl Network {
         }
     }
 
-    /// Override both directions of a link; `None` keeps the current value,
-    /// except loss, which is always replaced.
+    /// Override both directions of a link until [`Self::restore`] ends
+    /// `event_id`. A field left `None` falls through to an earlier active
+    /// override, then to the link's configured value.
     pub(crate) fn degrade(
         &mut self,
         a: &str,
         b: &str,
+        event_id: usize,
         rtt_ms: Option<f64>,
         bandwidth_gbps: Option<f64>,
         loss_rate: Option<f64>,
@@ -227,27 +250,81 @@ impl Network {
             (b.to_string(), a.to_string()),
         ] {
             if let Some(link) = self.links.get_mut(&pair) {
-                if let Some(rtt) = rtt_ms {
-                    link.override_rtt_ms = Some(rtt);
-                }
-                if let Some(bw) = bandwidth_gbps {
-                    link.override_bandwidth_gbps = Some(bw);
-                }
-                link.override_loss_rate = loss_rate;
+                link.overrides.push(LinkOverride {
+                    event_id,
+                    rtt_ms,
+                    bandwidth_gbps,
+                    loss_rate,
+                });
             }
         }
     }
 
-    pub(crate) fn restore(&mut self, a: &str, b: &str) {
+    /// End the override that `event_id` started, keeping any others.
+    pub(crate) fn restore(&mut self, a: &str, b: &str, event_id: usize) {
         for pair in [
             (a.to_string(), b.to_string()),
             (b.to_string(), a.to_string()),
         ] {
             if let Some(link) = self.links.get_mut(&pair) {
-                link.override_rtt_ms = None;
-                link.override_bandwidth_gbps = None;
-                link.override_loss_rate = None;
+                link.overrides.retain(|o| o.event_id != event_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(bandwidth_gbps: f64, per_conn_mbps: Option<f64>) -> Network {
+        Network::new(
+            &[LinkConfig {
+                from_region: "a".into(),
+                to_region: "b".into(),
+                rtt_ms: 10.0,
+                jitter_ms: 0.0,
+                bandwidth_gbps,
+                per_conn_mbps,
+                loss_rate: 0.0,
+                egress_cost_per_gb: 0.0,
+            }],
+            &["a".into(), "b".into()],
+            50.0,
+            10.0,
+        )
+    }
+
+    #[test]
+    fn a_per_connection_cap_does_not_throttle_concurrent_transfers() {
+        // 1 Gb/s link, 100 Mb/s per connection: each 1 MB transfer takes
+        // 80 ms on its connection but holds the shared link for only 8 ms.
+        let mut net = link(1.0, Some(100.0));
+        let mut rng = Rng::new(0);
+        let delays: Vec<f64> = (0..4)
+            .map(|_| net.transmit("a", "b", 0.0, 1_000_000, &mut rng).delay_ms)
+            .collect();
+        for (i, delay) in delays.iter().enumerate() {
+            let link_ms = 8.0 * (i + 1) as f64;
+            assert!(
+                (delay - (5.0 + link_ms.max(80.0))).abs() < 1e-9,
+                "{delays:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ending_one_link_override_keeps_an_overlapping_one() {
+        let mut net = link(10.0, None);
+        net.degrade("a", "b", 1, Some(100.0), None, None);
+        net.degrade("a", "b", 2, Some(200.0), None, None);
+        assert_eq!(net.rtt_ms("a", "b"), 200.0);
+        net.restore("a", "b", 2);
+        assert_eq!(net.rtt_ms("b", "a"), 100.0);
+        net.degrade("a", "b", 3, None, Some(1.0), None);
+        // An override that leaves the RTT unset keeps the earlier one's.
+        assert_eq!(net.rtt_ms("a", "b"), 100.0);
+        net.restore("a", "b", 1);
+        assert_eq!(net.rtt_ms("a", "b"), 10.0);
     }
 }

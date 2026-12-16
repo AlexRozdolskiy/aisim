@@ -68,6 +68,22 @@ pub(super) struct SglangConfig {
     pub(super) frontend: Option<FrontendConfig>,
 }
 
+/// SGLang's running-request limit for one rank; without `max_num_seqs` it is
+/// derived from the KV budget and context length.
+pub(crate) fn max_running_requests(
+    num_gpu_blocks: usize,
+    block_size: usize,
+    max_model_len: Option<usize>,
+    max_num_seqs: Option<usize>,
+) -> usize {
+    let total_kv_tokens = num_gpu_blocks * block_size;
+    let context_len = max_model_len.unwrap_or(total_kv_tokens).max(1);
+    let estimated_requests = (total_kv_tokens.saturating_mul(512) / context_len).clamp(2048, 4096);
+    max_num_seqs
+        .unwrap_or(estimated_requests)
+        .min(total_kv_tokens / 2)
+}
+
 impl SglangConfig {
     pub(super) fn max_request_len(&self) -> usize {
         self.max_model_len
@@ -123,13 +139,12 @@ impl SglangConfig {
         };
 
         let total_kv_tokens = args.num_gpu_blocks * args.block_size;
-        let context_len = args.max_model_len.unwrap_or(total_kv_tokens).max(1);
-        let estimated_requests =
-            (total_kv_tokens.saturating_mul(512) / context_len).clamp(2048, 4096);
-        let max_running_requests = args
-            .max_num_seqs
-            .unwrap_or(estimated_requests)
-            .min(total_kv_tokens / 2);
+        let max_running_requests = max_running_requests(
+            args.num_gpu_blocks,
+            args.block_size,
+            args.max_model_len,
+            args.max_num_seqs,
+        );
         let extra_decode_slots = sglang
             .and_then(|s| s.disaggregation_decode_extra_slots)
             .unwrap_or_else(|| {
