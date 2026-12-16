@@ -1086,6 +1086,24 @@ def _score_prepared(
             runner_metadata=replay_result.metadata,
             report_metrics=report,
         )
+    if (
+        effective_targets.intersection(
+            {OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU}
+        )
+        and "total_throughput_tok_s" not in report
+    ):
+        return _EvalResult(
+            candidate=None,
+            observe_metrics=None,
+            outcome="failed",
+            reason=(
+                "runner contract violation: total-token objective requires "
+                "total_throughput_tok_s; output throughput cannot be used as a fallback"
+            ),
+            reason_category=ReasonCategory.RUNNER_CONTRACT,
+            runner_metadata=replay_result.metadata,
+            report_metrics=report,
+        )
     sample = prepared.sample
     if not is_feasible(int(sample["used_gpus"]), config.search_space.gpu_budget):
         # Over gpu_budget: report as infeasible to the optimizer (observe_infeasible, not

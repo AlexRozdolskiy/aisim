@@ -7,6 +7,7 @@ import math
 
 import pytest
 
+from aisim.aiperf_metrics import AIPerfMetric
 from aisim.sweeper.config import (
     Candidate,
     OptimizationGoal,
@@ -322,6 +323,59 @@ def test_throughput_per_user_objective():
     # the InferenceX x-axis: mean per-user output throughput (tok/s/user), a raw rate
     assert objective_value(REPORT, OptimizationTarget.THROUGHPUT_PER_USER) == 50.0
     assert objective_value({}, OptimizationTarget.THROUGHPUT_PER_USER) == 0.0
+
+
+def test_total_throughput_objectives_count_input_and_output_tokens():
+    report = {**REPORT, "total_throughput_tok_s": 45_000.0}
+    assert objective_value(report, OptimizationTarget.TOTAL_THROUGHPUT) == 45_000.0
+    # total_throughput_per_gpu = total / avg_gpu = 45000 / 4 = 11250
+    assert objective_value(report, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU) == 11_250.0
+    assert score_report(report, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU) == 11_250.0
+    # Output-only throughput is never substituted for a missing total.
+    assert objective_value(REPORT, OptimizationTarget.TOTAL_THROUGHPUT) == 0.0
+    assert objective_value(REPORT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU) == 0.0
+    assert objective_value({**report, "gpu_hours": 0.0}, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU) == 0.0
+    assert (
+        make_candidate({"used_gpus": 4}, report, OptimizationTarget.TOTAL_THROUGHPUT).metrics["total_throughput_tok_s"]
+        == 45_000.0
+    )
+
+
+def test_pareto_front_follows_the_chosen_objectives():
+    # Same GPUs and duration (avg_gpu = 4). "short" emits more output tokens; "long" carries
+    # far more prompt tokens and has the lower p90 inter-token latency.
+    short = {
+        **REPORT,
+        "output_throughput_tok_s": 5000.0,
+        "total_throughput_tok_s": 20_000.0,
+        "mean_output_token_throughput_per_user": 50.0,
+        "p90_itl_ms": 40.0,
+    }
+    long = {
+        **REPORT,
+        "output_throughput_tok_s": 4000.0,
+        "total_throughput_tok_s": 80_000.0,
+        "mean_output_token_throughput_per_user": 50.0,
+        "p90_itl_ms": 25.0,
+    }
+
+    pareto = OptimizationTarget.PARETO
+
+    def front(objectives):
+        candidates = [
+            make_candidate({"used_gpus": 4, "name": name}, report, pareto, pareto_objectives=objectives)
+            for name, report in (("short", short), ("long", long))
+        ]
+        return [candidate.config["name"] for candidate in pareto_front(candidates, objectives)]
+
+    default_axes = [OptimizationTarget.THROUGHPUT_PER_GPU, OptimizationTarget.THROUGHPUT_PER_USER]
+    benchmark_axes = [OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU, AIPerfMetric("inter_token_latency.p90")]
+    assert front(default_axes) == ["short"]
+    assert front(benchmark_axes) == ["long"]
+    assert objective_vector(long, benchmark_axes) == {
+        "total_throughput_per_gpu": 20_000.0,
+        "inter_token_latency.p90": 25.0,
+    }
 
 
 def test_pareto_target_is_not_a_scalar_objective():

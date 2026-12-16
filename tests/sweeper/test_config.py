@@ -703,6 +703,8 @@ def test_scalar_target_directions():
     assert OptimizationTarget.THROUGHPUT.maximize
     assert OptimizationTarget.THROUGHPUT_PER_GPU.maximize
     assert OptimizationTarget.THROUGHPUT_PER_USER.maximize
+    assert OptimizationTarget.TOTAL_THROUGHPUT.maximize
+    assert OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU.maximize
     assert OptimizationTarget.GOODPUT_PER_GPU.maximize
     assert not OptimizationTarget.E2E_LATENCY.maximize
     with pytest.raises(ValueError, match="no scalar direction"):

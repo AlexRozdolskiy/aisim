@@ -139,6 +139,10 @@ class CoreRecommendationConfig(StrictModel):
             sla is None or not sla.has_bound
         ):
             raise ValueError(f"optimization target {self.optimization.target!r} requires an evaluation.sla bound")
+        pareto_objectives = self.optimization.pareto_objectives or ()
+        goodput_objectives = sorted({"goodput", "goodput_per_gpu"}.intersection(pareto_objectives))
+        if goodput_objectives and (sla is None or not sla.has_bound):
+            raise ValueError(f"pareto objectives {goodput_objectives} require an evaluation.sla bound")
         if self.optimization.target == "min_gpus":
             load = self.traffic.load if self.traffic is not None else None
             if load is None or load.type == "kv_capacity_fraction":

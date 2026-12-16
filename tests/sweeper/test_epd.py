@@ -271,6 +271,17 @@ def test_goodput_and_implicit_sla_are_not_claimed():
         _config(goal={"target": "min_gpus", "sla": {"ttft_ms": 500.0}, "min_goodput_rps": 1})
 
 
+def test_total_token_throughput_is_not_claimed():
+    # The analytical overlay composes output tokens only.
+    for goal in (
+        {"target": "total_throughput_per_gpu"},
+        {"target": "pareto", "pareto_objectives": ["total_throughput", "throughput_per_user"]},
+    ):
+        with pytest.raises(ValueError, match="not total-token throughput"):
+            _config(goal=goal)
+    _config(goal={"target": "pareto", "pareto_objectives": ["throughput", "throughput_per_user"]})
+
+
 def test_runner_and_export_guards():
     with pytest.raises(ValueError, match="analytical EPD"):
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(_spec())

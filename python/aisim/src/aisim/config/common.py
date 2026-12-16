@@ -171,21 +171,25 @@ class CandidateConstraints(StrictModel):
         return self
 
 
+# Scalar targets that can also be one axis of a Pareto front.
+ScalarObjective = Literal[
+    "throughput",
+    "throughput_per_gpu",
+    "throughput_per_user",
+    "total_throughput",
+    "total_throughput_per_gpu",
+    "goodput",
+    "goodput_per_gpu",
+    "ttft",
+    "e2e_latency",
+]
+
+
 class OptimizationConfig(StrictModel):
-    target: (
-        Literal[
-            "throughput",
-            "throughput_per_gpu",
-            "throughput_per_user",
-            "goodput",
-            "goodput_per_gpu",
-            "min_gpus",
-            "ttft",
-            "e2e_latency",
-            "pareto",
-        ]
-        | AIPerfMetric
-    ) = "throughput"
+    target: ScalarObjective | Literal["min_gpus", "pareto"] | AIPerfMetric = "throughput"
+    # Axes of the Pareto front, only with target "pareto". None keeps the default pair
+    # (throughput_per_gpu, throughput_per_user).
+    pareto_objectives: list[ScalarObjective | AIPerfMetric] | None = None
     hardware: str | None = None
     max_topology_candidates: PositiveStrictInt = 10_000
     strict_sla: bool = Field(default=False, strict=True)
@@ -195,6 +199,19 @@ class OptimizationConfig(StrictModel):
     def _validate_min_goodput(self) -> OptimizationConfig:
         if self.constraints.min_goodput_rps is not None and self.target != "min_gpus":
             raise ValueError("min_goodput_rps is only supported with min_gpus")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_pareto_objectives(self) -> OptimizationConfig:
+        objectives = self.pareto_objectives
+        if objectives is None:
+            return self
+        if self.target != "pareto":
+            raise ValueError("pareto_objectives is only valid when target is 'pareto'")
+        if len(objectives) < 2:
+            raise ValueError("pareto_objectives needs at least 2 objectives")
+        if len(set(objectives)) != len(objectives):
+            raise ValueError("pareto_objectives must be distinct")
         return self
 
     @field_validator("hardware")

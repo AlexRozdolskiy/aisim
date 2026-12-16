@@ -2040,6 +2040,51 @@ def test_aiperf_objective_separates_missing_samples_from_invalid_values(monkeypa
         )
 
 
+@pytest.mark.parametrize(
+    "goal",
+    [
+        {"target": "total_throughput"},
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "throughput"]},
+    ],
+)
+def test_total_token_objective_never_falls_back_to_a_missing_total(monkeypatch, goal):
+    _stub(monkeypatch, _branch(_pc()))
+
+    class TotalRunner(_FakeRunner):
+        def run(self, spec):
+            # 9 input tokens per output token over one hour on one GPU.
+            metrics = super().run(spec).metrics
+            total = metrics["output_throughput_tok_s"] * 10.0
+            return ReplayReport(metrics={**metrics, "total_throughput_tok_s": total, "duration_ms": 3_600_000.0})
+
+    base = _config()
+    config = SmartSearchConfig(search_space=base.search_space, workload=base.workload, sweep=base.sweep, goal=goal)
+
+    def sweep(runner):
+        return Sweeper(
+            runner_factory=_FakeRunnerFactory(runner), sampler_factory=_FakeSampler, show_progress=False
+        ).run(config, top_n=None)
+
+    # A report without the total is a contract failure, not a zero score.
+    missing = sweep(_FakeRunner())
+    assert {(c.status.value, c.reason_category.value) for c in missing.candidates} == {("failed", "runner_contract")}
+    assert all("total_throughput_tok_s" in c.reason for c in missing.candidates)
+
+    reported = sweep(TotalRunner())
+    assert reported.candidates
+    for candidate in reported.candidates:
+        assert candidate.status.value == "feasible"
+        total = candidate.metrics["total_throughput_tok_s"]
+        assert total == candidate.metrics["output_throughput_tok_s"] * 10.0
+        if candidate.objectives is None:
+            assert candidate.score == total
+        else:
+            assert candidate.objectives == {
+                "total_throughput_per_gpu": total,
+                "throughput": candidate.metrics["output_throughput_tok_s"],
+            }
+
+
 def test_per_user_objective_with_no_tpot_samples_feeds_infeasible_not_observe(monkeypatch):
     branch = _branch(_pc())
     _stub(monkeypatch, branch)

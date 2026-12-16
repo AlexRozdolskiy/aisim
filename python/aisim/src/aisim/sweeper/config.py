@@ -59,11 +59,16 @@ class OptimizationTarget(str, Enum):
     multi-objective mode: the search optimizes the Pareto tradeoff between the scalar
     targets listed in :attr:`OptimizationGoal.pareto_objectives` (default: throughput per
     GPU vs per-user throughput — the InferenceX tok/s/gpu vs tok/s/user frontier).
+
+    ``throughput*`` counts output tokens; ``total_throughput*`` counts input and output
+    tokens, for benchmarks whose throughput axis includes the prompt.
     """
 
     THROUGHPUT = "throughput"  # maximize replay throughput
     THROUGHPUT_PER_GPU = "throughput_per_gpu"  # maximize throughput / avg GPU (tok/s/gpu)
     THROUGHPUT_PER_USER = "throughput_per_user"  # maximize mean per-user output throughput (tok/s/user)
+    TOTAL_THROUGHPUT = "total_throughput"  # maximize input + output token throughput
+    TOTAL_THROUGHPUT_PER_GPU = "total_throughput_per_gpu"  # maximize total throughput / avg GPU (tok/s/gpu)
     TTFT = "ttft"  # minimize mean time to first token
     E2E_LATENCY = "e2e_latency"  # minimize mean end-to-end latency
     GOODPUT = "goodput"  # maximize SLA-satisfying throughput
@@ -115,6 +120,10 @@ class SLATarget(BaseModel):
 # Used to gate their SLA requirement on both the scalar
 # target and the per-objective list under a pareto goal.
 _SLA_TARGETS = frozenset({OptimizationTarget.GOODPUT, OptimizationTarget.GOODPUT_PER_GPU})
+
+# Targets that count input tokens as well as output tokens. Only a replay report carries
+# ``total_throughput_tok_s``; the analytical EPD overlay composes output tokens only.
+_TOTAL_TOKEN_TARGETS = frozenset({OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU})
 
 # Adapters that keep min_gpus well defined. Router placement adds no GPUs and leaves the
 # engine pool static; Planner autoscaling would make the provisioned GPU count time-varying.
@@ -1489,6 +1498,8 @@ class SmartSearchConfig(BaseModel):
             targets = self.goal.resolved_pareto_objectives if self.goal.is_pareto else [self.goal.target]
             if set(targets) & _SLA_TARGETS or (self.goal.sla is not None and not self.goal.requires_aggregate_sla):
                 raise ValueError("analytical EPD supports aggregate strict_sla, not per-request goodput")
+            if set(targets) & _TOTAL_TOKEN_TARGETS:
+                raise ValueError("analytical EPD reports output-token throughput only, not total-token throughput")
             workload.require_fixed_epd()
         elif workload.isl is None or workload.osl is None:
             raise ValueError("native encoder replay requires synthetic traffic with isl and osl, not a trace")

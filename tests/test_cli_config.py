@@ -1540,6 +1540,70 @@ def test_strict_sla_is_public_and_lowers_to_sweeper_goal() -> None:
         CoreRecommendationConfig.model_validate({**base, "optimization": {"strict_sla": "true"}})
 
 
+def _pareto_recommendation(optimization: dict, **sections) -> CoreRecommendationConfig:
+    engine = {**_engine(), "mode": "aggregated", "context_length": 4096}
+    return CoreRecommendationConfig.model_validate({"engine": engine, "optimization": optimization, **sections})
+
+
+def test_pareto_objectives_are_public_and_lower_to_sweeper_goal() -> None:
+    from aisim.aiperf_metrics import AIPerfMetric
+    from aisim.sweeper.config import OptimizationTarget
+
+    default = recommendation_to_sweeper(_pareto_recommendation({"target": "pareto"})).goal
+    assert default.pareto_objectives is None
+    assert default.resolved_pareto_objectives == [
+        OptimizationTarget.THROUGHPUT_PER_GPU,
+        OptimizationTarget.THROUGHPUT_PER_USER,
+    ]
+
+    # Total tokens per GPU against the slow tail of token gaps, in the listed order.
+    public = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "inter_token_latency.p90"]}
+    )
+    lowered = recommendation_to_sweeper(public).goal
+    assert lowered.resolved_pareto_objectives == [
+        OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU,
+        AIPerfMetric("inter_token_latency.p90"),
+    ]
+    assert [objective.maximize for objective in lowered.resolved_pareto_objectives] == [True, False]
+    assert public.optimization.model_dump(mode="json")["pareto_objectives"] == [
+        "total_throughput_per_gpu",
+        "inter_token_latency.p90",
+    ]
+
+    three = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "throughput_per_user", "ttft"]},
+        evaluation={"sla": {"ttft_ms": 800}},
+    )
+    assert [objective.value for objective in recommendation_to_sweeper(three).goal.resolved_pareto_objectives] == [
+        "goodput_per_gpu",
+        "throughput_per_user",
+        "ttft",
+    ]
+
+    scalar = recommendation_to_sweeper(_pareto_recommendation({"target": "total_throughput"})).goal
+    assert scalar.target is OptimizationTarget.TOTAL_THROUGHPUT
+
+
+@pytest.mark.parametrize(
+    ("optimization", "error"),
+    [
+        ({"target": "throughput", "pareto_objectives": ["throughput", "ttft"]}, "only valid when target is 'pareto'"),
+        ({"target": "pareto", "pareto_objectives": []}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput"]}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "throughput"]}, "must be distinct"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "min_gpus"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "pareto"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "inter_token_latency.p10"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": "throughput_per_gpu"}, "valid list"),
+        ({"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "ttft"]}, "require an evaluation.sla bound"),
+    ],
+)
+def test_invalid_pareto_objectives_are_rejected(optimization: dict, error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        _pareto_recommendation(optimization)
+
+
 @pytest.mark.parametrize(("field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0)])
 def test_prediction_accepts_independent_token_sla_bounds(field: str, bound: float) -> None:
     config = CorePredictionConfig.model_validate({"engine": _engine(), "evaluation": {"sla": {field: bound}}})

@@ -39,6 +39,8 @@ Every `OptimizationTarget` and the exact report metric it reads (`score.objectiv
 | `throughput` | maximize | `output_throughput_tok_s` | no |
 | `throughput_per_gpu` | maximize | `output_throughput_tok_s / avg_gpu` (tok/s/gpu) | no |
 | `throughput_per_user` | maximize | `mean_output_token_throughput_per_user` (tok/s/user, one `1000 / ITL` sample per request) | no |
+| `total_throughput` | maximize | `total_throughput_tok_s` (input plus output tokens) | no |
+| `total_throughput_per_gpu` | maximize | `total_throughput_tok_s / avg_gpu` (tok/s/gpu) | no |
 | `ttft` | **minimize** | `mean_ttft_ms` | no |
 | `e2e_latency` | **minimize** | `mean_e2e_latency_ms` | no |
 | `goodput` | maximize | `goodput_output_throughput_tok_s` | **yes** |
@@ -55,6 +57,14 @@ absent, but `ttft` and `e2e_latency` default to `+inf` when their metric is miss
 no qualifying samples. Such a latency report scores worst-possible (`-inf` after negation)
 rather than best.
 
+`throughput` and `throughput_per_gpu` count generated tokens only. `total_throughput` and
+`total_throughput_per_gpu` also count prompt tokens, cached or not, so traffic with long
+prompts can rank candidates differently on the two. Use the total-token targets to compare
+with a benchmark whose throughput axis includes the prompt. Only a replay report carries
+`total_throughput_tok_s`. In a search, a report without it fails the candidate as a runner
+contract violation instead of scoring `0.0`, and analytical EPD rejects these targets at
+validation because its overlay composes output tokens only.
+
 The `*_per_user` metric is already a rate, so it gets **no** GPU/time normalization. It is
 the InferenceX x-axis (tok/s/user). Each completed request with at least two output tokens
 and a positive ITL contributes one sample, `1000 / ITL`, where ITL is the request's
@@ -68,7 +78,7 @@ request, and user TPS percentiles are exact instead of sketch estimates.
 
 ### `avg_gpu` — the per-GPU divisor
 
-The two `*_per_gpu` targets divide a tok/s rate by the **time-averaged provisioned GPU
+The `*_per_gpu` targets divide a tok/s rate by the **time-averaged provisioned GPU
 count** (`score._avg_gpu`):
 
 ```
@@ -124,8 +134,8 @@ a missing/non-finite report metric or no qualifying latency samples rejects the 
 Use an AIPerf `metric.statistic` as a target or constraint. The supported metrics
 are `time_to_first_token`, `request_latency`, `inter_token_latency`, and
 `output_token_throughput_per_user`. Each accepts `avg`, `p50`, `p75`, `p90`, `p95`, and `p99`. Latency targets minimize milliseconds; user
-throughput targets maximize tokens/s/user. The SDK also accepts these selectors in
-`pareto_objectives`.
+throughput targets maximize tokens/s/user. `pareto_objectives` accepts these selectors
+too, in the SDK and in the unified CLI.
 
 A selector reads the native replay summary. `predict`, `recommend` and the Sweeper
 report the same fields, so no extra configuration is required:
@@ -251,7 +261,9 @@ In the CLI, use `optimization.target: min_gpus` and
 `pareto` is the one **multi-objective** target. Instead of a scalar score it optimizes the
 tradeoff between the scalar targets in `pareto_objectives`.
 
-- **objectives** — `OptimizationGoal.pareto_objectives` (`list[OptimizationTarget] | None`).
+- **objectives** — `OptimizationGoal.pareto_objectives`
+  (`list[OptimizationTarget | AIPerfMetric] | None`), set in the unified CLI as
+  `optimization.pareto_objectives`; see [choose the axes](#choose-the-axes).
   `resolved_pareto_objectives` returns it, or the default pair
   `_DEFAULT_PARETO_OBJECTIVES = (throughput_per_gpu, throughput_per_user)` only when it is
   unset (`None`) — the **InferenceX tok/s/gpu (y) vs tok/s/user (x) frontier**. An
@@ -310,13 +322,48 @@ Per-objective raw values are stored on `Candidate.objectives` (keyed by
 by `make_candidate`; `Candidate.score` carries the first objective's value as a headline
 number only (not used for Pareto ranking). `objectives` is `None` for a scalar goal.
 
+### Choose the axes
+
+List the objectives to trade off. Each entry is a scalar target from the
+[targets table](#targets), except `min_gpus` and `pareto`, or an
+[AIPerf metric selector](#aiperf-metric-selectors). The list needs at least two distinct
+entries and may hold more; a goodput objective still needs an SLA bound. Without the list,
+a Pareto goal uses `throughput_per_gpu` and `throughput_per_user`.
+
+```yaml
+optimization:
+  target: pareto
+  pareto_objectives:
+    - total_throughput_per_gpu   # input plus output tokens/s per GPU, maximized
+    - inter_token_latency.p90    # slow-tail token gap in ms, minimized
+```
+
+The list decides what the search optimizes and what the result reports: the optimizer
+receives every listed objective with its direction, each candidate's `objectives` in
+`recommendation.json` (`objectives_json` in `recommendation.csv`) holds one raw value per
+entry, and the Pareto view is the non-dominated set over exactly these values. Order
+matters only for presentation: the front is sorted by the **last** entry, and `score`
+carries the **first**.
+
+The example reproduces the axes of a benchmark that plots total tokens/s per GPU against
+the per-user rate of its slowest requests. Each request's rate is `1000 / ITL`, so
+minimizing `inter_token_latency.p90` orders candidates as that slow-tail rate would;
+convert a reported value with `1000 / p90_itl_ms`. `output_token_throughput_per_user.p90`
+is the opposite tail: the rate that only the fastest tenth of requests exceed.
+
+Changing the axes changes the answer, not only its labels. A candidate that leads on
+output tokens per GPU can be dominated on total tokens per GPU, and the mean per-user rate
+can sit far above the slow tail. Each candidate keeps its complete metric summary, so a
+front over other metrics can be recomputed from `recommendation.json` after the search,
+but the optimizer only steers toward the objectives it was given.
+
 ## SDK and unified CLI fields
 
 This page describes `SmartSearchConfig`. In the unified CLI, put `target` and
 `strict_sla` under `optimization`, SLA bounds under `evaluation.sla`, and search
-controls under `optimizer`. The CLI's Pareto objectives are fixed to
-`throughput_per_gpu` and `throughput_per_user`; the SDK allows an explicit
-`goal.pareto_objectives` list. Do not copy a complete SDK YAML into the CLI.
+controls under `optimizer`. `optimization.pareto_objectives` takes the same list as the
+SDK's `goal.pareto_objectives`; see [choose the axes](#choose-the-axes). Do not copy a
+complete SDK YAML into the CLI.
 
 For a CLI recommendation that minimizes TTFT, start with the
 [bounded recommendation example](quickstart.md#recommend-under-a-gpu-budget)

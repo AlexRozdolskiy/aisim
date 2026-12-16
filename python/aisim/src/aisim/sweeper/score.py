@@ -8,8 +8,9 @@ Three steps, mirroring the profiler replay optimizer in the ``ai-dynamo/dynamo``
 ``OptimizationGoal`` and the merged replay report keys:
 
 1. **objective** — map the goal target to a number from the report. The
-   ``goodput_per_gpu`` / ``throughput_per_gpu`` targets divide ``goodput`` / ``throughput``
-   (already a tok/s rate) by the **time-averaged provisioned GPU count**
+   ``goodput_per_gpu`` / ``throughput_per_gpu`` / ``total_throughput_per_gpu`` targets divide
+   ``goodput`` / ``throughput`` / ``total_throughput`` (already a tok/s rate) by the
+   **time-averaged provisioned GPU count**
    ``avg_gpu = gpu_hours / e2e_hours`` — units tok/s/gpu, matching a benchmark's
    "throughput per GPU". For a static deployment ``avg_gpu`` is the fixed GPU count
    (``gpu_hours = gpu_count * e2e_hours``); for a planner-scaled run it is the integral
@@ -55,6 +56,7 @@ _METRIC_KEYS = (
     "num_tpot_samples",
     "num_e2e_latency_samples",
     "output_throughput_tok_s",
+    "total_throughput_tok_s",
     "mean_ttft_ms",
     "mean_tpot_ms",
     "mean_e2e_latency_ms",
@@ -137,6 +139,14 @@ def objective_value(
         avg_gpu = _avg_gpu(report)
         throughput = float(report.get("output_throughput_tok_s", 0.0))
         return throughput / avg_gpu if avg_gpu > 0.0 else 0.0
+    if target is OptimizationTarget.TOTAL_THROUGHPUT:
+        # input + output tokens per second: the y-axis numerator of benchmarks that count
+        # prompt tokens, where output-only throughput would rank long-prompt traffic differently.
+        return float(report.get("total_throughput_tok_s", 0.0))
+    if target is OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU:
+        avg_gpu = _avg_gpu(report)
+        total = float(report.get("total_throughput_tok_s", 0.0))
+        return total / avg_gpu if avg_gpu > 0.0 else 0.0
     if target is OptimizationTarget.THROUGHPUT_PER_USER:
         # per-user interactivity (tok/s/user): mean of per-token-gap 1000/itl. Already a
         # rate, so no GPU/time normalization — this is the InferenceX x-axis.
