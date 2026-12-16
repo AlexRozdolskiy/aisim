@@ -80,6 +80,7 @@ mappings:
 
   # MoE families (label names the constructed serving method).
   - {framework: sglang, kernel_source: sglang_fused_moe_triton, backend: triton_fused_moe, source: "collector/sglang/collect_moe.py"}
+  - {framework: sglang, kernel_source: sglang_fused_moe_triton_kimi_k31_situ_cuda_graph, backend: triton_fused_moe, source: "Kimi K3.1 native SiTU graph, SM90 Triton on BF16-upcast weights; HF ai-dynamo/aisim-data@b2a5137b4c70, audit/kimi-k31-standalone-moe/manifest.json"}
   - {framework: sglang, kernel_source: sglang_triton_kernel_moe, backend: triton_fused_moe, source: "collector/sglang/collect_moe.py (triton_kernel runner: triton_kernels matmul_ogs MoE; GPT-OSS W4A16 at EP1 on SM89/90, arg_groups/model_overrides/gpt_oss.py:102-120 @v0.5.23)"}
   - {framework: sglang, kernel_source: sglang_marlin_moe, backend: marlin, source: "collector/sglang/collect_moe.py (w4a16_mxfp4 GPT-OSS)"}
   - {framework: sglang, kernel_source: sglang_flashinfer_cutedsl_moe, backend: flashinfer_cutedsl, source: "collector/sglang/collect_moe.py (nvfp4)"}
@@ -130,11 +131,12 @@ mappings:
   - {framework: sglang, kernel_source: sglang_dsa_indexer_fa3, backend: fa3, source: "PR#1342 collect_mla_module.py (indexer path, fa3)"}
   - {framework: sglang, kernel_source: sglang_dsa_indexer_trtllm, backend: trtllm_mla, source: "PR#1342 collect_mla_module.py (indexer path, trtllm-gen sparse MLA)"}
   - {framework: sglang, kernel_source: sglang_dsa_indexer_flashmla_kv, backend: flashmla, source: "PR#1342 collect_mla_module.py (indexer path, FlashMLA dense-kv)"}
-  # K3.1's labels additionally attest the physical KV layout and eager mode.
+  # K3.1 labels distinguish the physical KV layout and the observed execution mode.
   # Packed FlashMLA KV storage does not change the short-prefill execution backend.
   - {framework: sglang, kernel_source: sglang_dsa_dense_mha_fa3_kv_flashmla_packed_eager, backend: fa3, source: "collector/sglang/collect_kimi_k31_dsa_v1.py:executed_kernel_source; sglang@afcd7d6b487a9cbe73e25941971b4cc107e6f9ae python/sglang/srt/layers/attention/dsa_backend.py:_forward_standard_mha (CUDA SM90, flash_attn_varlen_func), kernels/ops/attention/flash_attention.py (default ver=3); H100 native smoke job 3174260 TP1/2/4/8"}
   - {framework: sglang, kernel_source: sglang_dsa_dense_mha_trtllm_ragged_kv_flashmla_packed_eager, backend: trtllm_ragged, source: "collector/sglang/collect_kimi_k31_dsa_v1.py:executed_kernel_source; sglang@afcd7d6b487a9cbe73e25941971b4cc107e6f9ae python/sglang/srt/layers/attention/dsa_backend.py:_forward_standard_mha (CUDA SM100+, trtllm_ragged_attention_deepseek); benchmarks/evidence/collector/kimi-k31-dsa-b300-20261109/receipt.json"}
   - {framework: sglang, kernel_source: sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager, backend: flashmla, source: "collector/sglang/collect_kimi_k31_dsa_v1.py:executed_kernel_source; sglang@afcd7d6b487a9cbe73e25941971b4cc107e6f9ae python/sglang/srt/layers/attention/dsa_backend.py:forward_extend/forward_decode (flashmla_kv), _forward_flashmla_kv (flash_mla_with_kvcache); benchmarks/evidence/collector/kimi-k31-dsa-b300-20261109/receipt.json"}
+  - {framework: sglang, kernel_source: sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_cuda_graph, backend: flashmla, source: "ai-dynamo/aisim@a1b60dcb50f6e80c4a7f88a11e482ffa55706cf1 python/aisim/collector/sglang/collect_kimi_k31_dsa_v1.py:_capture_decode_attention; sglang@afcd7d6b487a9cbe73e25941971b4cc107e6f9ae FullCudaGraphBackend.replay and DeepseekSparseAttnBackend.forward_decode (flashmla_kv)"}
   - {framework: sglang, kernel_source: sglang_dsa_indexer_flashmla_sparse, backend: flashmla, source: "PR#1342 collect_mla_module.py (indexer path, FlashMLA sparse)"}
   - {framework: sglang, kernel_source: sglang_dsa_skip_indexer_trtllm, backend: trtllm_mla, source: "PR#1342 collect_mla_module.py (GLM-5.2 reuse layer, trtllm-gen)"}
   - {framework: sglang, kernel_source: sglang_dsa_skip_indexer_flashmla_sparse, backend: flashmla, source: "PR#1342 collect_mla_module.py (GLM-5.2 reuse layer, FlashMLA sparse)"}
@@ -165,6 +167,7 @@ mappings:
   # MoE labels name the constructed serving method + runner.
   - {framework: sglang, kernel_source: sglang_flashinfer_trtllm_moe, backend: flashinfer_trtllm_gen, source: "PR#1342 collect_moe.py"}
   - {framework: sglang, kernel_source: sglang_mxfp4_flashinfer_trtllm_moe, backend: flashinfer_trtllm_gen, source: "PR#1342 collect_moe.py (mxfp4 trtllm-gen)"}
+  - {framework: sglang, kernel_source: sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph, backend: flashinfer_trtllm_gen, source: "Kimi K3.1 native SiTU graph, SM100/103 FlashInfer trtllm_sm100; HF ai-dynamo/aisim-data@b2a5137b4c70, audit/kimi-k31-standalone-moe/manifest.json"}
   - {framework: sglang, kernel_source: sglang_flashinfer_trtllm_routed_moe, backend: flashinfer_trtllm_gen, source: "collector/sglang/collect_moe.py _KERNEL_SOURCE_BY_RUNNER; sglang v0.5.23 moe_runner/flashinfer_trtllm.py:1845-1876 (routed TRT-LLM-gen MoE on materialized top-k), arg_groups/model_overrides/deepseek_v4.py:66-74, minimax_m2.py:23-32"}
   - {framework: sglang, kernel_source: sglang_flashinfer_cutlass_moe, backend: flashinfer_cutlass, source: "PR#1342 collect_moe.py"}
   - {framework: sglang, kernel_source: sglang_flashinfer_cutedsl_nvfp4, backend: flashinfer_cutedsl, source: "PR#1342 collect_moe.py"}
