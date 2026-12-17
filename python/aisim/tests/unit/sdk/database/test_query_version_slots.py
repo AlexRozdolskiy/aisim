@@ -117,6 +117,30 @@ def test_invalid_policy_reload_cannot_disable_version_admission(systems_root, mo
     assert unlisted() == "9.9.9"
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_null_current_cannot_disable_version_admission(systems_root, monkeypatch, override):
+    from pathlib import Path
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    policy = Path(systems_root) / "query_versions.yaml"
+    slots = {"current": "1.3.0rc20", "previous": None}
+    doc = {"defaults": {"trtllm": slots}}
+    policy.write_text(yaml.safe_dump(doc))
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "current", systems_root) == "1.3.0rc20"
+    assert "previous" not in pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
+    assert pdb.get_version_slots("h200_sxm", "vllm", systems_root) is None
+
+    if override:
+        doc["overrides"] = {"h200_sxm": {"trtllm": {"current": None}}}
+    else:
+        slots["current"] = None
+    policy.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ValueError, match="query_versions.yaml.*current.*trtllm"):
+        pdb.resolve_query_version("h200_sxm", "trtllm", "9.9.9", systems_root)
+    with pytest.raises(ValueError, match="query_versions.yaml.*current.*trtllm"):
+        pdb.get_version_slots("h200_sxm", "trtllm", systems_root, snapshot_backed=True)
+
+
 @pytest.mark.parametrize("section", ["defaults", "overrides"])
 def test_policy_reload_rejects_misspelled_section_with_valid_sibling(systems_root, monkeypatch, section):
     from pathlib import Path

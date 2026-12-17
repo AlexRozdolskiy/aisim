@@ -277,7 +277,7 @@ def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _query_slots_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
+def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
     # Recheck precedence on every lookup, but parse and scan the fleet only
     # once per policy revision, including in-place edits and replacements.
     for systems_root in systems_paths:
@@ -313,7 +313,7 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
             raise ValueError("expected defaults or overrides")
         for backends in (doc.get("defaults", {}), *doc.get("overrides", {}).values()):
             for backend, slots in backends.items():
-                if "current" not in slots:
+                if slots.get("current") is None:
                     raise ValueError(f"expected a current slot for {backend}")
                 for name, version in slots.items():
                     if version is not None and not version.strip():
@@ -344,7 +344,7 @@ def get_version_slots(
         systems_paths = get_systems_paths()
     elif isinstance(systems_paths, str):
         systems_paths = [systems_paths]
-    policy = _query_slots_policy(systems_paths)
+    policy = _version_policy_revision(systems_paths)
     if policy is None:
         return None
     doc = _load_query_slots_doc(*policy)
