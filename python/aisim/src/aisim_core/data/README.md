@@ -47,6 +47,35 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 
 Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
 
+## Check a public dataset proposal locally
+
+From the AISim repository root, use the development environment and two complete local dataset copies.
+Keep the base at the intended parent revision. Supply the candidate with the proposed changes applied.
+
+```sh
+python scripts/dev/publication_preflight.py --base /path/to/base --candidate /path/to/candidate
+```
+
+The default expected dataset ID is `ai-dynamo/aisim-data`. Set `--repo owner/name` to check a different
+public destination. The script uses this checkout's validators offline and never uploads a file.
+
+- Read the JSON `base` and `candidate` coverage first. The local validator checks names, manifests and
+  the catalog. The public tree validator checks paths, references and disclosure rules. For indexed FPM
+  data the script also requests strict measurement checks. `zero-local-manifests` can be legitimate for
+  evaluation records. Verify that the intended records appear in the counts.
+- `introduced`, `inherited` and `resolved` compare findings with their original detail and multiplicity.
+  The report groups them by check, code, path and severity. It omits validator messages because they can
+  quote input values. Inspect paths before sharing. To investigate a finding, run
+  `aisim data validate ROOT` or
+  `python -m aisim_core.data.mirror validate --root ROOT --repo ai-dynamo/aisim-data --profile public` locally.
+- Exit 0 means the candidate passed the automated checks with both catalogs checked. Exit 1 includes
+  inherited candidate errors or incomplete coverage. A validator exception or usage error exits 2.
+  When `comparison_complete` is false, findings are partial and `resolved` is null. If oversized JSON or
+  YAML stops public validation early, `listing_only_files` counts files checked for paths and sizes only.
+  New forbidden paths still appear. Contents and disclosure checks remain incomplete.
+- Review source licenses, measurement provenance, numerical reproduction and private identifiers before
+  publishing. This check neither grants publication approval nor runs category-specific benchmark workflows.
+
 ## Integrity and observation versions
 
 Moved FPM catalogs declare `data/fpm` as the category root. Embedded legacy `data/<rest>` keys resolve to
