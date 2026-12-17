@@ -395,6 +395,7 @@ def _deployment(
                 raise ValueError(
                     f"pipeline parallelism on {role} requires an AIC timing model, not {worker.timing.type!r} timing"
                 )
+    resolve_role_versions = False
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
@@ -518,10 +519,19 @@ def _deployment(
             "decode": _state_metadata(engine, decode, decode_state),
         },
         prefill_engine_args=_worker_engine_args(
-            engine, prefill, "prefill", transfer_bytes_per_token=transfer_bytes_per_token, vision=vision
+            engine,
+            prefill,
+            "prefill",
+            transfer_bytes_per_token=transfer_bytes_per_token,
+            vision=vision,
+            version_inferred=resolve_role_versions,
         ),
         decode_engine_args=_worker_engine_args(
-            engine, decode, "decode", transfer_bytes_per_token=transfer_bytes_per_token
+            engine,
+            decode,
+            "decode",
+            transfer_bytes_per_token=transfer_bytes_per_token,
+            version_inferred=resolve_role_versions,
         ),
         num_prefill_workers=prefill.parallelism.replicas,
         num_decode_workers=decode.parallelism.replicas,
@@ -1179,6 +1189,7 @@ def _worker_engine_args(
     *,
     transfer_bytes_per_token: int | None,
     vision: VisionPredictionConfig | None = None,
+    version_inferred: bool = False,
 ) -> dict[str, JSONValue]:
     backend = engine.backend
     parallel = worker.parallelism
@@ -1418,8 +1429,9 @@ def _worker_engine_args(
         # An entry must repeat the requested version, even when the snapshot
         # restores an unknown version or the dataset resolves an alias.
         requested = timing_config
-        if saved.get("backend_version") == UNKNOWN_IDENTITY:
-            requested = {**timing_config, "backend_version": engine.backend_version}
+        if version_inferred or saved.get("backend_version") == UNKNOWN_IDENTITY:
+            # A common release inferred from both roles was never stated by the caller.
+            requested = {**timing_config, "backend_version": None if version_inferred else engine.backend_version}
         check_entry_identity(engine.ais_perf_model, role, requested)
         if saved and timing_config.get("backend_version") in {"current", "previous", "next"}:
             timing_config["backend_version"] = resolve_snapshot_version(

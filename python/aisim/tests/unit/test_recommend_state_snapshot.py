@@ -824,6 +824,31 @@ def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapsho
     assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
+def test_inferred_version_cannot_supply_an_omitted_engine_setting(planner_snapshots):
+    from aisim_core.ais_perf_model import AisPerfModelError
+
+    raw = _planner_request(planner_snapshots["decode"])
+    [candidate] = _planner_run(raw).selected_candidates
+    prediction = deepcopy(candidate.prediction_config)
+    engine = prediction["engine"]
+    engine.pop("backend_version", None)
+    engine["workers"]["prefill"]["hardware"] = _SYSTEM
+    entries = engine["ais_perf_model"] = []
+    for role in ("prefill", "decode"):
+        timing = engine["workers"][role].pop("timing", {})
+        timing.pop("type", None)
+        entries.append({**timing, "worker_type": role})
+
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    version = spec.backend_deployment.backend_version
+    assert version and version != "unknown"
+    entries[1]["backend_version"] = version
+    with pytest.raises(AisPerfModelError, match="backend_version.*does not set it"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    engine["backend_version"] = version
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+
 def test_predict_checks_entry_before_restoring_unknown_snapshot_version(planner_snapshots):
     from aisim_core.ais_perf_model import AisPerfModelError
 
@@ -1047,6 +1072,15 @@ def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
             "fallback_policy": "deny",
             "estimator_config": {"state_snapshot": {"path": str(path)}},
         }
+        # Recommend must size automatic transfers at the decode release
+        # without changing the prefill estimator's saved identity.
+        for version in (release, "current"):
+            engine["backend_version"] = version
+            [candidate] = _planner_run(raw).selected_candidates
+            assert candidate.config["backend_version"] == release
+            assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["backend_version"] == "unknown"
+            replay = _replay(candidate.prediction_config)
+            assert replay.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
     if release == "0.32.0":
         # A shared hardware-only root cannot resolve aliases by consulting operation tables.
         engine["systems_paths"] = [str(hardware)]
