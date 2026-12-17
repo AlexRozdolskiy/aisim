@@ -85,6 +85,15 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
     return tuple(dict.fromkeys(normalize(entry) for entry in entries))
 
 
+def selected_systems_paths(requested: list[str] | None, selected: list[str]) -> list[str]:
+    """Keep an explicitly selected default distinct from an expansion of unset roots."""
+    from aisim_core.sdk.rust_engine_step import _is_default_systems_roots
+
+    if any(path.strip().lower() == "default" for path in requested or ()) and _is_default_systems_roots(selected):
+        return ["default"]
+    return list(selected)
+
+
 def alias_policy_revision(
     version: str | None, roots: list[str] | tuple[str, ...]
 ) -> tuple[str, tuple[int, ...]] | None:

@@ -14,7 +14,7 @@ from copy import deepcopy
 from functools import cache
 from typing import Any
 
-from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY, _is_default_systems_roots
+from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
@@ -29,7 +29,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
-from .sweeper.forward_pass_estimator import request_systems_paths
+from .sweeper.forward_pass_estimator import request_systems_paths, selected_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -1155,15 +1155,8 @@ def _candidate_prediction(
                 if configured:
                     timing["systems_paths"] = list(request_systems_paths(configured))
             elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
-                # Keep a selected explicit default distinct from an expansion of
-                # unset roots, which Predict may replace with the environment.
                 requested = (raw_worker.get("timing") or {}).get("systems_paths") or source.engine.systems_paths
-                selected = resolved["systems_paths"]
-                if any(path.strip().lower() == "default" for path in requested or ()) and _is_default_systems_roots(
-                    selected
-                ):
-                    selected = ["default"]
-                timing["systems_paths"] = list(selected)
+                timing["systems_paths"] = selected_systems_paths(requested, resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
             timing["transfer_policy"] = list(policy) if policy is not None else None

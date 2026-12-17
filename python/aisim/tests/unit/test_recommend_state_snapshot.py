@@ -2527,6 +2527,9 @@ def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch):
     assert candidate.config["kv_load_capacity_tokens"] == tokens
     assert candidate.config["concurrency"] == control.config["concurrency"] == int(0.005 * (tokens // 392))
     assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+    alias = deepcopy(candidate.prediction_config)
+    alias["engine"]["backend_version"] = "current"
+    assert _replay(alias).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
 def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path):
