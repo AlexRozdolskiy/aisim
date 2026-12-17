@@ -633,6 +633,22 @@ class ForwardPassEstimatorResolver:
             for role in roles
             if sample.get(f"{role}_timing_model") is None
         }
+        # An agreed alias on standalone frozen forests is part of the learned
+        # identity. Comparing those configs needs no default operation dataset.
+        if (
+            requested in ("current", "previous", "next")
+            and not sample.get("afd_roles")
+            and len(resolved) == len(roles)
+            and all(
+                spec.backend_version == requested
+                and not spec.config.get("systems_paths")
+                and space.state_snapshot_role(role) is None
+                and spec.config.get("estimation_mode") == "fpm_learned"
+                and spec.config.get("estimator_config", {}).get("fpm_learned", {}).get("adaptation") == "frozen"
+                for role, spec in resolved.items()
+            )
+        ):
+            return resolved
         # A regression or learned role may not know its version; the others agree.
         versions = {self.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
             UNKNOWN_IDENTITY

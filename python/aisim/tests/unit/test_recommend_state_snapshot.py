@@ -4220,6 +4220,62 @@ def _switch_to_empty_cache(tmp_path, monkeypatch):
     clear_default_systems_cache()
 
 
+def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatch):
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.sdk import perf_database
+
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    with pytest.raises(MissingDataError):
+        default_systems_path()
+
+    controls = {}
+    sample = {"deployment_mode": "disagg", "model_name": _MODEL, "hardware_sku": _SYSTEM, "backend": "vllm"}
+    # Two constant 5 ms forests with no metadata.identity or snapshot.
+    stump = {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
+    for role in ("prefill", "decode"):
+        path = tmp_path / f"{role}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": "aic_fpm_learned_forward_perf",
+                    "schema_version": 1,
+                    "worker_type": role,
+                    "target": "ms",
+                    "features": ["num_decode_requests"],
+                    "stores": {f"pure_{role}": {"baseline": 5.0, "trees": [stump]}},
+                    "metadata": {},
+                }
+            )
+        )
+        controls[role] = {
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {"fpm_learned": {"artifact_path": str(path), "adaptation": "frozen"}},
+        }
+        sample.update({f"{role}_{key}": 1 for key in ("tp", "pp", "attention_dp", "moe_tp", "moe_ep")})
+        sample[f"{role}_block_size"] = _BLOCK
+    space = SearchSpace(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version="current",
+        deployment_mode=["disagg"],
+        role_estimator_controls=controls,
+    )
+    resolved = ForwardPassEstimatorResolver(space).resolve_candidate(sample)
+    for role, rank in (("prefill", _rank(128, 0, 0)), ("decode", _rank(0, 1, 128))):
+        config = resolved[role].config
+        assert config["backend_version"] == "current"
+        assert config["systems_paths"] == []
+        model = RustForwardPassPerfModel.best_available(config)
+        try:
+            assert model.estimate_forward_pass_time_ms([rank]) == 5.0
+        finally:
+            model.close()
+
+
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 def test_mixed_fixed_aggregate_exports_capacity_directory(tmp_path, monkeypatch, synthetic_alias_data, timing):
     raw, _ = _mixed_fixed_aggregate_request(tmp_path, timing)
