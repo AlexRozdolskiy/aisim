@@ -483,6 +483,8 @@ class RunnerCapabilities:
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
     supports_kv_connector: bool = field(default=False, kw_only=True)
+    # Replays each session on one worker and rank when scheduler.session_affinity is set.
+    supports_session_affinity: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
@@ -541,6 +543,12 @@ class RunnerCapabilities:
         if output_requirements.capture_telemetry and not self.supports_telemetry:
             raise ValueError("runner does not support replay telemetry; use --stack engine")
 
+    def require_session_affinity(self, pinned: bool) -> None:
+        """Raise when sessions are pinned but this runner would replay them unpinned."""
+
+        if pinned and not self.supports_session_affinity:
+            raise ValueError("runner does not support scheduler.session_affinity; use --stack engine")
+
     def require_agentic_warmup_policy(self, policy: str) -> None:
         """Raise when the runner does not advertise an agentic warmup policy."""
 
@@ -596,6 +604,9 @@ class RunnerCapabilities:
         ):
             if not isinstance(args, Mapping):
                 continue
+            if args.get("session_affinity") is True and not self.supports_session_affinity:
+                # A pinned spec on this runner would replay its sessions unpinned.
+                raise ValueError(f"runner does not support scheduler.session_affinity ({role}); use --stack engine")
             rank = args.get("rank", args)
             if not isinstance(rank, Mapping):
                 continue

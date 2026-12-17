@@ -22,6 +22,7 @@ from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from .compiler import prediction_to_replay_spec
 from .config.cli import CorePredictionConfig
+from .config.engine import session_affinity_pinned
 from .config_adapter import PredictionAdapterContext, SimulationConfigAdapter
 from .detail import SERVING_LATENCY_METRICS, SERVING_THROUGHPUT_METRICS, prediction_summary
 from .kv_connector.launch import Workers as KvConnectorWorkers
@@ -127,6 +128,7 @@ def run_prediction(
     analytical_epd = encoder is not None and encoder.mode == "analytical"
     adapter_specs = compile_prediction_adapters(config, adapter_configs, providers, stack=stack)
     capabilities = runner_factory.capabilities()
+    capabilities.require_session_affinity(session_affinity_pinned(config.engine))
     spec = prediction_to_replay_spec(
         config,
         adapter_specs=adapter_specs,

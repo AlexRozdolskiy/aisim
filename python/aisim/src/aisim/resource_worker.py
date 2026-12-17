@@ -56,6 +56,7 @@ def main() -> int:
             return 1  # The execution process reports stack errors in their usual order.
         try:
             capabilities.require_agentic_warmup_policy(sys.argv[4])
+            capabilities.require_session_affinity("session_affinity" in sys.argv[5:])
         except ValueError as exc:
             try:
                 Path(sys.argv[2]).write_text(str(exc), encoding="utf-8")

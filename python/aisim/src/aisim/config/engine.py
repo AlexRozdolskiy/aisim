@@ -1576,10 +1576,23 @@ class PrefillIntervalSearch(StrictModel):
     prefill_decode_interval: NonNegativeInt | Choices[NonNegativeInt] | None = None
 
 
+def _omit_unpinned_sessions(self, handler):
+    # False is the replay default: saved configs and fingerprints keep their shape without the pin. No return
+    # annotation: the serialization JSON schema then stays the typed model schema.
+    payload = handler(self)
+    if payload.get("session_affinity") is False:
+        payload.pop("session_affinity")
+    return payload
+
+
 class SchedulerRecommendationConfig(PrefillIntervalSearch):
+    # Not searched: every candidate replays with the same session placement. Disaggregated roles must match.
+    session_affinity: StrictBool = False
     chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+
+    _omit_unpinned = model_serializer(mode="wrap")(_omit_unpinned_sessions)
 
     @field_validator("chunked_prefill_size")
     @classmethod
@@ -1683,6 +1696,15 @@ class AFDWorkerRecommendationConfig(AFDWorkerPredictionConfig):
     scheduler: SchedulerRecommendationConfig | None = None
     kv_cache: KvCacheRecommendationConfig | None = None
 
+    @field_validator("scheduler")
+    @classmethod
+    def _unpinned_scheduler_is_no_scheduler(cls, value):
+        # After strict validation: a block that only states the default (session_affinity: false) serializes as no
+        # block, as before the field existed. An authored {} keeps its historical form.
+        if value is not None and value.model_fields_set == {"session_affinity"} and value.session_affinity is False:
+            return None
+        return value
+
 
 class EncoderRecommendationConfig(StrictModel):
     """Finite encoder domains; scalar values pin a single choice."""
@@ -1769,6 +1791,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
             raise ValueError("workers.aggregated.context_length must be set as engine.context_length")
         _validate_worker_hardware(modes=modes, workers=self.workers)
         _validate_afd_workers(self)
+        _validate_session_affinity(self.workers, modes)
         _validate_worker_roles(modes=modes, workers=self.workers, has_transfer=self.kv_transfer is not None)
         backends = set(self.backend.choices) if isinstance(self.backend, Choices) else {self.backend}
         if isinstance(self.backend_version, dict):
@@ -2400,18 +2423,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
                     "and the disaggregated decode role"
                 )
-    # One placement setting pins both pools, so the two roles cannot disagree.
-    # An AFD role has no such field and counts as unset.
-    pinned = {
-        not is_afd_worker(worker) and worker.scheduler.session_affinity
-        for role in ("prefill", "decode")
-        if (worker := getattr(engine.workers, role)) is not None
-    }
-    if len(pinned) > 1:
-        raise ValueError(
-            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
-            "disaggregated replay pins a session in both pools"
-        )
+    _validate_session_affinity(engine.workers, {engine.mode})
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
@@ -2509,6 +2521,34 @@ def _validate_prediction_host(engine: EnginePredictionConfig) -> None:
                 f"workers.{role}.host_loop and workers.{role}.vision are supported only for backend=sglang"
             )
         require_native_vl_parallelism(worker)
+
+
+def session_affinity_pinned(engine) -> bool:
+    """Whether a worker of a selected topology pins sessions (prediction or recommendation engine)."""
+    modes = set(engine.mode.choices) if isinstance(engine.mode, Choices) else {engine.mode}
+    roles = (("aggregated",) if "aggregated" in modes else ()) + (
+        ("prefill", "decode") if "disaggregated" in modes else ()
+    )
+    return any(
+        getattr(getattr(getattr(engine.workers, role), "scheduler", None), "session_affinity", False) for role in roles
+    )
+
+
+def _validate_session_affinity(workers, modes: set[str]) -> None:
+    """AFD replay places sessions without a pin, and one pin covers both pools of a disaggregated pair."""
+    pinned = {}
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(workers, role)
+        if worker is None:
+            continue
+        pinned[role] = worker.scheduler is not None and worker.scheduler.session_affinity
+        if pinned[role] and is_afd_worker(worker):
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is not supported for AFD")
+    if "disaggregated" in modes and pinned.get("prefill", False) != pinned.get("decode", False):
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "one setting pins both pools"
+        )
 
 
 def _validate_afd_workers(engine) -> None:

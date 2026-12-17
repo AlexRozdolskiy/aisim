@@ -185,6 +185,7 @@ class EngineReplayRunnerFactory:
             # An online run is the same replay paced by the wall clock.
             supported_execution_modes=("offline", "online"),
             supports_kv_connector=True,
+            supports_session_affinity=True,
             supported_trace_formats=(
                 "mooncake",
                 "mooncake-delta",

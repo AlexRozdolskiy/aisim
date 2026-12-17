@@ -113,6 +113,8 @@ def _engine_args_payload(
     interval = PREFILL_INTERVAL_FIELDS.get(backend)
     if role == "agg" and interval in sample:
         payload[interval] = sample[interval]
+    if sample.get("session_affinity"):
+        payload["session_affinity"] = True
     if backend == "sglang" and role == "decode" and sample.get("decode_radix_cache"):
         if sample["deployment_mode"] != "disagg" or sample.get("afd_roles"):
             raise ValueError("decode_radix_cache requires native SGLang disaggregated decode")

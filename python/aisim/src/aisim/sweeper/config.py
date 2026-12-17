@@ -667,6 +667,10 @@ class SearchSpace(BaseModel):
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
     tokenization: TokenizationConfig | None = None
+    # Session pinning (scheduler.session_affinity) of aggregated candidates and of disaggregated pairs. Not searched;
+    # omitted from the serialization when false so default inputs keep their fingerprint.
+    agg_session_affinity: bool = False
+    disagg_session_affinity: bool = False
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     encoder: EncoderSearch | None = None
 
@@ -916,6 +920,9 @@ class SearchSpace(BaseModel):
         if not self._uses_legacy_estimator_provider():
             for role in ("agg", "prefill", "decode"):
                 result.pop(f"{role}_forward_model", None)
+        for name in ("agg_session_affinity", "disagg_session_affinity"):
+            if not result.get(name):
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -948,6 +955,12 @@ class SearchSpace(BaseModel):
 
         return self._state_snapshots.get(role)
 
+    def session_affinity_active(self) -> bool:
+        """Whether a topology selected in deployment_mode pins sessions."""
+        return (self.agg_session_affinity and "agg" in self.deployment_mode) or (
+            self.disagg_session_affinity and "disagg" in self.deployment_mode
+        )
+
     @field_validator("afd_roles", mode="before")
     @classmethod
     def _validate_afd_role_domains(cls, value):
@@ -979,6 +992,13 @@ class SearchSpace(BaseModel):
                 raise ValueError(
                     "AFD modes do not support parallel_configs/parallel_configs_by_mode; use role topology"
                 )
+            # AFD replay places sessions without a pin, so a pinned AFD pool would be scored unpinned.
+            pinned = {"aggregated"} if self.agg_session_affinity else set()
+            if self.disagg_session_affinity:
+                pinned |= {"prefill", "decode"}
+            for role, raw in self.afd_roles.items():
+                if role in pinned or (raw.get("scheduler") or {}).get("session_affinity"):
+                    raise ValueError(f"session affinity is not supported for the AFD {role} role")
         return self
 
     @field_validator("database_mode", mode="before")

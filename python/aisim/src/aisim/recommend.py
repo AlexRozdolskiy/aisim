@@ -520,6 +520,9 @@ def _role_search_space(
         scheduler = raw.get("scheduler") or {}
         if not isinstance(scheduler, dict):
             raise ValueError(f"engine.workers.{public_role}.scheduler must be a mapping")
+        if scheduler.get("session_affinity"):
+            # EngineRecommendationConfig requires one value for both pools of a disaggregated pair.
+            result["agg_session_affinity" if legacy_role == "agg" else "disagg_session_affinity"] = True
         if legacy_role == "agg":
             intervals = {field: scheduler[field] for field in PREFILL_INTERVAL_FIELDS.values() if field in scheduler}
             if intervals:
@@ -1226,6 +1229,7 @@ def _candidate_prediction(
             "scheduler": {
                 "max_batched_tokens": sample[f"{role}_max_num_batched_tokens"],
                 "max_sequences": sample[f"{role}_max_num_seqs"],
+                **({"session_affinity": True} if sample.get("session_affinity") else {}),
                 **{
                     field: sample[field]
                     for field in PREFILL_INTERVAL_FIELDS.values()
