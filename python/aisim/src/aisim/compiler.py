@@ -1852,11 +1852,18 @@ def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredic
     saved = saved_snapshot_config(controls).get("backend_version")
     if saved in (None, UNKNOWN_IDENTITY):
         return None
-    # Matching alias spellings still need a concrete release for comparison
-    # with the A/F pools. Only snapshot restoration takes the saved spelling.
-    if engine.backend_version is None or saved == engine.backend_version:
-        if saved not in {"current", "previous", "next"}:
-            return saved
+    if engine.backend_version is not None:
+        resolve_snapshot_version(
+            engine.backend_version,
+            saved,
+            system=worker.hardware or engine.hardware,
+            backend=engine.backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+    # Release comparisons need a concrete version even when the request and
+    # snapshot use different aliases. Only restoration takes the saved spelling.
+    if saved in {"current", "previous", "next"}:
         return resolve_hardware_version_alias(
             saved,
             system=worker.hardware or engine.hardware,
@@ -1864,14 +1871,7 @@ def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredic
             roots=timing.systems_paths or engine.systems_paths,
             role=role,
         )
-    return resolve_snapshot_version(
-        engine.backend_version,
-        saved,
-        system=worker.hardware or engine.hardware,
-        backend=engine.backend,
-        roots=timing.systems_paths or engine.systems_paths,
-        role=role,
-    )
+    return saved
 
 
 def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredictionConfig) -> dict[str, Any]:

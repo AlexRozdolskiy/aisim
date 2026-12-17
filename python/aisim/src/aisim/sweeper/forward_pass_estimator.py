@@ -475,7 +475,14 @@ class ForwardPassEstimatorResolver:
             },
         )
         if snapshot is not None:
-            fields.update(snapshot.saved_spellings(fields))
+            fields.update(
+                snapshot.saved_spellings(
+                    fields,
+                    roots=self._search_space.role_estimator_controls.get(role, {}).get(
+                        "systems_paths", self._search_space.systems_paths
+                    ),
+                )
+            )
         return ForwardPassPerfModelConfig(**fields)
 
     def _resolve(

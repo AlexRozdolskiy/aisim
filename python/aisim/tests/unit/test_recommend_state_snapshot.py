@@ -5074,10 +5074,15 @@ def test_saved_alias_has_concrete_transfer_release_and_replays_export(
 
 @pytest.mark.parametrize("saved_role", ["prefill", "decode"])
 @pytest.mark.parametrize("other_version", ["0.32.0", "0.30.0"])
-def test_mixed_snapshot_spellings_compare_worker_releases(tmp_path, synthetic_alias_data, saved_role, other_version):
+@pytest.mark.parametrize("requested", [None, "0.32.0", "current", "next", "0.30.0"])
+def test_mixed_snapshot_spellings_compare_worker_releases(
+    tmp_path, synthetic_alias_data, saved_role, other_version, requested
+):
     raw = _planner_request(None)
     engine = raw["engine"]
-    engine.update(backend="vllm", backend_version="current")
+    engine["backend"] = "vllm"
+    if requested is not None:
+        engine["backend_version"] = requested
     for role in ("prefill", "decode"):
         folder = tmp_path / role
         folder.mkdir()
@@ -5093,6 +5098,10 @@ def test_mixed_snapshot_spellings_compare_worker_releases(tmp_path, synthetic_al
         with pytest.raises(ValueError, match="disagree on engine-wide settings"):
             recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
         return
+    if requested == "0.30.0":
+        with pytest.raises(ValueError, match="engine.backend_version"):
+            recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        return
 
     [candidate] = _planner_run(raw).selected_candidates
     assert candidate.config["backend_version"] == "0.32.0"
@@ -5104,6 +5113,12 @@ def test_mixed_snapshot_spellings_compare_worker_releases(tmp_path, synthetic_al
     actual = _replay(exported)
     assert actual.metrics["completed_requests"] == 8
     assert actual.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    for worker in prediction["engine"]["workers"].values():
+        worker["parallelism"].pop("preset")
+        worker["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    direct = _replay(CorePredictionConfig.model_validate(prediction))
+    assert direct.metrics["completed_requests"] == 8
 
 
 def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_data):

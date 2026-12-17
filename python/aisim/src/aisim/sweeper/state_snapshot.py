@@ -170,12 +170,21 @@ class SnapshotRole:
     def describe(self) -> str:
         return f"the {self.role} role's state snapshot {self.path}"
 
-    def saved_spellings(self, request: dict[str, Any]) -> dict[str, Any]:
+    def saved_spellings(self, request: dict[str, Any], *, roots: list[str] | None) -> dict[str, Any]:
         result = spell_as_saved(self.identity, request)
         # Omission restores the saved release; explicit aliases were validated
         # against the requested policy. Other estimators resolve independently.
         if request.get("backend_version") is None or request.get("backend_version") in _VERSION_ALIASES:
             result["backend_version"] = self.identity["backend_version"]
+        elif self.identity["backend_version"] in _VERSION_ALIASES:
+            result["backend_version"] = resolve_snapshot_version(
+                request["backend_version"],
+                self.identity["backend_version"],
+                system=request["system"],
+                backend=request["backend"],
+                roots=roots,
+                role=self.role,
+            )
         return result
 
 
@@ -719,13 +728,22 @@ def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roo
 def resolve_snapshot_version(
     alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
 ) -> str:
-    """Validate a version alias against the concrete identity of one snapshot."""
+    """Compare releases on the requested policy, returning the snapshot's saved spelling."""
     if saved in (None, UNKNOWN, alias):
         return alias
     # Use the requested policy. A packed snapshot only contains one system
     # and cannot establish the fleet-wide next version.
-    resolved = resolve_hardware_version_alias(alias, system=system, backend=backend, roots=roots, role=role)
-    if resolved != saved:
+    resolved = (
+        resolve_hardware_version_alias(alias, system=system, backend=backend, roots=roots, role=role)
+        if alias in _VERSION_ALIASES
+        else alias
+    )
+    recorded = (
+        resolve_hardware_version_alias(saved, system=system, backend=backend, roots=roots, role=role)
+        if saved in _VERSION_ALIASES
+        else saved
+    )
+    if resolved != recorded:
         raise ValueError(
             f"engine.backend_version={alias!r} resolves to {resolved!r} for {system}/{backend}, "
             f"but the {role} snapshot records {saved!r}"
@@ -764,7 +782,7 @@ def _agreed_snapshot_version(
 ) -> tuple[Any, SnapshotRole]:
     versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in snapshots}
     known = set(versions.values()) - {UNKNOWN}
-    if current in _VERSION_ALIASES and known - {current}:
+    if len(known) > 1 or (current is not None and known - {current}):
         # This runs before field validation. The singular SDK path always
         # names a directory, whereas a plural "default" selects the dataset.
         roots = value.get("systems_paths")
@@ -774,6 +792,8 @@ def _agreed_snapshot_version(
         elif value.get("systems_path") is not None:
             roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
         for snapshot in snapshots:
+            if versions[snapshot.role] == UNKNOWN:
+                continue
             system = value.get(f"{snapshot.role}_hardware_sku")
             if system is None:
                 system = value.get("hardware_sku")
@@ -788,19 +808,19 @@ def _agreed_snapshot_version(
                 role_roots = _SYSTEMS_ROOTS.validate_python(controls["systems_paths"])
             # A saved alias and a literal may name the same release. Compare
             # concrete versions without changing either restoration identity.
-            if versions[snapshot.role] == current:
+            if versions[snapshot.role] in _VERSION_ALIASES:
                 versions[snapshot.role] = resolve_hardware_version_alias(
-                    current, system=system, backend=backend, roots=role_roots, role=snapshot.role
+                    versions[snapshot.role], system=system, backend=backend, roots=role_roots, role=snapshot.role
                 )
-                continue
-            resolve_snapshot_version(
-                current,
-                snapshot.identity["backend_version"],
-                system=system,
-                backend=backend,
-                roots=role_roots,
-                role=snapshot.role,
-            )
+            if current in _VERSION_ALIASES and current != snapshot.identity["backend_version"]:
+                resolve_snapshot_version(
+                    current,
+                    versions[snapshot.role],
+                    system=system,
+                    backend=backend,
+                    roots=role_roots,
+                    role=snapshot.role,
+                )
     return _agreed(snapshots, lambda snapshot: versions[snapshot.role])
 
 
