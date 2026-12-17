@@ -824,6 +824,34 @@ def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapsho
     assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
+def test_predict_checks_entry_before_restoring_unknown_snapshot_version(planner_snapshots):
+    from aisim_core.ais_perf_model import AisPerfModelError
+
+    raw = _request(None)
+    prediction = {"engine": raw["engine"], "traffic": raw["traffic"]}
+    engine = prediction["engine"]
+    engine["workers"]["aggregated"]["kv_cache"] = {"block_size": _BLOCK}
+    engine["backend"] = "vllm"
+    entry = engine["ais_perf_model"] = {
+        "from": {"state_snapshot": {"path": str(planner_snapshots["aggregated"])}},
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+    }
+    release = resolve_query_version(_SYSTEM, "vllm", "previous")
+    for version in ("previous", release):
+        engine["backend_version"] = entry["backend_version"] = version
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+        assert spec.backend_deployment.backend_version == release
+        assert spec.backend_deployment.agg_engine_args["timing_model"]["config"]["backend_version"] == "unknown"
+        assert _replay(prediction).metrics["completed_requests"] == 8
+
+    engine["backend_version"] = "previous"
+    for mismatch in (release, "unknown"):
+        entry["backend_version"] = mismatch
+        with pytest.raises(AisPerfModelError, match="backend_version.*previous"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
 def test_an_aggregated_planner_regression_prices_prefill_decode_and_mixed_passes(planner_snapshots, tmp_path):
     raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
     result = _planner_run(raw)

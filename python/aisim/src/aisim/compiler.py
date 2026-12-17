@@ -1415,10 +1415,12 @@ def _worker_engine_args(
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
             timing_config.update(spell_as_saved(saved, timing_config))
-        # The unified key may restate what this config already fixes. A value
-        # that says something else would be ignored, so it is an error. Compare
-        # the requested identity: dataset selection may resolve a version alias.
-        check_entry_identity(engine.ais_perf_model, role, timing_config)
+        # An entry must repeat the requested version, even when the snapshot
+        # restores an unknown version or the dataset resolves an alias.
+        requested = timing_config
+        if saved.get("backend_version") == UNKNOWN_IDENTITY:
+            requested = {**timing_config, "backend_version": engine.backend_version}
+        check_entry_identity(engine.ais_perf_model, role, requested)
         if saved and timing_config.get("backend_version") in {"current", "previous", "next"}:
             timing_config["backend_version"] = resolve_snapshot_version(
                 timing_config["backend_version"],
