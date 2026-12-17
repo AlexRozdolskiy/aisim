@@ -91,6 +91,32 @@ def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root
         assert current() == "1.2.0rc5"
 
 
+@pytest.mark.parametrize(
+    "broken",
+    ["defaults: [", "[]", "", "defaults: []", "overrides: {h200_sxm: []}", "defaults: {trtllm: {current: []}}"],
+)
+def test_invalid_policy_reload_cannot_disable_version_admission(systems_root, monkeypatch, broken):
+    from pathlib import Path
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+
+    def unlisted():
+        return pdb.resolve_query_version("h200_sxm", "trtllm", "9.9.9", systems_root)
+
+    with pytest.raises(pdb.UnlistedQueryVersionError):
+        unlisted()
+    policy = Path(systems_root) / "query_versions.yaml"
+    valid = policy.read_text()
+    policy.write_text(broken)
+    with pytest.raises(ValueError, match="invalid version policy .*query_versions.yaml"):
+        unlisted()
+    policy.write_text(valid)
+    with pytest.raises(pdb.UnlistedQueryVersionError):
+        unlisted()
+    policy.unlink()
+    assert unlisted() == "9.9.9"
+
+
 def test_policy_reload_refreshes_fleet_next(systems_root):
     from pathlib import Path
 

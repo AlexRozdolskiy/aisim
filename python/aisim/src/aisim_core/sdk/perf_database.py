@@ -299,13 +299,32 @@ def _query_slots_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]]
 
 
 @functools.lru_cache(maxsize=256)
-def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict | None:
+def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
+    from aisim_core.data.hygiene import yaml_sidecar_value
+
+    # Only an absent file disables the policy. A corrupt revision must not
+    # admit arbitrary literals or pick the last of two conflicting aliases.
     try:
-        with open(path, encoding="utf-8") as f:
-            return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
-    except Exception as e:
-        logger.warning(f"failed to parse {path}: {e}; version slots disabled")
-        return None
+        with open(path, "rb") as f:
+            doc = yaml_sidecar_value(f.read())
+        if "defaults" not in doc and "overrides" not in doc:
+            raise ValueError("expected defaults or overrides")
+        overrides = doc.get("overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides must be a mapping")
+        for backends in (doc.get("defaults", {}), *overrides.values()):
+            if not isinstance(backends, dict):
+                raise ValueError("expected a backend mapping")
+            for backend, slots in backends.items():
+                if not isinstance(slots, dict) or "current" not in slots:
+                    raise ValueError(f"expected a current slot for {backend}")
+                for name in ("current", "previous"):
+                    version = slots.get(name)
+                    if version is not None and (not isinstance(version, str) or not version.strip()):
+                        raise ValueError(f"invalid {name} slot for {backend}")
+        return doc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid version policy {path}: {exc}") from exc
 
 
 def get_version_slots(

@@ -1295,6 +1295,20 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
             prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
+@pytest.mark.parametrize("first, second", [("0.32.0", "0.19.0"), ("0.19.0", "0.32.0")])
+def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, first, second):
+    root = _hardware_policy(tmp_path, "0.19.0")
+    raw = _planner_request(planner_snapshots["known"])
+    raw["engine"].update(backend_version="current", systems_paths=[root])
+    fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
+    assert _space(raw).backend_version == "0.19.0"
+    policy = Path(root) / "query_versions.yaml"
+    policy.write_text(f"defaults:\n  vllm: {{current: {first}, current: {second}}}\n")
+    with pytest.raises(ValueError, match="query_versions.yaml.*duplicate YAML key.*current"):
+        _space(raw)
+
+
 def test_resetting_systems_paths_refreshes_next_after_snapshot_lookup(tmp_path):
     from aisim_core.sdk import perf_database
 
