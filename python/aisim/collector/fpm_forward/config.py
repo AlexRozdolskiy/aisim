@@ -39,7 +39,6 @@ def _archived_resume_plan(
     artifact_root: str | Path | None,
     smoke: bool,
     purpose: str,
-    require_plan: bool = True,
 ) -> dict[str, Any] | None:
     """Return the verified frozen plan that a resumed checkpoint names, if any."""
     if not (resume and checkpoint_dir and artifact_root):
@@ -57,8 +56,6 @@ def _archived_resume_plan(
     if smoke:
         campaign /= "smoke"
     path = campaign / "collection-plan.json"
-    if not require_plan and not path.is_file():
-        return None
     saved = json.loads(path.read_text())
     validate_saved_plan(saved)
     if saved["sha256"] != digest:
@@ -104,15 +101,17 @@ def resolve_prefill_kv_read_sample_policy(
     *, resume: bool, checkpoint_dir: str | Path | None, artifact_root: str | Path | None, smoke: bool
 ) -> str:
     """Fresh plans use the context-bounded cap; a resumed plan keeps the policy that it froze."""
-    # A checkpoint without its archive can still resume if the rebuilt plan hash matches it.
-    saved = _archived_resume_plan(
-        resume=resume,
-        checkpoint_dir=checkpoint_dir,
-        artifact_root=artifact_root,
-        smoke=smoke,
-        purpose="prefill KV-read sample policy",
-        require_plan=False,
-    )
+    try:
+        saved = _archived_resume_plan(
+            resume=resume,
+            checkpoint_dir=checkpoint_dir,
+            artifact_root=artifact_root,
+            smoke=smoke,
+            purpose="prefill KV-read sample policy",
+        )
+    except FileNotFoundError:
+        # Keep archive-free legacy resumes valid. The runner still verifies the rebuilt plan hash.
+        return "legacy"
     if saved is None:
         return "context_v1"
     return saved["options"]["prefill_sampling"].get("kv_read_sample_policy", "legacy")

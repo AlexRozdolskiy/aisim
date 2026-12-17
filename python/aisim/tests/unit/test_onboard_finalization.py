@@ -511,22 +511,26 @@ def test_public_finalize_keeps_the_frozen_prefill_kv_read_sample_cap(tmp_path, c
     assert target.exists()
 
 
-def test_resume_of_an_unfinished_legacy_campaign_keeps_its_frozen_sample_cap(tmp_path):
+@pytest.mark.parametrize(("policy", "archived"), [("legacy", True), ("legacy", False), ("context_v1", False)])
+def test_resume_of_an_unfinished_campaign_checks_its_frozen_sample_cap(tmp_path, policy, archived):
     from collector.fpm_forward import cli as collector_cli
     from collector.fpm_forward.config import FPMCollectionOptions
     from collector.fpm_forward.planner import build_collection_plan
-    from collector.fpm_forward.runner import _load_checkpoint
+    from collector.fpm_forward.runner import _load_checkpoint, resume_legacy_profile_plan
 
     request, root = build_completed_collection(
         tmp_path,
         extra_init_args=("--context-length", "1048576"),
-        plan_changes={"prefill_kv_read_sample_policy": "legacy"},
+        plan_changes={"prefill_kv_read_sample_policy": policy},
         max_position_embeddings=1048576,
     )
     checkpoint = root / "fpm-checkpoint/fpm_forward.json"
     payload = json.loads(checkpoint.read_text())
     # Interrupted before any cell finished or the database was published.
     checkpoint.write_text(json.dumps({"schema": payload["schema"], "plan_sha256": payload["plan_sha256"], "cells": {}}))
+    if not archived:
+        saved = root / "fpm-artifacts" / payload["plan_sha256"][:16] / "collection-plan.json"
+        saved.unlink()
     command = json.loads((root / "support-plan.json").read_text())["fpm"]["plan_command"][3:]
 
     def rebuild(*flags):
@@ -548,12 +552,19 @@ def test_resume_of_an_unfinished_legacy_campaign_keeps_its_frozen_sample_cap(tmp
     resumed_options, resumed = rebuild("--resume")
     assert resumed_options.prefill_kv_read_sample_policy == "legacy"
     assert resumed_options.prefill_sampling.max_kv_read_token_samples == 11
-    assert resumed.sha256 == payload["plan_sha256"]
-    assert _load_checkpoint(checkpoint, resumed, True)["plan_sha256"] == payload["plan_sha256"]
-    # A fresh plan of the same settings uses the context-bounded cap and is a different plan.
+    if policy == "legacy":
+        assert (
+            resume_legacy_profile_plan(resumed, checkpoint, root / "fpm-artifacts", smoke=False, generator_overrides={})
+            is resumed
+        )
+        assert _load_checkpoint(checkpoint, resumed, True)["plan_sha256"] == payload["plan_sha256"]
+    else:
+        with pytest.raises(ValueError, match=r"archived plan is missing\. Restore .*collection-plan\.json"):
+            resume_legacy_profile_plan(resumed, checkpoint, root / "fpm-artifacts", smoke=False, generator_overrides={})
+
     fresh_options, fresh = rebuild()
     assert fresh_options.prefill_sampling.max_kv_read_token_samples == 24
-    assert fresh.sha256 != payload["plan_sha256"]
+    assert (fresh.sha256 == payload["plan_sha256"]) == (policy == "context_v1")
 
 
 @pytest.mark.parametrize(

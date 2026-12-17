@@ -228,3 +228,29 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
 
     assert extent["decode"]["max_request_context_tokens"] is None
     assert _mark_extent(request, extent) == [f"the context extent is unavailable: {reason}"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "batch", "new", "kv"),
+    [
+        ("prefill", 1, 1048592, -16),
+        ("decode", 0, 0, 1024),
+        ("decode", 1, 1, 1024),
+        ("prefill", 1, 0, 1024),
+        ("prefill", 1, 512, 2**32),
+    ],
+)
+def test_validate_fpm_rejects_invalid_timing_coordinates(tmp_path, phase, batch, new, kv):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request()
+    write = _extent_rows(tmp_path, request)
+    write("prefill", 1, 512, 262144)
+    write(phase, batch, new, kv)
+
+    extent = _context_extent(request, tmp_path)
+
+    assert extent["prefill"]["max_request_context_tokens"] is None
+    assert _mark_extent(request, extent) == [
+        "the context extent is unavailable: the published FPM timing table has invalid workload coordinates"
+    ]

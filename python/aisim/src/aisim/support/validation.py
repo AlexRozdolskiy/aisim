@@ -85,6 +85,8 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from aisim_core.data.fpm_library import MAX_WORKLOAD_COORDINATE
+
     phases = ("prefill", "decode")
     extent: dict[str, Any] = {"context_length": request.search.context_length}
     for phase in phases:
@@ -123,6 +125,17 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     except (OSError, ValueError) as error:
         # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
         extent["unavailable"] = f"the published FPM rows could not be read: {error}"
+        return extent
+    # Match the coordinate domains enforced by the native timing-table loader.
+    if any(
+        not 1 <= row["batch_size"] <= MAX_WORKLOAD_COORDINATE
+        or not 0 <= row["total_kv_read_tokens"] <= MAX_WORKLOAD_COORDINATE
+        or not 0 <= row["total_prefill_tokens"] <= MAX_WORKLOAD_COORDINATE
+        or (row["workload_kind"] == "prefill" and row["total_prefill_tokens"] == 0)
+        or (row["workload_kind"] == "decode" and row["total_prefill_tokens"] != 0)
+        for row in rows
+    ):
+        extent["unavailable"] = "the published FPM timing table has invalid workload coordinates"
         return extent
     for row in rows:
         phase_name = row["workload_kind"]

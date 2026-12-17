@@ -2420,7 +2420,12 @@ def resume_legacy_profile_plan(
             if smoke:
                 archived /= "smoke"
             source = archived / "collection-plan.json"
-            if source.is_file() and plan.fpm_profile is not None:
+            if not source.is_file():
+                raise ValueError(
+                    "FPM checkpoint does not match the current frozen plan and the archived plan is missing. "
+                    f"Restore {source}."
+                )
+            if plan.fpm_profile is not None:
                 from .repeatability import load_repeatability_source
 
                 saved = json.loads(source.read_text())

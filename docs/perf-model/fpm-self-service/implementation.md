@@ -1619,6 +1619,8 @@ log-spaced, so its size grows by one point per doubling of `C`, not with `C`. A 
 `kv_read_sample_policy: context_v1` in its prefill sampling only when this raises the cap. Plans saved before
 this policy keep their frozen cap: `--resume` reads the policy from the plan that the checkpoint names, and
 `finalize`, `validate-collection`, and `validate-serving` check the plan against it.
+If the archive is missing, the collector tries the legacy cap and checks the rebuilt plan hash against the checkpoint.
+For Slurm, this also requires explicit `--fpm-slurm-cpus-per-task` and `--fpm-slurm-cpu-bind` values.
 If a fresh formal plan uses a higher cap than its saved smoke plan, repeat the smoke run before formal collection.
 
 Each prefill row with `N` new tokens reaches at most `C - N - 1` cached tokens. A query within one chunk of `C`
