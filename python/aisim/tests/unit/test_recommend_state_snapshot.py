@@ -1295,7 +1295,33 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
             prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
-@pytest.mark.parametrize("spelling", ["singular", "plural", "local-default", "composed-default"])
+def test_resetting_systems_paths_refreshes_next_after_snapshot_lookup(tmp_path):
+    from aisim_core.sdk import perf_database
+
+    fitted = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
+    raw = _planner_request(_moved(fitted, tmp_path, "decode", include_perf_db=False))
+    root = _hardware_policy(tmp_path, "0.30.0")
+    raw["engine"].update(backend_version="current", systems_paths=[root])
+    fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
+    assert _space(raw).backend_version == "0.30.0"
+
+    # Populate the same root without changing the policy that the snapshot read.
+    for version in ("0.30.0", "0.32.0"):
+        folder = Path("data") / _SYSTEM / "gemm" / "vllm" / version
+        shutil.copytree(Path(default_systems_path()) / folder, Path(root) / folder)
+    previous = perf_database.explicit_systems_paths()
+    try:
+        perf_database.set_systems_paths([root])
+        assert perf_database.get_database(_SYSTEM, "vllm", "next").version == "0.32.0"
+        raw["engine"]["backend_version"] = "next"
+        with pytest.raises(ValueError, match="next.*0.32.0.*decode.*0.30.0"):
+            _space(raw)
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
+@pytest.mark.parametrize("spelling", ["singular", "plural", "iterator", "local-default", "composed-default"])
 @pytest.mark.parametrize("matching", [True, False])
 def test_sdk_snapshot_alias_uses_configured_hardware_policy(
     tmp_path, planner_snapshots, monkeypatch, spelling, matching
@@ -1320,6 +1346,7 @@ def test_sdk_snapshot_alias_uses_configured_hardware_policy(
     paths = {
         "singular": {"systems_path": configured},
         "plural": {"systems_paths": [configured]},
+        "iterator": {"systems_paths": iter([configured])},
         "local-default": {"systems_path": "default"},
         "composed-default": {"systems_paths": ["default"]},
     }[spelling]

@@ -764,7 +764,10 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             # This runs before field validation. The singular SDK path always
             # names a directory, whereas a plural "default" selects the dataset.
             roots = value.get("systems_paths")
-            if roots is None and value.get("systems_path") is not None:
+            if roots is not None:
+                # Preserve one-shot iterables for every role and later field validation.
+                roots = value["systems_paths"] = _SYSTEMS_ROOTS.validate_python(roots)
+            elif value.get("systems_path") is not None:
                 roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
             for snapshot in snapshots:
                 system = value.get(f"{snapshot.role}_hardware_sku")
@@ -776,13 +779,15 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     # Let SearchSpace report the missing or invalid hardware field.
                     continue
                 controls = value["role_estimator_controls"][snapshot.role]
-                role_roots = controls.get("systems_paths", roots)
+                role_roots = roots
+                if "systems_paths" in controls:
+                    role_roots = _SYSTEMS_ROOTS.validate_python(controls["systems_paths"])
                 resolve_snapshot_version(
                     current,
                     snapshot.identity["backend_version"],
                     system=system,
                     backend=backend,
-                    roots=_SYSTEMS_ROOTS.validate_python(role_roots) if role_roots is not None else None,
+                    roots=role_roots,
                     role=snapshot.role,
                 )
             # Fixed and polynomial peers size memory at the validated release.

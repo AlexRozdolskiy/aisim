@@ -147,6 +147,8 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
 
 def _drop_systems_caches() -> None:
     _load_system_spec_from_paths.cache_clear()
+    # New measurements can change the fleet's next release without a policy edit.
+    _derive_fleet_next.cache_clear()
     _cached_configured_database_view.cache_clear()
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
