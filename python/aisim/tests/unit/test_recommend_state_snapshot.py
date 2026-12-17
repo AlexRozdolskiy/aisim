@@ -478,6 +478,46 @@ def test_packed_agg_capacity_in_mixed_mode_search(tmp_path):
     assert branches("current") == literal
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_referenced_interpolation_capacity_without_operation_tables(tmp_path, shared):
+    from tests.unit.sdk.test_fpm_forward import _median_pair_request
+    from tests.unit.sdk.test_fpm_state_snapshot import _interpolation_stream
+
+    release = "0.32.0"
+    base, _, _ = _median_pair_request(tmp_path, "vllm", model_path=_MODEL, version=release, tp=1)
+    root = tmp_path / "systems"
+    (root / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0}\n")
+    raw = _request(None, mode="disaggregated")
+    engine = raw["engine"]
+    engine.update(backend="vllm", hardware="gb300", context_length=1024)
+    workers = engine["workers"]
+    for role, worker in workers.items():
+        worker.update(parallelism=deepcopy(_DECODE_SHAPE), kv_cache={"block_size": _BLOCK})
+        if role == "prefill" and not shared:
+            continue
+        data = base.to_dict()
+        data.update(worker_type=role, kv_block_size=_BLOCK)
+        data["estimator_config"]["correction"] = {"mode": "fixed", "min_observations": 3}
+        model = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**data))
+        model.tune_with_fpms(_interpolation_stream(model, 11, 60, 0.8))
+        snapshot = _moved(model, tmp_path, role, include_perf_db=False)
+        worker["timing"] = {
+            "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+            "systems_paths": [str(root)],
+        }
+    # Keep an ordinary estimator in the search so its alias stays independent.
+    if shared:
+        engine["mode"] = {"choices": ["aggregated", "disaggregated"]}
+        workers["aggregated"] = {"parallelism": deepcopy(_DECODE_SHAPE)}
+        raw["optimizer"]["max_trials"] = 2
+    raw["traffic"]["source"]["input_tokens"] = 640
+    raw["traffic"]["load"]["concurrency"] = 1
+    for version in (release, "current", "next"):
+        engine["backend_version"] = version
+        assert _space(raw).requested_backend_version("vllm") == version
+        assert _planner_run(raw).counts.feasible == (2 if shared else 1)
+
+
 def test_packed_decode_capacity_uses_validated_version_without_local_policy(tmp_path):
     current, packed = _packed_without_policy(tmp_path, "decode")
 

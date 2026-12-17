@@ -526,16 +526,13 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
 
 
 def _capacity_version(search_space, role: str, requested: str | None) -> str | None:
-    # Packed roots need not include the policy that validated the alias.
-    # Ordinary estimators still resolve the request under their own policy.
+    # A validated snapshot supplies its release even when the referenced
+    # root has no operation tables. A fixed or polynomial peer shares it.
     if requested in ("current", "previous", "next"):
-        # A mixed search may retain the alias for an ordinary aggregate.
-        # A fixed or polynomial P/D role sizes memory at its peer's release.
-        fixed = role in ("prefill", "decode") and getattr(search_space, f"{role}_timing_model") is not None
-        if fixed:
+        if role in ("prefill", "decode") and getattr(search_space, f"{role}_timing_model") is not None:
             role = "decode" if role == "prefill" else "prefill"
         snapshot = search_space.state_snapshot_role(role)
-        if snapshot is not None and (fixed or snapshot.packed_root is not None):
+        if snapshot is not None:
             saved = snapshot.identity.get("backend_version")
             if saved not in (None, "unknown"):
                 return saved
@@ -1046,12 +1043,16 @@ def _legal_parallel_configs(
     if deployment_mode == "agg":
         version = _capacity_version(search_space, role, version)
     else:
-        # Shared P/D roots size both workers in one call. Either worker can
-        # have fixed or polynomial timing and inherit its peer's release.
-        for worker in ("prefill", "decode"):
-            if getattr(search_space, f"{worker}_timing_model") is not None:
+        # Shared P/D roots size both workers in one call. Keep the alias for
+        # an ordinary estimator, otherwise either snapshot can know the release.
+        workers = ("prefill", "decode")
+        if all(
+            getattr(search_space, f"{worker}_timing_model") is not None
+            or search_space.state_snapshot_role(worker) is not None
+            for worker in workers
+        ):
+            for worker in workers:
                 version = _capacity_version(search_space, worker, version)
-                break
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
