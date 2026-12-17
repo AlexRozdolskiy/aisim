@@ -1827,9 +1827,11 @@ def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredic
     timing = worker.timing
     controls = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
     saved = saved_snapshot_config(controls).get("backend_version")
-    if saved in (None, UNKNOWN_IDENTITY, engine.backend_version):
+    if saved in (None, UNKNOWN_IDENTITY):
         return None
-    if engine.backend_version is None:
+    # Matching alias spellings still need a concrete release for comparison
+    # with the A/F pools. Only snapshot restoration takes the saved spelling.
+    if engine.backend_version is None or saved == engine.backend_version:
         if saved not in {"current", "previous", "next"}:
             return saved
         return resolve_hardware_version_alias(

@@ -4510,14 +4510,15 @@ def test_afd_aggregate_multi_root_keeps_native_capacity_check(tmp_path, syntheti
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-@pytest.mark.parametrize("saved_version", ["0.5.23", "current"])
-def test_afd_snapshot_companion_resolves_omitted_version_before_restore(
-    tmp_path, synthetic_alias_data, conflict, saved_version
+@pytest.mark.parametrize(("requested", "saved_version"), [(None, "0.5.23"), (None, "current"), ("current", "current")])
+def test_afd_snapshot_companion_resolves_version_before_restore(
+    tmp_path, synthetic_alias_data, conflict, requested, saved_version
 ):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version=saved_version)
     (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
     engine = raw["engine"]
-    engine.pop("backend_version")
+    if requested is None:
+        engine.pop("backend_version")
     engine["workers"]["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
     if conflict:
         for family in ("gemm", "attention", "moe"):
@@ -4533,11 +4534,11 @@ def test_afd_snapshot_companion_resolves_omitted_version_before_restore(
         deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
         assert deployment.backend_version == "0.5.23"
         assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == saved_version
-        omitted = _replay(prediction)
+        actual = _replay(prediction)
         prediction["engine"]["backend_version"] = "0.5.23"
         literal = _replay(prediction)
-        assert omitted.metrics["completed_requests"] == literal.metrics["completed_requests"] == 8
-        assert omitted.metrics["mean_ttft_ms"] == literal.metrics["mean_ttft_ms"]
+        assert actual.metrics["completed_requests"] == literal.metrics["completed_requests"] == 8
+        assert actual.metrics["mean_ttft_ms"] == literal.metrics["mean_ttft_ms"]
 
 
 @pytest.mark.parametrize("failure", ["shape", "model_context"])
