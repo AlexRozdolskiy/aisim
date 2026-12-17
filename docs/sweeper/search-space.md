@@ -393,6 +393,13 @@ KV-feasible, supported by at least one selected backend, and accepted by the con
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
 
+## SDK KV cache block sizes
+
+In `SmartSearchConfig.search_space`, `agg_block_size`, `prefill_block_size` and
+`decode_block_size` each default to 64 tokens. Use a positive integer to fix the
+block size or a nonempty list of positive integers such as `[16, 32]` to search
+multiple sizes. The SDK accepts `None` and rejects booleans, zero and negative values.
+
 ## SDK: Prefill Intervals
 
 | SDK field | Default | Behavior |

@@ -275,6 +275,47 @@ def test_prediction_lowering_reports_cause_instead_of_untrained_regression(tmp_p
         materialize_aic_num_gpu_blocks(raw)
 
 
+def _write_policy_test_model(tmp_path):
+    import json
+
+    # Exercise readiness even when the private model fixtures are unavailable.
+    model = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "max_position_embeddings": 4096,
+        "vocab_size": 1024,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model))
+
+
+def test_best_available_preserves_invalid_version_policy_from_native_compile(tmp_path):
+    _write_policy_test_model(tmp_path)
+    policy = tmp_path / "query_versions.yaml"
+    policy.write_text("defaults: [")
+    config = ForwardPassPerfModelConfig(
+        model=str(tmp_path),
+        system="gb300",
+        backend="sglang",
+        backend_version="0.5.17",
+        worker_type="prefill",
+        systems_paths=[str(tmp_path)],
+    )
+
+    with pytest.raises(perf_database.InvalidVersionPolicyError) as failure:
+        RustForwardPassPerfModel.best_available(config)
+
+    # PyO3 flattens the compile failure. The SDK must recover the input
+    # error without losing the policy path or the underlying exception.
+    native = failure.value.__cause__
+    assert isinstance(native, ValueError)
+    assert str(native).startswith("invalid engine config: compile_engine: InvalidVersionPolicyError: ")
+    assert str(policy) in str(failure.value)
+
+
 @pytest.mark.parametrize(
     "contents",
     [
@@ -296,18 +337,7 @@ def test_predict_reports_unusable_version_policy(tmp_path, capsys, contents):
         policy.symlink_to(tmp_path / "missing.yaml")
     else:
         policy.write_text(contents)
-    # Exercise readiness even when the private model fixtures are unavailable.
-    model = {
-        "architectures": ["LlamaForCausalLM"],
-        "model_type": "llama",
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "hidden_size": 256,
-        "intermediate_size": 512,
-        "max_position_embeddings": 4096,
-        "vocab_size": 1024,
-    }
-    (tmp_path / "config.json").write_text(json.dumps(model))
+    _write_policy_test_model(tmp_path)
     config = {
         "engine": {
             "mode": "aggregated",
