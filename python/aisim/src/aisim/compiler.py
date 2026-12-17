@@ -990,6 +990,19 @@ def _roles_with_afd_deployment(engine, *, workload):
                 selected = diagnostics["provenance"]["config"]
                 if selected["backend_version"] != UNKNOWN_IDENTITY:
                     snapshot_version = selected["backend_version"]
+                    if snapshot_version in {"current", "previous", "next"}:
+                        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                        # Frozen estimators can retain an alias without reading
+                        # operation tables. Compare the companion's deployed
+                        # release with the A/F pools, using its effective policy.
+                        snapshot_version = resolve_hardware_version_alias(
+                            snapshot_version,
+                            system=worker.hardware or engine.hardware,
+                            backend=engine.backend,
+                            roots=selected["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                            role=role,
+                        )
                     companion_kind = "estimator"
                 worker = worker.model_copy(
                     update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}

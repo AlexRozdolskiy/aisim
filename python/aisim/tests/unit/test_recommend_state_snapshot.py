@@ -4432,6 +4432,42 @@ def test_fitted_export_pins_only_active_defaults(tmp_path, monkeypatch, syntheti
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("requested", [None, "current", "next", "0.5.23"])
+def test_afd_frozen_companion_resolves_matching_alias(tmp_path, synthetic_alias_data, requested):
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    engine.update(backend_version=requested, systems_paths=[str(timing)])
+    prefill = engine["workers"]["prefill"]
+    prefill["parallelism"].pop("preset")
+    prefill["timing"] = _frozen_role_controls(tmp_path, "prefill")
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == "0.5.23"
+    assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "0.5.23"
+    actual = _replay(prediction)
+    literal = deepcopy(prediction)
+    literal["engine"]["backend_version"] = "0.5.23"
+    expected = _replay(literal)
+    assert actual.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
+    assert actual.metrics["mean_ttft_ms"] == expected.metrics["mean_ttft_ms"]
+    assert actual.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
+
+
+def test_afd_frozen_companion_rejects_conflicting_worker_policy(tmp_path, synthetic_alias_data):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    engine = raw["engine"]
+    engine["systems_paths"] = [str(timing)]
+    prefill = engine["workers"]["prefill"]
+    prefill["parallelism"].pop("preset")
+    prefill["timing"] = {**_frozen_role_controls(tmp_path, "prefill"), "systems_paths": [str(hardware)]}
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    with pytest.raises(ValueError, match="AFD pools resolve.*0.5.23.*estimator records.*0.5.21"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_afd_ordinary_companion_resolves_before_literal_substitution(tmp_path, synthetic_alias_data, conflict):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
