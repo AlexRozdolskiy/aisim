@@ -1770,8 +1770,7 @@ def get_database(
                 if effective_strict and request_key not in _STRICT_VALIDATED_REQUESTS:
                     _check_strict_provenance_for_request(paths, backend, data_dir_abs, strict=True)
                     _STRICT_VALIDATED_REQUESTS.add(request_key)
-                database.dirless_next_load = False
-                return database
+                return _database_with_dirless_eligibility(database, False)
         else:
             # Directory-less NEXT candidate (design §14): the fleet-derived
             # next may be data-backed on other default-governed systems only;
@@ -1810,8 +1809,7 @@ def get_database(
         except KeyError:
             pass
         else:
-            database.dirless_next_load = True
-            return database
+            return _database_with_dirless_eligibility(database, True)
         logger.info(
             f"Loading directory-less next database for {system=}, {backend=}, {version=} "
             "(no exact directory in any configured root; all ops ride backward fill)"
@@ -1839,8 +1837,7 @@ def get_database(
         try:
             database = databases_cache[cache_key][backend][version]
             # Eligibility belongs to this lookup, not a past policy promotion.
-            database.dirless_next_load = False
-            return database
+            return _database_with_dirless_eligibility(database, False)
         except KeyError:
             logger.info(f"Loading estimate-only database for {system=}, {backend=}, {version=}")
             try:
@@ -1919,6 +1916,15 @@ def _cached_configured_database_view(
     return view
 
 
+def _database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """Keep lookup policy off a template another caller may already hold."""
+    if bool(getattr(database, "dirless_next_load", False)) == eligible:
+        return database
+    return _cached_configured_database_view(
+        database, database.get_default_database_mode(), database.transfer_policy, eligible
+    )
+
+
 def _get_configured_database_view(
     database: PerfDatabase,
     mode: str | common.DatabaseMode | None,
@@ -1939,7 +1945,7 @@ def _get_configured_database_view(
         )
 
     return _cached_configured_database_view(
-        root_template, normalized_mode, policy, bool(getattr(root_template, "dirless_next_load", False))
+        root_template, normalized_mode, policy, bool(getattr(database, "dirless_next_load", False))
     )
 
 

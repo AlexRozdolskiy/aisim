@@ -51,7 +51,7 @@ from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
-from .model_hw import FixedCapacityResolver
+from .model_hw import FixedCapacityResolver, NoViableParallelConfig
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -97,6 +97,7 @@ from .search_space import (
     ConditionalDimensionSpace,
     _defer_capacity_to_ordinary_peer,
     _legal_parallel_configs,
+    _selected_capacity_space,
     enumerate_branches,
 )
 
@@ -687,22 +688,23 @@ def _materialize_one(
                     systems_paths=config.search_space.systems_paths_for("agg"),
                 )
         space = config.search_space
-        # Enumeration retained these topologies until Core selected the peer's
-        # release. Apply the normal shape filter now, before replay/export.
-        if (
-            sample["deployment_mode"] == "disagg"
-            and any(
-                _defer_capacity_to_ordinary_peer(space, role, selection["backend"]) for role in ("prefill", "decode")
-            )
-            and not _legal_parallel_configs(
-                space.model_copy(update={"backend_version": backend_version}),
-                "disagg",
-                selection["backend"],
-                space.context_length,
-                [parallel_config],
-            )
+        # Recheck the exact trial with its selected release and roots: policy
+        # or runtime settings can differ from the enumeration preflight.
+        if sample["deployment_mode"] == "disagg" and any(
+            _defer_capacity_to_ordinary_peer(space, role, selection["backend"]) for role in ("prefill", "decode")
         ):
-            raise InfeasibleKVCapacity("no viable capacity at the selected timing release")
+            try:
+                legal = _legal_parallel_configs(
+                    _selected_capacity_space(space, forward_pass_estimators, backend_version),
+                    "disagg",
+                    selection["backend"],
+                    space.context_length,
+                    [parallel_config],
+                )
+            except NoViableParallelConfig as exc:
+                raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc
+            if not legal:
+                raise InfeasibleKVCapacity("no viable capacity at the selected timing release")
         # The resolved perf-model version is part of the evaluated contract. Keep it
         # on the candidate so downstream artifact generation cannot independently
         # select a different backend version.

@@ -614,6 +614,71 @@ def _capacity_peer(space, role):
     return None
 
 
+def _selected_capacity_space(space, resolved, version):
+    """Pin each estimator's own roots without replacing its companion's hardware."""
+    controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
+    for role, spec in resolved.items():
+        if roots := spec.config.get("systems_paths"):
+            controls.setdefault(role, {})["systems_paths"] = list(roots)
+    return space.model_copy(update={"backend_version": version, "role_estimator_controls": controls})
+
+
+def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver):
+    """Resolve the ordinary peer before these pairs consume a branch or trial."""
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+
+    from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+    from .sample import unroll_sample
+
+    resolver = ForwardPassEstimatorResolver(space)
+    selection = {"deployment_mode": "disagg", "backend": backend}
+    for role in ("prefill", "decode"):
+        tokens, sequences, _, _ = _role_runtime(space, backend, role)
+        selection[f"{role}_max_num_batched_tokens"] = tokens
+        selection[f"{role}_max_num_seqs"] = sequences
+        blocks = getattr(space, f"{role}_block_size")
+        if isinstance(blocks, list):
+            selection[f"{role}_block_size"] = min(blocks)
+    if space.speculation is not None and space.speculation.kind == "mtp":
+        selection["mtp_depth"] = max(space.speculation.depth.choices)
+    ordinary = next(
+        role
+        for role in ("prefill", "decode")
+        if getattr(space, f"{role}_timing_model") is None and space.state_snapshot_role(role) is None
+    )
+
+    def has_capacity(config):
+        try:
+            sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
+            spec = resolver._resolve(resolver._request(sample, ordinary), ordinary)
+            version = spec.backend_version
+            if version == "unknown":
+                version = resolver.resolve_deployment_alias(
+                    sample, space.requested_backend_version(backend), roles=(ordinary,)
+                )
+            selected = _selected_capacity_space(space, {ordinary: spec}, version)
+            return bool(
+                _legal_parallel_configs(selected, "disagg", backend, max_seq_len, [config], fixed_capacity_resolver)
+            )
+        except NoViableParallelConfig:
+            return False
+        except (ForwardPassEstimatorResolutionError, UnlistedQueryVersionError):
+            # An unavailable estimator or release says nothing about capacity.
+            # Let the trial report its error without losing other viable branches.
+            return True
+
+    fits_by_shapes = {}
+    kept = []
+    for config in configs:
+        # Replicas do not change per-worker KV capacity or estimator selection.
+        shapes = (config.prefill.shape, config.decode.shape)
+        if shapes not in fits_by_shapes:
+            fits_by_shapes[shapes] = has_capacity(config)
+        if fits_by_shapes[shapes]:
+            kept.append(config)
+    return kept
+
+
 def _heterogeneous_disagg_configs(
     search_space,
     *,
@@ -632,6 +697,7 @@ def _heterogeneous_disagg_configs(
     """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
+    deferred_peer = any(_defer_capacity_to_ordinary_peer(search_space, role, backend) for role in ("prefill", "decode"))
     # Shared roots resolve the version lazily in KV sizing, which fixed pools
     # can bypass entirely. Distinct roots still require a common version.
     if backend_version is None and (
@@ -801,9 +867,8 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
-        defer_capacity = _defer_capacity_to_ordinary_peer(search_space, role, backend)
         capacity_version = (
-            backend_version if defer_capacity else _capacity_version(search_space, role, backend_version, backend)
+            backend_version if deferred_peer else _capacity_version(search_space, role, backend_version, backend)
         )
         if (snapshot := _capacity_peer(search_space, role)) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
@@ -824,7 +889,7 @@ def _heterogeneous_disagg_configs(
                 ),
                 **(
                     {"fixed_capacity_resolver": lambda *_: math.inf}
-                    if defer_capacity
+                    if deferred_peer
                     else {"fixed_capacity_resolver": fixed_capacity_resolver}
                     if fixed_capacity_resolver
                     else {}
@@ -913,6 +978,8 @@ def _heterogeneous_disagg_configs(
             for decode in per_role["decode"]
             if minimum <= prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
         ]
+    if deferred_peer and configs:
+        configs = _filter_ordinary_peer_capacity(search_space, backend, max_seq_len, configs, fixed_capacity_resolver)
     if not configs:
         raise NoViableParallelConfig(
             f"heterogeneous P/D roles have no legal pair within gpu_budget={search_space.gpu_budget}"

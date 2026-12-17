@@ -560,15 +560,30 @@ class RustForwardPassPerfModel:
     def normalize_config(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
         """Validate the Rust-owned configuration.
 
-        Unset data roots expand to the configured roots as before, except under a dataset pin, where they stay unset
-        for dataset selection to fill (expanding them would compose, and on a cold cache fetch, the default dataset).
+        Unset data roots stay unset when dataset selection owns them, including a
+        saved init source with SDK defaults. Explicit roots retain their identity.
         """
         import aisim_core
         from aisim_core.data.ensure import pin_from_environment
 
+        pin = pin_from_environment()
+        payload = (
+            config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else config
+        )
+        saved_source_eligible = (
+            pin is not None
+            and pin.saved_source
+            and payload.get("estimation_mode") not in _FPM_ESTIMATION_MODES
+            and not _carries_state_snapshot(payload.get("estimator_config"))
+            and not _names_systems_paths(config)
+        )
         return json.loads(
             aisim_core.RustForwardPassPerfModel.normalize_config(
-                _forward_pass_config_json(config, resolve_default_systems_paths=pin_from_environment() is None)
+                _forward_pass_config_json(
+                    payload,
+                    resolve_default_systems_paths=pin is None,
+                    resolve_systems_paths=not saved_source_eligible,
+                )
             )
         )
 

@@ -151,6 +151,38 @@ def test_probe_handle_serves_a_dirless_next_database(systems_root):
     assert handle is not None
 
 
+@pytest.mark.parametrize("eligible_first", [False, True])
+def test_dirless_eligibility_does_not_mutate_another_lookup(systems_root, tmp_path, eligible_first):
+    from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text(yaml.safe_dump({"overrides": {_BETA: {"vllm": {"current": "1.1.0"}}}}))
+
+    def lookup(eligible):
+        return pdb.get_database(
+            _BETA,
+            "vllm",
+            "next" if eligible else "current",
+            systems_paths=[systems_root] if eligible else [str(policy), systems_root],
+            allow_missing_data=True,
+            database_mode="HYBRID",
+        )
+
+    first = lookup(eligible_first)
+    second = lookup(not eligible_first)
+    eligible, ineligible = (first, second) if eligible_first else (second, first)
+    assert eligible is not ineligible
+    assert eligible.dirless_next_load
+    assert not getattr(ineligible, "dirless_next_load", False)
+    assert EngineHandle.for_database(eligible, systems_path=systems_root) is not None
+    with pytest.raises(PerfDataNotAvailableError):
+        EngineHandle.for_database(ineligible, systems_path=systems_root)
+    assert lookup(True) is eligible
+    assert lookup(False) is ineligible
+
+
 def test_hybrid_probe_handle_serves_a_dirless_next_database(systems_root):
     """HYBRID's generic missing-data allowance must not hide the more
     specific advertised-next identity required by the Rust load gate."""

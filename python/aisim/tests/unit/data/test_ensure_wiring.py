@@ -204,6 +204,16 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
     try:
         expected = direct.predict_prefill_latency(1, 4)
         assert (expected >= 70.0) if explicit else (7.0 <= expected < 70.0)
+        request_config = replace(
+            config, backend_version="current", systems_paths=tuple(roots or ()), worker_type="aggregated"
+        )
+        normalized = res.RustForwardPassPerfModel.normalize_config(request_config)
+        assert bool(normalized["systems_paths"]) == explicit
+        round_trip = res.RustForwardPassPerfModel.best_available(normalized)
+        try:
+            assert round_trip.predict_prefill_latency(1, 4) == expected
+        finally:
+            round_trip.close()
         resolver, request = _sweeper_request(config.model, systems_paths=roots)
         selected = resolver._resolve(replace(request, backend_version="current"), "prefill")
         model = res.RustForwardPassPerfModel.best_available(selected.config)
@@ -211,6 +221,17 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
             assert model.predict_prefill_latency(1, 4) == expected
         finally:
             model.close()
+        # Reuse one resolver in both orders: omitted roots and a concrete default
+        # directory select different measurements even when SDK defaults agree.
+        other = replace(request, backend_version="current", systems_paths=() if explicit else (str(systems),))
+        alternate = resolver._resolve(other, "prefill")
+        model = res.RustForwardPassPerfModel.best_available(alternate.config)
+        try:
+            alternate_ms = model.predict_prefill_latency(1, 4)
+            assert (7.0 <= alternate_ms < 70.0) if explicit else (alternate_ms >= 70.0)
+        finally:
+            model.close()
+        assert resolver._resolve(replace(request, backend_version="current"), "prefill").config == selected.config
         prediction = CorePredictionConfig.model_validate(
             {
                 "engine": {

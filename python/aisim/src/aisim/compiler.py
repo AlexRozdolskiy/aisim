@@ -1739,12 +1739,16 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
     from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
 
     fitted = {}
+    memory_only_peer = False
     ordinary = None
     ordinary_role = None
     roles = ("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode")
     for role in roles:
         worker = getattr(engine.workers, role)
-        if worker is None or is_afd_worker(worker) or worker.timing.type != "default":
+        if worker is None or is_afd_worker(worker):
+            continue
+        if worker.timing.type != "default":
+            memory_only_peer |= worker.timing.type in ("fixed", "polynomial")
             continue
         controls = worker.timing.estimator_config
         if saved_snapshot_config(controls if controls is not None else engine.estimator_config):
@@ -1752,7 +1756,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         else:
             ordinary = worker
             ordinary_role = role
-    if not fitted:
+    if not fitted and not memory_only_peer:
         return requested
     if ordinary is not None:
         from aisim_core.sdk import RustForwardPassPerfModel
@@ -1771,6 +1775,8 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         selected = diagnostics["provenance"]["config"]["backend_version"]
         if selected != UNKNOWN_IDENTITY:
             return selected
+    if not fitted:
+        return requested
     for role, worker in fitted.items():
         versions.add(
             resolve_hardware_version_alias(

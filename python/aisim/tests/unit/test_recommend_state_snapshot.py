@@ -3323,27 +3323,154 @@ def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(
     assert timings[0] == timings[1]
 
 
-@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-@pytest.mark.parametrize("shared_roots", [False, True])
-def test_multi_root_ordinary_peer_defers_companion_capacity(tmp_path, synthetic_gemma_alias_data, timing, shared_roots):
+def _ordinary_companion_request(tmp_path, timing, *, multi_root=False):
+    """Ordinary timing selects 0.32; its memory-only peer advertises 0.26."""
     raw, hardware = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
-    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.25.0}}\n")
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.26.0}}\n")
     ordinary = _ordinary_policy(tmp_path, "0.32.0")
     engine = raw["engine"]
-    engine.update(context_length=512, systems_paths=[ordinary])
+    engine.update(context_length=512, systems_paths=[str(hardware)])
+    engine.pop("kv_transfer")
     raw["traffic"]["source"]["input_tokens"] = 384
     workers = engine["workers"]
     workers["prefill"]["timing"] = {
         "type": timing,
         **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {}),
     }
-    workers["decode"]["timing"] = {"systems_paths": [str(hardware), ordinary]}
-    if shared_roots:
-        engine["systems_paths"] = [str(hardware), ordinary]
+    workers["decode"]["timing"] = {"systems_paths": [str(hardware), ordinary] if multi_root else [ordinary]}
     for worker in workers.values():
         worker["parallelism"] = deepcopy(_DECODE_SHAPE)
         worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
         worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    return raw, hardware, ordinary
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("companion_role", ["prefill", "decode"])
+def test_predict_ordinary_peer_selects_companion_capacity_release(
+    tmp_path, synthetic_gemma_alias_data, timing, companion_role
+):
+    raw, _, _ = _ordinary_companion_request(tmp_path, timing)
+    workers = raw["engine"]["workers"]
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    if companion_role == "decode":
+        workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
+    for worker in workers.values():
+        worker["parallelism"].pop("preset")
+    for version in ("0.32.0", "current"):
+        raw["engine"]["backend_version"] = version
+        prediction = CorePredictionConfig.model_validate({"engine": raw["engine"], "traffic": raw["traffic"]})
+        spec = prediction_to_replay_spec(prediction)
+        args = getattr(spec.backend_deployment, f"{companion_role}_engine_args")
+        # The 0.32 release uses eight KV heads: 8192 B/token leaves 19 blocks.
+        # The two-head 0.26 geometry would incorrectly leave 269 blocks.
+        assert args["num_gpu_blocks"] == 19
+        assert spec.backend_deployment.backend_version == "0.32.0"
+        assert _replay(prediction).metrics["completed_requests"] == 0
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_recommend_prunes_companion_capacity_before_branch_budget(tmp_path, synthetic_gemma_alias_data, timing):
+    raw, _, _ = _ordinary_companion_request(tmp_path, timing, multi_root=True)
+    engine = raw["engine"]
+    engine["mode"] = {"choices": ["aggregated", "disaggregated"]}
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    for version in ("0.32.0", "current"):
+        engine["backend_version"] = version
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.config["deployment_mode"] == "agg"
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_recommend_capacity_keeps_selected_ordinary_root(tmp_path, synthetic_gemma_alias_data, timing):
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, timing, multi_root=True)
+    # A's frozen policy must not validate B's selected release. The companion
+    # uses B as well, so its own hardware root is independent of the skipped A.
+    (hardware / "query_versions.yaml").write_text("overrides: {h200_sxm: {vllm: {current: 0.26.0}}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", systems_paths=[ordinary])
+    for worker in engine["workers"].values():
+        worker["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["systems_paths"] == [ordinary]
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("unavailable", ["timing", "version"])
+@pytest.mark.parametrize("ordinary_role", ["prefill", "decode"])
+def test_companion_preflight_keeps_viable_sibling(tmp_path, synthetic_gemma_alias_data, unavailable, ordinary_role):
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    engine = raw["engine"]
+    engine.update(
+        backend_version="current", systems_paths=[ordinary], mode={"choices": ["aggregated", "disaggregated"]}
+    )
+    raw["optimizer"]["max_trials"] = 2
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    if unavailable == "timing":
+        empty = tmp_path / "without_tables"
+        shutil.copytree(hardware, empty)
+        workers["decode"]["timing"]["systems_paths"] = [str(hardware), str(empty)]
+        error = "ForwardPassEstimatorResolutionError"
+    else:
+        # The estimator selects the second directory, but the companion's
+        # hardware policy does not admit that release.
+        (hardware / "query_versions.yaml").write_text("overrides: {h200_sxm: {vllm: {current: 0.26.0}}}\n")
+        engine["systems_paths"] = [str(hardware), ordinary]
+        error = "UnlistedQueryVersionError"
+    if ordinary_role == "prefill":
+        workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1
+    assert result.counts.failed == 1
+    assert any(error in (candidate.reason or "") for candidate in result.candidates)
+    [candidate] = result.selected_candidates
+    assert candidate.config["deployment_mode"] == "agg"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_late_companion_capacity_refusal_is_infeasible(tmp_path, monkeypatch, synthetic_gemma_alias_data, raises):
+    from aisim.sweeper import search
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+
+    raw, _, _ = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    raw["engine"]["backend_version"] = "current"
+    raw["engine"]["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+
+    def refuse(*args, **kwargs):
+        if raises:
+            raise NoViableParallelConfig("capacity changed after enumeration")
+        return []
+
+    # Only the late gate refuses: branch enumeration retains its real capacity
+    # check. Both supported refusal forms must count as infeasible, not failed.
+    monkeypatch.setattr(search, "_legal_parallel_configs", refuse)
+    result = search.Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(
+        recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    )
+    assert result.counts.infeasible == 1
+    assert result.counts.failed == 0
+    assert result.candidates[0].reason_category.value == "kv_capacity"
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("shared_roots", [False, True])
+def test_multi_root_ordinary_peer_defers_companion_capacity(tmp_path, synthetic_gemma_alias_data, timing, shared_roots):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, timing, multi_root=True)
+    engine = raw["engine"]
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.25.0}}\n")
+    engine.update(systems_paths=[ordinary], kv_transfer={"bandwidth_gb_per_second": 5})
+    workers = engine["workers"]
+    if shared_roots:
+        engine["systems_paths"] = [str(hardware), ordinary]
     workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
     results = []
     for version in ("0.32.0", "current"):
@@ -3359,8 +3486,10 @@ def test_multi_root_ordinary_peer_defers_companion_capacity(tmp_path, synthetic_
     # Selection must still prune a pool that cannot hold one prompt. At this
     # memory fraction, the selected release's eight-head geometry fits 19 blocks.
     workers["prefill"]["kv_cache"]["capacity"]["memory_fraction"] = 0.03002
-    result = _planner_run(raw)
-    assert result.counts.feasible == 0
+    with pytest.raises(NoViableParallelConfig, match="no deployment_mode has a viable parallel"):
+        Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(
+            recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        )
 
 
 def test_unknown_snapshot_resolves_geometry_before_capacity_filtering(tmp_path):
