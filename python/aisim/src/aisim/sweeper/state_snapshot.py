@@ -759,6 +759,51 @@ def validate_snapshot_aliases(space: SearchSpace, sample: dict[str, Any] | None 
             )
 
 
+def _agreed_snapshot_version(
+    value: dict[str, Any], snapshots: list[SnapshotRole], backend: str, current: str | None
+) -> tuple[Any, SnapshotRole]:
+    versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in snapshots}
+    known = set(versions.values()) - {UNKNOWN}
+    if current in _VERSION_ALIASES and known - {current}:
+        # This runs before field validation. The singular SDK path always
+        # names a directory, whereas a plural "default" selects the dataset.
+        roots = value.get("systems_paths")
+        if roots is not None:
+            # Preserve one-shot iterables for every role and later field validation.
+            roots = value["systems_paths"] = _SYSTEMS_ROOTS.validate_python(roots)
+        elif value.get("systems_path") is not None:
+            roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
+        for snapshot in snapshots:
+            system = value.get(f"{snapshot.role}_hardware_sku")
+            if system is None:
+                system = value.get("hardware_sku")
+            try:
+                system = _HARDWARE_SKU.validate_python(system)
+            except ValidationError:
+                # Let SearchSpace report the missing or invalid hardware field.
+                continue
+            controls = value["role_estimator_controls"][snapshot.role]
+            role_roots = roots
+            if "systems_paths" in controls:
+                role_roots = _SYSTEMS_ROOTS.validate_python(controls["systems_paths"])
+            # A saved alias and a literal may name the same release. Compare
+            # concrete versions without changing either restoration identity.
+            if versions[snapshot.role] == current:
+                versions[snapshot.role] = resolve_hardware_version_alias(
+                    current, system=system, backend=backend, roots=role_roots, role=snapshot.role
+                )
+                continue
+            resolve_snapshot_version(
+                current,
+                snapshot.identity["backend_version"],
+                system=system,
+                backend=backend,
+                roots=role_roots,
+                role=snapshot.role,
+            )
+    return _agreed(snapshots, lambda snapshot: versions[snapshot.role])
+
+
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
@@ -769,43 +814,14 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
 
     # A version or model control no snapshot knows stays the caller's for the
     # engine; each such role's estimator identity spells it unknown.
-    version, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend_version"])
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
+    if isinstance(current, str):
+        current = current.strip()
+    version, owner = _agreed_snapshot_version(value, snapshots, backend, current)
     if version != UNKNOWN:
-        if isinstance(current, str):
-            current = current.strip()
         if current in _VERSION_ALIASES and current != version:
-            # This runs before field validation. The singular SDK path always
-            # names a directory, whereas a plural "default" selects the dataset.
-            roots = value.get("systems_paths")
-            if roots is not None:
-                # Preserve one-shot iterables for every role and later field validation.
-                roots = value["systems_paths"] = _SYSTEMS_ROOTS.validate_python(roots)
-            elif value.get("systems_path") is not None:
-                roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
-            for snapshot in snapshots:
-                system = value.get(f"{snapshot.role}_hardware_sku")
-                if system is None:
-                    system = value.get("hardware_sku")
-                try:
-                    system = _HARDWARE_SKU.validate_python(system)
-                except ValidationError:
-                    # Let SearchSpace report the missing or invalid hardware field.
-                    continue
-                controls = value["role_estimator_controls"][snapshot.role]
-                role_roots = roots
-                if "systems_paths" in controls:
-                    role_roots = _SYSTEMS_ROOTS.validate_python(controls["systems_paths"])
-                resolve_snapshot_version(
-                    current,
-                    snapshot.identity["backend_version"],
-                    system=system,
-                    backend=backend,
-                    roots=role_roots,
-                    role=snapshot.role,
-                )
             # Keep the alias for revalidation when an SDK caller changes the
             # hardware or policy. Each snapshot request takes its saved release;
             # fixed/polynomial peers use that release for capacity only.

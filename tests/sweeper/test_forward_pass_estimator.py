@@ -855,3 +855,41 @@ def test_explicit_default_moe_backend_compiles_and_preserves_canonical_identity(
     assert resolved["moe_backend"] == "default"
     reloaded = RustForwardPassPerfModel.best_available(resolved).diagnostics()["provenance"]["config"]
     assert reloaded == resolved
+
+
+def test_afd_pool_requests_preserve_distinct_role_widths_and_roots():
+    from aisim.sweeper.forward_pass_estimator import afd_pool_requests
+
+    attention, experts = afd_pool_requests(
+        model="example/model",
+        hardware="default_sku",
+        backend="sglang",
+        version="current",
+        topology={
+            "a_tp_size": 2,
+            "n_f_nodes": 2,
+            "gpus_per_node": 8,
+            "f_gpus_per_node": 4,
+            "f_moe_ep_size": 4,
+            "f_system": "expert_sku",
+            "routing_location": "f",
+        },
+        quant={},
+        estimator={"systems_paths": ["/first", "/second"]},
+    )
+    assert (attention.afd_pool_role, attention.system, attention.tp, attention.moe_ep_size) == (
+        "a",
+        "default_sku",
+        2,
+        1,
+    )
+    assert (experts.afd_pool_role, experts.system, experts.tp, experts.moe_tp_size, experts.moe_ep_size) == (
+        "f",
+        "expert_sku",
+        8,
+        2,
+        4,
+    )
+    for request in (attention, experts):
+        assert request.backend_version == "current"
+        assert list(request.systems_paths) == ["/first", "/second"]

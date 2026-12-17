@@ -1584,9 +1584,42 @@ def test_predict_transfer_rejects_conflicting_snapshot_releases(tmp_path):
         prediction_to_replay_spec(prediction)
 
 
+def test_hardware_alias_agreement_uses_each_roles_policy(tmp_path):
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+    from aisim.sweeper.state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version
+
+    prefill = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
+    (tmp_path / "other").mkdir()
+    decode = _hardware_policy(tmp_path / "other", "0.30.0")
+    role = dict(system=_SYSTEM, backend="vllm", roots=[prefill], role="prefill")
+    assert resolve_hardware_version_alias("previous", **role) == "0.30.0"
+    assert resolve_snapshot_version("current", "0.32.0", **role) == "0.32.0"
+    with pytest.raises(ValueError, match="previous.*0.30.0.*prefill.*0.32.0"):
+        resolve_snapshot_version("previous", "0.32.0", **role)
+
+    space = SearchSpace(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        deployment_mode=["disagg"],
+        systems_paths=[prefill],
+        role_estimator_controls={"decode": {"systems_paths": [decode]}},
+    )
+    resolver = ForwardPassEstimatorResolver(space)
+    sample = {"backend": "vllm", "hardware_sku": _SYSTEM, "deployment_mode": "disagg"}
+    spec = ForwardPassEstimatorSpec(config={"backend_version": "current"})
+    assert resolver.resolved_role_version(sample, "prefill", spec) == "0.32.0"
+    assert resolver.resolved_role_version(sample, "decode", spec) == "0.30.0"
+    assert spec.backend_version == "current"
+    with pytest.raises(ForwardPassEstimatorResolutionError, match="resolves differently"):
+        resolver.resolve_deployment_alias(sample, "current", roles=("prefill", "decode"))
+
+
 @pytest.mark.parametrize("source", ["list", "set", "iterator", "edited"])
 def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
     from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.state_snapshot import validate_snapshot_aliases
 
     fitted = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
@@ -1636,6 +1669,8 @@ def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
     sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
     for request in ("current", {"vllm": "current"}):
         config.search_space.backend_version = request
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
+            validate_snapshot_aliases(config.search_space, sample)
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
             resolver.resolve_candidate(sample)
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
@@ -2194,6 +2229,8 @@ def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(tmp_p
     raw["optimizer"].update(max_trials=2, seed=42)
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
     assert config.search_space.backend_version is None  # AFD still probes the omitted default.
+    assert config.search_space.for_deployment_mode("agg").backend_version is None
+    assert config.search_space.for_deployment_mode("disagg").backend_version == "0.5.21"
     assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
     assert config.search_space.backend_version is None
     # The SDK can also omit the release with an empty per-backend map.
@@ -5035,6 +5072,40 @@ def test_saved_alias_has_concrete_transfer_release_and_replays_export(
     assert direct.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
 
 
+@pytest.mark.parametrize("saved_role", ["prefill", "decode"])
+@pytest.mark.parametrize("other_version", ["0.32.0", "0.30.0"])
+def test_mixed_snapshot_spellings_compare_worker_releases(tmp_path, synthetic_alias_data, saved_role, other_version):
+    raw = _planner_request(None)
+    engine = raw["engine"]
+    engine.update(backend="vllm", backend_version="current")
+    for role in ("prefill", "decode"):
+        folder = tmp_path / role
+        folder.mkdir()
+        saved = "current" if role == saved_role else other_version
+        root = _hardware_policy(folder, "0.32.0" if role == saved_role else other_version)
+        model = _planner(role, kinds=(role,), system=_SYSTEM, backend_version=saved, synthetic_observations=True)
+        snapshot = _moved(model, folder, role, include_perf_db=False)
+        engine["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [root], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    if other_version != "0.32.0":
+        with pytest.raises(ValueError, match="disagree on engine-wide settings"):
+            recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        return
+
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.config["forward_pass_estimators"][saved_role]["config"]["backend_version"] == "current"
+    exported = CorePredictionConfig.model_validate(candidate.prediction_config)
+    deployment = prediction_to_replay_spec(exported).backend_deployment
+    assert deployment.backend_version == "0.32.0"
+    assert getattr(deployment, f"{saved_role}_engine_args")["timing_model"]["config"]["backend_version"] == "current"
+    actual = _replay(exported)
+    assert actual.metrics["completed_requests"] == 8
+    assert actual.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_data):
     raw = _planner_request(None)
     engine = raw["engine"]
@@ -5097,6 +5168,99 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
                 _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    ("saved", "deployment", "timing_version", "fixed_blocks"),
+    [
+        ("0.32.0", {}, {"backend_version": "0.32.0"}, False),
+        ("0.32.0", {"backend_version": None}, {}, True),
+        ("0.32.0", {"backend_version": "current"}, {"backend_version": None}, True),
+        ("0.32.0", {"backend_version": "0.32.0"}, {"backend_version": None}, False),
+        ("0.32.0", {"backend_version": "0.32.0"}, {}, True),
+        ("current", {}, {"backend_version": "current"}, False),
+        ("current", {}, {"backend_version": None}, True),
+    ],
+)
+def test_external_snapshot_enumeration_sizes_both_orientations(
+    tmp_path, synthetic_alias_data, role, saved, deployment, timing_version, fixed_blocks, monkeypatch
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.kv_estimate import resolve_backend_version
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.memory import KVCacheEstimator
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    # The deployment catalog differs from the external worker's policy.
+    roots = [str(synthetic_alias_data)]
+    _add_fleet_version(roots[0], "0.35.0")
+    (synthetic_alias_data / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.35.0, previous: 0.32.0}}\n")
+    assert resolve_backend_version(_SYSTEM, "vllm", systems_paths=roots) == "0.35.0"
+    policy = _hardware_policy(tmp_path, "0.32.0")
+    fitted = _planner(
+        role,
+        kinds=(role,),
+        system=_SYSTEM,
+        backend_version=saved,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, role, include_perf_db=False))
+    timing.pop("backend_version")
+    timing.update(timing_version, systems_paths=[policy])
+    companion = "decode" if role == "prefill" else "prefill"
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            **deployment,
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": roots,
+            f"{role}_timing_model": {"type": "external", "provider": "aic", "config": timing},
+            f"{companion}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            **({f"{role}_num_gpu_blocks": 1024} if fixed_blocks else {}),
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    versions = []
+    build = KVCacheEstimator.from_request
+
+    def record(cls, model, system, backend, backend_version=None, **kwargs):
+        versions.append(backend_version)
+        return build(model, system, backend, backend_version=backend_version, **kwargs)
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(record))
+    [branch] = enumerate_branches(config)
+    assert len(branch.parallel_configs) == 1
+    assert set(versions) == {"0.32.0"}
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.metrics["completed_requests"] == 8
+    if deployment.get("backend_version") == "current":
+        # Ordinary timing must still resolve its own policy, even if it can
+        # also run the external snapshot's concrete release.
+        ordinary = config.model_copy(deep=True)
+        setattr(ordinary.search_space, f"{companion}_timing_model", None)
+        setattr(ordinary.search_space, f"{companion}_num_gpu_blocks", 1024)
+        (synthetic_alias_data / "query_versions.yaml").write_text(
+            "defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n"
+        )
+        assert ordinary.search_space.for_deployment_mode("disagg").requested_backend_version("vllm") == "current"
+        (Path(policy) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0}}\n")
+        with pytest.raises(ValueError, match=f"current.*0.30.0.*{role}.*0.32.0"):
+            enumerate_branches(config)
 
 
 def test_saved_alias_and_literal_share_host_cache_layout(tmp_path, synthetic_alias_data):

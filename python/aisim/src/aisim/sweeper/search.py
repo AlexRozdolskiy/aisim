@@ -655,8 +655,12 @@ def _materialize_one(
                 for role, spec in forward_pass_estimators.items()
                 if spec.backend_version != "unknown"
             ]
-            backend_version = next(
-                iter(known_versions), config.search_space.requested_backend_version(selection["backend"])
+            backend_version = (
+                known_versions[0]
+                if known_versions
+                else config.search_space.for_deployment_mode(sample["deployment_mode"]).requested_backend_version(
+                    selection["backend"]
+                )
             )
             if not known_versions and backend_version in {"current", "previous", "next"}:
                 # Unknown estimator identities resolve on their own hardware. Fixed/polynomial peers do not

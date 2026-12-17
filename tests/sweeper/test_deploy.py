@@ -851,3 +851,40 @@ def test_auto_dcp_cannot_shard_distinct_kv_heads(tmp_path):
     )
     with pytest.raises(ValueError, match="not exceed KV-head replication=1"):
         estimate_kv_bytes_per_token(str(tmp_path), tp_size=8, pp_size=1, dcp_size=2)
+
+
+@pytest.mark.parametrize("saved,eligible", [("current", True), ("0.32.0", True), ("0.30.0", False), ("unknown", False)])
+def test_prefill_capacity_uses_the_selected_decode_estimator(monkeypatch, saved, eligible):
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+    from aisim.sweeper.sample import sample_capacity_version
+    from aisim_core.sdk.perf_database import _CompanionRelease
+
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), 1)
+    sample = unroll_sample(
+        search_space=_space(prefill_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}),
+        selection=_agg_selection(
+            deployment_mode="disagg",
+            backend="vllm",
+            prefill_max_num_batched_tokens=512,
+            prefill_max_num_seqs=2,
+            decode_max_num_batched_tokens=512,
+            decode_max_num_seqs=2,
+        ),
+        parallel_config=DisaggParallelConfig(prefill=parallel, decode=parallel),
+    )
+    decode = ForwardPassEstimatorSpec(
+        config={"backend_version": saved, "estimator_config": {"state_snapshot": {"path": "decode.json"}}}
+    )
+    version = sample_capacity_version(sample, "prefill", "0.32.0", decode.config)
+    assert version == "0.32.0"
+    assert isinstance(version, _CompanionRelease) is eligible
+
+    def capacity(payload):
+        assert payload["aic_backend_version"] == "0.32.0"
+        assert isinstance(payload["aic_backend_version"], _CompanionRelease) is eligible
+        return {**payload, "num_gpu_blocks": 512}
+
+    monkeypatch.setattr(deploy_module, "materialize_aic_num_gpu_blocks", capacity)
+    result = deploy_module._engine_args_payload(sample, "prefill", backend_version="0.32.0", decode_estimator=decode)
+    assert result["num_gpu_blocks"] == 512
+    assert "aic_backend_version" not in result
