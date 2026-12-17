@@ -14,6 +14,7 @@ import traceback
 from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from threading import Lock
 from typing import ClassVar, NamedTuple, Optional
@@ -300,6 +301,26 @@ class VersionPolicyError(InvalidEngineConfigurationError):
 
 class InvalidVersionPolicyError(VersionPolicyError):
     """The policy contents violate the YAML or version-slot schema."""
+
+
+def _hardware_digest(hardware_yaml: str) -> str:
+    return hashlib.sha256(hardware_yaml.encode()).hexdigest()
+
+
+@contextmanager
+def _bound_hardware_load(systems_path: str | None, system: str, identity: str | None):
+    """Rust reopens the YAML on a cold load. Do not bind new hardware to an old cache key."""
+    if not identity or not systems_path:
+        yield
+        return
+    path = os.path.join(systems_path, f"{system}.yaml")
+    with open(path) as source:
+        revision = _stat_revision(os.fstat(source.fileno()))
+        if _hardware_digest(source.read()) == identity:
+            yield
+            if _file_revision(path) == revision:
+                return
+    raise ValueError(f"hardware definition changed at {path}. Obtain a fresh database view.")
 
 
 def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
@@ -1914,7 +1935,8 @@ def get_database(
         cache_key = (systems_root, system, shared_flag, effective_strict)
         try:
             with open(system_yaml_path) as f:
-                system_spec = yaml.load(f, Loader=yaml.SafeLoader)
+                hardware_yaml = f.read()
+            system_spec = yaml.load(hardware_yaml, Loader=yaml.SafeLoader)
             data_dir = system_spec["data_dir"]
         except Exception:
             logger.warning(f"failed to read system spec at {system_yaml_path}, continuing searching")
@@ -1926,7 +1948,10 @@ def get_database(
         # discarding unchanged templates or adding another filesystem scan.
         backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
         cached = backend_cache.get(version)
-        if cached is not None and getattr(cached, "system_spec", system_spec) != system_spec:
+        if cached is not None and (
+            getattr(cached, "system_spec", system_spec) != system_spec
+            or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
+        ):
             backend_cache.pop(version)
 
         data_dir_abs = os.path.join(systems_root, data_dir)
@@ -3034,7 +3059,7 @@ class PerfDatabase:
             self.system_spec = SystemSpec(yaml.load(hardware_yaml, Loader=yaml.SafeLoader))
         # Bind every compiled consumer to the hardware this template loaded.
         # Compute once at construction, never on the engine-step hot path.
-        self._hardware_identity = hashlib.sha256(hardware_yaml.encode()).hexdigest()
+        self._hardware_identity = _hardware_digest(hardware_yaml)
         self._default_database_mode = common.DatabaseMode.SILICON  # default mode is SILICON
 
         # Per-op-file source diagnostics (design §6.5 guardrail), lazily populated

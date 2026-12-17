@@ -68,7 +68,7 @@ from aisim_core.sdk.models.helpers import (
 )
 from aisim_core.sdk.operations import FPMForwardOp
 from aisim_core.sdk.operations.base import Operation
-from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.perf_database import _bound_hardware_load, load_system_spec
 
 PerOpValue = tuple[str, float, float, str]
 _MoeCommFallbackPayload = tuple[str, str, int, int, int, int]
@@ -1260,7 +1260,9 @@ def _probe_handle_from_key(key: str, systems_path: str | None) -> EngineHandle:
     eviction levers govern every pinned Rust perf-DB load."""
     handle = _PROBE_HANDLE_CACHE.get(key)
     if handle is None:
-        handle = EngineHandle(aisim_core.engine_spec_bincode_from_json(key), systems_path=systems_path)
+        config = json.loads(key)["engine"]
+        with _bound_hardware_load(systems_path, config["system_name"], config["extra"]["hardware_identity"]):
+            handle = EngineHandle(aisim_core.engine_spec_bincode_from_json(key), systems_path=systems_path)
         while len(_PROBE_HANDLE_CACHE) >= _PROBE_HANDLE_CACHE_MAX:
             _PROBE_HANDLE_CACHE.pop(next(iter(_PROBE_HANDLE_CACHE)))
         _PROBE_HANDLE_CACHE[key] = handle
@@ -1396,9 +1398,12 @@ class EngineHandle:
         lists — see :func:`build_database_probe_spec_json`). Serves ad-hoc
         op-list evaluation only (``evaluate_ops_json`` /
         ``evaluate_ops_sol_json``); the whole-run methods return zeros."""
+        if systems_path is None and getattr(database, "_hardware_identity", None):
+            systems_path = os.fspath(database.systems_root)
         spec_json = build_database_probe_spec_json(database, systems_path=systems_path)
         spec_bytes = aisim_core.engine_spec_bincode_from_json(spec_json)
-        return cls(spec_bytes, systems_path=systems_path)
+        with _bound_hardware_load(systems_path, database.system, getattr(database, "_hardware_identity", None)):
+            return cls(spec_bytes, systems_path=systems_path)
 
     @property
     def spec_bytes(self) -> bytes:

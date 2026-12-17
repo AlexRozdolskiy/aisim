@@ -2006,6 +2006,7 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
     # here would be a circular import.
     import aisim_core
     from aisim_core.sdk.engine import EngineHandle, OpConversionError, build_engine_spec_json
+    from aisim_core.sdk.perf_database import _bound_hardware_load
 
     # Mirror the root the paired database actually resolved from: with
     # multi-root ``--systems-paths`` the Python PerfDatabase searches every
@@ -2035,7 +2036,8 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
         _engine_handle_cache_put(key, _CachedUnsupported(str(exc)))
         raise RustEngineUnsupportedError(str(exc)) from exc
     spec_bytes = bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
-    handle = EngineHandle(spec_bytes, systems_path=systems_path)
+    with _bound_hardware_load(systems_path, database.system, getattr(database, "_hardware_identity", None)):
+        handle = EngineHandle(spec_bytes, systems_path=systems_path)
     _engine_handle_cache_put(key, handle)
     return handle
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
@@ -609,6 +609,9 @@ SEARCH_CHOICES: dict[str, tuple] = {
 FORWARD_MODEL_CHOICES: tuple[str, ...] = ("op_level", "fpm")
 
 
+_BlockSizeSearch = PositiveInt | Annotated[list[PositiveInt], Field(min_length=1)]
+
+
 class SearchSpace(BaseModel):
     """Dynamo-independent backend inputs to one search run.
 
@@ -679,7 +682,7 @@ class SearchSpace(BaseModel):
     prefill_max_num_seqs: list[int] = [1, 2, 4, 8, 16, 32, 64, 128, 256]
     # pinned
     prefill_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    prefill_block_size: int | list[int] | None = 64
+    prefill_block_size: _BlockSizeSearch | None = 64
     prefill_gpu_memory_utilization: float | list[float] | None = 0.9
     prefill_enable_prefix_caching: bool = True
     prefill_kv_bytes_per_token: int | str = "auto"
@@ -696,7 +699,7 @@ class SearchSpace(BaseModel):
     decode_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
     decode_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    decode_block_size: int | list[int] | None = 64
+    decode_block_size: _BlockSizeSearch | None = 64
     decode_gpu_memory_utilization: float | list[float] | None = 0.9
     decode_enable_prefix_caching: bool = False
     decode_radix_cache: bool = False  # SGLang --disaggregation-decode-enable-radix-cache
@@ -715,7 +718,7 @@ class SearchSpace(BaseModel):
     agg_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
     agg_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    agg_block_size: int | list[int] | None = 64
+    agg_block_size: _BlockSizeSearch | None = 64
     agg_gpu_memory_utilization: float | list[float] | None = 0.9
     agg_enable_prefix_caching: bool = True
     agg_kv_bytes_per_token: int | str = "auto"

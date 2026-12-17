@@ -149,6 +149,8 @@ def test_hardware_refresh_keeps_warm_compiled_timing_consistent(native_dataset):
     assert warm > before
     assert refreshed_probe is not probe
     assert load() is refreshed
+    with pytest.raises(ValueError, match="hardware definition changed"):
+        latency(original)
 
 
 def test_alpha_next_still_loads_from_its_own_directory(systems_root):
@@ -666,6 +668,7 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
 
 
 def test_hardware_data_directory_refreshes_operation_support(systems_root):
+    from aisim_core.sdk import engine
     from aisim_core.sdk.common import GEMMQuantMode
     from aisim_core.sdk.engine_table_view import fetch_table_view
 
@@ -690,6 +693,19 @@ def test_hardware_data_directory_refreshes_operation_support(systems_root):
     # The retained view still owns its original hardware and BF16 table.
     assert original.supported_quant_mode["gemm"] == ["bfloat16"]
     assert pdb.get_database_view(_BETA, "vllm", "current", systems_paths=systems_root) is refreshed
+    assert set(fetch_table_view(original, "_gemm_data")) == {GEMMQuantMode.bfloat16}
+    engine._clear_probe_handle_cache()
+    with pytest.raises(ValueError, match="hardware definition changed"):
+        fetch_table_view(original, "_gemm_data")
+    with pytest.raises(ValueError, match="hardware definition changed"):
+        engine.EngineHandle.for_database(original, systems_path=systems_root)
+    assert set(fetch_table_view(refreshed, "_gemm_data")) == {GEMMQuantMode.fp8}
+
+    # An equivalent YAML rewrite must still allow the caller to obtain a fresh view.
+    path.write_text("# rewritten hardware file\n" + path.read_text())
+    fresh = pdb.get_database_view(_BETA, "vllm", "current", systems_paths=systems_root)
+    engine._clear_probe_handle_cache()
+    assert set(fetch_table_view(fresh, "_gemm_data")) == {GEMMQuantMode.fp8}
 
 
 def test_warm_negative_probe_directory_reads_do_not_scale_with_fleet(systems_root, monkeypatch):

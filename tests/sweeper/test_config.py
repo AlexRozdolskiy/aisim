@@ -24,6 +24,19 @@ def _search_space(**overrides):
     return {"model_name": "m", "hardware_sku": "h200_sxm", **overrides}
 
 
+@pytest.mark.parametrize("field", ["prefill_block_size", "decode_block_size", "agg_block_size"])
+@pytest.mark.parametrize("value", [0, -1, False, True, [], [0, 16], [True], [16, -1]])
+def test_search_space_rejects_invalid_block_sizes(field, value):
+    with pytest.raises(ValidationError, match=field):
+        SearchSpace(**_search_space(**{field: value}))
+
+
+@pytest.mark.parametrize("value", [None, 16, [16, 32]])
+def test_search_space_accepts_block_sizes(value):
+    space = SearchSpace(**_search_space(prefill_block_size=value, decode_block_size=value, agg_block_size=value))
+    assert space.prefill_block_size == space.decode_block_size == space.agg_block_size == value
+
+
 def _workload(**overrides):
     return {
         "isl": 4000,

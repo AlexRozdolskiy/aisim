@@ -444,9 +444,9 @@ class ForwardPassEstimatorResolver:
             system=_role_hardware_sku(sample, role),
             backend=backend,
             worker_type="aggregated" if role == "agg" else role,
-            backend_version=self._search_space.for_deployment_mode(sample["deployment_mode"]).requested_backend_version(
-                backend
-            ),
+            backend_version=self._search_space.for_deployment_mode(
+                "agg" if role == "agg" else "disagg"
+            ).requested_backend_version(backend),
             tp=int(sample[f"{prefix}tp"]),
             pp=int(sample[f"{prefix}pp"]),
             attention_dp=int(sample[f"{prefix}attention_dp"]),
