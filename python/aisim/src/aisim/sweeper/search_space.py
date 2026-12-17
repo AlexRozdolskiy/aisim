@@ -486,6 +486,8 @@ def _estimator_root_kwargs(search_space, role, backend):
 
 
 def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
+    from ..config.engine import resolve_block_size
+
     token_name = f"{role}_max_num_batched_tokens"
     sequence_name = f"{role}_max_num_seqs"
     tokens = getattr(search_space, token_name)
@@ -497,8 +499,9 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     concrete_memory = [float(value) for value in memory_values if value is not None]
     default_memory = 0.88 if backend == "sglang" else 0.9
     block_values = block_size if isinstance(block_size, list) else [block_size]
-    concrete_blocks = [int(value) for value in block_values if value is not None]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
+    fixed_tokens = (
+        int(blocks) * min(resolve_block_size(backend, value) for value in block_values) if blocks is not None else None
+    )
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -611,13 +614,16 @@ def _capacity_peer(space, role):
     return None
 
 
-def _largest_block_size(space, role):
+def _largest_block_size(space, role, backend):
     """Fixed blocks can hold the most tokens at the upper end of the search domain."""
+    from ..config.engine import resolve_block_size
+
     name = f"{role}_block_size"
     if bounds := space.engine_integer_log_ranges.get(name):
         return bounds[1]
     sizes = getattr(space, name)
-    return max((size for size in sizes if size is not None), default=None) if isinstance(sizes, list) else sizes
+    values = sizes if isinstance(sizes, list) else [sizes]
+    return max(resolve_block_size(backend, value) for value in values)
 
 
 def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
@@ -649,7 +655,7 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
                         default = 0.88 if backend == "sglang" else 0.9
                         value = max(default if choice is None else choice for choice in choices)
                 elif knob == "block_size":
-                    value = _largest_block_size(space, role)
+                    value = _largest_block_size(space, role, backend)
                 else:
                     value = ranges.get(name, [min(concrete)])[0]
             if value is not None:
@@ -945,7 +951,7 @@ def _heterogeneous_disagg_configs(
             capacity_version = _companion_capacity_version(capacity_version, snapshot.identity.get("backend_version"))
 
         blocks = getattr(search_space, f"{role}_num_gpu_blocks")
-        block_size = _largest_block_size(search_space, role)
+        block_size = _largest_block_size(search_space, role, backend)
         fixed_tokens = blocks * block_size if blocks is not None and block_size is not None else None
 
         def deferred_capacity(backend, worker, shape):

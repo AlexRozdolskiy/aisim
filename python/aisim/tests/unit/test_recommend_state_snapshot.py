@@ -2147,6 +2147,56 @@ def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_expo
     assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
 
 
+@pytest.mark.parametrize("separate_sources", [False, True])
+def test_afd_preserves_both_pool_sources_or_rejects_literal_reordering(
+    tmp_path, synthetic_alias_data, separate_sources
+):
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    other_system = "review_h200"
+    alternate_spec = yaml.safe_load((timing / f"{_SYSTEM}.yaml").read_text())
+    alternate_spec["data_dir"] = f"data/{other_system}"
+    (timing / f"{other_system}.yaml").write_text(yaml.safe_dump(alternate_spec))
+    shutil.copytree(timing / f"data/{_SYSTEM}", timing / f"data/{other_system}")
+    other = tmp_path / "other-pool-root"
+    shutil.copytree(timing, other)
+    if separate_sources:
+        # Reversing the roots preserves both selections when the second root
+        # has no matching literal for the first hardware system.
+        for path in (other / f"data/{_SYSTEM}").glob("*/sglang/0.5.23"):
+            path.rename(path.with_name("0.5.25"))
+    for root, default, override in ((timing, "0.5.23", "0.5.21"), (other, "0.5.21", "0.5.23")):
+        (root / "query_versions.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "defaults": {"sglang": {"current": default, "previous": "0.5.23"}},
+                    "overrides": {other_system: {"sglang": {"current": override, "previous": "0.5.23"}}},
+                }
+            )
+        )
+    worker = raw["engine"]["workers"]["decode"]
+    worker["afd"]["f_system"] = other_system
+    worker["timing"]["systems_paths"] = [str(timing), str(other)]
+    prediction = deepcopy({"engine": raw["engine"], "traffic": raw["traffic"]})
+    prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
+    prediction["engine"]["workers"]["prefill"]["timing"].update(
+        estimation_mode="fpm_regression", fallback_policy="deny"
+    )
+    if separate_sources:
+        assert _replay(prediction).metrics["completed_requests"] == 8
+        for name in ("n_a_nodes", "n_f_nodes"):
+            worker["afd"].pop(name)
+        [candidate] = _planner_run(raw).selected_candidates
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+        return
+    with pytest.raises(ValueError, match="pool roots cannot be preserved"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    for name in ("n_a_nodes", "n_f_nodes"):
+        worker["afd"].pop(name)
+    result = _planner_run(raw)
+    assert result.counts.failed == 1
+    assert any("pool roots cannot be preserved" in (candidate.reason or "") for candidate in result.candidates)
+
+
 @pytest.mark.parametrize("fixed_capacity", [False, True])
 def test_mixed_afd_rechecks_only_ordinary_companion_capacity(tmp_path, synthetic_alias_data, fixed_capacity):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
@@ -3590,17 +3640,29 @@ def test_unused_broken_fallback_policy_does_not_abort_viable_branch(tmp_path, sy
     assert _replay(aggregates[0].prediction_config).metrics["completed_requests"] == 8
 
 
-def test_deferred_capacity_prunes_short_fixed_pool_even_without_timing(tmp_path, synthetic_gemma_alias_data):
+@pytest.mark.parametrize("explicit_block_size", [False, True])
+def test_deferred_capacity_prunes_short_fixed_pool_even_without_timing(
+    tmp_path, synthetic_gemma_alias_data, explicit_block_size
+):
+    from aisim.sweeper.search_space import enumerate_branches
+
     raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
     engine = raw["engine"]
     engine.update(
         backend_version="current", systems_paths=[ordinary], mode={"choices": ["aggregated", "disaggregated"]}
     )
     engine["workers"]["aggregated"] = deepcopy(engine["workers"]["prefill"])
-    engine["workers"]["prefill"]["kv_cache"]["capacity"]["blocks"] = 16  # 256 tokens < the 512-token window.
+    cache = engine["workers"]["prefill"]["kv_cache"]
+    # 256 tokens < the 512-token window, with explicit 16-token or default
+    # vLLM 64-token pages. The check must survive a failed timing lookup.
+    cache["capacity"]["blocks"] = 16 if explicit_block_size else 4
+    if not explicit_block_size:
+        cache.pop("block_size")
     engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
     engine["workers"]["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
     raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg"}
     result = _planner_run(raw)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates

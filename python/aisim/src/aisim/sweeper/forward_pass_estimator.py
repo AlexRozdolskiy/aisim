@@ -111,6 +111,23 @@ def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...
     return tuple(revision(root) for root in roots), _SYSTEMS_CACHE_GENERATION
 
 
+def _preserves_afd_selection(pair, expected_roots, version, ordered):
+    for request, expected in zip(pair, expected_roots, strict=True):
+        model = RustForwardPassPerfModel.best_available(
+            replace(request, backend_version=version, systems_paths=ordered)
+        )
+        try:
+            diagnostics = model.diagnostics()
+            if diagnostics["readiness"] != "ready":
+                return False
+            selected = tuple(diagnostics["provenance"]["config"]["systems_paths"])
+        finally:
+            model.close()
+        if selected != expected:
+            return False
+    return True
+
+
 def resolve_afd_backend_version(
     backend: str,
     requested: str | None,
@@ -148,14 +165,29 @@ def resolve_afd_backend_version(
             "backend version alias or defaults resolve differently across AFD/P/D hardware; "
             "specify one common literal engine.backend_version"
         )
+    version = versions.pop()
     role_roots = []
-    for a_roots, f_roots in zip(selected_roots[::2], selected_roots[1::2], strict=True):
+    for index, (a_roots, f_roots) in enumerate(zip(selected_roots[::2], selected_roots[1::2], strict=True)):
         if a_roots != f_roots:
-            raise ForwardPassEstimatorResolutionError(
-                "AFD A/F pools selected different systems roots; specify one common timing.systems_paths root"
-            )
+            # A role has one ordered root list for both pools. Distinct roots
+            # are representable only if replaying the literal preserves both
+            # selections. Drop unselected roots and verify the possible orders
+            # through Core; this rare preparation path does no query-time work.
+            roots = tuple(dict.fromkeys((*a_roots, *f_roots)))
+            pair = pool_requests[2 * index : 2 * index + 2]
+
+            expected = (a_roots, f_roots)
+            if _preserves_afd_selection(pair, expected, version, roots):
+                a_roots = roots
+            elif _preserves_afd_selection(pair, expected, version, roots[::-1]):
+                a_roots = roots[::-1]
+            else:
+                raise ForwardPassEstimatorResolutionError(
+                    "AFD A/F pool roots cannot be preserved at one literal backend version; "
+                    "specify one common timing.systems_paths root"
+                )
         role_roots.append(a_roots)
-    return versions.pop(), tuple(role_roots)
+    return version, tuple(role_roots)
 
 
 def afd_pool_requests(
