@@ -37,6 +37,8 @@ def _requested_presets(options: FPMCollectionOptions, *, is_moe: bool, allow_pur
         return ("pure_tp", "tep", "dep") if allow_pure_tp else ("tep", "dep")
     if not is_moe and any(value != "tp" for value in requested):
         raise ValueError(f"dense models support only the TP typical preset, got {list(requested)}")
+    if "tdep" in requested and (options.tp_sizes is None or options.dp_sizes is None):
+        raise ValueError("the TDEP preset requires explicit --fpm-tp-sizes and --fpm-dp-sizes")
     if is_moe and "tp" in requested:
         layouts = "pure TP, TEP or DEP" if allow_pure_tp else "TEP or DEP"
         raise ValueError(f"MoE models use {layouts}; plain TP is not an independent typical preset")
@@ -52,6 +54,7 @@ _PRESET_AXES = {
     "tep": frozenset({"tp", "moe_ep"}),
     "dep": frozenset({"dp", "moe_ep"}),
     "pure_tp": frozenset({"tp", "moe_tp"}),
+    "tdep": frozenset({"tp", "dp", "moe_ep"}),
 }
 
 
@@ -75,20 +78,30 @@ def _validate_filters(options: FPMCollectionOptions, presets: tuple[str, ...]) -
                 raise ValueError(f"{axis} sizes exceed --fpm-max-gpus={options.max_gpus}: {over_limit}")
 
 
-def _width_allowed(options: FPMCollectionOptions, preset: str, width: int) -> bool:
+def _preset_values(options: FPMCollectionOptions, preset: str, width: int) -> list[tuple[int, int, int, int, int, int]]:
+    """Return the exact tuples a preset plans at one width, after the axis allowlists."""
+
+    if preset == "tdep":
+        # Attention TP x DP with experts spread over every rank. TP=1 is DEP and DP=1 is TEP: those keep their
+        # own presets, so TDEP plans only the strict hybrids its explicit TP and DP allowlists select.
+        candidates = [
+            (tp, 1, width // tp, 1, width, 1)
+            for tp in options.tp_sizes
+            if 1 < tp < width and width % tp == 0 and width // tp in options.dp_sizes
+        ]
+        filters = _axis_filters(options)
+        return [values for values in candidates if filters["moe_ep"] is None or values[4] in filters["moe_ep"]]
     filters = _axis_filters(options)
-    return all(filters[axis] is None or width in filters[axis] for axis in _PRESET_AXES[preset])
-
-
-def _preset_values(preset: str, width: int) -> tuple[int, int, int, int, int, int]:
+    if not all(filters[axis] is None or width in filters[axis] for axis in _PRESET_AXES[preset]):
+        return []
     if preset == "tp":
-        return width, 1, 1, 1, 1, 1
+        return [(width, 1, 1, 1, 1, 1)]
     if preset == "tep":
-        return width, 1, 1, 1, width, 1
+        return [(width, 1, 1, 1, width, 1)]
     if preset == "dep":
-        return 1, 1, width, 1, width, 1
+        return [(1, 1, width, 1, width, 1)]
     if preset == "pure_tp":
-        return width, 1, 1, width, 1, 1
+        return [(width, 1, 1, width, 1, 1)]
     raise AssertionError(f"unhandled FPM parallel preset: {preset}")
 
 
@@ -103,6 +116,8 @@ def topology_strategy(topology: ParallelTopology, *, is_moe: bool) -> str:
         return "dep"
     if topology.tp == topology.moe_tp and topology.dp == topology.moe_ep == 1:
         return "pure_tp"
+    if topology.moe_tp == 1 and topology.moe_ep == topology.tp * topology.dp and topology.pp == topology.cp == 1:
+        return "tdep"
     raise ValueError(f"topology is not a recognized typical FPM preset: {topology.to_dict()}")
 
 
@@ -125,25 +140,23 @@ def enumerate_fpm_topologies(
     admitted: dict[tuple[int, int, int, int, int, int], ParallelTopology] = {}
     for width in options.gpu_counts:
         for preset in presets:
-            if not _width_allowed(options, preset, width):
-                continue
-            tp, pp, dp, moe_tp, moe_ep, cp = _preset_values(preset, width)
-            raw = enumerate_parallel_config(
-                num_gpu_list=[width],
-                tp_list=[tp],
-                pp_list=[pp],
-                dp_list=[dp],
-                moe_tp_list=[moe_tp],
-                moe_ep_list=[moe_ep],
-                cp_list=[cp],
-                is_moe=is_moe,
-                backend=backend_name,
-            )
-            for row in raw:
-                key = tuple(int(value) for value in row)
-                admitted[key] = ParallelTopology(
-                    tp=key[0], pp=key[1], dp=key[2], moe_tp=key[3], moe_ep=key[4], cp=key[5]
+            for tp, pp, dp, moe_tp, moe_ep, cp in _preset_values(options, preset, width):
+                raw = enumerate_parallel_config(
+                    num_gpu_list=[width],
+                    tp_list=[tp],
+                    pp_list=[pp],
+                    dp_list=[dp],
+                    moe_tp_list=[moe_tp],
+                    moe_ep_list=[moe_ep],
+                    cp_list=[cp],
+                    is_moe=is_moe,
+                    backend=backend_name,
                 )
+                for row in raw:
+                    key = tuple(int(value) for value in row)
+                    admitted[key] = ParallelTopology(
+                        tp=key[0], pp=key[1], dp=key[2], moe_tp=key[3], moe_ep=key[4], cp=key[5]
+                    )
 
     topologies = tuple(
         sorted(

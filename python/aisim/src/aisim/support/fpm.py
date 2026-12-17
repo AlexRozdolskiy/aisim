@@ -102,6 +102,10 @@ def fpm_cli_args(
         "--fpm-database-root",
         str(root / "systems/data"),
     ]
+    if request.parallel_preset == "tdep":
+        # One TDEP width has several attention TP x DP splits; pin the reviewed one.
+        parallel = request.parallelism()
+        command.extend(("--fpm-tp-sizes", str(parallel["tensor"]), "--fpm-dp-sizes", str(parallel["attention_data"])))
     command.extend(runtime_arguments)
     if bind_hardware and request.fpm_profile is not None and request.system_spec is None:
         command.extend(("--fpm-system-spec", str(hardware_path or root / "systems" / f"{request.identity.gpu}.yaml")))
@@ -158,6 +162,8 @@ def fpm_cli_args(
             elif name == "extra_env":
                 encoded = json.dumps(value)
                 command.extend(("--generator-set", f"K8sConfig.extra_env={encoded}"))
+            elif name in {"compute_domain_claim_template", "nvlink_clique_label"}:
+                command.extend(("--generator-set", f"K8sConfig.fpm_{name}={json.dumps(value)}"))
             else:
                 prefix = "--fpm-slurm-" if name in {"cpus_per_task", "cpu_bind"} else "--"
                 command.extend((prefix + name.replace("_", "-"), str(value)))

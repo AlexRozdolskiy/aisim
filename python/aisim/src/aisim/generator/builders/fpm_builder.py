@@ -21,6 +21,9 @@ from aisim.fpm_contract import (
     FPM_ENGINE_BENCHMARK_OUTPUT_ENV,
     FPM_ENV_EXPORTED_VARS,
     FPM_ENV_FILENAME,
+    FPM_K8S_DNS_SUBDOMAIN,
+    FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH,
+    FPM_K8S_LABEL_KEY,
     FPM_MANIFEST_FILENAME,
     FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS,
     FPM_RESOLVED_CONFIG_TEMPLATE,
@@ -50,8 +53,36 @@ _FPM_OWNED_ORCHESTRATION_FLAGS = frozenset(
         "--data-parallel-address",
         "--data-parallel-rpc-port",
         "--data-parallel-hybrid-lb",
+        "--data-parallel-rank",
+        "--data-parallel-external-lb",
     }
 )
+# vLLM short aliases of the owned options (vllm/engine/arg_utils.py).
+_FPM_OWNED_ORCHESTRATION_ALIASES = {
+    "-n": "--nnodes",
+    "-r": "--node-rank",
+    "-dpn": "--data-parallel-rank",
+    "-dpr": "--data-parallel-start-rank",
+    "-dpl": "--data-parallel-size-local",
+    "-dpa": "--data-parallel-address",
+    "-dpp": "--data-parallel-rpc-port",
+    "-dph": "--data-parallel-hybrid-lb",
+    "-dpe": "--data-parallel-external-lb",
+}
+# Worker topology sizes come from the resolved parallel configuration; placement reads them before launch.
+_FPM_OWNED_TOPOLOGY_FLAGS = {
+    "--tensor-parallel-size": "-tp",
+    "--pipeline-parallel-size": "-pp",
+    "--data-parallel-size": "-dp",
+    "--prefill-context-parallel-size": "-pcp",
+}
+_FPM_OWNED_SPELLINGS = {
+    **{flag: flag for flag in _FPM_OWNED_ORCHESTRATION_FLAGS | _FPM_OWNED_TOPOLOGY_FLAGS.keys()},
+    # vLLM expands a --config YAML file into arguments, which could set any owned option.
+    "--config": "--config",
+    **_FPM_OWNED_ORCHESTRATION_ALIASES,
+    **{alias: flag for flag, alias in _FPM_OWNED_TOPOLOGY_FLAGS.items()},
+}
 
 
 def build_fpm_artifacts(
@@ -116,7 +147,11 @@ def build_fpm_artifacts(
         topology,
         barrier_timeout_override=barrier_timeout_override,
     )
-    run_script = _render_run_script(command + args, env)
+    run_script = _render_run_script(
+        command + args,
+        env,
+        spanning_dp_rank_nodes=topology["nodes_per_data_parallel_rank"] if topology["data_parallel_size"] > 1 else 1,
+    )
     workload = _lower_worker_to_resource(
         context,
         worker,
@@ -132,6 +167,7 @@ def build_fpm_artifacts(
         compute_domain,
         topology,
         preserve_compute_domain=preserve_compute_domain,
+        external_claim_template=_external_claim_template(context.get("K8sConfig") or {}),
     )
 
     return {
@@ -166,12 +202,34 @@ def _reject_owned_orchestration_args(args: list[str]) -> None:
     for token in args:
         # vLLM's FlexibleArgumentParser accepts underscore and dash spellings
         # of the same option, so normalize before matching the owned set.
-        head = token.split("=", 1)[0]
+        # vLLM reads --name.key=value as a JSON field of --name, so the option name ends at the first dot.
+        head = token.split("=", 1)[0].split(".", 1)[0]
         if head.startswith("--"):
             head = "--" + head[2:].replace("_", "-")
-        for flag in _FPM_OWNED_ORCHESTRATION_FLAGS:
-            if head == flag:
-                raise ValueError(f"FPM owns orchestration option {flag}; do not pass it through extra_cli_args")
+        if not head.startswith("-") or head in {"-", "--"}:
+            continue
+        # An exact spelling wins, as in argparse. vLLM's parser keeps allow_abbrev, so any prefix of an owned
+        # option can select it too.
+        owned = _FPM_OWNED_SPELLINGS.get(head) or min(
+            (flag for spelling, flag in _FPM_OWNED_SPELLINGS.items() if spelling.startswith(head)), default=None
+        )
+        if owned is None and not head.startswith("--"):
+            # A short alias with an attached value (-n4, -dp2): argparse reads any suffix of a two-character
+            # option as its value. Longer aliases share prefixes with other options (-dpb), so only digits count.
+            owned = min(
+                (
+                    flag
+                    for spelling, flag in _FPM_OWNED_SPELLINGS.items()
+                    if not spelling.startswith("--")
+                    and head.startswith(spelling)
+                    and (len(spelling) == 2 or head[len(spelling) :].isdigit())
+                ),
+                default=None,
+            )
+        if owned is not None:
+            raise ValueError(
+                f"FPM owns orchestration option {owned}; do not pass it through extra_cli_args (got {token!r})"
+            )
 
 
 def _ensure_dump_config_path(args: list[str], node_count: int) -> None:
@@ -365,17 +423,20 @@ def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[st
             f"* pcp({prefill_context_parallel_size}) != gpus({total_gpus})"
         )
 
-    if data_parallel_size > 1:
+    rank_gpus = tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
+    if data_parallel_size > 1 and rank_gpus > gpus_per_node:
+        # One data-parallel rank spans whole nodes (for example TP8 on four-GPU nodes). Each node hosts at most
+        # one rank's engine core; vLLM's --nnodes launch places the remaining TP workers on headless followers.
+        if rank_gpus % gpus_per_node:
+            raise ValueError("FPM data-parallel rank spanning nodes must fill whole nodes")
+        local_data_parallel_size = 1
+    elif data_parallel_size > 1:
         if data_parallel_size % node_count:
             raise ValueError("FPM data parallel size must be divisible by node count")
         local_data_parallel_size = data_parallel_size // node_count
     else:
         local_data_parallel_size = 1
-    if (
-        data_parallel_size > 1
-        and local_data_parallel_size * tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
-        > gpus_per_node
-    ):
+    if data_parallel_size > 1 and local_data_parallel_size * rank_gpus > max(gpus_per_node, rank_gpus):
         raise ValueError("FPM local parallel topology exceeds the per-node GPU count")
 
     return {
@@ -386,6 +447,8 @@ def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[st
         "pipeline_parallel_size": pipeline_parallel_size,
         "data_parallel_size": data_parallel_size,
         "local_data_parallel_size": local_data_parallel_size,
+        # Nodes that one data-parallel rank's TP group occupies; more than one only when it spans nodes.
+        "nodes_per_data_parallel_rank": max(1, rank_gpus // gpus_per_node),
     }
 
 
@@ -588,6 +651,8 @@ def _render_env_script(
 def _render_run_script(
     command: list[str],
     env: list[tuple[str, str]],
+    *,
+    spanning_dp_rank_nodes: int = 1,
 ) -> str:
     lines = [
         "#!/usr/bin/env bash",
@@ -665,22 +730,7 @@ def _render_run_script(
             f'  engine_command[$index]="${{engine_command[$index]//{_NODE_RANK_SENTINEL}/$FPM_NODE_RANK}}"',
             "done",
             "",
-            "if (( FPM_NODE_COUNT > 1 )); then",
-            "  if (( FPM_DATA_PARALLEL_SIZE > 1 )); then",
-            '    engine_command+=(--data-parallel-size-local "$FPM_LOCAL_DATA_PARALLEL_SIZE")',
-            '    engine_command+=(--data-parallel-start-rank "$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))")',
-            '    engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)',
-            "    engine_command+=(--data-parallel-hybrid-lb)",
-            "  else",
-            '    engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")',
-            '    engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)',
-            "    if (( FPM_NODE_RANK > 0 )); then",
-            "      # Headless followers never write results; classifying their exit",
-            "      # against the leader's teardown belongs to the collector runtime.",
-            "      engine_command+=(--headless)",
-            "    fi",
-            "  fi",
-            "fi",
+            *_multinode_launch_lines(spanning_dp_rank_nodes),
             "",
             "# Multinode transport profiles rewrite PATH to load the fabric-patched",
             "# libfabric first; a profile that drops /usr/local/cuda/bin silently",
@@ -705,6 +755,46 @@ def _render_run_script(
     return "\n".join(lines)
 
 
+def _multinode_launch_lines(spanning_dp_rank_nodes: int) -> list[str]:
+    if spanning_dp_rank_nodes > 1:
+        # Each data-parallel rank's TP group spans this many nodes (TP8 on four-GPU nodes): one vLLM --nnodes
+        # world over every node. Only follower nodes are headless. Dynamo's --headless path skips the benchmark
+        # configuration, so the first node of each rank runs the normal launcher as that external-LB rank.
+        n = spanning_dp_rank_nodes
+        return [
+            "if (( FPM_NODE_COUNT > 1 )); then",
+            '  engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")',
+            '  engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)',
+            f"  if (( FPM_NODE_RANK % {n} == 0 )); then",
+            f'    engine_command+=(--data-parallel-rank "$((FPM_NODE_RANK / {n}))")',
+            '    engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)',
+            "  else",
+            "    # Headless followers run TP workers only; the collector runtime",
+            "    # classifies their exit against the rank leader's teardown.",
+            "    engine_command+=(--headless)",
+            "  fi",
+            "fi",
+        ]
+    return [
+        "if (( FPM_NODE_COUNT > 1 )); then",
+        "  if (( FPM_DATA_PARALLEL_SIZE > 1 )); then",
+        '    engine_command+=(--data-parallel-size-local "$FPM_LOCAL_DATA_PARALLEL_SIZE")',
+        '    engine_command+=(--data-parallel-start-rank "$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))")',
+        '    engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)',
+        "    engine_command+=(--data-parallel-hybrid-lb)",
+        "  else",
+        '    engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")',
+        '    engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)',
+        "    if (( FPM_NODE_RANK > 0 )); then",
+        "      # Headless followers never write results; classifying their exit",
+        "      # against the leader's teardown belongs to the collector runtime.",
+        "      engine_command+=(--headless)",
+        "    fi",
+        "  fi",
+        "fi",
+    ]
+
+
 def _lower_worker_to_resource(
     context: dict[str, Any],
     worker: DGDService,
@@ -719,6 +809,7 @@ def _lower_worker_to_resource(
     k8s = context.get("K8sConfig") or {}
     if not isinstance(k8s, dict):
         raise TypeError("K8sConfig must be a mapping")
+    clique_label = _nvlink_clique_label(k8s)
     compute_domain_channel = compute_domain.channel_name if compute_domain is not None else None
     if compute_domain_channel is not None and (
         not isinstance(compute_domain_channel, str) or not compute_domain_channel
@@ -734,6 +825,8 @@ def _lower_worker_to_resource(
         efa_resource_name=efa_resource_name,
     )
     metadata = _resource_metadata(context)
+    if preserve_compute_domain:
+        _bind_nvlink_domain(pod_spec, k8s, metadata, clique_label)
     if topology["node_count"] == 1:
         return {
             "apiVersion": "v1",
@@ -793,14 +886,79 @@ def _lower_worker_to_resource(
     }
 
 
+def _external_claim_template(k8s: dict[str, Any]) -> str | None:
+    """Return a configured ResourceClaimTemplate of an existing ComputeDomain, if any."""
+
+    name = k8s.get("fpm_compute_domain_claim_template")
+    if name in (None, ""):
+        return None
+    if (
+        not isinstance(name, str)
+        or len(name) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
+        or not re.fullmatch(FPM_K8S_DNS_SUBDOMAIN, name)
+    ):
+        raise ValueError("K8sConfig.fpm_compute_domain_claim_template must be a Kubernetes resource name")
+    return name
+
+
+def _nvlink_clique_label(k8s: dict[str, Any]) -> str | None:
+    clique_label = k8s.get("fpm_nvlink_clique_label")
+    if clique_label in (None, ""):
+        return None
+    if not isinstance(clique_label, str):
+        raise TypeError("K8sConfig.fpm_nvlink_clique_label must be a node label key")
+    if len(clique_label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH or not re.fullmatch(
+        FPM_K8S_LABEL_KEY, clique_label
+    ):
+        raise ValueError("K8sConfig.fpm_nvlink_clique_label must be a Kubernetes label key")
+    return clique_label
+
+
+def _bind_nvlink_domain(
+    pod_spec: dict[str, Any], k8s: dict[str, Any], metadata: dict[str, Any], clique_label: str | None
+) -> None:
+    """Keep every pod of a multi-node MNNVL worker in one ComputeDomain and one NVLink clique."""
+
+    template = _external_claim_template(k8s)
+    if template is not None:
+        # The named template belongs to a ComputeDomain the operator created; the workload claims it instead of
+        # the generated one, which is then not emitted.
+        pod_spec["resourceClaims"] = [{"name": "compute-domain-channel", "resourceClaimTemplateName": template}]
+    # Opt-in: not every cluster labels its nodes with their NVLink clique, and a required affinity on a missing
+    # label keeps the pods Pending. With a label, an IMEX channel that connects only one clique gets all pods of
+    # this workload on nodes that share the label value.
+    if clique_label is None:
+        return
+    term = {
+        "labelSelector": {
+            "matchLabels": {
+                key: metadata["labels"][key] for key in ("app.kubernetes.io/name", "app.kubernetes.io/component")
+            }
+        },
+        "topologyKey": clique_label,
+    }
+    affinity = pod_spec.setdefault("affinity", {})
+    if not isinstance(affinity, dict):
+        raise TypeError("Pod affinity must be a mapping")
+    pod_affinity = affinity.setdefault("podAffinity", {})
+    if not isinstance(pod_affinity, dict):
+        raise TypeError("Pod podAffinity must be a mapping")
+    required = pod_affinity.setdefault("requiredDuringSchedulingIgnoredDuringExecution", [])
+    if not isinstance(required, list):
+        raise TypeError("podAffinity.requiredDuringSchedulingIgnoredDuringExecution must be a list")
+    if term not in required:
+        required.append(term)
+
+
 def _resource_documents(
     workload: dict[str, Any],
     compute_domain: ComputeDomainDoc | None,
     topology: dict[str, int],
     *,
     preserve_compute_domain: bool,
+    external_claim_template: str | None = None,
 ) -> list[dict[str, Any]]:
-    if not preserve_compute_domain:
+    if not preserve_compute_domain or external_claim_template is not None:
         return [workload]
     if topology["node_count"] <= 1:
         raise ValueError("FPM single-node workload must not require a ComputeDomain document")

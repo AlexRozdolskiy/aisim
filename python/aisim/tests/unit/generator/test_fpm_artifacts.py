@@ -1577,6 +1577,8 @@ pathlib.Path(os.environ["FAKE_ARGS_PATH"]).write_text(json.dumps(sys.argv[1:]))
             "--data-parallel-address",
             "--data-parallel-rpc-port",
             "--data-parallel-hybrid-lb",
+            "--data-parallel-rank",
+            "--data-parallel-external-lb",
         ]
     ),
 )
@@ -1588,7 +1590,10 @@ def test_fpm_rejects_passthrough_of_generator_owned_orchestration_flags(flag):
         _render(params)
 
 
-@pytest.mark.parametrize("spelling", ["--master_port", "--data_parallel_size_local=2", "--node_rank"])
+@pytest.mark.parametrize(
+    "spelling",
+    ["--master_port", "--data_parallel_size_local=2", "--node_rank", "--data_parallel_rank=0", "-dpn", "-dpe", "-r"],
+)
 def test_fpm_rejects_underscore_spellings_of_owned_orchestration_flags(spelling):
     """vLLM's FlexibleArgumentParser treats underscore and dash spellings as
     the same option, so the guard must normalize before matching."""
@@ -1895,3 +1900,235 @@ def test_fpm_environment_values_remain_literal_on_both_executors(tmp_path):
         timeout=8,
     )
     assert report.read_text() == value
+
+
+def _tdep_params(tp: int, dp: int, *, gpus_per_node: int = 4, system: str = "gb200") -> dict:
+    params = _params()
+    params["NodeConfig"].update({"system_name": system, "num_gpus_per_node": gpus_per_node})
+    params["WorkerConfig"]["agg_gpus_per_worker"] = tp * dp
+    params["params"]["agg"].update(
+        {
+            "gpus_per_worker": tp * dp,
+            "tensor_parallel_size": tp,
+            "data_parallel_size": dp,
+            "moe_tensor_parallel_size": 1,
+            "moe_expert_parallel_size": tp * dp,
+        }
+    )
+    params["K8sConfig"]["fpm_resource_labels"] = {FPM_CELL_LABEL: f"tdep-tp{tp}-dp{dp}"}
+    return params
+
+
+def _run_engine_args(tmp_path: Path, artifacts: dict[str, str], node_rank: int) -> list[str]:
+    args_path = tmp_path / f"engine-args-{node_rank}.json"
+    pythonpath = _write_fake_engine(
+        tmp_path / f"node{node_rank}",
+        "import json, os, pathlib, sys\n"
+        "pathlib.Path(os.environ['FAKE_ARGS_PATH']).write_text(json.dumps(sys.argv[1:]))\n",
+    )
+    runtime = tmp_path / f"runtime{node_rank}"
+    runtime.mkdir()
+    completed = subprocess.run(
+        ["bash", str(_write_runtime(runtime, artifacts))],
+        text=True,
+        capture_output=True,
+        env=_clean_env(
+            PYTHONPATH=str(pythonpath),
+            FAKE_ARGS_PATH=str(args_path),
+            LWS_WORKER_INDEX=str(node_rank),
+            LWS_LEADER_ADDRESS="leader.example",
+        ),
+        timeout=5,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(args_path.read_text())
+
+
+@pytest.mark.parametrize(("tp", "dp", "nodes", "local_dp"), [(2, 2, 1, 2), (4, 2, 2, 1), (2, 8, 4, 2), (8, 2, 4, 1)])
+def test_fpm_tdep_renders_tp_dp_ep_and_node_layout(tp, dp, nodes, local_dp):
+    artifacts = _render(_tdep_params(tp, dp))
+    env_script = artifacts[FPM_ENV_FILENAME]
+    assert _export_value(env_script, "FPM_NODE_COUNT") == str(nodes)
+    assert _export_value(env_script, "FPM_DATA_PARALLEL_SIZE") == str(dp)
+    assert _export_value(env_script, "FPM_LOCAL_DATA_PARALLEL_SIZE") == str(local_dp)
+    command = shlex.split(
+        next(line for line in artifacts[FPM_RUN_SCRIPT_FILENAME].splitlines() if line.startswith("engine_command=("))
+        .removeprefix("engine_command=(")
+        .removesuffix(")")
+    )
+    assert command[command.index("--tensor-parallel-size") + 1] == str(tp)
+    assert command[command.index("--data-parallel-size") + 1] == str(dp)
+    assert command[command.index("--data-parallel-backend") + 1] == "mp"
+    assert "--enable-expert-parallel" in command
+
+
+@pytest.mark.parametrize(("tp", "dp", "local_dp"), [(4, 2, 1), (2, 8, 2)])
+def test_fpm_node_local_tdep_keeps_the_hybrid_lb_launch_on_every_node(tmp_path, tp, dp, local_dp):
+    # Every node hosts whole DP ranks: each runs the normal Dynamo launcher, never --headless, because Dynamo's
+    # headless path skips the benchmark configuration.
+    artifacts = _render(_tdep_params(tp, dp))
+    for rank in range(tp * dp // 4):
+        engine_args = _run_engine_args(tmp_path, artifacts, rank)
+        assert "--headless" not in engine_args
+        assert "--nnodes" not in engine_args
+        assert engine_args[engine_args.index("--data-parallel-size-local") + 1] == str(local_dp)
+        assert engine_args[engine_args.index("--data-parallel-start-rank") + 1] == str(rank * local_dp)
+        assert engine_args[engine_args.index("--data-parallel-address") + 1] == "leader.example"
+        assert "--data-parallel-hybrid-lb" in engine_args
+
+
+def test_fpm_node_spanning_tdep_rank_leaders_run_the_benchmark_launcher(tmp_path):
+    # TP8 x DP2 on four-GPU nodes: nodes 0 and 2 lead DP ranks 0 and 1; nodes 1 and 3 run their TP workers.
+    artifacts = _render(_tdep_params(8, 2))
+    for rank in range(4):
+        engine_args = _run_engine_args(tmp_path, artifacts, rank)
+        assert engine_args[engine_args.index("--nnodes") + 1] == "4"
+        assert engine_args[engine_args.index("--node-rank") + 1] == str(rank)
+        assert engine_args[engine_args.index("--master-addr") + 1] == "leader.example"
+        assert "--data-parallel-hybrid-lb" not in engine_args
+        assert "--data-parallel-size-local" not in engine_args
+        if rank % 2:
+            assert "--headless" in engine_args
+            assert "--data-parallel-rank" not in engine_args
+        else:
+            assert "--headless" not in engine_args
+            assert engine_args[engine_args.index("--data-parallel-rank") + 1] == str(rank // 2)
+            assert engine_args[engine_args.index("--data-parallel-address") + 1] == "leader.example"
+
+
+def test_fpm_multinode_mnnvl_keeps_default_placement_without_a_clique_label():
+    workload = _k8s_document(_render(_tdep_params(8, 2)), "LeaderWorkerSet")
+    for role in ("leaderTemplate", "workerTemplate"):
+        spec = workload["spec"]["leaderWorkerTemplate"][role]["spec"]
+        assert "podAffinity" not in (spec.get("affinity") or {})
+
+
+def test_fpm_multinode_mnnvl_pods_share_one_compute_domain_and_clique():
+    params = _tdep_params(8, 2)
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "nvidia.com/gpu.clique"
+    artifacts = _render(params)
+    domain = _k8s_document(artifacts, "ComputeDomain")
+    workload = _k8s_document(artifacts, "LeaderWorkerSet")
+    assert workload["spec"]["leaderWorkerTemplate"]["size"] == 4
+    channel = domain["spec"]["channel"]["resourceClaimTemplate"]["name"]
+    for role in ("leaderTemplate", "workerTemplate"):
+        spec = workload["spec"]["leaderWorkerTemplate"][role]["spec"]
+        assert spec["resourceClaims"] == [{"name": "compute-domain-channel", "resourceClaimTemplateName": channel}]
+        (term,) = spec["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        assert term["topologyKey"] == "nvidia.com/gpu.clique"
+        labels = workload["spec"]["leaderWorkerTemplate"][role]["metadata"]["labels"]
+        assert term["labelSelector"]["matchLabels"].items() <= labels.items()
+
+
+@pytest.mark.parametrize("template", ["shared-nvl72-channel", "a" * 64])
+def test_fpm_multinode_mnnvl_claims_a_configured_compute_domain_template(template):
+    params = _tdep_params(4, 4)
+    params["K8sConfig"]["fpm_compute_domain_claim_template"] = template
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "example.com/clique"
+    artifacts = _render(params)
+    assert [document["kind"] for document in _k8s_documents(artifacts)] == ["LeaderWorkerSet"]
+    spec = _k8s_document(artifacts, "LeaderWorkerSet")["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
+    assert spec["resourceClaims"] == [{"name": "compute-domain-channel", "resourceClaimTemplateName": template}]
+    (term,) = spec["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert term["topologyKey"] == "example.com/clique"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("fpm_compute_domain_claim_template", "Bad_Name"),
+        ("fpm_compute_domain_claim_template", "a..b"),
+        ("fpm_nvlink_clique_label", "bad key"),
+        ("fpm_nvlink_clique_label", "a..b/clique"),
+        ("fpm_nvlink_clique_label", f"{'abc.' * 64}com/clique"),
+    ],
+)
+def test_fpm_rejects_invalid_placement_names(field, value):
+    params = _tdep_params(4, 2)
+    params["K8sConfig"][field] = value
+    with pytest.raises(ValueError, match=field):
+        _render(params)
+
+
+def test_fpm_single_node_validates_clique_label_without_adding_affinity():
+    params = _tdep_params(2, 2)
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "example.com/clique"
+    pod = _k8s_document(_render(params), "Pod")
+    assert "podAffinity" not in (pod["spec"].get("affinity") or {})
+
+    params["K8sConfig"]["fpm_nvlink_clique_label"] = "bad key"
+    with pytest.raises(ValueError, match="fpm_nvlink_clique_label"):
+        _render(params)
+
+
+@pytest.mark.parametrize(
+    ("override", "owned"),
+    [
+        (["--data-parallel-rank", "0"], "--data-parallel-rank"),
+        (["--data-parallel-external-lb"], "--data-parallel-external-lb"),
+        (["-dpn", "0"], "--data-parallel-rank"),
+        # argparse prefix abbreviations that vLLM's parser resolves (allow_abbrev).
+        (["--data-parallel-ran=0"], "--data-parallel-rank"),
+        (["--data_parallel_ext"], "--data-parallel-external-lb"),
+        # Topology sizes in any spelling: placement reads the resolved sizes before launch.
+        (["-dp", "1"], "--data-parallel-size"),
+        (["-dp=1"], "--data-parallel-size"),
+        (["--data-parallel-size", "1"], "--data-parallel-size"),
+        (["--data_parallel_si=1"], "--data-parallel-size"),
+        (["-tp", "4"], "--tensor-parallel-size"),
+        (["--tensor-parallel", "4"], "--tensor-parallel-size"),
+        (["-pp", "2"], "--pipeline-parallel-size"),
+        (["-pc", "2"], "--prefill-context-parallel-size"),
+        # Attached short-alias values.
+        (["-n4"], "--nnodes"),
+        (["-r1"], "--node-rank"),
+        (["-dp2"], "--data-parallel-size"),
+        (["-tp4"], "--tensor-parallel-size"),
+        (["-dpn0"], "--data-parallel-rank"),
+        # A vLLM config file can set any owned option.
+        (["--config", "engine.yaml"], "--config"),
+        (["--config=engine.yaml"], "--config"),
+        (["--conf", "engine.yaml"], "--config"),
+        # Dotted JSON fields of an owned option.
+        (["--master-addr.host=127.0.0.1"], "--master-addr"),
+        (["--data-parallel-address.host=127.0.0.1"], "--data-parallel-address"),
+        (["--data_parallel_rank.x", "0"], "--data-parallel-rank"),
+    ],
+)
+def test_fpm_node_spanning_tdep_rejects_user_rank_and_topology_overrides(override, owned):
+    # On TP8 x DP2 a user DP rank or size would give the headless followers another rank or DP world than the
+    # one that placement computed, so their TP workers join the wrong rank.
+    params = _tdep_params(8, 2)
+    params["params"]["agg"].setdefault("extra_cli_args", []).extend(override)
+
+    with pytest.raises(ValueError, match=f"owns orchestration option {owned};"):
+        _render(params)
+
+
+@pytest.mark.parametrize(
+    "argument", ["--data-parallel-backend=mp", "-dpb", "-dcp", "--enable-eplb", "-O3", "-1", "--config-format"]
+)
+def test_fpm_keeps_user_arguments_that_select_no_owned_option(argument):
+    params = _tdep_params(8, 2)
+    params["params"]["agg"].setdefault("extra_cli_args", []).append(argument)
+
+    command = shlex.split(
+        next(
+            line
+            for line in _render(params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
+            if line.startswith("engine_command=(")
+        )
+        .removeprefix("engine_command=(")
+        .removesuffix(")")
+    )
+    assert argument in command
+
+
+def test_fpm_node_local_tdep_rejects_an_attached_node_count():
+    # -n4 would set nnodes=4 on the two-node TP4 x DP2 worker.
+    params = _tdep_params(4, 2)
+    params["params"]["agg"].setdefault("extra_cli_args", []).append("-n4")
+
+    with pytest.raises(ValueError, match="owns orchestration option --nnodes;"):
+        _render(params)

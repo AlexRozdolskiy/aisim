@@ -540,6 +540,13 @@ label explicitly, while other clusters can supply their own scheduler settings
 through the same generic fields. Matching user-provided `results` or `dshm`
 volume-and-mount pairs are preserved instead of replaced.
 
+A multi-node GB200/MNNVL workload also reads these `K8sConfig` fields:
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `fpm_compute_domain_claim_template` | Unset | Name of the ResourceClaimTemplate of an existing ComputeDomain. Every Pod claims it, and the output has no `ComputeDomain` of its own. Unset keeps the generated per-worker `ComputeDomain`. |
+| `fpm_nvlink_clique_label` | Unset | Node label key of the NVLink clique, for example `nvidia.com/gpu.clique`. Every Pod gets a required pod affinity on it, so all Pods run in one clique. Unset adds no affinity. |
+
 The size and per-node GPU limit of `k8s_deploy.yaml` come from the resolved
 topology. GB200/MNNVL output also includes its `ComputeDomain` in the same YAML
 file. All forms contain the requested image, per-node GPU limit, preserved
@@ -551,11 +558,13 @@ complete resolved `python3 -m dynamo.vllm ...` command.
 `Workers.agg.gpus_per_worker` is the total GPU count for the one worker replica.
 When that topology exceeds `NodeConfig.num_gpus_per_node`, the generator emits
 the selected multinode workload and divides the GPU limit across its Pods. The
-total must divide evenly across the resolved node count, and `TP * PP * DP` must
-match it. Multinode DP must divide evenly across nodes and uses the `mp`
-data-parallel backend. Select `lws` for a cluster with LeaderWorkerSet, or
-`grove` for a cluster with Grove. The Collector exposes the same choice as
-`--fpm-orchestrator`.
+total must divide evenly across the resolved node count, and `TP * PP * DP * PCP`
+must match it. PCP is prefill context parallelism. Multinode DP uses the `mp`
+data-parallel backend. If each DP rank fits on one node, the DP size must divide
+evenly across the nodes. If a DP rank spans nodes, that rank must fill a whole
+number of nodes. For example, TP8 × DP2 uses four nodes with four GPUs each.
+Select `lws` for a cluster with LeaderWorkerSet, or `grove` for a cluster with
+Grove. The Collector exposes the same choice as `--fpm-orchestrator`.
 
 For a one-node engine launch, apply the Pod, wait for it to become ready, and
 stage both scripts in the same directory before invoking the launcher by path:
@@ -583,8 +592,15 @@ Multinode values passed to `--dump-config-to` must contain `{node_rank}`; the
 default is `/results/resolved-config-node{node_rank}.json`. This placeholder
 applies only to `--dump-config-to`, not to environment values or arbitrary CLI
 arguments. Callers must not pass Generator-owned orchestration options such as
-`--nnodes`, `--node-rank`, `--headless`, or `--data-parallel-size-local` in
-`extra_cli_args`. On multinode runs, leave `DYN_FPM_WORKER_ID` unset so the
+`--nnodes`, `--node-rank`, `--headless`, `--data-parallel-size-local` or
+`--data-parallel-rank`, or the topology sizes `--tensor-parallel-size`,
+`--pipeline-parallel-size`, `--data-parallel-size` and
+`--prefill-context-parallel-size`, in `extra_cli_args`. The Generator rejects
+every spelling that vLLM accepts for them: short aliases such as `-dp`, attached
+values such as `-n4`, dotted JSON fields such as `--master-addr.host=...`,
+underscores, and argparse prefix abbreviations such as `--data-parallel-ran`. It also rejects `--config`, because a vLLM config file
+can set any of these options.
+On multinode runs, leave `DYN_FPM_WORKER_ID` unset so the
 script derives `<FPM_RUN_ID>-node<N>`, unless the collector supplies a distinct
 value to each process.
 

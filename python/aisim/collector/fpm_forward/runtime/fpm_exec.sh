@@ -267,17 +267,24 @@ benchmark_path_for_dp_rank() {
   fi
 }
 
-# Headless followers (multinode, dp=1, rank>0) never write results: their
+# A data-parallel rank spans FPM_NODE_COUNT * local / dp nodes: one for DEP
+# and node-local TP x DP, more when its TP group crosses nodes (multinode TP
+# has dp=1 and spans every node). Only the first node of each rank hosts its
+# engine core. Headless followers (the other nodes) never write results: their
 # exit is classified against the leader's teardown instead of gated on files,
 # so the overwrite check below must not run for them — a stale per-rank file
 # on a follower volume must not fail the cell.
+fpm_nodes_per_dp_rank=$((FPM_NODE_COUNT * FPM_LOCAL_DATA_PARALLEL_SIZE / FPM_DATA_PARALLEL_SIZE))
+if (( fpm_nodes_per_dp_rank < 1 )); then
+  fpm_nodes_per_dp_rank=1
+fi
 fpm_is_follower=0
-if (( FPM_NODE_COUNT > 1 && FPM_DATA_PARALLEL_SIZE == 1 && FPM_NODE_RANK > 0 )); then
+if (( FPM_NODE_RANK % fpm_nodes_per_dp_rank != 0 )); then
   fpm_is_follower=1
 fi
 
 expected_results=()
-local_dp_start=$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))
+local_dp_start=$((FPM_NODE_RANK / fpm_nodes_per_dp_rank * FPM_LOCAL_DATA_PARALLEL_SIZE))
 local_dp_end=$((local_dp_start + FPM_LOCAL_DATA_PARALLEL_SIZE))
 if (( ! fpm_is_follower )); then
   for ((dp_rank=local_dp_start; dp_rank<local_dp_end; dp_rank++)); do
@@ -495,7 +502,8 @@ if (( fpm_is_follower )); then
   # Do NOT block on engine exit: the headless engine has been observed to
   # hang forever when the DP master vanishes (leader crash and normal
   # completion alike), burning the runner's whole exec budget. Actively
-  # probe the leader's etcd; once it stays gone, terminate the local engine
+  # probe node 0's etcd; it is shared by all ranks and stays up through
+  # the completion barrier. Once it stays gone, terminate the local engine
   # and classify by the same leader-teardown rule.
   leader_gone_probes=0
   while kill -0 "$engine_pid" 2>/dev/null; do
@@ -615,7 +623,9 @@ if (( FPM_NODE_COUNT > 1 && FPM_DATA_PARALLEL_SIZE > 1 )); then
   barrier_port=29511
   if (( FPM_NODE_RANK == 0 )); then
     barrier_timeout="${FPM_COMPLETION_BARRIER_TIMEOUT_SECONDS:-180}"
-    python3 - "$((FPM_NODE_COUNT - 1))" "$barrier_port" "$barrier_timeout" <<'PY'
+    # Followers of a node-spanning rank exit through the follower path above
+    # and never reach this barrier; wait only for the other ranks' leaders.
+    python3 - "$((FPM_NODE_COUNT / fpm_nodes_per_dp_rank - 1))" "$barrier_port" "$barrier_timeout" <<'PY'
 import socket
 import sys
 import time

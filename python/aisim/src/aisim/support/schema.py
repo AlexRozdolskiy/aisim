@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from aisim.config.common import PositiveFiniteFloat, PositiveStrictInt, StrictModel, load_yaml
+from aisim.fpm_contract import FPM_K8S_DNS_SUBDOMAIN, FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH, FPM_K8S_LABEL_KEY
 from aisim.fpm_profile import FpmModelProfile
 
 AGENTX_REFERENCE_CONTEXT = 256000
@@ -150,6 +151,20 @@ class SearchProfile(StrictModel):
     ] = "throughput"
     seed: int = Field(default=42, strict=True, ge=0)
 
+    def parallelism(self, model_kind: Literal["dense", "moe"]) -> dict[str, int]:
+        attention_data = self.attention_data_parallel or 1
+        moe_expert = self.moe_expert_parallel or 1
+        # An omitted MoE TP fills the attention width left by the selected EP.
+        default_moe_tensor = max(1, self.tensor_parallel * attention_data // moe_expert)
+        return {
+            "replicas": 1,
+            "tensor": self.tensor_parallel,
+            "pipeline": 1,
+            "attention_data": attention_data,
+            "moe_tensor": self.moe_tensor_parallel or (default_moe_tensor if model_kind == "moe" else 1),
+            "moe_expert": moe_expert,
+        }
+
 
 class CollectionSpec(StrictModel):
     """AISim runtime and capture limits for Dynamo's native grid generation."""
@@ -240,6 +255,20 @@ class FPMDeployment(StrictModel):
     model_cache: str | None = None
     transport: Literal["nvlink", "ib", "efa"] | None = None
     image_pull_secret: str | None = Field(default=None, pattern=rf"^{_DNS_SUBDOMAIN}$", max_length=253)
+    # ResourceClaimTemplate of an existing ComputeDomain for multi-node MNNVL workers; omitted keeps the
+    # ComputeDomain that the generated manifest owns.
+    compute_domain_claim_template: str | None = Field(
+        default=None, pattern=rf"^{FPM_K8S_DNS_SUBDOMAIN}$", max_length=FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
+    )
+    # Node label key of the NVLink clique that every pod of a multi-node MNNVL worker must share.
+    nvlink_clique_label: str | None = Field(default=None, pattern=rf"^{FPM_K8S_LABEL_KEY}$")
+
+    @field_validator("nvlink_clique_label")
+    @classmethod
+    def _clique_label_prefix(cls, value: str | None) -> str | None:
+        if value is not None and len(value.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH:
+            raise ValueError(f"Kubernetes label prefix must be at most {FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH} characters")
+        return value
 
     @field_validator("extra_env")
     @classmethod
@@ -270,7 +299,13 @@ class FPMDeployment(StrictModel):
         if self.executor == "slurm":
             incompatible = [
                 "--" + name.replace("_", "-")
-                for name in ("namespace", "model_cache", "image_pull_secret")
+                for name in (
+                    "namespace",
+                    "model_cache",
+                    "image_pull_secret",
+                    "compute_domain_claim_template",
+                    "nvlink_clique_label",
+                )
                 if getattr(self, name) is not None
             ]
             if incompatible:
@@ -432,16 +467,7 @@ class SupportRequest(StrictModel):
         return values
 
     def parallelism(self) -> dict[str, int]:
-        search = self.search
-        return {
-            "replicas": 1,
-            "tensor": search.tensor_parallel,
-            "pipeline": 1,
-            "attention_data": search.attention_data_parallel or 1,
-            "moe_tensor": search.moe_tensor_parallel
-            or (search.tensor_parallel if self.identity.model_kind == "moe" else 1),
-            "moe_expert": search.moe_expert_parallel or 1,
-        }
+        return self.search.parallelism(self.identity.model_kind)
 
     @property
     def worker_gpus(self) -> int:
@@ -455,7 +481,7 @@ class SupportRequest(StrictModel):
         if self.identity.model_kind == "dense":
             return "tp"
         if parallel["attention_data"] > 1:
-            return "dep"
+            return "dep" if parallel["tensor"] == 1 else "tdep"
         return "tep" if parallel["moe_expert"] > 1 else "pure_tp"
 
     def profile_deployment(self):
@@ -565,11 +591,14 @@ class SupportRequest(StrictModel):
         if self.identity.model_kind == "dense":
             valid = dp == mtp == ep == 1
         else:
-            valid = (
-                (dp == 1 and mtp == tp and ep == 1) or (tp == mtp == 1 and ep == dp) or (dp == mtp == 1 and ep == tp)
-            )
+            # Attention TP x DP with MoE EP across every rank (TDEP) generalizes DEP and TEP. vLLM does not combine
+            # MoE TP with EP, and attention DP with MoE TP remains outside the guided route.
+            valid = (dp == 1 and mtp == tp and ep == 1) or (mtp == 1 and ep == tp * dp)
         if not valid:
-            raise ValueError("onboarding requires a complete TP, DEP, or TEP topology; set the attention and MoE sizes")
+            raise ValueError(
+                "onboarding requires a complete TP, DEP, TEP or TDEP (attention TP x DP with MoE EP = TP * DP) "
+                "topology; set the attention and MoE sizes"
+            )
         if self.workload.input_tokens + self.workload.output_tokens > self.search.context_length:
             raise ValueError("search.context_length must cover the input and output tokens")
         if self.fpm_profile is not None:

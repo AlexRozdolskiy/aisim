@@ -38,6 +38,10 @@ _DEPLOYMENT_K8S_FIELDS = frozenset(
         "fpm_shared_memory_size",
         "fpm_resource_labels",
         "fpm_orchestrator",
+        # Multi-node MNNVL placement: claim an existing ComputeDomain's
+        # ResourceClaimTemplate, and the node label of one NVLink clique.
+        "fpm_compute_domain_claim_template",
+        "fpm_nvlink_clique_label",
         # Concrete engine environment entries; contract-variable names are
         # rejected at render time and collisions with Collector-owned values
         # fail closed in the runner.

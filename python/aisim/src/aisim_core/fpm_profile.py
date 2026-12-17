@@ -675,12 +675,12 @@ class FpmModelProfile(_ProfileModel):
         identities: dict[tuple, set[str | None]] = {}
         for deployment in self.deployments:
             tp = deployment.dp == 1 and deployment.moe_ep == 1 and deployment.moe_tp == deployment.tp
-            dep = deployment.tp == 1 and deployment.moe_tp == 1 and deployment.moe_ep == deployment.dp
-            tep = deployment.dp == 1 and deployment.moe_tp == 1 and deployment.moe_ep == deployment.tp
+            # Experts over every attention rank: DEP (TP=1), TEP (DP=1) and their TP x DP hybrid (TDEP).
+            expert_parallel = deployment.moe_tp == 1 and deployment.moe_ep == deployment.tp * deployment.dp
             dense_tp = deployment.dp == 1 and deployment.moe_ep == 1 and deployment.moe_tp in (1, deployment.tp)
-            if not (dense_tp if self.num_experts == 0 else tp or dep or tep):
+            if not (dense_tp if self.num_experts == 0 else tp or expert_parallel):
                 raise ValueError(
-                    "FPM profile requires dense TP or an MoE TP, DEP, or TEP topology with matching world sizes"
+                    "FPM profile requires dense TP or an MoE TP, DEP, TEP or TDEP topology with matching world sizes"
                 )
             identity = (
                 deployment.system,

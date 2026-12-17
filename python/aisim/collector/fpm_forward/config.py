@@ -84,7 +84,7 @@ def resolve_slurm_cpu_policy(
 FPM_KV_WARMUP_DEFAULTS = {"DYN_BENCH_KV_WARMUP": "on", "DYN_BENCH_PREFILL_REAL_SEED": "on"}
 
 PARALLEL_AXES = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
-PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp")
+PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp", "tdep")
 
 
 def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environment: bool = True) -> dict[str, Any]:
@@ -1069,7 +1069,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="+",
         choices=PARALLEL_PRESETS,
         default=None,
-        help="Typical deployment families: dense TP, MoE pure TP, TEP, or DEP.",
+        help=(
+            "Typical deployment families: dense TP, MoE pure TP, TEP, DEP, or TDEP (attention TP x DP with "
+            "MoE EP = TP * DP; select the split with --fpm-tp-sizes and --fpm-dp-sizes)."
+        ),
     )
     group.add_argument(
         "--fpm-parallel-axes",

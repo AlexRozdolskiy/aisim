@@ -133,6 +133,14 @@ inputs:
     required: false
   - key: K8sConfig.fpm_resource_labels
     required: false
+  # Multi-node MNNVL FPM workers: the ResourceClaimTemplate of an existing
+  # ComputeDomain to claim instead of the generated one, and an optional node
+  # label whose value every pod must share (one NVLink clique, for example
+  # nvidia.com/gpu.clique; unset keeps the default placement).
+  - key: K8sConfig.fpm_compute_domain_claim_template
+    required: false
+  - key: K8sConfig.fpm_nvlink_clique_label
+    required: false
   # Multi-node FPM resource orchestrator. "lws" preserves the historical
   # output; "grove" emits a PodCliqueSet. Single-node FPM always emits a Pod.
   - key: K8sConfig.fpm_orchestrator

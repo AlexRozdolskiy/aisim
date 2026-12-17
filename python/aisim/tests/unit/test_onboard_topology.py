@@ -1120,7 +1120,7 @@ def test_topology_correction_cannot_publish_duplicate_configurations(monkeypatch
             ],
             "duplicate resolved",
         ),
-        ([{"tensor_parallel": 2, "attention_data_parallel": 2}], "complete TP, DEP, or TEP"),
+        ([{"tensor_parallel": 2, "attention_data_parallel": 2}], "complete TP, DEP, TEP or TDEP"),
         ([{"tensor_parallel": 1, 7: "invalid", "unknown": 3}], "field names must be strings"),
     ],
 )
