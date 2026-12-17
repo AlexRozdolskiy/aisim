@@ -845,6 +845,71 @@ def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapsho
     assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
+@pytest.mark.parametrize(
+    ("fitted", "saved", "other"),
+    [
+        ("prefill", "0.30.0", "ordinary"),
+        ("decode", "0.30.0", "ordinary"),
+        ("decode", "previous", "ordinary"),
+        ("decode", "unknown", "ordinary"),
+        ("decode", "0.30.0", "unavailable"),
+        ("decode", "0.30.0", "conflict"),
+    ],
+)
+def test_predict_omitted_pd_version_checks_snapshot_before_catalog(
+    tmp_path, synthetic_alias_data, fitted, saved, other
+):
+    root = synthetic_alias_data
+    raw = _request(None, mode="disaggregated")
+    engine = raw["engine"]
+    engine.update(backend="vllm", systems_paths=[str(root)])
+    for role, worker in engine["workers"].items():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+        if role != fitted and other != "conflict":
+            continue
+        model = _planner(
+            role,
+            kinds=(role,),
+            system=_SYSTEM,
+            backend_version=saved if role == fitted else "0.32.0",
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+        )
+        snapshot = _moved(model, tmp_path, role, include_perf_db=False)
+        worker["timing"] = {
+            "systems_paths": [str(root)],
+            "estimation_mode": "fpm_regression",
+            "fallback_policy": "deny",
+            "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+        }
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    config = CorePredictionConfig.model_validate(prediction)
+    if other == "conflict":
+        with pytest.raises(ValueError, match="common backend_version.*0.30.0.*0.32.0"):
+            prediction_to_replay_spec(config)
+        return
+    if other == "unavailable":
+        # The policy still advertises previous, but the ordinary peer has no data for it.
+        for family in ("gemm", "attention"):
+            shutil.rmtree(root / f"data/{_SYSTEM}/{family}/vllm/0.30.0")
+        with pytest.raises(ValueError, match="no timing data.*0.30.0"):
+            prediction_to_replay_spec(config)
+        return
+
+    expected = "0.32.0" if saved == "unknown" else "0.30.0"
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    assert deployment.backend_version == expected
+    assert getattr(deployment, f"{fitted}_engine_args")["timing_model"]["config"]["backend_version"] == saved
+    omitted = _replay(config)
+    engine["backend_version"] = expected
+    literal = _replay(prediction)
+    assert omitted.metrics["completed_requests"] == literal.metrics["completed_requests"] == 8
+    assert omitted.metrics["mean_ttft_ms"] == literal.metrics["mean_ttft_ms"]
+
+
 def test_inferred_version_cannot_supply_an_omitted_engine_setting(planner_snapshots):
     from aisim_core.ais_perf_model import AisPerfModelError
 

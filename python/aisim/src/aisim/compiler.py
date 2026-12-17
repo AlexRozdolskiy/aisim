@@ -172,18 +172,26 @@ def prediction_to_replay_spec(
 
 
 def _pin_estimator_version_aliases(
-    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, *, sized_version: str | None = None
+    deployment: BackendDeploymentSpec,
+    engine: EnginePredictionConfig,
+    *,
+    sized_version: str | None = None,
+    snapshot_default: str | None = None,
 ) -> BackendDeploymentSpec:
     alias = deployment.backend_version in {"current", "previous", "next"}
-    if not alias:
+    if not alias and snapshot_default is None:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
+
+    from .sweeper.state_snapshot import state_snapshot_reference
 
     updates = {}
     metadata = dict(deployment.performance_model_metadata)
     # A policy promotion after sizing must not relabel blocks from the old
     # release. Fixed-only timing can retain it; ordinary timing must agree.
     versions = {sized_version} if sized_version not in (None, "current", "previous", "next") else set()
+    if snapshot_default is not None:
+        versions.add(snapshot_default)
     unversioned = []
     for role, field in (
         ("aggregated", "agg_engine_args"),
@@ -195,6 +203,10 @@ def _pin_estimator_version_aliases(
         if timing.get("provider") != "aic" or "estimation_mode" not in timing.get("config", {}):
             continue
         config = dict(timing["config"])
+        # For an omitted version, only the ordinary peer needs selection.
+        # Snapshot restoration must retain the exact saved spelling.
+        if snapshot_default is not None and state_snapshot_reference(config):
+            continue
         memory = {
             name: config.pop(name)
             for name in (
@@ -404,12 +416,26 @@ def _deployment(
                     f"pipeline parallelism on {role} requires an AIC timing model, not {worker.timing.type!r} timing"
                 )
     resolve_role_versions = False
+    snapshot_default = None
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        if engine.backend_version is None:
+            # A known snapshot release constrains the whole deployment before
+            # catalog defaults or capacity estimates can choose another one.
+            saved = {
+                version
+                for role, worker in zip(("prefill", "decode"), workers, strict=True)
+                if worker is not None and (version := _snapshot_alias_version(engine, worker, role)) is not None
+            }
+            if len(saved) > 1:
+                raise ValueError(f"P/D snapshots require one common backend_version, got {sorted(saved)}")
+            if saved:
+                snapshot_default = saved.pop()
+                engine = engine.model_copy(update={"backend_version": snapshot_default})
         resolve_role_versions = engine.backend_version is None and any(
             worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
             for worker in workers
@@ -466,6 +492,7 @@ def _deployment(
             deployment,
             engine,
             sized_version=geometry_version() if geometry_version.cache_info().currsize else None,
+            snapshot_default=snapshot_default,
         )
 
     common: dict[str, Any] = {
@@ -545,7 +572,7 @@ def _deployment(
                 "prefill",
                 transfer_bytes_per_token=transfer_bytes_per_token,
                 vision=vision,
-                version_inferred=resolve_role_versions,
+                version_inferred=resolve_role_versions or snapshot_default is not None,
                 geometry_version=geometry_version,
             ),
             decode_engine_args=_worker_engine_args(
@@ -553,7 +580,7 @@ def _deployment(
                 decode,
                 "decode",
                 transfer_bytes_per_token=transfer_bytes_per_token,
-                version_inferred=resolve_role_versions,
+                version_inferred=resolve_role_versions or snapshot_default is not None,
                 geometry_version=geometry_version,
             ),
             num_prefill_workers=prefill.parallelism.replicas,
@@ -916,29 +943,6 @@ def _roles_with_afd_deployment(engine, *, workload):
             # A fitted snapshot can validate its alias without operation
             # tables. Resolve the A/F pools independently and compare below.
             snapshot_version = _snapshot_alias_version(engine, worker, role)
-            if engine.backend_version is None and worker.timing.type == "default":
-                from .sweeper.state_snapshot import saved_snapshot_config
-
-                controls = worker.timing.estimator_config
-                saved_version = saved_snapshot_config(
-                    controls if controls is not None else engine.estimator_config
-                ).get("backend_version")
-                if saved_version not in (None, UNKNOWN_IDENTITY):
-                    # Restoring with None would violate the pinned identity.
-                    # First resolve the pools' default, then compare and restore
-                    # below with that literal release.
-                    if saved_version in {"current", "previous", "next"}:
-                        from .sweeper.state_snapshot import resolve_hardware_version_alias
-
-                        snapshot_version = resolve_hardware_version_alias(
-                            saved_version,
-                            system=worker.hardware or engine.hardware,
-                            backend=engine.backend,
-                            roots=worker.timing.systems_paths or engine.systems_paths,
-                            role=role,
-                        )
-                    else:
-                        snapshot_version = saved_version
             if (
                 snapshot_version is None
                 and worker.timing.type == "default"
@@ -1776,15 +1780,25 @@ def _kv_geometry_controls(engine, worker) -> dict[str, str | None]:
 
 def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> str | None:
     """Validate a known snapshot release without requiring local operation tables."""
-    if engine.backend_version not in {"current", "previous", "next"} or worker.timing.type != "default":
+    if engine.backend_version not in {None, "current", "previous", "next"} or worker.timing.type != "default":
         return None
-    from .sweeper.state_snapshot import resolve_snapshot_version, saved_snapshot_config
+    from .sweeper.state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version, saved_snapshot_config
 
     timing = worker.timing
     controls = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
     saved = saved_snapshot_config(controls).get("backend_version")
     if saved in (None, UNKNOWN_IDENTITY, engine.backend_version):
         return None
+    if engine.backend_version is None:
+        if saved not in {"current", "previous", "next"}:
+            return saved
+        return resolve_hardware_version_alias(
+            saved,
+            system=worker.hardware or engine.hardware,
+            backend=engine.backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
     return resolve_snapshot_version(
         engine.backend_version,
         saved,

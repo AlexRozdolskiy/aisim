@@ -1450,9 +1450,13 @@ warning then says to remove the old field; see
 - **Snapshot entries in `predict`.** The entry only re-spells the per-worker
   field. Write out every saved estimator control. For a known saved release,
   set `engine.backend_version` to that release or an alias such as `previous`
-  that resolves to it on the worker's hardware. If the `ais_perf_model` entry
-  also sets `backend_version`, it must use the exact spelling from
-  `engine.backend_version`. `recommend` takes omitted values from the snapshot.
+  that resolves to it on the worker's hardware. In a disaggregated prediction
+  without AFD, omitting `engine.backend_version` selects the known snapshot
+  release before catalog defaults. Both snapshots must agree if both know a
+  release, and a worker using ordinary timing must support that release.
+  An `ais_perf_model` entry may repeat `backend_version` only when the engine
+  sets it explicitly, using the same spelling. `recommend` takes omitted
+  values from the snapshot.
 - **Identity keys in `recommend`.** Only the keys in the table above can be
   checked. Every other identity key is an error.
 - **Generated files.** Candidate files written by `recommend`
