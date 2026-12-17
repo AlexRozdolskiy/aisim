@@ -6813,6 +6813,31 @@ mod tests {
     }
 
     #[test]
+    fn grouped_vllm_035_nixl_uses_the_manager_prefix_policy() {
+        let cache = json!({"allocated_cache_bytes":1024,"num_blocks":4,"groups":[
+            {"kind":"attention","block_size_tokens":16,"layer_names":["attention"],"manager_prefix_cacheable":true},
+            {"kind":"state","block_size_tokens":4,"layer_names":["ring"],"manager_prefix_cacheable":false,
+                "state":{"blocks_per_request":1}}
+        ]});
+        let mut identity = NixlIdentity::default();
+        identity.worker_groups(&cache, Some("0.35.0")).unwrap();
+        let mut selected = json!([
+            {"kind":"attention","block_size_tokens":16,"num_layers":1,"page_size_bytes":256,"prefix_cacheable":true},
+            {"kind":"state","block_size_tokens":4,"num_layers":1,"page_size_bytes":256,"prefix_cacheable":false,
+                "blocks_per_request":1}
+        ]);
+        identity.selected_groups(&selected).unwrap();
+        selected[1]["prefix_cacheable"] = json!(true);
+        assert!(
+            identity
+                .selected_groups(&selected)
+                .unwrap_err()
+                .to_string()
+                .contains("prefix_cacheable")
+        );
+    }
+
+    #[test]
     fn selected_groups_preserve_observed_geometry_and_allow_unmeasured_transfer_bytes() {
         let group =
             json!({"kind":"attention","num_layers":1,"block_size_tokens":64,"page_size_bytes":256});

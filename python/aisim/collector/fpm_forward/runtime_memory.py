@@ -876,8 +876,8 @@ def _normalized_groups(
         # A spec takes part in prefix caching unless its class says otherwise, and a uniform group takes part only when
         # every inner spec does (kv_cache_interface.py:236-239, :1305-1307). Of the classes of SPEC_KINDS, the ring
         # never takes part (:998-1000), and a SlidingWindowMLASpec takes part unless it replays a bounded window
-        # (:1027-1029), which no record holds, so the marker of such a group stays out. Only a vLLM 0.33.0 record
-        # gets the marker.
+        # (:1027-1029), which no record holds, so the marker of such a group stays out on 0.33.0.
+        # The 0.35.0 record takes the marker from the manager policy.
         if hybrid and backend_version == GROUPED_CACHE_RELEASE:
             normalized["prefix_cacheable"] = group["manager_prefix_cacheable"]
         elif hybrid and _SPEC_MODULE + "SlidingWindowMLASpec" not in spec_classes:

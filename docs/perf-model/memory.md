@@ -330,18 +330,18 @@ Grouped prefix caching needs `enable_prefix_caching: true` and
 `hash_block_size_tokens`, and a prefix-cacheable `state` group also needs
 `mamba_cache_mode: align`. Replay then hashes prompts in blocks of
 `hash_block_size_tokens`. Grouped prefix caching is modeled for vLLM 0.31.0,
-0.32.0 and 0.33.0, and the version of the evidence, `runtime_framework_version`
-below, must equal the deployment's `backend_version`. So the plan of a profile
+0.32.0, 0.33.0 and 0.35.0. The evidence version,
+`runtime_framework_version`, must equal the deployment's `backend_version`. So the plan of a profile
 that records vLLM 0.33.0 evidence under the label `0.33.0` can replay with
 prefix caching, and a configuration that turns prefix caching on for such evidence
 under another label is refused. [Grouped caches](../replay/engine/kv-cache.md#other-cache-modes)
 also gives the case of a dataset label that differs from the probed vLLM
-version and of a profile imported before that field existed. For a linear profile, the simulated deployment decides prefix
-caching. The vLLM 0.33.0 runtime
-probe fills these fields from the prefill phase of an aggregated or prefill
+version and of a profile imported before that field existed. For a linear
+profile, the simulated deployment decides prefix caching. The vLLM 0.33.0 and
+0.35.0 runtime probes fill these fields from the prefill phase of an aggregated or prefill
 role. A decode role takes them from its decode phase.
 
-The import of a vLLM 0.33.0 runtime probe record also writes
+Import of a vLLM 0.33.0 or 0.35.0 grouped runtime probe record also writes
 `runtime_framework_version`: the version of the runtime that observed the cache
 groups and the prefix-caching settings, such as `0.33.0`. It is optional,
 nonempty text, and an absent field is left out of the serialized record. It
@@ -404,21 +404,23 @@ import. A profile imported before these fields existed has neither of them, and
 an absent field is left out of the serialized group. Replay with prefix
 caching off does not read them. Sizing reads only `prefill_checkpoint_blocks`,
 and only for the peak bound of a prefix-cacheable `state` group in `align`
-mode. Grouped prefix caching on vLLM 0.32.0
-and 0.33.0 reads them for a prefix-cacheable `state` group, and on vLLM 0.31.0 it refuses
+mode. Grouped prefix caching on vLLM 0.32.0, 0.33.0 and 0.35.0 reads them
+for a prefix-cacheable `state` group, and on vLLM 0.31.0 it refuses
 a positive `prefill_checkpoint_blocks`. On every modeled version it refuses a
 positive `prefill_checkpoint_blocks` on a `state` group with
 `prefix_cacheable: false`.
 
 - `prefill_checkpoint_blocks` is the number of prefill checkpoint blocks of a
-  Mamba spec: 0 or 1. Only a `state` group can have it. A vLLM 0.33.0 import
-  writes it for every Mamba group. It refuses a record with another count.
+  Mamba spec: 0 or 1. Only a `state` group can have it. Import writes it for
+  every Mamba group in a vLLM 0.33.0 or 0.35.0 grouped record. It refuses a
+  record with another count.
   In `align` mode, vLLM's startup sizing counts these blocks as `c` in
   `2 + k + c`.
 - `prefill_checkpoint_alignment` is the token alignment of that checkpoint. It
-  must be positive, and it needs `prefill_checkpoint_blocks` of 1. A vLLM
-  0.33.0 import writes it for a Mamba group with one checkpoint block. It
-  refuses a record whose alignment does not match the count. In vLLM
+  must be positive, and it needs `prefill_checkpoint_blocks` of 1. Import
+  writes it for a Mamba group with one checkpoint block in a vLLM 0.33.0 or
+  0.35.0 grouped record. It refuses a record whose alignment does not match
+  the count. In vLLM
   0.33.0, a GLM-5.3-Flash KDA layer that prefills with FlashKDA has one
   checkpoint block with an alignment of 16 tokens. With the Triton kernel it
   has no checkpoint block and no alignment. See vLLM v0.33.0
@@ -449,6 +451,8 @@ for the transfer bytes of each of these groups.
   [`:1027-1029`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py#L1027-L1029)
   and
   [`:1305-1307`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py#L1305-L1307).
+  On vLLM 0.35.0, import takes the value from the observed manager policy
+  for each group.
 - `transfer_bytes_per_block` is the bytes that vLLM's P/D connector (NIXL)
   reads for one block of the group in a transfer on one TP rank, for the vLLM
   version of the deployment. It is positive and at most 2^53, and it can be
@@ -457,7 +461,10 @@ for the transfer bytes of each of these groups.
   for a group whose transfer size has been measured or identified by other
   evidence for that group. The import of a vLLM 0.33.0 probe record writes it
   only from a probe phase with prefix caching and only for the measured cache
-  shape, which the paragraphs below describe.
+  shape, which the paragraphs below describe. For vLLM 0.35.0, import
+  writes the field from a phase with prefix caching and validated contiguous
+  layer pages in whole block rows. Other layouts, such as split kernel rows,
+  leave the field unset. See the [vLLM 0.35.0 source notes](../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.35.0.md).
 
   To measure the full-attention value and the combined transfer size of the
   other groups, send two prompts of different length through a P/D pair, one at
@@ -678,15 +685,15 @@ keep their budget calculation and serialized shape.
 
 Grouped native execution supports aggregated and P/D vLLM, PP1/CP1, HBM-only
 cache and non-speculative decoding, cold or with prefix caching. Grouped prefix caching
-follows the rules of vLLM 0.31.0, 0.32.0 and 0.33.0. It needs a profile deployment whose
+supports vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0. It needs a profile deployment whose
 `backend_version` is one of these versions, with prefix-caching evidence and
 equal `page_size_bytes` across groups, whose recorded evidence version, when
 present, is that version too. The probe import takes prefix-caching evidence
-only from a vLLM 0.33.0 record and records that version, so the plan of a
-profile from the runtime probe with the label `0.33.0` replays with prefix
-caching when it meets the conditions. [Replay KV cache](../replay/engine/kv-cache.md#other-cache-modes)
+from a vLLM 0.33.0 or 0.35.0 grouped record and records that version. A profile
+with a matching label can plan replay with prefix caching when it meets the
+conditions. [Replay KV cache](../replay/engine/kv-cache.md#other-cache-modes)
 gives the case of a profile imported before the version was recorded.
-Grouped P/D supports vLLM 0.31.0, 0.32.0 and 0.33.0. The prefill and decode
+Grouped P/D supports vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0. The prefill and decode
 deployments must use the same tensor parallelism and identical groups. Every
 group must supply `prefix_cacheable` and `transfer_bytes_per_block` for the
 selected vLLM version.
@@ -726,9 +733,9 @@ With prefix caching on, replay keeps the blocks of all groups in one block pool:
   layout name that starts with `B` is block-outermost.
 - A native rank with `kv_cache_groups` and `enable_prefix_caching` also needs
   `prefix_match_unit` (the profile's `hash_block_size_tokens`), `vllm_version`
-  (`0.31.0`, `0.32.0` or `0.33.0`) and `max_model_len`. Prediction and
-  recommendation set all three. With `vllm_version` `0.33.0`, the rank's
-  `prefill_schedule_interval` is 1. Every `state` group needs a `blocks_per_request` of 1.
+  (`0.31.0`, `0.32.0`, `0.33.0` or `0.35.0`) and `max_model_len`. Prediction and
+  recommendation set all three. With `vllm_version` `0.33.0` or `0.35.0`,
+  the rank's `prefill_schedule_interval` is 1. Every `state` group needs a `blocks_per_request` of 1.
 - The pool must hold the blocks of one request of `max_model_len` tokens, as
   vLLM's startup check counts them. That is
   `ceil(max_model_len / block_size_tokens)` blocks for full attention. For a

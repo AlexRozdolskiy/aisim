@@ -410,9 +410,8 @@ def _validate_record(
     if version == GROUPED_CACHE_RELEASE and not runtime_memory._hybrid_evidence(record.get("cache")):
         raise ValueError("vLLM 0.35.0 requires grouped probe evidence")
     if runtime_memory._hybrid_evidence(record.get("cache")) and version not in HYBRID_EVIDENCE_VERSIONS:
-        raise ValueError(
-            f"hybrid cache evidence requires vLLM {HYBRID_EVIDENCE_VERSION}; the record names vLLM {version}"
-        )
+        supported = " or ".join(HYBRID_EVIDENCE_VERSIONS)
+        raise ValueError(f"hybrid cache evidence requires vLLM {supported}; the record names vLLM {version}")
     if record.get("unresolved_fields") != [] or record.get("error"):
         raise ValueError(
             f"runtime observation has unresolved fields: {record.get('unresolved_fields')}: {record.get('error')}"
@@ -1658,11 +1657,10 @@ def _layer_strided_allocations(
 
 
 def _prefix_caching_settings(cache: dict[str, Any], *, scheduler: bool, hybrid: bool) -> dict[str, Any] | None:
-    """The prefix-caching settings that one vLLM 0.33.0 process recorded; None for other records.
+    """The prefix-caching settings from one process of a grouped vLLM 0.33.0 or 0.35.0 probe.
 
-    vLLM 0.27.0 and 0.28.0 records have no ``prefix_caching`` key. A campaign-local adapter can add one;
-    the import reads it only when ``hybrid`` says that the phase holds vLLM 0.33.0 records. The scheduler
-    adds its block size and hash block size (core/sched/scheduler.py:218, :348-350).
+    Return None when the phase has no grouped evidence or the record lacks the settings. The scheduler
+    also records its block size and hash block size (vLLM 0.33.0 core/sched/scheduler.py:218, :348-350).
     """
     if not hybrid or "prefix_caching" not in cache:
         return None
@@ -1823,9 +1821,9 @@ def _phase_prefix_caching(
 ) -> dict[str, Any] | None:
     """The prefix-caching evidence of one phase, on which every rank of the phase agrees.
 
-    The hash block size comes from the scheduler. Every MambaSpec takes the mode of its cache
-    config (mamba/abstract.py:83), so each Mamba state group reports the phase's mode. A vLLM
-    0.33.0 record always carries the evidence. Every other record gives None.
+    The scheduler records the hash block size. Each Mamba state group reports the phase's mode.
+    The vLLM 0.33.0 and 0.35.0 grouped probes carry this evidence. Without grouped evidence, return None.
+    In vLLM 0.33.0, every MambaSpec takes the mode from its cache config (mamba/abstract.py:83).
     """
     label = f"{phase} prefix-caching settings across ranks"
     hybrid = any(runtime_memory._hybrid_evidence(record["cache"]) for record in workers.values())

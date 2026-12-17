@@ -3956,12 +3956,10 @@ def _import_diagnostics(path, launches):
 @pytest.mark.parametrize("version", ["0.33.1", "0.28.0"])
 @pytest.mark.parametrize("layout", ["mamba_hybrid", "glm_tp4"])
 def test_import_refuses_hybrid_evidence_of_another_vllm_version(tmp_path, layout, version):
-    # The vLLM 0.33.0 records of _v033_records under a campaign-local bundle that pins another version. The bundled
-    # observer writes hybrid evidence only for vLLM 0.33.0 (runtime/instrumentation/observer.py _runtime), but a
-    # campaign-local bundle ships its own observer code.
+    # A campaign-local bundle can emit hybrid evidence on a release outside the grouped probe contract.
     path, launches = observation_fixture(tmp_path, layout=layout, version=version)
     diagnostics = " ".join(_import_diagnostics(path, launches))
-    assert f"hybrid cache evidence requires vLLM 0.33.0; the record names vLLM {version}" in diagnostics
+    assert f"hybrid cache evidence requires vLLM 0.33.0 or 0.35.0; the record names vLLM {version}" in diagnostics
 
 
 def test_import_keeps_plain_records_of_a_patch_release(tmp_path):

@@ -1357,23 +1357,23 @@ full-state scratch count.
   runtime memory records `runtime_framework_version`, the vLLM version of its
   evidence, that version equals the `backend_version`. A set
   `prefix_match_unit` equals `hash_block_size_tokens`. For GLM-5.3-Flash, the
-  hash block and `max_batched_tokens` are multiples of 4. On vLLM 0.33.0,
-  `scheduler.prefill_schedule_interval` is 1. vLLM 0.33.0 holds prefills at
+  hash block and `max_batched_tokens` are multiples of 4. On vLLM 0.33.0 and 0.35.0,
+  `scheduler.prefill_schedule_interval` is 1. These releases hold prefills at
   attention DP size 1 too, and replay does not model that; see
   [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
   A recommendation and an onboarding plan run with 1. A prediction or a native
   rank that you write by hand and that sets another value is refused.
 
-  The runtime probe import takes prefix-caching evidence only from a vLLM
-  0.33.0 record, and it records that version as
+  The runtime probe import takes prefix-caching evidence from vLLM
+  0.33.0 and 0.35.0 grouped records. It records the source version as
   `runtime_memory.runtime_framework_version`. `aisim onboard plan` and
   `aisim onboard finalize` test the vLLM version of the evidence: that field,
   else the request's `runtime_framework_version`, else the `backend_version`.
   They turn prefix caching on only when that version has grouped rules and
   equals the `backend_version`. So the plan of a profile from the runtime
-  probe with the label `0.33.0` sets `prefix_caching: true` when the profile
-  meets the conditions above, also when `onboard init --fpm-profile` reuses
-  the profile. Under another label the plan sets `prefix_caching: false`.
+  probe with the matching version label sets `prefix_caching: true` when the
+  profile meets the conditions above. The same rule applies when
+  `onboard init --fpm-profile` reuses the profile. Under another label the plan sets `prefix_caching: false`.
   A plan that sets `prefix_caching: false` for a grouped profile records the
   reason in `fpm.prefix_caching_reason` of `support-plan.json`. When the probe
   ran with prefix caching, these commands also print that text. For such a
@@ -1418,7 +1418,7 @@ full-state scratch count.
   conditions, and native replay applies the rules of the label to that
   evidence, after the startup checks below. That use is not modeled. A
   hand-made profile of `backend_version`
-  0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence, without a recorded
+  0.31.0, 0.32.0, 0.33.0 or 0.35.0 with prefix-caching evidence, without a recorded
   version or with that version, can turn grouped prefix caching on, also in
   its plan.
 
@@ -1430,14 +1430,14 @@ full-state scratch count.
   the machine's unsigned integer size. The rank has at most 65,536 cache
   groups, the groups with `prefix_cacheable: false` included. On
   vLLM 0.31.0 no prefix-cacheable state group has a positive
-  `prefill_checkpoint_blocks`. On vLLM 0.32.0 and 0.33.0, which replay checks
-  the same way, every prefix-cacheable state group records
-  `prefill_checkpoint_blocks`, and all of them record one count, 0 or 1. With
+  `prefill_checkpoint_blocks`. On vLLM 0.32.0, 0.33.0 and 0.35.0, every
+  prefix-cacheable state group records `prefill_checkpoint_blocks`, and all
+  of them record one count, 0 or 1. With
   a count of 1 they record one `prefill_checkpoint_alignment`, and each of
   them has the smallest block of the prefix-cacheable groups. With a count of
   0 no group has an alignment. On
-  vLLM 0.33.0 `prefill_schedule_interval` is 1. On every modeled version no
-  `state` group with `prefix_cacheable: false` has a positive
+  vLLM 0.33.0 and 0.35.0, `prefill_schedule_interval` is 1. On every modeled
+  version, no `state` group with `prefix_cacheable: false` has a positive
   `prefill_checkpoint_blocks`. `max_model_len` is set, and the pool holds one prompt of
   `max_model_len` plus the state blocks of one request. `preemption_mode` is
   `lifo`, the default, which is vLLM's order: it preempts the last running
@@ -1476,6 +1476,13 @@ full-state scratch count.
   use. Requests are text requests without a LoRA adapter. Replay has no gate
   for these assumptions, and a deployment that differs in one of them is not
   modeled.
+
+  A warm vLLM 0.35.0 Mamba probe uses dense checkpoint retention
+  (`prefix_cache_retention_interval=None`). Import refuses the release's
+  default sparse retention (`0`) for warm Mamba. It binds cacheability to the
+  observed manager policy. Full-attention groups participate, and circular-buffer
+  groups do not. The [vLLM 0.35.0 source notes](../../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.35.0.md)
+  give the supported policies and layouts.
 
   Replay then follows the rules of the vLLM version in
   `engine.backend_version`. For the cases that replay models, vLLM 0.33.0 has
@@ -1781,9 +1788,10 @@ full-state scratch count.
   [v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L185-L202)
   and [v0.33.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L186-L203).
   A missing initialized model dtype in an older worker leaves that comparison unresolved.
-  `engine.backend_version` must be `0.31.0`, `0.32.0` or `0.33.0`. On
-  `0.33.0`, a prefill or decode rank refuses a `scheduler.prefill_schedule_interval` above 1, with prefix caching
-  on or off, also with `attention_data` above 1. See
+  `engine.backend_version` must be `0.31.0`, `0.32.0`, `0.33.0` or `0.35.0`. On
+  `0.33.0` and `0.35.0`, a prefill or decode rank refuses
+  `scheduler.prefill_schedule_interval` above 1, with prefix caching on or off.
+  The rule applies when `attention_data` is above 1 too. See
   [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
   Every group must declare `prefix_cacheable` and
   `transfer_bytes_per_block`. A rank with prefix caching off compares the

@@ -727,7 +727,7 @@ remaining trace. The supplied file is replayed completely. See
 This does not qualify grouped-cache P/D handoff or full multimodal execution.
 Independent prefill/decode plans must be composed separately where Replay
 supports their memory/transfer semantics. For grouped caches, Replay supports
-P/D for a profile of vLLM 0.31.0, 0.32.0 or 0.33.0 whose groups all state
+P/D for a profile of vLLM 0.31.0, 0.32.0, 0.33.0 or 0.35.0 whose groups all state
 `prefix_cacheable` and `transfer_bytes_per_block`. Use evidence for each group
 on the selected vLLM version. For GLM-5.3-Flash on vLLM 0.31.0 and 0.32.0,
 NIXL counters measured total transfer bytes per request across four TP ranks.

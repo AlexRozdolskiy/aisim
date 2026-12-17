@@ -3293,6 +3293,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn grouped_vllm_035_roster_binds_raw_manager_and_layer_specs() {
+        let specs = json!({"a":{"block_size":16,"spec_type":"AttentionSpec",
+            "page_size_bytes":64,"dtype":"float16","cache_role":"DEFAULT"}});
+        let group = json!({"manager_type":"FullAttentionManager","manager_prefix_cacheable":true,
+            "layer_names":["a"],"block_size_tokens":16,"layer_specs":specs});
+        let mut raw = group.clone();
+        raw["block_size"] = raw
+            .as_object_mut()
+            .unwrap()
+            .remove("block_size_tokens")
+            .unwrap();
+        let record = json!({"schema_version":INDEXED_SCHEMA,"runtime":{"version":"0.35.0"},
+            "cache":{"num_blocks":8},"raw_cache_config":{"num_blocks":8,"groups":[raw]}});
+        let groups = [group];
+        check_raw_groups(&record, &groups, false).unwrap();
+        for (field, value) in [
+            ("manager_prefix_cacheable", json!(false)),
+            ("manager_type", json!("CircularBufferManager")),
+            ("layer_specs/a/page_size_bytes", json!(32)),
+        ] {
+            let mut changed = record.clone();
+            *changed
+                .pointer_mut(&format!("/raw_cache_config/groups/0/{field}"))
+                .unwrap() = value;
+            assert!(
+                check_raw_groups(&changed, &groups, false).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn stock_cache_normalizer_recognizes_current_and_archived_observers() {
         let binding = |sha: &str| json!({"instrumentation_binding": {"imports": {"fpm_memory_observer": {"sha256": sha}}}});
         // Both revisions implement the 0.33.0 probe's strict raw-spec comparison.

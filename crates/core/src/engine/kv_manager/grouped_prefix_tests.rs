@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rule and coordinator cases of the grouped prefix cache, with the vLLM
-//! 0.31.0, 0.32.0 and 0.33.0 literals re-derived from the pinned trees, the
+//! Rule and coordinator cases of the grouped prefix cache. The historical
+//! 0.31.0, 0.32.0 and 0.33.0 fixture literals come from the pinned trees, the
 //! 0.33.0 ones at `4ba787ec9959e566d3b587a796dff07673324da5`. Some cases are
 //! ported from the vLLM tests at `db9527a46873454610df6dbedf79a36d6bf1a7f6` and
 //! `5df63a7203cdb9328d824a27b682e77c7b9928be`. Copyright contributors to the
@@ -79,10 +79,10 @@ fn state(name: &str, block: u32, cacheable: bool, checkpoint: bool) -> FpmCacheG
 /// probe records (fixture `glm53flash_vllm_0330_probe`): MLA attention and
 /// four KDA `MambaSpec` states with 2,176-token blocks, and a 4-token
 /// `CircularBufferSpec` ring. The tests use them as hand-made profiles of
-/// vLLM 0.31.0, 0.32.0 and 0.33.0, the versions that the rule table holds. The
-/// helper lists them as MLA, ring, KDA. The record lists the four Mamba
-/// groups first, then MLA, then the ring. With `checkpoint`, G2 to G5
-/// carry `prefill_checkpoint_blocks: Some(1)` and alignment 16.
+/// vLLM 0.31.0, 0.32.0 and 0.33.0. The helper lists them as MLA, ring, KDA.
+/// The record lists the four Mamba groups first, then MLA, then the ring.
+/// With `checkpoint`, G2 to G5 carry `prefill_checkpoint_blocks: Some(1)` and
+/// alignment 16.
 fn groups_glm(checkpoint: bool) -> Vec<FpmCacheGroup> {
     let mut groups = vec![
         attention("mla", GLM_BLOCK, None),

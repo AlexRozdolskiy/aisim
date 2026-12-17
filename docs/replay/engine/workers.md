@@ -429,13 +429,18 @@ keeps decode steps balanced across DP ranks. It has an effect only when
 data parallelism, and it gives a dense DP rank its own cadence; see vLLM
 v0.33.0 [`scheduler.py:396-425`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L396-L425)
 and [`:780-791`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L780-L791).
-Replay does not model that. A grouped FPM cache on vLLM 0.33.0 refuses an
-interval above 1 with prefix caching. A grouped prefill or decode rank on vLLM
-0.33.0 refuses it with prefix caching on or off. Both refusals also apply with
-`attention_data` above 1, where vLLM 0.33.0 leaves the cadence of a MoE model
-to its DP engine core, as replay models it. The validation of a rank does not
-see the attention DP size. Where replay accepts the interval, it applies it
-only for `attention_data` above 1.
+vLLM 0.35.0 moves the throttle decision to the engine core. The base engine
+counts executed steps, and the DP engine uses a shared step counter. The
+scheduler defers prefill on a throttled step when capacity allows and a
+decode is running. See vLLM v0.35.0
+[`engine/core.py:704-722`](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/engine/core.py#L704-L722),
+[`engine/core.py:2834-2841`](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/engine/core.py#L2834-L2841)
+and [`core/sched/scheduler.py:790-794`](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/sched/scheduler.py#L790-L794).
+
+Replay requires an interval of 1 for vLLM 0.33.0 and 0.35.0 when an aggregated
+grouped FPM cache uses prefix caching or when a prefill or decode rank uses
+a grouped cache. Both rules apply at every attention DP size. Where replay
+accepts the interval, it applies it only for `attention_data` above 1.
 
 ```yaml
 engine:

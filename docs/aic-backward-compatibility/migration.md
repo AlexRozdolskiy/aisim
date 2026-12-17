@@ -901,7 +901,7 @@ explains the retained workload routing and feature mathematics.
   Such a plan holds no `fpm.prefix_caching_reason`. It verifies without the
   key, and `aisim onboard plan --overwrite` adds the key when the plan stays
   cold. A
-  profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching
+  profile of `backend_version` 0.31.0, 0.32.0, 0.33.0 or 0.35.0 with prefix-caching
   evidence of that version then plans prefix caching on. `aisim onboard
   finalize` plans the resolved profile with the current rule.
 - `FpmRuntimeMemoryConfig` literals must supply `enable_prefix_caching`,
