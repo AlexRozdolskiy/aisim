@@ -626,6 +626,8 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
     db = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
     assert db.dirless_next_load
     _settle_directory_timestamps(monkeypatch)
+    # Complete the last directory check for the tick in which we created the fixture.
+    pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
     listdir = pdb.os.listdir
     fleet_reads = []
     data_dir = root / "data"
@@ -704,6 +706,8 @@ def test_warm_negative_probe_directory_reads_do_not_scale_with_fleet(systems_roo
     database = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
     assert database.dirless_next_load
     _settle_directory_timestamps(monkeypatch)
+    # Complete the last directory check for the tick in which we created the fixture.
+    pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
     listdir = pdb.os.listdir
     fleet_reads = []
 
@@ -718,13 +722,17 @@ def test_warm_negative_probe_directory_reads_do_not_scale_with_fleet(systems_roo
     assert not fleet_reads
 
 
-def test_negative_probe_detects_directory_edits_within_one_timestamp_tick(tmp_path, monkeypatch):
+@pytest.mark.parametrize("delayed", [False, True])
+def test_negative_probe_detects_directory_edits_within_one_timestamp_tick(tmp_path, monkeypatch, delayed):
     observation = pdb._FleetObservation()
     observation.observe(str(tmp_path))
     revision = observation[str(tmp_path)][0]
     (tmp_path / "new-data.parquet").write_bytes(b"synthetic")
     # Simulate a filesystem whose two mutations round to the same timestamp.
     monkeypatch.setattr(pdb, "_stat_revision", lambda _: revision)
+    if delayed:
+        # No cache read took place between the edit and the next clock tick.
+        _settle_directory_timestamps(monkeypatch)
     assert not observation.unchanged()
 
 

@@ -555,12 +555,13 @@ class _FleetObservation(dict):
                 if observed is None or _stat_revision(info) != observed[0]:
                     return False
                 entries = observed[1]
-                if (
-                    entries is not None
-                    and now - max(info.st_mtime_ns, info.st_ctime_ns) <= self._DIRECTORY_SETTLE_NS
-                    and tuple(sorted(os.listdir(path))) != entries
-                ):
-                    return False
+                if entries is not None:
+                    # Compare once more even if the first warm lookup arrives
+                    # after the tick. A same-tick edit may have gone unseen.
+                    if tuple(sorted(os.listdir(path))) != entries:
+                        return False
+                    if now - max(info.st_mtime_ns, info.st_ctime_ns) > self._DIRECTORY_SETTLE_NS:
+                        self[path] = (observed[0], None)
         except OSError:
             return False
         return True
