@@ -94,18 +94,22 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
     }
 
 
-def sample_capacity_version(sample: dict[str, Any], role: str, version: str) -> str:
+def sample_capacity_version(sample: dict[str, Any], role: str, version: str, peer_config: dict[str, Any] | None) -> str:
     """A fixed or polynomial peer shares a snapshot release only for memory."""
-    timing = sample.get(f"{role}_timing_model") or {}
-    if role in ("prefill", "decode") and timing.get("type") in ("fixed", "polynomial"):
+    timing = sample.get(f"{role}_timing_model")
+    if (
+        peer_config
+        and role in ("prefill", "decode")
+        and isinstance(timing, dict)
+        and timing.get("type") in ("fixed", "polynomial")
+    ):
         from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
         from .state_snapshot import state_snapshot_reference
 
         other = "decode" if role == "prefill" else "prefill"
-        config = ((sample.get("forward_pass_estimators") or {}).get(other) or {}).get("config") or {}
-        if state_snapshot_reference(config) is not None:
-            return _companion_capacity_version(version, config.get("backend_version")) or version
+        if sample.get(f"{other}_timing_model") is None and state_snapshot_reference(peer_config) is not None:
+            return _companion_capacity_version(version, peer_config.get("backend_version")) or version
     return version
 
 

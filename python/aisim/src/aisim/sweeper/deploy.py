@@ -72,6 +72,7 @@ def _engine_args_payload(
     backend_version: str,
     forward_pass_estimator: ForwardPassEstimatorSpec | None = None,
     prefill_estimator: ForwardPassEstimatorSpec | None = None,
+    decode_estimator: ForwardPassEstimatorSpec | None = None,
     fpm_profile=None,
 ) -> dict[str, Any]:
     """Build the runner-neutral engine argument payload for one role."""
@@ -173,7 +174,12 @@ def _engine_args_payload(
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         if sample.get(f"{role}_num_gpu_blocks") is None:
-            payload["aic_backend_version"] = sample_capacity_version(sample, role, backend_version)
+            # Use the estimator selected for this deployment, even when the
+            # serialized sample carries a different or absent estimator map.
+            peer = decode_estimator if role == "prefill" else prefill_estimator
+            payload["aic_backend_version"] = sample_capacity_version(
+                sample, role, backend_version, peer.config if peer is not None else None
+            )
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
@@ -483,6 +489,7 @@ def build_backend_deployment(
         "prefill",
         backend_version=backend_version,
         forward_pass_estimator=forward_pass_estimators.get("prefill"),
+        decode_estimator=forward_pass_estimators.get("decode"),
         prefill_estimator=forward_pass_estimators.get("prefill"),
         fpm_profile=fpm_profile,
     )
@@ -600,6 +607,7 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
                 backend_version=backend_version,
                 forward_pass_estimator=estimator,
                 prefill_estimator=estimators.get("prefill"),
+                decode_estimator=estimators.get("decode"),
             )
             count = int(sample[f"{prefix}replicas"])
         kwargs["agg_engine_args" if role == "aggregated" else f"{role}_engine_args"] = raw

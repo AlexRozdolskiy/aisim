@@ -1183,11 +1183,44 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing, lis
         assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
     assert blocks[1] == blocks[0]
     if not listed:
+        # With a shared root only the literal matches the recorded release.
+        shared = deepcopy(raw)
+        shared_engine = shared["engine"]
+        shared_engine["workers"]["decode"]["timing"].pop("systems_paths")
+        for worker in shared_engine["workers"].values():
+            worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        shared_engine["backend_version"] = release
+        result = _planner_run(shared)
+        assert result.counts.feasible == 1
+        _check_deployment_capacity(result.selected_candidates[0].config, release, blocks[0])
+        shared_engine["backend_version"] = "current"
+        with pytest.raises(ValueError, match="resolves to.*0.32.0.*0.26.0"):
+            _space(shared)
+
         engine["backend_version"] = release
         workers["decode"].pop("timing")
         ordinary = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
         with pytest.raises(perf_database.UnlistedQueryVersionError, match=release):
             prediction_to_replay_spec(ordinary)
+
+
+def _check_deployment_capacity(config, release, blocks):
+    from aisim.sweeper import build_backend_deployment
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+
+    # A caller can provide the canonical estimators separately from the sample.
+    sample = deepcopy(config)
+    saved = sample.pop("forward_pass_estimators")
+    estimators = {name: ForwardPassEstimatorSpec(**spec) for name, spec in saved.items()}
+    built = build_backend_deployment(sample, backend_version=release, forward_pass_estimators=estimators)
+    assert built.prefill_engine_args["num_gpu_blocks"] == blocks
+
+    # A stale sample cannot authorize an unlisted version without a snapshot.
+    sample["forward_pass_estimators"] = saved
+    sample["decode_timing_model"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    with pytest.raises(UnlistedQueryVersionError, match=release):
+        build_backend_deployment(sample, backend_version=release)
 
 
 def _hardware_policy(tmp_path, version, **aliases):

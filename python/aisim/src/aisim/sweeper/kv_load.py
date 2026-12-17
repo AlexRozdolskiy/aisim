@@ -119,7 +119,10 @@ def _role_capacity_tokens(
     if fixed_blocks is not None:
         per_rank_tokens = int(fixed_blocks) * block_size
     else:
-        resolved = sample.get("forward_pass_estimators", {}).get(role, {}).get("config")
+        estimators = sample.get("forward_pass_estimators") or {}
+        resolved = estimators.get(role, {}).get("config")
+        peer = "decode" if role == "prefill" else "prefill"
+        peer_config = (estimators.get(peer) or {}).get("config")
         if resolved is None:
             timing = sample.get(f"{role}_timing_model")
             if isinstance(timing, dict) and timing.get("type") == "external" and timing.get("provider") == "aic":
@@ -154,7 +157,9 @@ def _role_capacity_tokens(
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
-            backend_version=sample_capacity_version(sample, role, resolved.get("backend_version") or backend_version),
+            backend_version=sample_capacity_version(
+                sample, role, resolved.get("backend_version") or backend_version, peer_config
+            ),
             systems_paths=resolve_systems_paths(roots),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),

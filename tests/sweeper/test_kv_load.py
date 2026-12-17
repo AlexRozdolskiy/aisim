@@ -82,6 +82,9 @@ def test_companion_capacity_cannot_prime_ordinary_timing(monkeypatch, role, othe
         peer["backend_version"] = "unknown"
         assert tokens() == 12800
         peer["backend_version"] = version
+        sample[f"{other}_timing_model"] = {"type": "polynomial"}
+        assert tokens() == 12800
+        sample.pop(f"{other}_timing_model")
         sample.pop(f"{role}_timing_model")
         assert tokens() == 12800
     finally:

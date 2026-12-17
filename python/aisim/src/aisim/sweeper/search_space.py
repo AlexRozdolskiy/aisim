@@ -539,6 +539,14 @@ def _capacity_version(search_space, role: str, requested: str | None) -> str | N
     return requested
 
 
+def _capacity_peer(space, role):
+    """A fixed or polynomial companion sizes its own pool at the peer's release."""
+    timing = getattr(space, f"{role}_timing_model")
+    if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        return space.state_snapshot_role("decode" if role == "prefill" else "prefill")
+    return None
+
+
 def _heterogeneous_disagg_configs(
     search_space,
     *,
@@ -727,14 +735,10 @@ def _heterogeneous_disagg_configs(
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
         capacity_version = _capacity_version(search_space, role, backend_version)
-        if (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial"):
+        if (snapshot := _capacity_peer(search_space, role)) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
-            snapshot = search_space.state_snapshot_role(peer)
-            if snapshot is not None:
-                capacity_version = _companion_capacity_version(
-                    capacity_version, snapshot.identity.get("backend_version")
-                )
+            capacity_version = _companion_capacity_version(capacity_version, snapshot.identity.get("backend_version"))
 
         try:
             configs = parallel_configs_for(
@@ -1035,6 +1039,8 @@ def _legal_parallel_configs(
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        # Even on a shared root, only the companion can skip timing admission.
+        or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))
         or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(
