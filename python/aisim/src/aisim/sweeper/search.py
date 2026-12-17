@@ -697,14 +697,18 @@ def _materialize_one(
         space = config.search_space
         # Recheck the exact trial with its selected release and roots: policy
         # or runtime settings can differ from the enumeration preflight.
-        if sample["deployment_mode"] == "disagg" and any(
-            _defer_capacity_to_ordinary_peer(space, role, selection["backend"]) for role in ("prefill", "decode")
+        mode = sample["deployment_mode"]
+        active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+        if any(
+            ("aggregated" if role == "agg" else role) not in space.afd_roles
+            and _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
+            for role in active_roles
         ):
             try:
                 selected_space = _selected_capacity_space(
                     space, forward_pass_estimators, backend_version, sample=sample
                 )
-                if space.afd_roles:
+                if mode == "disagg" and space.afd_roles:
                     # AFD pools retain their native capacity validation. Recheck
                     # only the ordinary companion through ordinary shape sizing.
                     legal = all(
@@ -720,7 +724,7 @@ def _materialize_one(
                     )
                 else:
                     legal = _legal_parallel_configs(
-                        selected_space, "disagg", selection["backend"], space.context_length, [parallel_config]
+                        selected_space, mode, selection["backend"], space.context_length, [parallel_config]
                     )
             except NoViableParallelConfig as exc:
                 raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc

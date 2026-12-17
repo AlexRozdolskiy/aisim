@@ -902,6 +902,18 @@ def _roles_with_afd_deployment(engine, *, workload):
             # A fitted snapshot can validate its alias without operation
             # tables. Resolve the A/F pools independently and compare below.
             snapshot_version = _snapshot_alias_version(engine, worker, role)
+            if engine.backend_version is None and worker.timing.type == "default":
+                from .sweeper.state_snapshot import saved_snapshot_config
+
+                controls = worker.timing.estimator_config
+                saved_version = saved_snapshot_config(
+                    controls if controls is not None else engine.estimator_config
+                ).get("backend_version")
+                if saved_version not in (None, UNKNOWN_IDENTITY):
+                    # Restoring with None would violate the pinned identity.
+                    # First resolve the pools' default, then compare and restore
+                    # below with that literal release.
+                    snapshot_version = saved_version
             if (
                 snapshot_version is None
                 and worker.timing.type == "default"

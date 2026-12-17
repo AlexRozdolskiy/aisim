@@ -23,6 +23,7 @@ import yaml
 
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk import perf_database as pdb
+from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -243,6 +244,50 @@ def test_hybrid_probe_handle_serves_a_dirless_next_database(systems_root):
     assert db is not None and getattr(db, "dirless_next_load", False)
     handle = EngineHandle.for_database(db, systems_path=systems_root)
     assert handle is not None
+
+
+@pytest.mark.parametrize("eligible_first", [False, True])
+def test_static_handle_cache_isolates_dirless_eligibility(native_dataset, tmp_path, eligible_first):  # noqa: F811
+    from aisim_core.sdk import rust_engine_step
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+    from aisim_core.sdk.models import get_model
+
+    _, systems, config = native_dataset
+    (systems / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.9'}}\n")
+    shutil.copy(_REAL_SYSTEMS / f"{_BETA}.yaml", systems)
+    _write_gemm(systems, _BETA, "1.1.0")  # Advertise a fleet next absent on H200.
+    policy = tmp_path / "frozen"
+    policy.mkdir()
+    (policy / "query_versions.yaml").write_text(yaml.safe_dump({"overrides": {_ALPHA: {"vllm": {"current": "1.1.0"}}}}))
+    eligible = pdb.get_database_view(
+        _ALPHA, "vllm", "next", systems_paths=[str(systems)], allow_missing_data=True, database_mode="HYBRID"
+    )
+    frozen = pdb.get_database_view(
+        _ALPHA,
+        "vllm",
+        "current",
+        systems_paths=[str(policy), str(systems)],
+        allow_missing_data=True,
+        database_mode="HYBRID",
+    )
+    assert eligible.dirless_next_load and not frozen.dirless_next_load
+    model = get_model(config.model, ModelConfig(tp_size=1), "vllm", "1.1.0")
+    backend = get_backend("vllm")
+    runtime = RuntimeConfig(batch_size=1, isl=4, osl=1)
+    rust_engine_step._engine_handle_cache_clear()
+    try:
+        for allowed in (eligible_first, not eligible_first, eligible_first):
+            if allowed:
+                summary = backend.run_static(model, eligible, runtime, mode="static_ctx")
+                # The local attention row is 7 ms; all other terms are nonnegative.
+                assert sum(summary.get_context_latency_dict().values()) >= 7.0
+            else:
+                with pytest.raises(PerfDataNotAvailableError):
+                    backend.run_static(model, frozen, runtime, mode="static_ctx")
+    finally:
+        rust_engine_step._engine_handle_cache_clear()
 
 
 def test_advertised_next_marks_a_cached_missing_data_candidate(systems_root):

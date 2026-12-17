@@ -676,9 +676,10 @@ def _independent_companion_fits(space, backend, max_seq_len, config, ordinary):
     """
     from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
     from aisim_core.sdk.perf_database import VersionPolicyError, get_version_slots
+    from aisim_core.sdk.utils import get_model_config_from_model_path
 
     from .forward_pass_estimator import resolve_systems_paths
-    from .kv_estimate import estimate_kv_tokens
+    from .kv_estimate import IllegalParallelShape, estimate_kv_tokens
 
     versions = set()
     requested = space.requested_backend_version(backend)
@@ -706,10 +707,15 @@ def _independent_companion_fits(space, backend, max_seq_len, config, ordinary):
         if getattr(space, f"{role}_num_gpu_blocks") is not None:
             continue  # Explicit token bounds were applied before timing resolution.
         tokens, sequences, fraction, _ = _role_runtime(best, backend, role)
-        minimum = getattr(space, f"{role}_context_length") or max_seq_len or 0
-        try:
-            capacities = [
-                estimate_kv_tokens(
+        minimum = getattr(space, f"{role}_context_length") or max_seq_len
+        if minimum is None:
+            minimum = get_model_config_from_model_path(space.model_name).get("context")
+            if minimum is None:
+                raise ValueError(f"max_seq_len is required: {space.model_name} config exposes no max context length")
+        capacities = []
+        for version in versions:
+            try:
+                capacity = estimate_kv_tokens(
                     getattr(config, role).shape,
                     model_name=space.model_name,
                     hardware_sku=space.hardware_sku_for(role),
@@ -721,10 +727,11 @@ def _independent_companion_fits(space, backend, max_seq_len, config, ordinary):
                     memory_fraction=fraction,
                     **_engine_memory_kwargs(space),
                 )
-                for version in versions
-            ]
-        except ValueError:
-            continue  # An unsupported bound is not proof of insufficient memory.
+            except IllegalParallelShape:
+                capacity = None  # This release definitively rejects the shape.
+            except ValueError:
+                capacity = math.inf  # An unsupported bound leaves this release unknown.
+            capacities.append(capacity)
         if all(capacity is None or capacity <= minimum for capacity in capacities):
             return False
     return True

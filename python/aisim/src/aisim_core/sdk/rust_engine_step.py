@@ -2151,13 +2151,14 @@ def _engine_config_json(model: Any, database: Any) -> str:
                     # these flags into the compiled handle and the engine
                     # resolves per-op sources from them (schema v13), so two
                     # views of the same on-disk identity that differ only in
-                    # shared-layer or strict-provenance policy must not share
+                    # shared-layer, provenance or directory-less load policy must not share
                     # a cached handle — a warmed primary-only handle would
                     # otherwise answer (or fail) for the reuse-carrying view
                     # depending on call order.
                     "database_policy": {
                         "enable_shared_layer": bool(getattr(database, "enable_shared_layer", False)),
                         "strict_provenance": bool(getattr(database, "strict_provenance", False)),
+                        "dirless_next_load": bool(getattr(database, "dirless_next_load", False)),
                     },
                 },
                 sort_keys=True,

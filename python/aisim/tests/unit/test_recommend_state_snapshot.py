@@ -4383,3 +4383,122 @@ def test_deferred_capacity_prunes_zero_memory_companion_without_timing(tmp_path,
     [candidate] = _planner_run(raw).selected_candidates
     assert candidate.config["deployment_mode"] == "agg"
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_deferred_aggregate_rechecks_sampled_memory_fraction(tmp_path, synthetic_gemma_alias_data):
+    raw, hardware = _mixed_fixed_aggregate_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    ordinary = _ordinary_policy(tmp_path, "0.32.0")
+    aggregate = engine["workers"]["aggregated"]
+    aggregate["timing"] = {"systems_paths": [str(hardware), ordinary], "estimation_mode": "op_level"}
+    aggregate["kv_cache"]["capacity"] = {"memory_fraction": {"choices": [0.03002, 0.08]}}
+    engine.update(mode="aggregated", workers={"aggregated": aggregate})
+    engine.pop("kv_transfer")
+    raw["traffic"]["source"]["input_tokens"] = 128
+    raw["optimizer"].update(max_trials=1, seed=42)
+    result = _planner_run(raw)
+    # The optimistic 0.08 preflight fits, but seed 42 samples 0.03002:
+    # 19 blocks * 16 tokens = 304, below the configured 512-token window.
+    assert result.counts.infeasible == 1
+    assert not result.selected_candidates
+    assert any("capacity" in (record.reason or "") for record in result.candidates)
+
+    aggregate["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    raw["traffic"]["source"]["input_tokens"] = 384
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_afd_aggregate_multi_root_keeps_native_capacity_check(tmp_path, synthetic_alias_data):
+    raw, _, _ = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    engine.update(mode="aggregated", workers={"aggregated": engine["workers"]["decode"]})
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["aggregated"]["afd"].pop(name)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 2
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_afd_snapshot_companion_resolves_omitted_version_before_restore(tmp_path, synthetic_alias_data, conflict):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    engine.pop("backend_version")
+    engine["workers"]["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    if conflict:
+        for family in ("gemm", "attention", "moe"):
+            source = timing / f"data/{_SYSTEM}/{family}/sglang/0.5.23"
+            shutil.copytree(source, source.with_name("0.5.21"))
+        for root in (hardware, timing):
+            (root / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21, previous: 0.5.23}}\n")
+    prediction = deepcopy({"engine": engine, "traffic": raw["traffic"]})
+    prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
+    if conflict:
+        with pytest.raises(ValueError, match="AFD pools resolve.*0.5.21.*snapshot records.*0.5.23"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    else:
+        deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+        assert deployment.backend_version == "0.5.23"
+        assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "0.5.23"
+        omitted = _replay(prediction)
+        prediction["engine"]["backend_version"] = "0.5.23"
+        literal = _replay(prediction)
+        assert omitted.metrics["completed_requests"] == literal.metrics["completed_requests"] == 8
+        assert omitted.metrics["mean_ttft_ms"] == literal.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize("failure", ["shape", "model_context"])
+def test_unavailable_peer_prunes_definite_companion_failure(tmp_path, synthetic_gemma_alias_data, failure):
+    from aisim.recommend import _candidate_prediction
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    engine.update(
+        backend_version="current", systems_paths=[ordinary], mode={"choices": ["aggregated", "disaggregated"]}
+    )
+    engine["workers"]["aggregated"] = deepcopy(engine["workers"]["prefill"])
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    prefill = engine["workers"]["prefill"]
+    prefill["kv_cache"]["capacity"] = {"memory_fraction": 0.08 if failure == "shape" else 0.03002}
+    if failure == "shape":
+        prefill["parallelism"]["tensor"] = 16
+        raw["optimization"]["constraints"]["max_candidate_gpus"] = 17
+    else:
+        engine.pop("context_length")  # Defaults to the model's 8192, not zero.
+    raw["optimizer"].update(max_trials=1, seed=42)
+    cfg = CoreRecommendationConfig.model_validate(raw)
+    config = recommendation_to_sweeper(cfg)
+    if failure == "model_context":
+        # The SDK also permits omitting context_length directly. The CLI fills
+        # it earlier, so exercise the validated SDK contract independently.
+        config = config.model_copy(
+            update={
+                "search_space": SearchSpace.model_validate(config.search_space.model_dump() | {"context_length": None})
+            }
+        )
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg"}
+    [candidate] = (
+        Sweeper(
+            runner_factory=EngineReplayRunnerFactory(),
+            show_progress=False,
+            prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                cfg, sample, spec, adapter_sections={}
+            ),
+        )
+        .run(config)
+        .selected_candidates
+    )
+    assert candidate.config["deployment_mode"] == "agg"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+    # Missing timing alone must keep the branch when the companion can fit.
+    prefill["parallelism"]["tensor"] = 1
+    prefill["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    engine["context_length"] = 512
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
