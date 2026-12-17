@@ -5008,8 +5008,9 @@ def test_unavailable_split_keeps_capacity_roots_per_ordinary_role(tmp_path, synt
 
 @pytest.mark.parametrize("surface", ["predict", "sdk"])
 @pytest.mark.parametrize("requested", [None, "current"])
+@pytest.mark.parametrize("swap_pools", [False, True], ids=["companion_only", "swap"])
 def test_afd_policy_revision_includes_ordinary_companion(
-    tmp_path, synthetic_alias_data, monkeypatch, surface, requested
+    tmp_path, synthetic_alias_data, monkeypatch, surface, requested, swap_pools
 ):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     pools = tmp_path / "pools"
@@ -5043,7 +5044,7 @@ def test_afd_policy_revision_includes_ordinary_companion(
         replacement.replace(path)
 
     publish(timing, "0.5.23")
-    publish(pools, "0.5.25")
+    publish(pools, "0.5.25" if swap_pools else "0.5.23")
     native = RustForwardPassPerfModel.best_available
     selections = []
 
@@ -5053,7 +5054,8 @@ def test_afd_policy_revision_includes_ordinary_companion(
         if fields.get("worker_type") == "prefill" and fields.get("afd_pool_role") is None and not selections:
             selections.append(model.diagnostics()["provenance"]["config"]["backend_version"])
             publish(timing, "0.5.25")
-            publish(pools, "0.5.23")
+            if swap_pools:
+                publish(pools, "0.5.23")
         return model
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(promote_after_companion))
