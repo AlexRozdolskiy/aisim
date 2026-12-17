@@ -815,6 +815,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
         # An omitted AFD version must reach pool probing as omitted, just as
         # in Predict. Snapshot requests already restore their saved release;
         # resolve_afd_version compares it with the selected pool release.
+        # SearchSpace.for_deployment_mode restores the pin on ordinary branches.
         if current is not None or not value.get("afd_roles"):
             value["backend_version"] = version
 

@@ -2171,6 +2171,43 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
     assert any("inconsistent backend versions" in (record.reason or "") for record in result.candidates)
 
 
+@pytest.mark.parametrize("first_mode", ["aggregated", "disaggregated"])
+def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(tmp_path, synthetic_alias_data, first_mode):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    # Both releases can price the ordinary decode worker. Its omitted default
+    # is 0.5.23, whereas the prefill snapshot pins ordinary P/D to 0.5.21.
+    for family in ("gemm", "attention", "moe"):
+        original = timing / f"data/{_SYSTEM}/{family}/sglang/0.5.23"
+        shutil.copytree(original, original.with_name("0.5.21"))
+    engine = raw["engine"]
+    engine.pop("backend_version")
+    modes = [first_mode, "disaggregated" if first_mode == "aggregated" else "aggregated"]
+    engine["mode"] = {"choices": modes}
+    workers = engine["workers"]
+    workers["aggregated"] = workers.pop("decode")
+    for name in ("n_a_nodes", "n_f_nodes"):
+        workers["aggregated"]["afd"].pop(name)
+    workers["decode"] = deepcopy(workers["prefill"])
+    workers["decode"]["timing"] = {"systems_paths": [str(timing)], "estimation_mode": "op_level"}
+    raw["optimizer"].update(max_trials=2, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert config.search_space.backend_version is None  # AFD still probes the omitted default.
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
+    assert config.search_space.backend_version is None
+    result = _planner_run(raw)
+    assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+    candidates = {candidate.config["deployment_mode"]: candidate for candidate in result.selected_candidates}
+    assert set(candidates) == {"agg", "disagg"}
+    for mode, release in (("agg", "0.5.23"), ("disagg", "0.5.21")):
+        candidate = candidates[mode]
+        assert candidate.config["backend_version"] == release
+        replay = _replay(candidate.prediction_config)
+        assert replay.metrics["completed_requests"] == 8
+        assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 @pytest.mark.parametrize("requested", [None, "current"])
 def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_export(
     tmp_path, synthetic_alias_data, requested
@@ -4220,7 +4257,39 @@ def _switch_to_empty_cache(tmp_path, monkeypatch):
     clear_default_systems_cache()
 
 
-def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatch):
+def _frozen_role_controls(tmp_path, role):
+    """A constant 5 ms forest with no metadata.identity or snapshot."""
+    path = tmp_path / f"{role}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "aic_fpm_learned_forward_perf",
+                "schema_version": 1,
+                "worker_type": role,
+                "target": "ms",
+                "features": ["num_decode_requests"],
+                "stores": {
+                    f"pure_{role}": {
+                        "baseline": 5.0,
+                        "trees": [{"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}],
+                    }
+                },
+                "metadata": {},
+            }
+        )
+    )
+    return {
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(path), "adaptation": "frozen"}},
+    }
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("transfer", [False, True])
+def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatch, alias, transfer):
+    from aisim.sweeper.config import SmartSearchConfig, Workload
+    from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.search import _materialize_one
     from aisim_core.data.ensure import MissingDataError
     from aisim_core.sdk import perf_database
 
@@ -4233,47 +4302,92 @@ def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatc
 
     controls = {}
     sample = {"deployment_mode": "disagg", "model_name": _MODEL, "hardware_sku": _SYSTEM, "backend": "vllm"}
-    # Two constant 5 ms forests with no metadata.identity or snapshot.
-    stump = {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
     for role in ("prefill", "decode"):
-        path = tmp_path / f"{role}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "schema": "aic_fpm_learned_forward_perf",
-                    "schema_version": 1,
-                    "worker_type": role,
-                    "target": "ms",
-                    "features": ["num_decode_requests"],
-                    "stores": {f"pure_{role}": {"baseline": 5.0, "trees": [stump]}},
-                    "metadata": {},
-                }
-            )
-        )
-        controls[role] = {
-            "estimation_mode": "fpm_learned",
-            "estimator_config": {"fpm_learned": {"artifact_path": str(path), "adaptation": "frozen"}},
-        }
+        controls[role] = _frozen_role_controls(tmp_path, role)
         sample.update({f"{role}_{key}": 1 for key in ("tp", "pp", "attention_dp", "moe_tp", "moe_ep")})
         sample[f"{role}_block_size"] = _BLOCK
     space = SearchSpace(
         model_name=_MODEL,
         hardware_sku=_SYSTEM,
         backend=["vllm"],
-        backend_version="current",
+        backend_version=alias,
         deployment_mode=["disagg"],
         role_estimator_controls=controls,
+        context_length=512,
+        prefill_num_gpu_blocks=1024,
+        decode_num_gpu_blocks=1024,
+        prefill_block_size=[_BLOCK],
+        decode_block_size=[_BLOCK],
+        kv_transfer_bytes_per_token=64 if transfer else None,
+        kv_transfer_bandwidth=100.0 if transfer else None,
     )
     resolved = ForwardPassEstimatorResolver(space).resolve_candidate(sample)
     for role, rank in (("prefill", _rank(128, 0, 0)), ("decode", _rank(0, 1, 128))):
         config = resolved[role].config
-        assert config["backend_version"] == "current"
+        assert config["backend_version"] == alias
         assert config["systems_paths"] == []
         model = RustForwardPassPerfModel.best_available(config)
         try:
             assert model.estimate_forward_pass_time_ms([rank]) == 5.0
         finally:
             model.close()
+
+    config = SmartSearchConfig(search_space=space, workload=Workload(isl=128, osl=16, concurrency=4, request_count=8))
+    selection = {"deployment_mode": "disagg", "backend": "vllm"}
+    for role in ("prefill", "decode"):
+        selection[f"{role}_block_size"] = _BLOCK
+        selection.update({f"{role}_max_num_batched_tokens": 512, f"{role}_max_num_seqs": 4})
+    worker = ReplicaParallelConfig(ParallelShape(tp=1, pp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    prepared, error = _materialize_one(
+        selection,
+        DisaggParallelConfig(prefill=worker, decode=worker),
+        config=config,
+        goal=config.goal,
+        providers={},
+        provider_plans={},
+        runner_factory=EngineReplayRunnerFactory(),
+    )
+    assert error is None, error
+    assert prepared.sample["backend_version"] == alias
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(prepared.replay_spec)
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("frozen_role", ["prefill", "decode"])
+def test_frozen_peer_resolves_alias_before_capacity_filter(tmp_path, synthetic_gemma_alias_data, timing, frozen_role):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, timing)
+    _add_fleet_version(hardware, "0.26.0")
+    engine = raw["engine"]
+    engine["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    engine["workers"]["decode"]["timing"] = _frozen_role_controls(tmp_path, "decode")
+    engine["kv_transfer"] = {"bytes_per_token": 2048, "bandwidth_gb_per_second": 100.0}
+    if frozen_role == "prefill":
+        engine["workers"]["prefill"], engine["workers"]["decode"] = (
+            engine["workers"]["decode"],
+            engine["workers"]["prefill"],
+        )
+        engine["workers"]["prefill"]["timing"] = _frozen_role_controls(tmp_path, "prefill")
+    raw["optimizer"].update(max_trials=1, seed=42)
+    timings = []
+    for version in ("0.26.0", "current"):
+        engine["backend_version"] = version
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        assert len(enumerate_branches(config)) == 1
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "0.26.0"
+        replay = _replay(candidate.prediction_config)
+        assert replay.metrics["completed_requests"] == 8
+        timings.append(replay.metrics["mean_ttft_ms"])
+    assert timings[0] == timings[1]
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])

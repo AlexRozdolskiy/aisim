@@ -1157,6 +1157,19 @@ class SearchSpace(BaseModel):
 
         return requested_backend_version(self.backend_version, backend)
 
+    def for_deployment_mode(self, mode: str) -> SearchSpace:
+        """Restore an omitted snapshot release on branches without active AFD pools."""
+        active = ("aggregated",) if mode == "agg" else ("prefill", "decode")
+        if self.backend_version is None and self.afd_roles and not any(role in self.afd_roles for role in active):
+            # Snapshot validation already requires all known releases to agree.
+            # An inactive AFD worker must not remove this ordinary branch's pin;
+            # an active pool still probes its own omitted default independently.
+            for snapshot in self._state_snapshots.values():
+                version = snapshot.identity["backend_version"]
+                if version != "unknown":
+                    return self.model_copy(update={"backend_version": version})
+        return self
+
     @model_validator(mode="after")
     def _validate_gpu_budget(self) -> SearchSpace:
         """A minimum GPU budget must be positive and within the maximum budget."""

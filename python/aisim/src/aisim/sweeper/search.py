@@ -634,10 +634,24 @@ def _materialize_one(
         if sample.get("afd_roles"):
             backend_version = estimator_resolver.resolve_afd_version(sample, forward_pass_estimators)
         else:
+            # Standalone frozen forests need no operation dataset. Preserve
+            # their agreed alias unless capacity or transfer consumes a release.
+            keep_alias = (
+                estimator_resolver.preserves_standalone_alias(sample, forward_pass_estimators)
+                and all(
+                    sample.get(f"{role}_num_gpu_blocks") is not None
+                    and not (
+                        sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto"
+                        and sample.get(f"{role}_native_host_offload") is not None
+                    )
+                    for role in forward_pass_estimators
+                )
+                and not (sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto")
+            )
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
             known_versions = [
-                estimator_resolver.resolved_role_version(sample, role, spec)
+                spec.backend_version if keep_alias else estimator_resolver.resolved_role_version(sample, role, spec)
                 for role, spec in forward_pass_estimators.items()
                 if spec.backend_version != "unknown"
             ]

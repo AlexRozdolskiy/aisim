@@ -1771,6 +1771,19 @@ def _materialize_engine_role(
                     roots=roots,
                     role=role,
                 )
+            # An explicitly sized standalone forest already agrees with the
+            # deployment. Replaying it does not need an operation catalog.
+            if (
+                num_gpu_blocks_is_explicit
+                and not roots
+                and not identity.get("systems_path")
+                and not aic_timing_overrides.get("systems_path")
+                and identity.get("backend_version") == deployment_backend_version == value
+                and aic_timing_overrides.get("backend_version") in (None, value)
+                and identity.get("estimation_mode") == "fpm_learned"
+                and ((identity.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
+            ):
+                return value
             return resolve_query_version(
                 identity.get("system", system),
                 backend,

@@ -848,7 +848,9 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
             if shapes not in selected_by_shapes:
                 sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
                 resolved = {role: resolver._resolve(resolver._request(sample, role), role) for role in ordinary}
-                versions = {spec.backend_version for spec in resolved.values()} - {"unknown"}
+                versions = {resolver.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
+                    "unknown"
+                }
                 if len(versions) > 1:
                     raise ForwardPassEstimatorResolutionError("inconsistent backend versions across candidate roles")
                 version = (
@@ -1786,6 +1788,7 @@ def enumerate_branches(
         if backends
     )
     for deployment_mode in deployment_modes:
+        ss = config.search_space.for_deployment_mode(deployment_mode)
         active = ("aggregated",) if deployment_mode == "agg" else ("prefill", "decode")
         if any(role in ss.afd_roles for role in active):
             try:

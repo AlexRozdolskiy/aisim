@@ -444,7 +444,9 @@ class ForwardPassEstimatorResolver:
             system=_role_hardware_sku(sample, role),
             backend=backend,
             worker_type="aggregated" if role == "agg" else role,
-            backend_version=self._search_space.requested_backend_version(backend),
+            backend_version=self._search_space.for_deployment_mode(sample["deployment_mode"]).requested_backend_version(
+                backend
+            ),
             tp=int(sample[f"{prefix}tp"]),
             pp=int(sample[f"{prefix}pp"]),
             attention_dp=int(sample[f"{prefix}attention_dp"]),
@@ -635,7 +637,24 @@ class ForwardPassEstimatorResolver:
         }
         # An agreed alias on standalone frozen forests is part of the learned
         # identity. Comparing those configs needs no default operation dataset.
-        if (
+        if self.preserves_standalone_alias(sample, resolved):
+            return resolved
+        # A regression or learned role may not know its version; the others agree.
+        versions = {self.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
+            UNKNOWN_IDENTITY
+        }
+        if len(versions) > 1:
+            raise ForwardPassEstimatorResolutionError(
+                f"Core resolved inconsistent backend versions across candidate roles: {sorted(versions)}"
+            )
+        return resolved
+
+    def preserves_standalone_alias(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> bool:
+        """Whether every active role shares an alias without operation-data identity."""
+        space = self._search_space
+        requested = space.requested_backend_version(sample["backend"])
+        roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+        return (
             requested in ("current", "previous", "next")
             and not sample.get("afd_roles")
             and len(resolved) == len(roles)
@@ -647,14 +666,4 @@ class ForwardPassEstimatorResolver:
                 and spec.config.get("estimator_config", {}).get("fpm_learned", {}).get("adaptation") == "frozen"
                 for role, spec in resolved.items()
             )
-        ):
-            return resolved
-        # A regression or learned role may not know its version; the others agree.
-        versions = {self.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
-            UNKNOWN_IDENTITY
-        }
-        if len(versions) > 1:
-            raise ForwardPassEstimatorResolutionError(
-                f"Core resolved inconsistent backend versions across candidate roles: {sorted(versions)}"
-            )
-        return resolved
+        )
