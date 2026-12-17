@@ -2408,6 +2408,7 @@ def resume_legacy_profile_plan(
     publish_database: bool = False,
     publish_partial: bool = False,
     placement_cell_ids: set[str] | None = None,
+    warn_missing_archive: bool = False,
 ) -> FPMCollectionPlan:
     """Keep historical identity while binding the newly verified hardware and probe evidence."""
     if checkpoint_path.is_file():
@@ -2421,11 +2422,11 @@ def resume_legacy_profile_plan(
                 archived /= "smoke"
             source = archived / "collection-plan.json"
             if not source.is_file():
-                raise ValueError(
-                    "FPM checkpoint does not match the current frozen plan and the archived plan is missing. "
-                    f"Restore {source}."
-                )
-            if plan.fpm_profile is not None:
+                if warn_missing_archive:
+                    logger.warning(
+                        "If you are resuming the same FPM campaign, restore its archived plan at %s.", source
+                    )
+            elif plan.fpm_profile is not None:
                 from .repeatability import load_repeatability_source
 
                 saved = json.loads(source.read_text())
@@ -2964,6 +2965,8 @@ def _run_collection_impl(
             publish_database=publish_database,
             publish_partial=publish_partial,
             placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=smoke, cell_limit=cell_limit)},
+            # Report the missing file only at execution, where the checkpoint mismatch is raised.
+            warn_missing_archive=True,
         )
         root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
         if smoke:

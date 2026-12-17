@@ -512,11 +512,11 @@ def test_public_finalize_keeps_the_frozen_prefill_kv_read_sample_cap(tmp_path, c
 
 
 @pytest.mark.parametrize(("policy", "archived"), [("legacy", True), ("legacy", False), ("context_v1", False)])
-def test_resume_of_an_unfinished_campaign_checks_its_frozen_sample_cap(tmp_path, policy, archived):
+def test_resume_of_an_unfinished_campaign_checks_its_frozen_sample_cap(tmp_path, caplog, policy, archived):
     from collector.fpm_forward import cli as collector_cli
     from collector.fpm_forward.config import FPMCollectionOptions
     from collector.fpm_forward.planner import build_collection_plan
-    from collector.fpm_forward.runner import _load_checkpoint, resume_legacy_profile_plan
+    from collector.fpm_forward.runner import _load_checkpoint, resume_legacy_profile_plan, run_collection
 
     request, root = build_completed_collection(
         tmp_path,
@@ -528,8 +528,8 @@ def test_resume_of_an_unfinished_campaign_checks_its_frozen_sample_cap(tmp_path,
     payload = json.loads(checkpoint.read_text())
     # Interrupted before any cell finished or the database was published.
     checkpoint.write_text(json.dumps({"schema": payload["schema"], "plan_sha256": payload["plan_sha256"], "cells": {}}))
+    saved = root / "fpm-artifacts" / payload["plan_sha256"][:16] / "collection-plan.json"
     if not archived:
-        saved = root / "fpm-artifacts" / payload["plan_sha256"][:16] / "collection-plan.json"
         saved.unlink()
     command = json.loads((root / "support-plan.json").read_text())["fpm"]["plan_command"][3:]
 
@@ -559,8 +559,16 @@ def test_resume_of_an_unfinished_campaign_checks_its_frozen_sample_cap(tmp_path,
         )
         assert _load_checkpoint(checkpoint, resumed, True)["plan_sha256"] == payload["plan_sha256"]
     else:
-        with pytest.raises(ValueError, match=r"archived plan is missing\. Restore .*collection-plan\.json"):
-            resume_legacy_profile_plan(resumed, checkpoint, root / "fpm-artifacts", smoke=False, generator_overrides={})
+        with pytest.raises(ValueError, match="^FPM checkpoint does not match the current frozen plan$"):
+            run_collection(
+                resumed,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint.parent),
+                artifact_root=str(root / "fpm-artifacts"),
+                resume=True,
+                retry_failed=False,
+            )
+        assert f"If you are resuming the same FPM campaign, restore its archived plan at {saved}." in caplog.messages
 
     fresh_options, fresh = rebuild()
     assert fresh_options.prefill_sampling.max_kv_read_token_samples == 24
