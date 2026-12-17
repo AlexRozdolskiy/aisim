@@ -117,6 +117,24 @@ def test_invalid_policy_reload_cannot_disable_version_admission(systems_root, mo
     assert unlisted() == "9.9.9"
 
 
+@pytest.mark.parametrize("section", ["defaults", "overrides"])
+def test_policy_reload_rejects_misspelled_section_with_valid_sibling(systems_root, monkeypatch, section):
+    from pathlib import Path
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    policy = Path(systems_root) / "query_versions.yaml"
+    assert pdb.resolve_query_version("a100_sxm", "trtllm", "current", systems_root) == "1.0.0"
+    with pytest.raises(pdb.UnlistedQueryVersionError):
+        pdb.resolve_query_version("h200_sxm", "trtllm", "9.9.9", systems_root)
+    doc = yaml.safe_load(policy.read_text())
+    doc[section[:-1]] = doc.pop(section)
+    policy.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ValueError, match="query_versions.yaml.*unknown version policy fields"):
+        pdb.get_version_slots("a100_sxm", "trtllm", systems_root, snapshot_backed=True)
+    with pytest.raises(ValueError, match="query_versions.yaml.*unknown version policy fields"):
+        pdb.resolve_query_version("h200_sxm", "trtllm", "9.9.9", systems_root)
+
+
 def test_policy_reload_refreshes_fleet_next(systems_root):
     from pathlib import Path
 
