@@ -706,12 +706,13 @@ def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roo
     slots = get_version_slots(
         system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True, include_next=alias == "next"
     )
-    if slots and alias not in slots:
-        raise UnlistedQueryVersionError(f"{backend} on {system} has no {alias!r} version; available slots: {slots}")
-    if not slots:
-        raise ValueError(
-            f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
-        )
+    if not slots or alias not in slots:
+        message = f"cannot resolve engine.backend_version={alias!r} for the {role} worker on {system}/{backend}"
+        if slots:
+            raise UnlistedQueryVersionError(
+                f"{message}: {backend} on {system} has no {alias!r} version; available slots: {slots}"
+            )
+        raise ValueError(message)
     return slots[alias]
 
 
