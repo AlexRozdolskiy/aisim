@@ -104,6 +104,7 @@ def resolve_prefill_kv_read_sample_policy(
     *, resume: bool, checkpoint_dir: str | Path | None, artifact_root: str | Path | None, smoke: bool
 ) -> str:
     """Fresh plans use the context-bounded cap; a resumed plan keeps the policy that it froze."""
+    # A checkpoint without its archive can still resume if the rebuilt plan hash matches it.
     saved = _archived_resume_plan(
         resume=resume,
         checkpoint_dir=checkpoint_dir,
@@ -126,7 +127,7 @@ def resolve_prefill_kv_read_sample_policy(
 FPM_KV_WARMUP_DEFAULTS = {"DYN_BENCH_KV_WARMUP": "on", "DYN_BENCH_PREFILL_REAL_SEED": "on"}
 
 PARALLEL_AXES = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
-PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp", "tdep")
+PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp")
 # Prefill KV-read sample caps. A saved plan records "context_v1" only when that cap exceeded the legacy one.
 PREFILL_KV_READ_SAMPLE_POLICIES = ("legacy", "context_v1")
 
@@ -496,9 +497,9 @@ class PrefillSamplingProfile:
             capture_sizes = _prefill_cudagraph_capture_sizes(max_isl, max_cudagraph_capture_size)
             new_token_points = _dynamo_cudagraph_axis_points(capture_sizes, max_isl)
         batch_upper_bound = min(max_isl, max_batch_size or max_isl)
-        # PR11509's KV axis contains zero, a batch-aligned minimum, powers of
-        # two in block units, and an exact maximum. This upper bound prevents
-        # its uniform limiter from deleting any generated candidate.
+        # Dynamo's KV axis contains zero, a batch-aligned minimum, powers of
+        # two in block units, and an exact maximum. The legacy cap uses only
+        # the scheduler's token and batch limits.
         max_total_kv_tokens = max_isl * batch_upper_bound
         max_kv_read_samples = max_total_kv_tokens.bit_length() + 2
         applied_policy = None
@@ -1141,10 +1142,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="+",
         choices=PARALLEL_PRESETS,
         default=None,
-        help=(
-            "Typical deployment families: dense TP, MoE pure TP, TEP, DEP, or TDEP (attention TP x DP with "
-            "MoE EP = TP * DP; select the split with --fpm-tp-sizes and --fpm-dp-sizes)."
-        ),
+        help="Typical deployment families: dense TP, MoE pure TP, TEP, or DEP.",
     )
     group.add_argument(
         "--fpm-parallel-axes",

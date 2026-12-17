@@ -150,9 +150,7 @@ def add_support_parser(subparsers: Any) -> None:
         "--tensor-parallel", type=int, help="Attention tensor-parallel size; bypasses model-config suggestions."
     )
     init.add_argument("--attention-data-parallel", type=int, help="Attention data-parallel size (default: 1).")
-    init.add_argument(
-        "--moe-tensor-parallel", type=int, help="Expert tensor-parallel size (default for MoE: attention TP * DP / EP)."
-    )
+    init.add_argument("--moe-tensor-parallel", type=int, help="Expert tensor-parallel size (default: TP for MoE).")
     init.add_argument("--moe-expert-parallel", type=int, help="Expert-parallel size (default: 1).")
     profile_source = init.add_mutually_exclusive_group()
     profile_source.add_argument(
@@ -339,20 +337,6 @@ def add_deployment_arguments(parser: Any, *, default_executor: str | None = "kub
         "--transport", choices=("nvlink", "ib", "efa"), help="GPU networking transport, independent of the executor."
     )
     deployment.add_argument("--image-pull-secret", help="Kubernetes secret for pulling the collector image.")
-    deployment.add_argument(
-        "--compute-domain-claim-template",
-        help=(
-            "ResourceClaimTemplate of an existing ComputeDomain for multi-node MNNVL workers; by default the "
-            "collector creates and deletes one ComputeDomain per worker."
-        ),
-    )
-    deployment.add_argument(
-        "--nvlink-clique-label",
-        help=(
-            "Node label of the NVLink clique, for example nvidia.com/gpu.clique, that every pod of a multi-node "
-            "MNNVL worker must share; by default the pods have no clique affinity."
-        ),
-    )
 
 
 def _values(args: argparse.Namespace, model: Any) -> dict[str, Any]:
@@ -512,7 +496,7 @@ def _guided_request(args: argparse.Namespace, *, skip_topology: bool = False) ->
     _require_terminal()
     print("Onboard a model for FPM simulation on a target hardware platform.")
     selection = "one or more" if getattr(args, "output_dir", None) is not None else "one"
-    print(f"Select {selection} TP, DEP, TEP or TDEP worker configurations and review collection limits for vLLM.")
+    print(f"Select {selection} TP, DEP, or TEP worker configurations and review collection limits for vLLM.")
     print("AISim launches benchmark workers during collection; you do not need to start an HTTP server.")
     print("An existing vLLM launch configuration is optional evidence for reviewing these settings.")
     print("Enter accepts a displayed default. Ctrl-C cancels without saving. Supplied options skip their prompts.")

@@ -474,9 +474,11 @@ def test_public_finalize_binds_reviewed_collection_options(
 
 @pytest.mark.parametrize("policy", ["legacy", "context_v1"])
 def test_public_finalize_keeps_the_frozen_prefill_kv_read_sample_cap(tmp_path, capsys, policy):
+    from aisim.support.validation_workflow import _collection_source
+
     # At a 1M context with a 64-token budget and 4 sequences, the context-bounded cap (24) exceeds the
     # scheduler-bounded one (11). A plan saved before that policy keeps its frozen cap through finalization.
-    _request, root = build_completed_collection(
+    request, root = build_completed_collection(
         tmp_path,
         extra_init_args=("--context-length", "1048576"),
         plan_changes={"prefill_kv_read_sample_policy": policy},
@@ -486,6 +488,9 @@ def test_public_finalize_keeps_the_frozen_prefill_kv_read_sample_cap(tmp_path, c
     sampling = json.loads(saved.read_text())["options"]["prefill_sampling"]
     assert sampling["prefill_max_kv_read_token_samples"] == (11 if policy == "legacy" else 24)
     assert sampling.get("kv_read_sample_policy") == (None if policy == "legacy" else policy)
+    source, _, _, _ = _collection_source(request, root)
+    assert source.options.prefill_kv_read_sample_policy == policy
+    assert source.options.prefill_sampling.to_dict() == sampling
     target = tmp_path / "resolved"
     try:
         status = cli.main(

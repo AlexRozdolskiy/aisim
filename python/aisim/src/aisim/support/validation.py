@@ -55,7 +55,7 @@ def _fpm_artifacts(plan: Path) -> list[dict[str, Any]]:
 
 
 def _selects_row(row: dict[str, Any], requested: tuple[str, ...]) -> bool:
-    """Mirror the native ``select_cell`` rule for one parquet row (onboarding requests carry no DCP)."""
+    """Mirror ``select_cell`` in the native ``perf_database/fpm_forward.rs`` (onboarding carries no DCP)."""
 
     from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
@@ -85,8 +85,9 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    phases = ("prefill", "decode")
     extent: dict[str, Any] = {"context_length": request.search.context_length}
-    for phase in ("prefill", "decode"):
+    for phase in phases:
         extent[phase] = {"max_request_context_tokens": None, "max_total_kv_read_tokens": None}
     deployment = request.profile_deployment()
     if deployment is None:
@@ -115,24 +116,26 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
             if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
                 extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
                 return extent
+        if not set(table["workload_kind"].unique().to_pylist()).issubset(phases):
+            extent["unavailable"] = "the published FPM timing table has an invalid workload_kind column"
+            return extent
         rows = table.to_pylist()
     except (OSError, ValueError) as error:
         # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
         extent["unavailable"] = f"the published FPM rows could not be read: {error}"
         return extent
     for row in rows:
+        phase_name = row["workload_kind"]
         if row["model_path"] != request.identity.model or not _selects_row(row, requested):
             continue
         if row.get("kv_seed_regime") == "fake_fallback":
             # Direct replay omits fabricated-KV rows from both timing indexes (load_pair in fpm_forward.rs).
             continue
-        phase = extent.get(row["workload_kind"])
-        if phase is None:
-            continue
+        phase = extent[phase_name]
         total = row["total_kv_read_tokens"]
         phase["max_total_kv_read_tokens"] = max(phase["max_total_kv_read_tokens"] or 0, total)
         if row["batch_size"] == 1:
-            context = total + (row["total_prefill_tokens"] if row["workload_kind"] == "prefill" else 0)
+            context = total + (row["total_prefill_tokens"] if phase_name == "prefill" else 0)
             phase["max_request_context_tokens"] = max(phase["max_request_context_tokens"] or 0, context)
     return extent
 
