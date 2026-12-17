@@ -1087,13 +1087,14 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
     assert blocks[1] == blocks[0]
 
 
-def _hardware_policy(tmp_path, version):
+def _hardware_policy(tmp_path, version, **aliases):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     root = tmp_path / "policy"
     root.mkdir()
     shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", root)
-    (root / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": version}}}))
+    policy = {"defaults": {"vllm": {"current": version, **aliases}}}
+    (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
     return str(root)
 
 
@@ -1121,17 +1122,31 @@ def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing):
         assert _planner_run(raw).counts.feasible == 2
 
 
-def test_unknown_snapshot_hardware_requires_sdk_hardware_sku(tmp_path):
-    fitted = _planner("decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1)
+def test_unknown_snapshot_hardware_uses_sdk_field_validation(tmp_path):
+    fitted = _planner("decode", kinds=("decode",), backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
-    with pytest.raises(ValidationError, match="hardware_sku"):
-        SearchSpace(
-            model_name=_MODEL,
-            deployment_mode=["disagg"],
-            backend=["vllm"],
-            backend_version="current",
-            role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(path)}}}},
-        )
+    root = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
+    request = dict(
+        model_name=_MODEL,
+        deployment_mode=["disagg"],
+        backend=["vllm"],
+        systems_paths=[root],
+        role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(path)}}}},
+    )
+    for hardware, field in (
+        ({}, "hardware_sku"),
+        ({"hardware_sku": [_SYSTEM]}, "hardware_sku"),
+        ({"hardware_sku": _SYSTEM, "decode_hardware_sku": [_SYSTEM]}, "decode_hardware_sku"),
+    ):
+        for version in ("0.30.0", "previous", "current"):
+            with pytest.raises(ValidationError) as error:
+                SearchSpace(**request, backend_version=version, **hardware)
+            assert error.value.errors()[0]["loc"] == (field,)
+
+    # The SDK accepts UTF-8 bytes as a string. Still check the resolved release.
+    assert SearchSpace(**request, hardware_sku=_SYSTEM.encode(), backend_version="previous").hardware_sku == _SYSTEM
+    with pytest.raises(ValidationError, match="current.*0.32.0.*decode.*0.30.0"):
+        SearchSpace(**request, hardware_sku=_SYSTEM.encode(), backend_version="current")
 
 
 def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots, monkeypatch):

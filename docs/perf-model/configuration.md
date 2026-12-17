@@ -1445,9 +1445,11 @@ warning then says to remove the old field; see
   same holds for a search with `afd_roles`, with `encoder`, or with a
   `<role>_timing_model`.
 - **Snapshot entries in `predict`.** The entry only re-spells the per-worker
-  field. `predict` still needs every saved estimator control written out, and
-  `engine.backend_version` equal to the saved one. `recommend` takes them from
-  the snapshot.
+  field. Write out every saved estimator control. For a known saved release,
+  set `engine.backend_version` to that release or an alias such as `previous`
+  that resolves to it on the worker's hardware. If the `ais_perf_model` entry
+  also sets `backend_version`, it must use the exact spelling from
+  `engine.backend_version`. `recommend` takes omitted values from the snapshot.
 - **Identity keys in `recommend`.** Only the keys in the table above can be
   checked. Every other identity key is an error.
 - **Generated files.** Candidate files written by `recommend`
