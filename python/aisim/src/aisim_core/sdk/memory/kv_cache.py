@@ -1363,15 +1363,11 @@ def _apply_tolerance(estimate: dict[str, Any], tolerance_fraction: float | None)
 # --------------------------------------------------------------------------- #
 
 
-class _CompanionRelease(str):
-    """A snapshot release used only for fixed/polynomial peer memory sizing."""
-
-
 def _companion_capacity_version(version: str | None, saved: str | None) -> str | None:
     """Only the exact peer release can size memory without local operation timings."""
     if not saved or saved in ("unknown", "current", "previous", "next") or version != saved:
         return version
-    return _CompanionRelease(saved)
+    return perf_database._CompanionRelease(saved)
 
 
 class KVCacheEstimator:
@@ -1495,18 +1491,12 @@ class KVCacheEstimator:
         apply_nextn(model_config, nextn)
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
-        # Fixed and polynomial companions use the snapshot release for memory,
-        # without querying local timings. Do not pass the marker into the database.
-        companion = isinstance(backend_version, _CompanionRelease)
-        if companion:
-            backend_version = str(backend_version)
         database = perf_database.get_database(
             system,
             backend,
             "current" if backend_version is None else backend_version,
             systems_paths=systems_path,
             allow_missing_data=True,
-            **({"allow_unlisted_version": True} if companion else {}),
         )
         resolve_sglang_mla_compute(model_config, model_path, backend, database.version, database.system_spec)
         resolve_trtllm_mla_compute(model_config, model_path, backend, database.system_spec)

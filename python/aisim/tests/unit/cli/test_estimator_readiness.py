@@ -53,8 +53,10 @@ def test_a100_bf16_remains_ready():
 def vllm_slots(monkeypatch):
     """Pin queryable versions so the tests do not depend on shipped data."""
 
-    def slots(system, backend, systems_paths=None):
-        return dict(SLOTS) if (system, backend) == ("h200_sxm", "vllm") else None
+    def slots(system, backend, systems_paths=None, *, include_next=True):
+        if (system, backend) != ("h200_sxm", "vllm"):
+            return None
+        return {key: value for key, value in SLOTS.items() if include_next or key != "next"}
 
     monkeypatch.setattr(perf_database, "get_version_slots", slots)
     monkeypatch.setattr(

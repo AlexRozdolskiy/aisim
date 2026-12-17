@@ -1496,8 +1496,11 @@ def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, fir
         _space(raw)
 
 
-@pytest.mark.parametrize("first", ["current", "previous", "next"])
-def test_refreshing_next_after_snapshot_lookup(tmp_path, first):
+@pytest.mark.parametrize(
+    "first, initial",
+    [("current", "0.30.0"), ("current", "0.26.0"), ("previous", "0.30.0"), ("previous", "0.26.0"), ("next", "0.30.0")],
+)
+def test_refreshing_next_after_snapshot_lookup(tmp_path, first, initial):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -1549,7 +1552,7 @@ def test_refreshing_next_after_snapshot_lookup(tmp_path, first):
 
     # Sizing the fixed companion with existing tables used to prime next,
     # even when the only authored request was current or previous.
-    folder = Path("data") / _SYSTEM / "gemm" / "vllm" / "0.30.0"
+    folder = Path("data") / _SYSTEM / "gemm" / "vllm" / initial
     data = Path(root) / folder
     data.mkdir(parents=True)
     table = pa.table(

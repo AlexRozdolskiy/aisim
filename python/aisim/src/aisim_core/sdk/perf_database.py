@@ -265,6 +265,10 @@ class StrictProvenanceError(ValueError):
     """The requested collection failed its strict provenance checks."""
 
 
+class _CompanionRelease(str):
+    """A snapshot release used only for fixed/polynomial peer memory sizing."""
+
+
 class UnlistedQueryVersionError(ValueError):
     """A requested backend version exists outside the queryable slots.
 
@@ -1632,8 +1636,11 @@ def get_database(
         logger.error(f"No database version available for {system=}, {backend=}")
         return None
 
+    companion = allow_missing_data and isinstance(version, _CompanionRelease)
+    if companion:
+        version = str(version)
     version = resolve_query_version(
-        system, backend, version, systems_paths=systems_paths, allow_unlisted=allow_unlisted_version
+        system, backend, version, systems_paths=systems_paths, allow_unlisted=allow_unlisted_version or companion
     )
 
     shared_flag = _shared_layer_enabled(database_mode) if shared_layer is None else bool(shared_layer)
@@ -1647,7 +1654,9 @@ def get_database(
     effective_strict = _strict_provenance_enabled(strict_provenance)
     missing_data_candidate = None
     dirless_next_candidate = None
-    is_advertised_next = None
+    # A fixed/polynomial companion only needs memory sizing. It never uses
+    # directory-less next timing and must not prime fleet discovery.
+    is_advertised_next = False if companion else None
     for systems_root in systems_paths:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):

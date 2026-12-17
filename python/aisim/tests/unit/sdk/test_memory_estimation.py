@@ -7317,7 +7317,7 @@ def test_auto_cache_precision_uses_the_hardware_version_slot(tmp_path, monkeypat
         },
     )
 
-    def slots(system, backend, systems_paths):
+    def slots(system, backend, systems_paths, *, include_next=True):
         assert (system, backend, systems_paths) == ("custom", "vllm", [str(tmp_path)])
         return {"current": "0.22.0", "previous": "0.20.0"}
 
