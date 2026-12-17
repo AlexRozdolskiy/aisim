@@ -58,6 +58,36 @@ def test_capacity_cache_includes_resolved_root(tmp_path, monkeypatch, source):
         kv_load._per_rank_capacity_tokens.cache_clear()
 
 
+@pytest.mark.parametrize("role, other", [("prefill", "decode"), ("decode", "prefill")])
+def test_companion_capacity_cannot_prime_ordinary_timing(monkeypatch, role, other):
+    from aisim.sweeper import kv_load
+
+    sample = _sample("disagg")
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    version = "0.26.0"
+    peer = {"backend_version": version, "estimator_config": {"state_snapshot": {"path": "peer"}}}
+    sample["forward_pass_estimators"] = {other: {"config": peer}}
+    sample[f"{role}_timing_model"] = {"type": "fixed"}
+
+    estimates = iter([6400, 12800])
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", lambda *args, **kwargs: next(estimates))
+
+    def tokens():
+        return kv_load._role_capacity_tokens(sample, role=role, config=parallel, backend_version=version)
+
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    try:
+        assert tokens() == 6400
+        assert tokens() == 6400
+        peer["backend_version"] = "unknown"
+        assert tokens() == 12800
+        peer["backend_version"] = version
+        sample.pop(f"{role}_timing_model")
+        assert tokens() == 12800
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()
+
+
 @pytest.mark.parametrize("custom_role", ["prefill", "decode"])
 def test_mixed_timing_capacity_uses_each_roles_own_root(tmp_path, monkeypatch, custom_role):
     from aisim.sweeper import kv_load

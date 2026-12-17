@@ -726,6 +726,16 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
+        capacity_version = _capacity_version(search_space, role, backend_version)
+        if (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial"):
+            from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+            snapshot = search_space.state_snapshot_role(peer)
+            if snapshot is not None:
+                capacity_version = _companion_capacity_version(
+                    capacity_version, snapshot.identity.get("backend_version")
+                )
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -740,7 +750,7 @@ def _heterogeneous_disagg_configs(
                 ),
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
-                backend_version=_capacity_version(search_space, role, backend_version),
+                backend_version=capacity_version,
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},

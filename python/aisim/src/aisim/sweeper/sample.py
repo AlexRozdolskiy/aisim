@@ -94,6 +94,21 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
     }
 
 
+def sample_capacity_version(sample: dict[str, Any], role: str, version: str) -> str:
+    """A fixed or polynomial peer shares a snapshot release only for memory."""
+    timing = sample.get(f"{role}_timing_model") or {}
+    if role in ("prefill", "decode") and timing.get("type") in ("fixed", "polynomial"):
+        from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+        from .state_snapshot import state_snapshot_reference
+
+        other = "decode" if role == "prefill" else "prefill"
+        config = ((sample.get("forward_pass_estimators") or {}).get(other) or {}).get("config") or {}
+        if state_snapshot_reference(config) is not None:
+            return _companion_capacity_version(version, config.get("backend_version")) or version
+    return version
+
+
 def sample_systems_paths(sample: dict[str, Any], role: str) -> list[str] | None:
     """Return this role's system roots, including AFD timing settings saved on existing samples."""
     settings = (sample.get("afd_worker_settings") or {}).get("aggregated" if role == "agg" else role) or {}

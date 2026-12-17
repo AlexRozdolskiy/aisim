@@ -1126,9 +1126,12 @@ def test_gemma_transfer_uses_role_hardware(tmp_path):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
+@pytest.mark.parametrize("listed", [False, True])
+def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing, listed, monkeypatch):
     from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk import perf_database
 
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
     release = "0.26.0"
     raw, _ = _gemma_decode_request(tmp_path, release)
     engine = raw["engine"]
@@ -1139,6 +1142,8 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
         if entry.name != "query_versions.yaml":
             (root / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
     policy = {"defaults": {"vllm": {"current": "0.32.0", "previous": release}}}
+    if not listed:
+        del policy["defaults"]["vllm"]["previous"]
     (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
     engine.update(context_length=512, systems_paths=[str(root)])
     raw["traffic"]["source"]["input_tokens"] = 384
@@ -1156,6 +1161,8 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
         engine["backend_version"] = version
         prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
         deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.prefill_engine_args["timing_model"]["type"] == timing
+        assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == release
         blocks.append(deployment.prefill_engine_args["num_gpu_blocks"])
         assert _replay(prediction).metrics["completed_requests"] == 8
         recommendation = deepcopy(raw)
@@ -1169,8 +1176,18 @@ def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
         mixed["workers"]["aggregated"] = {"parallelism": deepcopy(_DECODE_SHAPE)}
         config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(recommendation))
         assert config.search_space.requested_backend_version("vllm") == version
+        if not listed and version == release:
+            with pytest.raises(perf_database.UnlistedQueryVersionError, match=release):
+                enumerate_branches(config)
+            continue
         assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
     assert blocks[1] == blocks[0]
+    if not listed:
+        engine["backend_version"] = release
+        workers["decode"].pop("timing")
+        ordinary = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        with pytest.raises(perf_database.UnlistedQueryVersionError, match=release):
+            prediction_to_replay_spec(ordinary)
 
 
 def _hardware_policy(tmp_path, version, **aliases):

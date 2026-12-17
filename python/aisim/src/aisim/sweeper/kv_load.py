@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from functools import cache
+from functools import lru_cache
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
@@ -20,7 +20,7 @@ from .kv_estimate import (
     estimate_kv_tokens,
 )
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
-from .sample import sample_systems_paths
+from .sample import sample_capacity_version, sample_systems_paths
 
 
 class InfeasibleKVCapacity(ValueError):
@@ -50,7 +50,9 @@ class KVLoadResolution:
     role_request_cache_bytes: dict[str, int] = field(default_factory=dict)
 
 
-@cache
+# A snapshot companion and ordinary timing can request the same literal.
+# Never reuse the former's estimate to skip the latter's version gate.
+@lru_cache(maxsize=None, typed=True)
 def _per_rank_capacity_tokens(
     shape: ParallelShape,
     *,
@@ -152,7 +154,7 @@ def _role_capacity_tokens(
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
-            backend_version=resolved.get("backend_version") or backend_version,
+            backend_version=sample_capacity_version(sample, role, resolved.get("backend_version") or backend_version),
             systems_paths=resolve_systems_paths(roots),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),

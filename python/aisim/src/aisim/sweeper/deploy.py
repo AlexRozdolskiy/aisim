@@ -13,7 +13,7 @@ from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_bloc
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
 from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
-from .sample import sample_systems_paths
+from .sample import sample_capacity_version, sample_systems_paths
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
@@ -173,6 +173,7 @@ def _engine_args_payload(
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         if sample.get(f"{role}_num_gpu_blocks") is None:
+            payload["aic_backend_version"] = sample_capacity_version(sample, role, backend_version)
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
