@@ -391,6 +391,15 @@ The result is a metrics summary and `dynamo-full-prediction/prediction.json`.
 
 ## Dynamo scalar recommendation example
 
+Install `aisim[search]` for the Bayesian optimizer in the same environment as
+the Dynamo integration. If you installed local wheels above, use the same AISim
+wheel with the extra (replace the placeholder with its exact path):
+
+```bash
+python3 -m pip install '/path/to/aisim-VERSION-PLATFORM.whl[search]'
+python3 -m pip check
+```
+
 Save this as `dynamo-recommendation.yaml`:
 
 ```yaml

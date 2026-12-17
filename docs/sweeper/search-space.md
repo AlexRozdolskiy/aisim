@@ -228,6 +228,9 @@ fails validation, as does missing transfer evidence for a P/D-only search.
 
 ## Optimizer Controls
 
+Install `aisim[search]` for the default Bayesian optimizer. Random search
+and finite branches that fit in the first batch run with the base install.
+
 ```yaml
 optimizer:
   algorithm: bayesian

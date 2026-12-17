@@ -63,6 +63,9 @@ sessions, arrival distributions, and stopping conditions.
 
 ## Recommend a deployment
 
+Install the default Bayesian optimizer with `python -m pip install 'aisim[search]'`.
+For a base install, add `algorithm: random` under `optimizer` instead.
+
 Save this as `recommendation.yaml`:
 
 ```yaml

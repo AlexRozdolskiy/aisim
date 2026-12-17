@@ -89,6 +89,19 @@ def test_ai_dynamo_has_no_aisim_extra():
     assert {"sweeper", "simulate", "simulation"}.isdisjoint(extras)
 
 
+def test_aisim_reserves_vizier_dependencies_for_search():
+    requirements = [Requirement(raw) for raw in importlib.metadata.requires("aisim") or ()]
+
+    def dependencies(extra):
+        return {req.name for req in requirements if req.marker is None or req.marker.evaluate({"extra": extra})}
+
+    base = dependencies("")
+    assert {"pandas", "plotly"} <= base
+    assert {"jax", "jaxlib", "google-vizier-dev", "googleapis-common-protos", "grpcio", "protobuf"} <= (
+        dependencies("search") - base
+    )
+
+
 def test_aisim_has_no_dynamo_or_component_adapter_dependencies():
     distribution = importlib.metadata.distribution("aisim")
 

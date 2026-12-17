@@ -3,7 +3,7 @@
 
 """Configure the JAX/Vizier runtime when a Sweeper sampler is constructed.
 
-Vizier's GP optimizer runs on JAX. The default ``aisim`` distribution is CPU-only; users can
+Vizier's GP optimizer runs on JAX. The ``aisim[search]`` extra uses CPU-only JAX by default. Users can
 install the matching JAX CUDA plugin separately for large sweeps. So we:
 
 - pin ``JAX_PLATFORMS=cpu`` only when no CUDA plugin is installed, skipping jax's noisy
@@ -35,6 +35,9 @@ def configure_vizier_runtime() -> None:
     Warning filters are installed on every sampler construction because test runners
     and embedding applications may reset the warning filter list between sweeps.
     """
+
+    if find_spec("jax") is None or find_spec("vizier") is None:
+        raise ImportError("Bayesian search requires the search extra. Run `python -m pip install 'aisim[search]'`.")
 
     # Must precede the first ``import jax`` (Vizier imports it lazily during a sweep).
     if "JAX_PLATFORMS" not in os.environ and find_spec("jax_cuda12_plugin") is None:

@@ -16,9 +16,10 @@ This directory is the canonical home for backend-neutral and Dynamo-integrated S
 ## Run the Backend-Neutral Example
 
 The backend-neutral example injects a deterministic replay runner and does not import Dynamo or
-another application framework:
+another application framework. Install `aisim[search]` for its Vizier sampler:
 
 ```bash
+python -m pip install 'aisim[search]'
 python examples/sweeper/run_sweep.py \
   --config examples/sweeper/sweep.yaml
 ```

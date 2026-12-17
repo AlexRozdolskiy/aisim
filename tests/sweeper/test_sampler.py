@@ -5,6 +5,8 @@
 
 import json
 import math
+import os
+import sys
 import uuid
 from dataclasses import replace
 
@@ -108,6 +110,25 @@ def _branch() -> BranchSpace:
             ],  # discrete float
         },
     )
+
+
+@pytest.mark.parametrize("missing", ["jax", "vizier"])
+@pytest.mark.parametrize("algorithm", [None, "bayesian"])
+def test_vizier_samplers_explain_missing_search_extra(monkeypatch, missing, algorithm):
+    monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
+    with pytest.raises(ImportError, match=r"pip install 'aisim\[search\]'"):
+        make_branch_sampler(_branch(), study_id="missing-extra", algorithm=algorithm)
+    assert "JAX_PLATFORMS" not in os.environ
+
+
+def test_local_samplers_work_without_search_extra(monkeypatch):
+    monkeypatch.setitem(sys.modules, "jax", None)
+    monkeypatch.setitem(sys.modules, "vizier", None)
+    random = make_branch_sampler(_branch(), study_id="random", algorithm="random")
+    assert len(random.suggest(1)) == 1
+    finite = make_branch_sampler(_branch(), study_id="finite", algorithm="bayesian", first_batch_size=1024)
+    assert len(finite.suggest(1)) == 1
 
 
 @pytest.mark.parametrize(

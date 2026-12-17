@@ -89,6 +89,9 @@ default; `--stack dynamo` selects a separately installed compatible Dynamo runne
 
 ## Search for a deployment
 
+Install the default Bayesian optimizer with `python3 -m pip install 'aisim[search]'`.
+To use the base install, set `optimizer.algorithm` to `random`.
+
 Save the following as `recommendation.yaml`:
 
 ```yaml
