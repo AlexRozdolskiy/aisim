@@ -54,6 +54,52 @@ and series tables. Metrics are rows (`metric`, `statistic`, `value`, `unit`, `st
 
 **eval**: evaluation records follow `aisim-eval/v1`; hardware, framework and model names are canonical.
 
+## Diagnostic comparisons
+
+A diagnostic explains a discrepancy. Keep it separate from the independent cases used to
+qualify a predictor. The following example uses invented numbers for a Qwen3.8-style
+decode comparison. It illustrates the record shape and makes no performance claim.
+
+| Case ID | Truth (ms) | Baseline (ms) | Candidate (ms) | Absolute error change |
+| --- | ---: | ---: | ---: | ---: |
+| short-control | 10 | 10 | 10 | 0 percentage points |
+| one-long | 10 | 8 | 9.5 | −15 percentage points |
+
+1. Store the measured observations under the appropriate data category. Identify the metric,
+   units, observer, aggregation, measurement window, effective runtime settings and omissions.
+   A serving observation of one decode step does not establish request latency. Keep missing
+   client metrics missing.
+2. For each prediction revision, use the same truth case IDs, input identities and truth table
+   digest. The public validator must resolve `truth.configuration_ids` to indexed data.
+   Use `aisim_core.data.eval.write_truth_table`, `compute_results` and `write_record`.
+   Include the predictor fingerprint, actual data pins and the system specification digest.
+   Never manufacture an identifier for an unknown configuration.
+3. Use `tier: submitted` for a new unverified result. Include a truth assumption named
+   `diagnostic` with boolean value `true` for a probe used to develop the fix. Name the metric
+   in a separate `metric` assumption and document its unit. Report missing GPU accounting.
+   Passing a schema check does not qualify a result.
+4. Save the full per-case comparison separately when needed. The `worst_n` ranking can be
+   truncated. Keep executable calculators, standalone reports and raw logs out of public
+   dataset payloads. The default public profile also withholds linked findings artifacts.
+
+### Publication checks
+
+Use the same AISim validator revision on the full base and full candidate trees. In each case
+set `ROOT` to that local dataset snapshot and write reports outside it.
+
+```bash
+aisim data validate "$ROOT"
+python -m aisim_core.data.mirror validate --root "$ROOT" --repo ai-dynamo/aisim-data \
+  --profile public --output "$REPORT"
+```
+
+Choose a different `REPORT` path for each snapshot. Check the manifest count and
+`dataset_catalog_checked` in the first command. The second checks the public layout, file
+references and disclosure rules. An early stop can leave other files unchecked. Report those
+limits and any inherited findings explicitly. For eval-only changes also verify the records,
+their sidecar hashes and the truth configuration links. Keep the category-specific checks and
+source licensing review in the publication process.
+
 ## Redaction and licensing
 
 Do not commit credentials, prompts, raw token streams, run URLs, container digests or internal host names

@@ -29,6 +29,15 @@ registry does not know: if it is genuinely new (for example a new hardware name 
 first (`names_registry.json`: name, kind, unit for a metric, aliases) in the same pull request, then rerun the
 checker until it prints `"ok": true`.
 
+Inspect the JSON coverage fields as well as the exit code. A successful result with zero
+manifests or an unchecked catalog can occur on a directory of unrelated files. If you expect a
+new configuration, identify its manifest and index entry. For an eval-only change, identify the
+record IDs and the existing configurations that supply their truth.
+
+Before proposing public files, follow the [diagnostic record and publication checks](CONTRIBUTING.md#diagnostic-comparisons).
+Keep calculators in the source repository. Avoid posting raw logs, scheduler IDs, node names,
+private paths, request contents or run URLs in data, filenames, commit messages and PR text.
+
 ## 3. Keep unknown fields, do not rely on them
 
 Extra fields are allowed and are preserved, but the dashboard and gym read only fields the schema defines.
@@ -39,6 +48,7 @@ Never remove or rename an existing field, and never change a field's type or uni
 
 - State the category, the source of the data and the tool versions.
 - List every name you could not map, as a proposed registry addition (name, kind, unit if a metric, aliases).
-- Confirm that `aisim data validate` printed `"ok": true`.
+- Report the manifest count, catalog coverage and public validation results. Separate findings
+  inherited from the base from new findings and identify checks that could not finish.
 - Do not include secrets, prompts, tokens, internal URLs or run URLs; follow the redaction rules in
   `CONTRIBUTING.md`.
