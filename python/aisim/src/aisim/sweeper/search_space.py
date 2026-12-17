@@ -553,6 +553,23 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     )
 
 
+def _saved_capacity_version(search_space, role: str, backend: str) -> str | None:
+    snapshot = search_space.state_snapshot_role(role)
+    saved = snapshot.identity.get("backend_version") if snapshot is not None else None
+    if saved in ("current", "previous", "next"):
+        from .state_snapshot import resolve_hardware_version_alias
+
+        controls = search_space.role_estimator_controls.get(role, {})
+        return resolve_hardware_version_alias(
+            saved,
+            system=search_space.hardware_sku_for(role),
+            backend=backend,
+            roots=controls.get("systems_paths", search_space.systems_paths),
+            role=role,
+        )
+    return saved
+
+
 def _capacity_version(search_space, role: str, requested: str | None, backend: str) -> str | None:
     # A validated snapshot supplies its release even when the referenced
     # root has no operation tables. A fixed or polynomial peer shares it.
@@ -569,13 +586,15 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
                 source_role = peer
         snapshot = search_space.state_snapshot_role(source_role)
         if snapshot is not None:
-            saved = snapshot.identity.get("backend_version")
+            saved = _saved_capacity_version(search_space, source_role, backend)
             if saved not in (None, "unknown"):
                 return saved
             if source_role in ("prefill", "decode"):
-                peer = search_space.state_snapshot_role("decode" if source_role == "prefill" else "prefill")
-                if peer is not None and peer.identity.get("backend_version") not in (None, "unknown"):
-                    return peer.identity["backend_version"]
+                peer_saved = _saved_capacity_version(
+                    search_space, "decode" if source_role == "prefill" else "prefill", backend
+                )
+                if peer_saved not in (None, "unknown"):
+                    return peer_saved
         if snapshot is not None or (timing or {}).get("type") in ("fixed", "polynomial"):
             from .state_snapshot import resolve_hardware_version_alias
 
@@ -695,9 +714,10 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     )
     if not roles:
         return lambda config: True  # Explicit token bounds were already applied.
-    options = set()
+    options_by_role = {}
     requested = space.requested_backend_version(backend)
     for role in ordinary:
+        options_by_role[role] = set()
         for root in resolve_systems_paths(space.systems_paths_for(role)):
             try:
                 slots = get_version_slots(
@@ -711,7 +731,8 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                 return lambda config: True
             if not slots or requested not in slots:
                 return lambda config: True
-            options.add((slots[requested], (root,)))
+            options_by_role[role].add((slots[requested], (root,)))
+    options = set().union(*options_by_role.values())
     if not options:
         return lambda config: True
     best = _selected_capacity_space(space, {}, requested, backend=backend)
@@ -732,7 +753,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
             if capacity is not None:
                 return capacity > minimum
         capacities = []
-        for version, roots in options:
+        for version, roots in options_by_role[role] if role in ordinary else options:
             try:
                 capacity = estimate_kv_tokens(
                     shape,
@@ -1047,10 +1068,13 @@ def _heterogeneous_disagg_configs(
         capacity_version = (
             backend_version if deferred_peer else _capacity_version(search_space, role, backend_version, backend)
         )
-        if (snapshot := _capacity_peer(search_space, role)) is not None:
+        if _capacity_peer(search_space, role) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
-            capacity_version = _companion_capacity_version(capacity_version, snapshot.identity.get("backend_version"))
+            capacity_version = _companion_capacity_version(
+                capacity_version,
+                _saved_capacity_version(search_space, "decode" if role == "prefill" else "prefill", backend),
+            )
 
         blocks = getattr(search_space, f"{role}_num_gpu_blocks")
         block_size = _largest_block_size(search_space, role, backend)

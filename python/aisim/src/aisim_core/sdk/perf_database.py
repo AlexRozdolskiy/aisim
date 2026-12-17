@@ -528,6 +528,11 @@ class _FleetObservation(dict):
             revision = (_stat_revision(info), tuple(sorted(os.listdir(path))) if S_ISDIR(info.st_mode) else None)
         except FileNotFoundError:
             revision = None
+        except OSError:
+            # Observation only controls cache reuse. An unreadable sibling
+            # must not interrupt discovery of readable measured releases.
+            self.complete = False
+            return
         self.setdefault(path, revision)
 
     def unchanged(self) -> bool:
@@ -3005,7 +3010,11 @@ class PerfDatabase:
         # the (cached, shared) instance like the default database mode.
         self._transfer_policy: frozenset[common.TransferKind] = common.ALL_TRANSFERS
         with open(os.path.join(systems_root, system + ".yaml")) as f:
-            self.system_spec = SystemSpec(yaml.load(f, Loader=yaml.SafeLoader))
+            hardware_yaml = f.read()
+            self.system_spec = SystemSpec(yaml.load(hardware_yaml, Loader=yaml.SafeLoader))
+        # Bind every compiled consumer to the hardware this template loaded.
+        # Compute once at construction, never on the engine-step hot path.
+        self._hardware_identity = hashlib.sha256(hardware_yaml.encode()).hexdigest()
         self._default_database_mode = common.DatabaseMode.SILICON  # default mode is SILICON
 
         # Per-op-file source diagnostics (design §6.5 guardrail), lazily populated

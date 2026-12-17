@@ -4908,6 +4908,105 @@ def test_unavailable_split_checks_ordinary_capacity_before_trial_budget(
             assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("release,blocks", [("0.32.0", 19), ("0.26.0", 269)])
+@pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
+@pytest.mark.parametrize("saved_alias", [False, True])
+def test_saved_alias_capacity_uses_snapshot_policy(
+    tmp_path, synthetic_gemma_alias_data, release, blocks, snapshot_role, saved_alias
+):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    saved_version = "current" if saved_alias else release
+    raw, hardware = _gemma_decode_request(tmp_path, saved_version, synthetic_observations=True)
+    (hardware / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {release}}}}}\n")
+    other = "0.26.0" if release == "0.32.0" else "0.32.0"
+    peer = _ordinary_policy(tmp_path, other)
+    (Path(peer) / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {other}, previous: {release}}}}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512, systems_paths=[str(peer)])
+    engine.pop("kv_transfer")
+    raw["traffic"]["source"]["input_tokens"] = 384
+    workers = engine["workers"]
+    for worker in workers.values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.03002}}
+    if snapshot_role == "prefill":
+        fitted = _planner(
+            "prefill",
+            kinds=("prefill",),
+            model=engine["model"],
+            system=_SYSTEM,
+            backend_version=saved_version,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+        )
+        snapshot = _moved(fitted, tmp_path, "prefill", include_perf_db=False)
+        workers["prefill"]["timing"] = {
+            "systems_paths": [str(hardware)],
+            "estimation_mode": "fpm_regression",
+            "fallback_policy": "deny",
+            "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+        }
+        workers["decode"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    workers[snapshot_role]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    companion_role = "decode" if snapshot_role == "prefill" else "prefill"
+    config = CoreRecommendationConfig.model_validate(raw)
+    prediction_engine = deepcopy(engine)
+    for worker in prediction_engine["workers"].values():
+        worker["parallelism"].pop("preset")
+    prediction = CorePredictionConfig.model_validate({"engine": prediction_engine, "traffic": raw["traffic"]})
+    deployment = prediction_to_replay_spec(prediction).backend_deployment
+    assert deployment.backend_version == release
+    snapshot_config = getattr(deployment, f"{snapshot_role}_engine_args")["timing_model"]["config"]
+    assert snapshot_config["backend_version"] == saved_version
+    assert getattr(deployment, f"{companion_role}_engine_args")["num_gpu_blocks"] == blocks
+    if blocks * _BLOCK < 512:
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(recommendation_to_sweeper(config))
+    else:
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.config["backend_version"] == release
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("larger_decode", [False, True])
+def test_unavailable_split_keeps_capacity_roots_per_ordinary_role(tmp_path, synthetic_gemma_alias_data, larger_decode):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", mode={"choices": ["aggregated", "disaggregated"]})
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    prefill_roots = []
+    for index in range(2):
+        root = tmp_path / f"prefill-{index}"
+        shutil.copytree(hardware, root)
+        prefill_roots.append(str(root))
+    workers["prefill"]["timing"] = {"systems_paths": prefill_roots, "estimation_mode": "op_level"}
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    workers["decode"]["timing"].update(
+        systems_paths=[ordinary], estimation_mode="fpm_interpolation", fallback_policy="deny"
+    )
+    workers["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    if larger_decode:
+        path = Path(ordinary) / f"{_SYSTEM}.yaml"
+        spec = yaml.safe_load(path.read_text())
+        spec["gpu"]["mem_capacity"] += 1 << 30
+        path.write_text(yaml.safe_dump(spec))
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg"}
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["deployment_mode"] == "agg"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
 @pytest.mark.parametrize("surface", ["predict", "sdk"])
 @pytest.mark.parametrize("requested", [None, "current"])
 def test_afd_policy_revision_includes_ordinary_companion(

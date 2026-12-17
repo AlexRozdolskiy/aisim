@@ -89,6 +89,68 @@ def test_beta_dirless_next_loads_via_backward_fill(systems_root):
         assert db.version == "1.1.0"
 
 
+def test_unreadable_observation_does_not_hide_readable_next(systems_root, monkeypatch):
+    # Simulate mode-000 access even when the test runs with a privileged uid.
+    # The unrelated family must precede the readable measured drop.
+    data = Path(systems_root) / "data" / _ALPHA
+    private = data / "private"
+    (private / "vllm").mkdir(parents=True)
+    original = pdb.os.listdir
+
+    def listdir(path):
+        if Path(path) == private / "vllm":
+            raise PermissionError(str(path))
+        entries = original(path)
+        return sorted(entries, key=lambda entry: entry != "private") if Path(path) == data else entries
+
+    monkeypatch.setattr(pdb.os, "listdir", listdir)
+    for requested in ("next", "1.1.0"):
+        database = pdb.get_database(_BETA, "vllm", requested, systems_paths=systems_root)
+        assert database is not None and database.version == "1.1.0"
+
+
+def test_hardware_refresh_keeps_warm_compiled_timing_consistent(native_dataset):  # noqa: F811
+    from aisim_core.sdk import engine, rust_engine_step
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+    from aisim_core.sdk.models import get_model
+
+    _, root, config = native_dataset
+    model = get_model(config.model, ModelConfig(tp_size=1, pp_size=1), "vllm")
+    runtime = RuntimeConfig(batch_size=1, beam_width=1, isl=128, osl=2, engine_step_backend="rust")
+
+    def load():
+        return pdb.get_database_view(
+            _ALPHA, "vllm", "1.0", systems_paths=str(root), database_mode="SOL", allow_missing_data=True
+        )
+
+    def latency(database):
+        result = get_backend("vllm").run_static(model, database, runtime, mode="static", stride=1)
+        return sum(result.get_context_latency_dict().values())
+
+    original = load()
+    before = latency(original)
+    probe = engine._probe_handle_for(original, "SOL")
+    path = root / f"{_ALPHA}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["gpu"]["mem_bw"] /= 4
+    spec["misc"]["other_mem"] += 1 << 30
+    path.write_text(yaml.safe_dump(spec))
+
+    refreshed = load()
+    assert refreshed is not original
+    assert refreshed.system_spec["misc"]["other_mem"] == original.system_spec["misc"]["other_mem"] + (1 << 30)
+    warm = latency(refreshed)
+    refreshed_probe = engine._probe_handle_for(refreshed, "SOL")
+    rust_engine_step._engine_handle_cache_clear()
+    engine._clear_probe_handle_cache()
+    cold = latency(refreshed)
+    assert warm == cold
+    assert warm > before
+    assert refreshed_probe is not probe
+    assert load() is refreshed
+
+
 def test_alpha_next_still_loads_from_its_own_directory(systems_root):
     db = pdb.get_database(_ALPHA, "vllm", "next", systems_paths=systems_root)
     assert db is not None and db.version == "1.1.0"

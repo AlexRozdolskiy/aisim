@@ -2111,6 +2111,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "extra": {
             "identity": json.dumps(
                 {
+                    "hardware_identity": getattr(database, "_hardware_identity", None),
                     "raw_quant_modes": {
                         "gemm": _raw_quant_name(getattr(model_config, "gemm_quant_mode", None)),
                         "moe": _raw_quant_name(getattr(model_config, "moe_quant_mode", None)),
