@@ -336,7 +336,12 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
 
 
 def get_version_slots(
-    system: str, backend: str, systems_paths: str | list[str] | None = None, *, snapshot_backed: bool = False
+    system: str,
+    backend: str,
+    systems_paths: str | list[str] | None = None,
+    *,
+    snapshot_backed: bool = False,
+    include_next: bool = True,
 ) -> dict[str, str] | None:
     """Resolved slots for (system, backend): {'current': v[, 'previous': v][, 'next': v]}.
 
@@ -347,7 +352,8 @@ def get_version_slots(
 
     A system normally needs operation data for the backend. With
     ``snapshot_backed=True``, the snapshot supplies timings, so the hardware
-    YAML and a matching policy entry suffice. Fleet-wide 'next' is unchanged.
+    YAML and a matching policy entry suffice. Set ``include_next=False`` to
+    read only authored slots without scanning or caching fleet data.
 
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
@@ -393,7 +399,7 @@ def get_version_slots(
     # its own next-version data serves next queries through backward fill (exactly the
     # rows the retired reuse markers used to graft). Override systems
     # (frozen baselines like a100/b60) expose no next.
-    if override_entry is None:
+    if override_entry is None and include_next:
         # Override-governed systems (frozen baselines like a100/b60) are a
         # separate compatibility domain: their data drops must not advertise
         # a fleet-wide next that defaults-governed systems cannot load.

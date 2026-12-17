@@ -709,8 +709,10 @@ def resolve_snapshot_version(
         return alias
     # Use the requested policy. A packed snapshot only contains one system
     # and cannot establish the fleet-wide next version.
-    slots = get_version_slots(system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True) or {}
-    if alias not in slots:
+    slots = get_version_slots(
+        system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True, include_next=alias == "next"
+    )
+    if not slots or alias not in slots:
         raise ValueError(
             f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
         )

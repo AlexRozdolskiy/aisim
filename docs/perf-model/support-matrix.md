@@ -186,8 +186,8 @@ Pages publication belong to [CI accuracy](../ci/accuracy.md).
 ## Versions the CLI accepts
 
 The matrix probes every backend version that has bundled performance data.
-`aisim predict` and `aisim recommend` accept only the queryable
-versions of each GPU and backend, defined in
+For operation-table timing, `aisim predict` and `aisim recommend` accept
+the queryable versions of each GPU and backend, defined in
 [`query_versions.yaml`](../../python/aisim/src/aisim_core/systems/query_versions.yaml):
 `current` (the newest completed full collection), `previous` (the full
 collection it replaced, when configured) and `next` (the in-development
@@ -199,6 +199,13 @@ CLI, set `engine.backend_version: current` or a version the error names.
 `AIC_ALLOW_UNLISTED_VERSIONS=1` lifts the version check for raw data access,
 but it does not qualify that version for the CLI and later stages can still
 fail.
+
+A [calibrated snapshot](configuration.md#recommending-with-a-calibrated-snapshot)
+supplies its own timing. For a known saved release, use that exact version or
+an alias that resolves to it on the worker's hardware. The hardware definition
+and version policy suffice to check `current` or `previous` without local
+operation tables. A worker that uses operation tables still checks its own
+queryable versions.
 
 Older, unlisted data versions can still fill missing shapes in a queryable
 version. For example, B60 vLLM `previous` (0.26.0) needs the retained 0.20.0

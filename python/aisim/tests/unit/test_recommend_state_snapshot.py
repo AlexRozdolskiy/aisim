@@ -1367,13 +1367,18 @@ def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, fir
         _space(raw)
 
 
-def test_resetting_systems_paths_refreshes_next_after_snapshot_lookup(tmp_path):
+@pytest.mark.parametrize("first", ["current", "previous", "next"])
+def test_refreshing_next_after_snapshot_lookup(tmp_path, first):
     from aisim_core.sdk import perf_database
 
     fitted = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     raw = _planner_request(_moved(fitted, tmp_path, "decode", include_perf_db=False))
-    root = _hardware_policy(tmp_path, "0.30.0")
-    raw["engine"].update(backend_version="current", systems_paths=[root])
+    root = (
+        _hardware_policy(tmp_path, "0.31.0", previous="0.30.0")
+        if first == "previous"
+        else _hardware_policy(tmp_path, "0.30.0")
+    )
+    raw["engine"].update(backend_version=first, systems_paths=[root])
     fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
     assert _space(raw).backend_version == "0.30.0"
@@ -1384,8 +1389,11 @@ def test_resetting_systems_paths_refreshes_next_after_snapshot_lookup(tmp_path):
         shutil.copytree(Path(default_systems_path()) / folder, Path(root) / folder)
     previous = perf_database.explicit_systems_paths()
     try:
-        perf_database.set_systems_paths([root])
-        assert perf_database.get_database(_SYSTEM, "vllm", "next").version == "0.32.0"
+        # Only an actual next lookup has a cached fleet result to invalidate.
+        if first == "next":
+            perf_database.set_systems_paths([root])
+        paths = None if first == "next" else [root]
+        assert perf_database.get_database(_SYSTEM, "vllm", "next", systems_paths=paths).version == "0.32.0"
         raw["engine"]["backend_version"] = "next"
         with pytest.raises(ValueError, match="next.*0.32.0.*decode.*0.30.0"):
             _space(raw)

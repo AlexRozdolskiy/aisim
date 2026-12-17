@@ -211,6 +211,14 @@ replicas keep their domain. A width a [regression or learned snapshot](../perf-m
 records as `"unknown"` must be one explicit value, and its recorded `deployment_limits` fix the
 role's KV capacity and cap its scheduler domains.
 
+In Python, snapshot checks for `current` and `previous` read the authored
+policy without caching the fleet's `next` version. If you add or replace
+measurements after looking up `next` in the same process, refresh the cached
+versions before the next search. This also applies to explicit roots. To
+keep the current root selection, call
+`perf_database.restore_systems_paths(perf_database.explicit_systems_paths())`
+from `aisim_core.sdk`. Changing `query_versions.yaml` itself triggers a reload.
+
 Grouped FPM scheduler domains stay attached to each selected topology through
 sampling and deployment. Measured memory requires the recorded token and sequence
 limits. An explicit GPU memory fraction domain must include the recorded
