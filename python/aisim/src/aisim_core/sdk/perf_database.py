@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -304,7 +305,38 @@ def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+class _VersionPolicyChanged(Exception):
+    """Retry discovery without caching data under another revision."""
+
+
+def _policy_contents(path: str, revision: tuple[int, ...]) -> tuple[bytes, int]:
+    try:
+        with open(path, "rb") as f:
+            # The descriptor identifies the target, not the optional link.
+            opened = _stat_revision(os.fstat(f.fileno()))
+            if revision[: len(opened)] != opened:
+                raise _VersionPolicyChanged
+            contents = f.read()
+            if _stat_revision(os.fstat(f.fileno())) != opened:
+                raise _VersionPolicyChanged
+    except FileNotFoundError as exc:
+        raise _VersionPolicyChanged from exc
+    except OSError as exc:
+        raise VersionPolicyError(f"cannot read version policy {path}: {exc}") from exc
+    # A same-size rewrite can leave both timestamps unchanged for one clock tick.
+    return contents, int.from_bytes(hashlib.sha256(contents).digest(), "big")
+
+
 def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
+    for _ in range(3):
+        try:
+            return _discover_version_policy(systems_paths)
+        except _VersionPolicyChanged:
+            continue
+    raise VersionPolicyError(f"version policy changed repeatedly while reading {systems_paths}")
+
+
+def _discover_version_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
     # Recheck precedence on every lookup, but parse and scan the fleet only
     # once per policy revision, including in-place edits and replacements.
     for systems_root in systems_paths:
@@ -327,12 +359,10 @@ def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, 
                 raise VersionPolicyError(f"cannot resolve version policy {path}: {exc}") from exc
         if not S_ISREG(info.st_mode):
             raise VersionPolicyError(f"version policy {path} must be a regular file")
-        return path, _stat_revision(info) + link_revision
+        revision = _stat_revision(info) + link_revision
+        _, fingerprint = _policy_contents(path, revision)
+        return path, (*revision, fingerprint)
     return None
-
-
-class _VersionPolicyChanged(Exception):
-    """Retry discovery without caching data under another revision."""
 
 
 @functools.lru_cache(maxsize=256)
@@ -342,16 +372,10 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
 
     # Only an absent file disables the policy. A corrupt revision must not
     # admit arbitrary literals or pick the last of two conflicting aliases.
-    f = None
     try:
-        with open(path, "rb") as f:
-            # The descriptor identifies the target, not the optional link.
-            opened = _stat_revision(os.fstat(f.fileno()))
-            if revision[: len(opened)] != opened:
-                raise _VersionPolicyChanged
-            contents = f.read()
-            if _stat_revision(os.fstat(f.fileno())) != opened:
-                raise _VersionPolicyChanged
+        contents, fingerprint = _policy_contents(path, revision)
+        if fingerprint != revision[-1]:
+            raise _VersionPolicyChanged
         doc = yaml_sidecar_value(contents)
         _validate_version_policy(doc)
         if "defaults" not in doc and "overrides" not in doc:
@@ -364,11 +388,6 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
                     if version is not None and not version.strip():
                         raise ValueError(f"invalid {name} slot for {backend}")
         return doc
-    except OSError as exc:
-        if f is None and isinstance(exc, FileNotFoundError):
-            # A publisher can replace the selected file between discovery and open.
-            raise _VersionPolicyChanged from exc
-        raise VersionPolicyError(f"cannot read version policy {path}: {exc}") from exc
     except ValueError as exc:
         raise InvalidVersionPolicyError(f"invalid version policy {path}: {exc}") from exc
 

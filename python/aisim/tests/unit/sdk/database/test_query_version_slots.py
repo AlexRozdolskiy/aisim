@@ -85,6 +85,23 @@ def test_authored_slots_skip_fleet_discovery(systems_root, monkeypatch):
     assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root) == {**slots, "next": "1.3.0rc23"}
 
 
+def test_policy_cache_detects_same_tick_rewrite(tmp_path, systems_root, monkeypatch):
+    policy = tmp_path / "systems/query_versions.yaml"
+    policy.write_text("defaults: {trtllm: {current: 1.3.0rc20}}\n")
+    # A filesystem clock tick can span two same-length in-place writes.
+    revision = pdb._stat_revision(policy.stat())
+    monkeypatch.setattr(pdb, "_stat_revision", lambda info: revision)
+
+    def current():
+        return pdb.get_version_slots("h200_sxm", "trtllm", systems_root, include_next=False)["current"]
+
+    assert current() == "1.3.0rc20"
+    before = pdb._version_policy_revision([systems_root])
+    policy.write_text("defaults: {trtllm: {current: 1.3.0rc21}}\n")
+    assert current() == "1.3.0rc21"
+    assert pdb._version_policy_revision([systems_root]) != before
+
+
 def test_policy_cache_tracks_opened_symlink_target(tmp_path, systems_root, monkeypatch):
     link = tmp_path / "systems/query_versions.yaml"
     original = link.rename(tmp_path / "original.yaml")
