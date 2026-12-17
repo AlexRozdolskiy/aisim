@@ -174,6 +174,7 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 @pytest.mark.parametrize("pinned", [False, True])
 def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path, roots, pinned, environment_root):
     import aisim_core.data.ensure as ensure
+    from aisim_core.data.default_systems import default_systems_path
     from aisim_core.sdk import perf_database
 
     pinned_root = tmp_path / "pinned"
@@ -208,10 +209,10 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
         # Selection runs on the unexpanded request roots; native replay then reads the pinned roots it compiled.
         assert selected == [[]]
         assert compiled == [str(pinned_root)]
-    elif pinned:
-        # The saved source yields to named roots, which stay as requested so a literal `default` stays visible.
+    elif roots or environment_root:
+        # An explicit default outranks both the saved source and the environment, then compiles to a directory.
         assert selected == []
-        assert compiled == (["default"] if roots else [str(tmp_path)])
+        assert compiled == ([default_systems_path()] if roots else [str(tmp_path)])
     else:
         # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)

@@ -2716,9 +2716,10 @@ def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch, sequenti
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
     [candidate] = run().selected_candidates
     pred = CorePredictionConfig.model_validate(candidate.prediction_config)
-    assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == ["default"]
+    selected = candidate.config["forward_pass_estimators"]["decode"]["config"]["systems_paths"]
+    assert selected == [default_systems_path()]
+    assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == selected
     tokens = control.config["kv_load_capacity_tokens"]
-    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["systems_paths"] == [default_systems_path()]
     replay = _replay(pred)
     assert candidate.metrics["request_throughput_rps"] == control.metrics["request_throughput_rps"]
     assert candidate.config["kv_load_capacity_tokens"] == tokens
@@ -3048,8 +3049,6 @@ def test_predict_does_not_fall_back_past_broken_policy(tmp_path, synthetic_alias
 def test_compiled_default_replay_keeps_selected_directory(
     tmp_path, monkeypatch, synthetic_alias_data, version, snapshot, override
 ):
-    from aisim_core.data.default_systems import clear_default_systems_cache
-
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     path = None
     if snapshot:
@@ -3067,11 +3066,8 @@ def test_compiled_default_replay_keeps_selected_directory(
     spec = prediction_to_replay_spec(prediction)
     selected = spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"]
     assert selected == [default_systems_path()]
-    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     # The directory remains on disk. Only discovering the default data again would fail.
-    clear_default_systems_cache()
+    _switch_to_empty_cache(tmp_path, monkeypatch)
     runner = EngineReplayRunnerFactory().create(0)
     try:
         report = runner.run(spec)
@@ -3137,13 +3133,8 @@ def test_unknown_snapshot_alias_ignores_unversioned_peer(tmp_path, synthetic_ali
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
+def _mixed_fixed_aggregate_request(tmp_path, timing):
     raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
-    # Automatic memory sizing requires stock-collection identities, but fixed/polynomial timing never prices these
-    # marker rows. Both releases must stay available when only the alias policy changes below.
-    for version in ("0.26.0", "0.32.0"):
-        _add_fleet_version(hardware, version)
     engine = raw["engine"]
     engine.update(
         mode={"choices": ["aggregated", "disaggregated"]},
@@ -3163,6 +3154,15 @@ def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
     for role in ("prefill", "decode"):
         workers[role]["parallelism"] = deepcopy(_DECODE_SHAPE)
         workers[role]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    return raw, hardware
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
+    raw, hardware = _mixed_fixed_aggregate_request(tmp_path, timing)
+    # Both releases must stay available when only the alias policy changes.
+    for version in ("0.26.0", "0.32.0"):
+        _add_fleet_version(hardware, version)
     result = _planner_run(raw)
     assert result.counts.feasible == 2, [record.reason for record in result.candidates]
     aggregates = [record for record in result.candidates if record.config["deployment_mode"] == "agg"]
@@ -3180,3 +3180,48 @@ def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
     replay = prediction_to_replay_spec(prediction)
     assert replay.backend_deployment.agg_engine_args["num_gpu_blocks"] == blocks
     assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+def _switch_to_empty_cache(tmp_path, monkeypatch):
+    from aisim_core.data.default_systems import clear_default_systems_cache
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    clear_default_systems_cache()
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_mixed_fixed_aggregate_exports_capacity_directory(tmp_path, monkeypatch, synthetic_alias_data, timing):
+    raw, _ = _mixed_fixed_aggregate_request(tmp_path, timing)
+    engine = raw["engine"]
+    engine["systems_paths"] = ["default"]
+    engine["workers"]["aggregated"]["kv_cache"]["capacity"]["memory_fraction"] = 0.08
+    result = _planner_run(raw)
+    assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+    [aggregate] = [record for record in result.candidates if record.config["deployment_mode"] == "agg"]
+    prediction = CorePredictionConfig.model_validate(aggregate.prediction_config)
+    assert prediction.engine.backend_version == "0.32.0"
+    blocks = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["num_gpu_blocks"]
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    assert prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["num_gpu_blocks"] == blocks
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("roots", ["engine", "worker", "unused"])
+def test_fitted_export_pins_only_active_defaults(tmp_path, monkeypatch, synthetic_alias_data, roots):
+    model = _planner("aggregated", backend_version="0.32.0", synthetic_observations=True)
+    raw = _planner_request(_moved(model, tmp_path, "aggregate", include_perf_db=False), mode="aggregated")
+    engine = raw["engine"]
+    engine.update(backend_version="current", systems_paths=["default"])
+    timing = engine["workers"]["aggregated"]["timing"]
+    if roots == "worker":
+        engine["systems_paths"] = [_hardware_policy(tmp_path, "0.32.0")]
+        timing["systems_paths"] = ["default"]
+    elif roots == "unused":
+        # An overridden engine default must never require the default data on an offline host.
+        timing["systems_paths"] = [_hardware_policy(tmp_path, "0.32.0")]
+        _switch_to_empty_cache(tmp_path, monkeypatch)
+    [candidate] = _planner_run(raw).selected_candidates
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8

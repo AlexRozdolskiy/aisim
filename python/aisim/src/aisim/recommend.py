@@ -29,7 +29,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
-from .sweeper.forward_pass_estimator import request_systems_paths
+from .sweeper.forward_pass_estimator import resolve_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -1137,6 +1137,7 @@ def _candidate_prediction(
             timing = {"type": "default", "forward_model": sample.get(f"{role}_forward_model") or "op_level"}
             if sample.get(f"{role}_fpm_parquet_path") is not None:
                 timing["fpm_parquet_path"] = sample[f"{role}_fpm_parquet_path"]
+        uses_engine_roots = timing.get("type") in {"fixed", "polynomial"}
         estimator = deployment.forward_pass_estimators.get(role)
         if estimator is not None:
             resolved = estimator.config
@@ -1152,8 +1153,9 @@ def _candidate_prediction(
             # definitions the caller selected for deployment.
             if resolved["estimation_mode"] in _FITTED_MODES:
                 configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                uses_engine_roots = not configured
                 if configured:
-                    timing["systems_paths"] = list(request_systems_paths(configured))
+                    timing["systems_paths"] = list(resolve_systems_paths(configured))
             elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
@@ -1175,6 +1177,10 @@ def _candidate_prediction(
                     if resolved.get(field) not in (None, UNKNOWN_IDENTITY)
                 }
             )
+        # Fixed and fitted workers can still need hardware for capacity. Pin an explicit default
+        # only when a worker uses it. Overridden roots may be unavailable on an offline host.
+        if uses_engine_roots and deployment.encoder is None and "default" in (engine.get("systems_paths") or ()):
+            engine["systems_paths"] = list(resolve_systems_paths(engine["systems_paths"]))
         kv_cache = {
             "block_size": block_size,
             "prefix_caching": sample[f"{role}_enable_prefix_caching"],
