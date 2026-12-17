@@ -207,6 +207,13 @@ and version policy suffice to check `current` or `previous` without local
 operation tables. A worker that uses operation tables still checks its own
 queryable versions.
 
+In the Python SDK, `aisim_core.sdk.perf_database.get_version_slots` normally
+requires backend data and derives `next` for systems that use the default
+policy. Set `snapshot_backed=True` when a snapshot supplies timing and the
+root contains only hardware definitions and policy. Set `include_next=False`
+to read the configured slots without scanning or caching fleet data. Omit
+that argument when resolving `next`.
+
 Older, unlisted data versions can still fill missing shapes in a queryable
 version. For example, B60 vLLM `previous` (0.26.0) needs the retained 0.20.0
 GEMM table for `k=16384` and `k=32768`; its primary grid stops at `k=12288`.

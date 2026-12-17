@@ -69,6 +69,22 @@ def test_slots_resolution_and_fleet_dev(systems_root):
     assert slots == {"current": "1.3.0rc20", "previous": "1.2.0rc5", "next": "1.3.0rc23"}
 
 
+def test_authored_slots_skip_fleet_discovery(systems_root, monkeypatch):
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("authored slot lookup scanned the fleet")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdb, "_derive_fleet_next", unexpected_scan)
+        slots = pdb.get_version_slots("h200_sxm", "trtllm", systems_root, include_next=False)
+        assert slots == {"current": "1.3.0rc20", "previous": "1.2.0rc5"}
+        # This fixture has an SGLang policy but no SGLang operation data.
+        assert pdb.get_version_slots("h200_sxm", "sglang", systems_root, include_next=False) is None
+        snapshot = pdb.get_version_slots("h200_sxm", "sglang", systems_root, snapshot_backed=True, include_next=False)
+        assert snapshot == {"current": "0.5.14"}
+
+    assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root) == {**slots, "next": "1.3.0rc23"}
+
+
 @pytest.mark.parametrize("entry", ["dangling", "directory"])
 def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root, entry):
     first = tmp_path / "first"
