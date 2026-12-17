@@ -69,6 +69,28 @@ def test_slots_resolution_and_fleet_dev(systems_root):
     assert slots == {"current": "1.3.0rc20", "previous": "1.2.0rc5", "next": "1.3.0rc23"}
 
 
+@pytest.mark.parametrize("entry", ["dangling", "directory"])
+def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root, entry):
+    first = tmp_path / "first"
+    first.mkdir()
+    policy = first / "query_versions.yaml"
+    roots = [str(first), systems_root]
+
+    def current():
+        return pdb.get_version_slots("h200_sxm", "trtllm", roots, snapshot_backed=True)["current"]
+
+    assert current() == "1.3.0rc20"
+    if entry == "dangling":
+        policy.symlink_to(first / "missing")
+    else:
+        policy.mkdir()
+    with pytest.raises(ValueError, match="query_versions.yaml"):
+        current()
+    if entry == "dangling":
+        (first / "missing").write_text("defaults:\n  trtllm: {current: 1.2.0rc5}\n")
+        assert current() == "1.2.0rc5"
+
+
 def test_policy_reload_refreshes_fleet_next(systems_root):
     from pathlib import Path
 

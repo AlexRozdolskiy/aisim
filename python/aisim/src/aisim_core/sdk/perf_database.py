@@ -12,7 +12,7 @@ import traceback
 from collections import UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from stat import S_ISREG
+from stat import S_ISLNK, S_ISREG
 from typing import ClassVar, Optional
 
 import yaml
@@ -280,12 +280,19 @@ def _query_slots_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]]
     # once per policy revision, including in-place edits and replacements.
     for systems_root in systems_paths:
         path = os.path.join(systems_root, _QUERY_VERSIONS_BASENAME)
+        # A broken link must not silently select a lower-priority policy.
         try:
-            info = os.stat(path)
-        except (OSError, ValueError):
+            info = os.lstat(path)
+        except FileNotFoundError:
             continue
-        if S_ISREG(info.st_mode):
-            return path, _stat_revision(info)
+        if S_ISLNK(info.st_mode):
+            try:
+                info = os.stat(path)
+            except OSError as exc:
+                raise ValueError(f"cannot resolve version policy {path}: {exc}") from exc
+        if not S_ISREG(info.st_mode):
+            raise ValueError(f"version policy {path} must be a regular file")
+        return path, _stat_revision(info)
     return None
 
 
