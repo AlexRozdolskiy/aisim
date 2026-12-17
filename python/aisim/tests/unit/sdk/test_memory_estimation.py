@@ -7757,6 +7757,59 @@ def test_estimate_kv_cache_propagates_when_fallback_disabled(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("estimate", [memory.estimate_kv_cache, memory.estimate_num_gpu_blocks])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_invalid_policy_cannot_fall_back_to_unlisted_capacity(tmp_path, monkeypatch, estimate, fallback):
+    from importlib import resources
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    hardware = resources.files("aisim_core").joinpath("systems/h200_sxm.yaml")
+    (tmp_path / "h200_sxm.yaml").write_bytes(hardware.read_bytes())
+    data = tmp_path / "data/h200_sxm/gemm/vllm/0.32.0"
+    data.mkdir(parents=True)
+    (data / "gemm_perf.parquet").touch()
+    model = _write_config(
+        tmp_path,
+        {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "max_position_embeddings": 4096,
+            "vocab_size": 1024,
+        },
+    )
+
+    def unlisted():
+        return estimate(
+            model,
+            "h200_sxm",
+            "vllm",
+            backend_version="9.9.9",
+            systems_path=str(tmp_path),
+            scheduler_block_size=16,
+            max_num_tokens=4096,
+            max_batch_size=32,
+            gpu_memory_capacity_bytes_override=140 * _GIB,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            allow_naive_fallback=fallback,
+        )
+
+    policy = tmp_path / "query_versions.yaml"
+    valid = "defaults: {vllm: {current: 0.32.0}}\n"
+    policy.write_text(valid + "overides: {}")
+    with pytest.raises(perf_database.InvalidVersionPolicyError, match="query_versions.yaml.*unknown version policy"):
+        unlisted()
+    policy.write_text(valid)
+    with pytest.raises(perf_database.UnlistedQueryVersionError, match="9.9.9"):
+        unlisted()
+
+
 def test_estimate_kv_cache_keeps_version_slot_rejection_unwrapped(monkeypatch):
     # A backend version outside the queryable slots is a configuration error
     # with its own fix; it must not be re-labelled as an unsupported model.

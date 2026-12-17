@@ -102,7 +102,7 @@ def reject_unlisted_estimator_version(diagnostics: dict[str, Any]) -> None:
     config = provenance.get("config") or {}
     if not all(config.get(key) for key in ("system", "backend", "backend_version")):
         return
-    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError, resolve_query_version
 
     try:
         resolve_query_version(
@@ -111,7 +111,7 @@ def reject_unlisted_estimator_version(diagnostics: dict[str, Any]) -> None:
             config["backend_version"],
             systems_paths=config.get("systems_paths") or None,
         )
-    except UnlistedQueryVersionError:
+    except (UnlistedQueryVersionError, VersionPolicyError):
         raise
     except ValueError:
         # Other lookup failures retain the existing missing-data diagnostic.

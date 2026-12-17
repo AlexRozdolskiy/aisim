@@ -4181,8 +4181,12 @@ def estimate_kv_cache(
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
         )
-    except (perf_database.UnlistedQueryVersionError, perf_database.StrictProvenanceError):
-        # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
+    except (
+        perf_database.UnlistedQueryVersionError,
+        perf_database.StrictProvenanceError,
+        perf_database.VersionPolicyError,
+    ):
+        # Fallback cannot override a catalog refusal or recover an invalid version policy.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
         if sparse_kv_offload is not None or spec_state_mode is not None:

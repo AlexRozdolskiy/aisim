@@ -602,10 +602,11 @@ rejected with an error listing the accepted versions. Set
 `engine.backend_version: current` or use a version in that list.
 See [the support-matrix version boundary](../../perf-model/support-matrix.md#versions-the-cli-accepts).
 
-If `predict` encounters malformed `query_versions.yaml` or a broken link to
-that file while checking estimator readiness, it stops and reports the policy
-path. Fix the file or its link before retrying. A lower-priority data root
-cannot override a broken policy.
+When checking estimator readiness, `predict` reports the path to a broken
+`query_versions.yaml` policy. Malformed YAML or an invalid slot definition
+causes a configuration error (exit code `2`). A dangling link encountered
+during replay causes an execution error (exit code `1`). Fix the file or
+its link before retrying. A lower-priority root cannot override a broken policy.
 
 With `engine.fpm_profile`, set `engine.backend_version` to the literal version
 recorded by the selected deployment, such as `0.33.0`. This also applies when

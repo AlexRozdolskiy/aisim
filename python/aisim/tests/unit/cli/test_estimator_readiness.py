@@ -273,17 +273,19 @@ def test_prediction_lowering_reports_cause_instead_of_untrained_regression(tmp_p
         materialize_aic_num_gpu_blocks(raw)
 
 
-@pytest.mark.parametrize("dangling", [False, True])
-def test_predict_reports_unusable_version_policy(tmp_path, capsys, dangling):
+@pytest.mark.parametrize(
+    "contents", ["defaults: [", "defaults: {sglang: {current: null}}", None], ids=["yaml", "schema", "dangling"]
+)
+def test_predict_reports_unusable_version_policy(tmp_path, capsys, contents):
     import json
 
     from aisim.main import main
 
     policy = tmp_path / "query_versions.yaml"
-    if dangling:
+    if contents is None:
         policy.symlink_to(tmp_path / "missing.yaml")
     else:
-        policy.write_text("defaults: [")
+        policy.write_text(contents)
     # Exercise readiness even when the private model fixtures are unavailable.
     model = {
         "architectures": ["LlamaForCausalLM"],
@@ -315,8 +317,14 @@ def test_predict_reports_unusable_version_policy(tmp_path, capsys, dangling):
     }
     path = tmp_path / "predict.json"
     path.write_text(json.dumps(config))
-    assert main(["predict", "-c", str(path), "--output-dir", str(tmp_path / "out")]) == 1
+    argv = ["predict", "-c", str(path), "--output-dir", str(tmp_path / "out")]
+    if contents is None:
+        assert main(argv) == 1
+    else:
+        with pytest.raises(SystemExit) as failure:
+            main(argv)
+        assert failure.value.code == 2
     err = capsys.readouterr().err
     assert str(policy) in err
-    assert ("cannot resolve version policy" if dangling else "invalid version policy") in err
+    assert ("cannot resolve version policy" if contents is None else "invalid version policy") in err
     assert "Traceback" not in err

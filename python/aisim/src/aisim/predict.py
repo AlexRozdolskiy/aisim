@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from aisim_core.sdk.errors import UnsupportedVisionFamilyError
-from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+from aisim_core.sdk.perf_database import InvalidVersionPolicyError, UnlistedQueryVersionError
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from .compiler import prediction_to_replay_spec
@@ -113,6 +113,8 @@ def run_prediction(
         spec, and raw runner report.
 
     Raises:
+        InvalidVersionPolicyError: If timing preparation encounters malformed
+            version policy YAML or an invalid slot definition.
         UnlistedQueryVersionError: If timing preparation rejects a backend version
             outside its queryable slots. Propagates unchanged as an input error.
         UnsupportedVisionFamilyError: If native VL replay cannot support the
@@ -158,7 +160,13 @@ def run_prediction(
             kv_workers.start()
             report = runner.run(spec, output_requirements=output_requirements)
             kv_workers.finished = True
-        except (KeyboardInterrupt, ResourceLimitError, UnsupportedVisionFamilyError, UnlistedQueryVersionError):
+        except (
+            KeyboardInterrupt,
+            ResourceLimitError,
+            UnsupportedVisionFamilyError,
+            UnlistedQueryVersionError,
+            InvalidVersionPolicyError,
+        ):
             # ResourceLimitError from a guarded runner must reach the caller
             # unwrapped so it can be handled distinctly from execution failures.
             # A known unsupported vision family is likewise an input rejection,

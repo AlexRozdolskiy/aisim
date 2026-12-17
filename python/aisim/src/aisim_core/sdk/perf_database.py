@@ -273,6 +273,14 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
+class VersionPolicyError(ValueError):
+    """A selected version policy could not be read or validated."""
+
+
+class InvalidVersionPolicyError(VersionPolicyError):
+    """The policy contents violate the YAML or version-slot schema."""
+
+
 def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
@@ -287,13 +295,15 @@ def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, 
             info = os.lstat(path)
         except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise VersionPolicyError(f"cannot inspect version policy {path}: {exc}") from exc
         if S_ISLNK(info.st_mode):
             try:
                 info = os.stat(path)
             except OSError as exc:
-                raise ValueError(f"cannot resolve version policy {path}: {exc}") from exc
+                raise VersionPolicyError(f"cannot resolve version policy {path}: {exc}") from exc
         if not S_ISREG(info.st_mode):
-            raise ValueError(f"version policy {path} must be a regular file")
+            raise VersionPolicyError(f"version policy {path} must be a regular file")
         return path, _stat_revision(info)
     return None
 
@@ -319,8 +329,10 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
                     if version is not None and not version.strip():
                         raise ValueError(f"invalid {name} slot for {backend}")
         return doc
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"invalid version policy {path}: {exc}") from exc
+    except OSError as exc:
+        raise VersionPolicyError(f"cannot read version policy {path}: {exc}") from exc
+    except ValueError as exc:
+        raise InvalidVersionPolicyError(f"invalid version policy {path}: {exc}") from exc
 
 
 def get_version_slots(
