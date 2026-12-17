@@ -525,6 +525,32 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
+def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
+    """Multi-root timing must select its release before a companion is pruned."""
+    if role not in ("prefill", "decode") or search_space.requested_backend_version(backend) not in (
+        "current",
+        "previous",
+        "next",
+    ):
+        return False
+    if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+        return False
+    snapshot = search_space.state_snapshot_role(role)
+    timing = getattr(search_space, f"{role}_timing_model") or {}
+    if snapshot is not None:
+        if snapshot.identity.get("backend_version") not in (None, "unknown"):
+            return False
+    elif timing.get("type") not in ("fixed", "polynomial"):
+        return False
+    other = "decode" if role == "prefill" else "prefill"
+    return (
+        other not in search_space.afd_roles
+        and getattr(search_space, f"{other}_timing_model") is None
+        and search_space.state_snapshot_role(other) is None
+        and len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1
+    )
+
+
 def _capacity_version(search_space, role: str, requested: str | None, backend: str) -> str | None:
     # A validated snapshot supplies its release even when the referenced
     # root has no operation tables. A fixed or polynomial peer shares it.
@@ -775,7 +801,10 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
-        capacity_version = _capacity_version(search_space, role, backend_version, backend)
+        defer_capacity = _defer_capacity_to_ordinary_peer(search_space, role, backend)
+        capacity_version = (
+            backend_version if defer_capacity else _capacity_version(search_space, role, backend_version, backend)
+        )
         if (snapshot := _capacity_peer(search_space, role)) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
@@ -793,7 +822,13 @@ def _heterogeneous_disagg_configs(
                     if shape_estimates_by_role is not None
                     else {}
                 ),
-                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+                **(
+                    {"fixed_capacity_resolver": lambda *_: math.inf}
+                    if defer_capacity
+                    else {"fixed_capacity_resolver": fixed_capacity_resolver}
+                    if fixed_capacity_resolver
+                    else {}
+                ),
                 backend=backend,
                 backend_version=capacity_version,
                 min_gpu_budget=None,
@@ -1082,6 +1117,7 @@ def _legal_parallel_configs(
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
         # Even on a shared root, only the companion can skip timing admission.
         or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))
+        or any(_defer_capacity_to_ordinary_peer(search_space, worker, backend) for worker in ("prefill", "decode"))
         or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(

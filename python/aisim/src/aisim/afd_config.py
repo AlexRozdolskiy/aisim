@@ -143,6 +143,11 @@ def afd_worker_timing(settings, *, quant, estimator, attention_backend=None):
     ):
         if timing.get(name) is not None:
             estimator[name] = deepcopy(timing[name])
+    # A/F pool models consume directories. Resolve after applying worker overrides.
+    if "default" in (estimator.get("systems_paths") or ()):
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        estimator["systems_paths"] = list(resolve_systems_paths(estimator["systems_paths"]))
     return {
         "quant": quant,
         "estimator": estimator,

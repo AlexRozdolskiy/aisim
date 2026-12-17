@@ -204,6 +204,7 @@ def test_advertised_next_marks_a_cached_missing_data_candidate(systems_root):
 
 def test_policy_reload_promotes_an_already_configured_view(systems_root):
     from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
 
     root = Path(systems_root)
     shutil.rmtree(root / "data" / _BETA / "gemm/vllm/1.0.0")
@@ -217,7 +218,8 @@ def test_policy_reload_promotes_an_already_configured_view(systems_root):
         database_mode="HYBRID",
     )
     assert cached is not None and not getattr(cached, "dirless_next_load", False)
-    policy = yaml.safe_load((root / "query_versions.yaml").read_text())
+    original_policy = (root / "query_versions.yaml").read_text()
+    policy = yaml.safe_load(original_policy)
     policy["overrides"] = {_ALPHA: {"vllm": {"current": "1.0.0"}}}
     (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
     assert pdb.get_version_slots(_BETA, "vllm", systems_root)["next"] == "1.0.0"
@@ -242,6 +244,23 @@ def test_policy_reload_promotes_an_already_configured_view(systems_root):
         )
         is promoted
     )
+
+    (root / "query_versions.yaml").write_text(original_policy)
+    assert pdb.get_version_slots(_BETA, "vllm", systems_root)["next"] == "1.1.0"
+    for cold in (False, True):
+        if cold:
+            pdb.databases_cache.clear()
+        restored = pdb.get_database_view(
+            _BETA,
+            "vllm",
+            "current",
+            systems_paths=systems_root,
+            allow_missing_data=True,
+            database_mode="HYBRID",
+        )
+        assert restored is not None and not getattr(restored, "dirless_next_load", False)
+        with pytest.raises(PerfDataNotAvailableError):
+            EngineHandle.for_database(restored, systems_path=systems_root)
 
 
 @pytest.mark.parametrize("admitted", ["0.34.0", "0.32.0"])

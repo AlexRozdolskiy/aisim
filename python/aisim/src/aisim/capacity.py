@@ -284,13 +284,13 @@ def materialize_aic_num_gpu_blocks(
             capacity_systems_path = list(resolve_systems_paths(None))
         # The worker supplies its own timings. Hardware and policy suffice for
         # sizing even when this root has no operation tables for the backend.
-        if capacity_version in (None, "current", "previous"):
+        if capacity_version in (None, "current", "previous", "next"):
             slots = get_version_slots(
                 lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
                 backend,
                 capacity_systems_path,
                 snapshot_backed=True,
-                include_next=False,
+                include_next=capacity_version == "next",
             )
             if slots:
                 capacity_version = slots.get(capacity_version or "current", capacity_version)

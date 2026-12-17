@@ -92,7 +92,13 @@ from .result import (
 from .sample import unroll_sample
 from .sampler import BranchSampler, InvalidSuggestionError, Suggestion, make_branch_sampler
 from .score import aggregate_sla_violations, analyze_candidates, is_feasible, make_candidate, minimum_goodput_violations
-from .search_space import BranchSpace, ConditionalDimensionSpace, enumerate_branches
+from .search_space import (
+    BranchSpace,
+    ConditionalDimensionSpace,
+    _defer_capacity_to_ordinary_peer,
+    _legal_parallel_configs,
+    enumerate_branches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -680,6 +686,23 @@ def _materialize_one(
                     selection["backend"],
                     systems_paths=config.search_space.systems_paths_for("agg"),
                 )
+        space = config.search_space
+        # Enumeration retained these topologies until Core selected the peer's
+        # release. Apply the normal shape filter now, before replay/export.
+        if (
+            sample["deployment_mode"] == "disagg"
+            and any(
+                _defer_capacity_to_ordinary_peer(space, role, selection["backend"]) for role in ("prefill", "decode")
+            )
+            and not _legal_parallel_configs(
+                space.model_copy(update={"backend_version": backend_version}),
+                "disagg",
+                selection["backend"],
+                space.context_length,
+                [parallel_config],
+            )
+        ):
+            raise InfeasibleKVCapacity("no viable capacity at the selected timing release")
         # The resolved perf-model version is part of the evaluated contract. Keep it
         # on the candidate so downstream artifact generation cannot independently
         # select a different backend version.

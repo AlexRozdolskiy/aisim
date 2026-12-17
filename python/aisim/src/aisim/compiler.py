@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from collections.abc import Callable
 from dataclasses import replace
+from functools import cache
 from typing import Any
 
 from pydantic import ValidationError
@@ -448,6 +450,13 @@ def _deployment(
                     "Set engine.backend_version to a version supported by both SKUs."
                 )
             engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+
+    vision: VisionPredictionConfig | None = None
+
+    @cache
+    def geometry_version() -> str | None:
+        return _kv_geometry_version(engine, vision=vision)
+
     common: dict[str, Any] = {
         "deployment_mode": mode,
         "backend": engine.backend,
@@ -468,7 +477,12 @@ def _deployment(
             parallel_config=parallel,
             performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
             agg_engine_args=_worker_engine_args(
-                engine, worker, "aggregated", transfer_bytes_per_token=None, vision=vision
+                engine,
+                worker,
+                "aggregated",
+                transfer_bytes_per_token=None,
+                vision=vision,
+                geometry_version=geometry_version,
             ),
             num_workers=worker.parallelism.replicas,
             **common,
@@ -497,6 +511,7 @@ def _deployment(
             prefill,
             configured,
             role="prefill",
+            geometry_version=geometry_version,
         )
     parallel = {
         **_parallel_mapping(prefill, prefix="prefill_"),
@@ -515,6 +530,7 @@ def _deployment(
             transfer_bytes_per_token=transfer_bytes_per_token,
             vision=vision,
             version_inferred=resolve_role_versions,
+            geometry_version=geometry_version,
         ),
         decode_engine_args=_worker_engine_args(
             engine,
@@ -522,6 +538,7 @@ def _deployment(
             "decode",
             transfer_bytes_per_token=transfer_bytes_per_token,
             version_inferred=resolve_role_versions,
+            geometry_version=geometry_version,
         ),
         num_prefill_workers=prefill.parallelism.replicas,
         num_decode_workers=decode.parallelism.replicas,
@@ -1172,6 +1189,130 @@ def _worker_performance_model_metadata(
     }
 
 
+def _worker_timing_config(
+    engine: EnginePredictionConfig,
+    worker: WorkerPredictionConfig,
+    role: str,
+    *,
+    vision: VisionPredictionConfig | None = None,
+    version_inferred: bool = False,
+) -> dict[str, Any]:
+    """Build the same canonical request for timing selection and geometry preflight."""
+    from aisim_core.data.ensure import pin_from_environment
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+    from aisim_core.sdk.rust_engine_step import _ensure_dataset
+
+    from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
+    from .sweeper.state_snapshot import (
+        resolve_snapshot_version,
+        saved_snapshot_config,
+        snapshot_pinned_controls,
+        spell_as_saved,
+    )
+
+    backend = engine.backend
+    parallel = worker.parallelism
+    block_size = resolve_block_size(backend, worker.kv_cache.block_size)
+    timing = worker.timing
+    sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
+    estimator_config = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
+    # A role timed by a state snapshot reads controls the sweeper never
+    # searches from the snapshot unless the engine states them, and its
+    # packed data from the snapshot wherever the configuration places it.
+    saved = saved_snapshot_config(estimator_config)
+    snapshot = snapshot_pinned_controls(saved)
+    # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
+    # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
+    # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
+    dataset_pinned = pin_from_environment() is not None
+    roots = timing.systems_paths or engine.systems_paths
+    explicit_default = any(path.strip().lower() == "default" for path in roots or ())
+    roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
+    canonical = ForwardPassPerfModelConfig(
+        model=engine.model,
+        fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
+        system=worker.hardware or engine.hardware,
+        backend=backend,
+        backend_version=engine.backend_version,
+        worker_type=role,
+        decoder_replay=engine.decoder_replay
+        if "decoder_replay" in engine.model_fields_set
+        else bool(snapshot.get("decoder_replay")),
+        enable_shared_layer=engine.enable_shared_layer
+        if engine.enable_shared_layer is not None
+        else snapshot.get("enable_shared_layer"),
+        strict_provenance=bool(
+            engine.strict_provenance if engine.strict_provenance is not None else snapshot.get("strict_provenance")
+        ),
+        fpm_fmha_quant_mode=snapshot.get("fpm_fmha_quant_mode"),
+        tp=parallel.tensor,
+        pp=parallel.pipeline,
+        attention_dp=parallel.attention_data,
+        dcp=parallel.decode_context,
+        moe_tp_size=parallel.moe_tensor if sharded_moe else None,
+        moe_ep_size=parallel.moe_expert if sharded_moe else None,
+        **_prefill_cp_knob(parallel, "cp_size"),
+        kv_block_size=block_size,
+        nextn=engine.nextn,
+        **{name: _worker_model_control(engine, worker, name, saved) for name in ENGINE_MODEL_CONTROL_FIELDS},
+        speculation=engine.speculation.cost_config() if engine.speculation is not None else None,
+        estimation_mode=timing.estimation_mode or engine.estimation_mode,
+        fallback_policy=timing.fallback_policy or engine.fallback_policy,
+        estimator_config=estimator_config,
+        database_mode=timing.database_mode or engine.database_mode,
+        transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
+        systems_paths=roots_for(roots, require_directories=not snapshot),
+        # A rank hosting the vision tower prices encoder calls through the same estimator.
+        encoder_parallel=vision.encoder_parallel if vision is not None else None,
+    )
+    timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+    if saved:
+        # Restoration compares the saved identity exactly, including how
+        # it spells unset context parallelism, MoE and model controls.
+        timing_config.update(spell_as_saved(saved, timing_config))
+    # An entry must repeat the requested version, even when the snapshot
+    # restores an unknown version or the dataset resolves an alias.
+    requested = timing_config
+    if version_inferred or saved.get("backend_version") == UNKNOWN_IDENTITY:
+        # A common release inferred from both roles was never stated by the caller.
+        requested = {**timing_config, "backend_version": None if version_inferred else engine.backend_version}
+    check_entry_identity(engine.ais_perf_model, role, requested)
+    if saved and timing_config.get("backend_version") in {"current", "previous", "next"}:
+        timing_config["backend_version"] = resolve_snapshot_version(
+            timing_config["backend_version"],
+            saved.get("backend_version"),
+            system=worker.hardware or engine.hardware,
+            backend=backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+
+    # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+    # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
+    # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
+    def with_fpm_parquet_path(config: dict) -> dict:
+        if timing.fpm_parquet_path is not None:
+            interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
+            if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
+                raise ValueError("conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path")
+            interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+        return config
+
+    timing_config = with_fpm_parquet_path(timing_config)
+    if dataset_pinned:
+        # Selection sees the user's library path, which staging keeps instead of supplying its own.
+        ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
+        if ensured is not None:
+            timing_config = omit_inactive_moe_controls(ensured.config)
+    # Selection has finished. Native replay (including explicit state-cache paths) requires directories,
+    # and a later environment/cache change must not select a different default dataset.
+    if "default" in (timing_config.get("systems_paths") or ()):
+        timing_config["systems_paths"] = list(
+            resolve_systems_paths(timing_config["systems_paths"], require_directories=not snapshot)
+        )
+    return timing_config
+
+
 def _worker_engine_args(
     engine: EnginePredictionConfig,
     worker: WorkerPredictionConfig,
@@ -1180,6 +1321,7 @@ def _worker_engine_args(
     transfer_bytes_per_token: int | None,
     vision: VisionPredictionConfig | None = None,
     version_inferred: bool = False,
+    geometry_version: Callable[[], str | None] | None = None,
 ) -> dict[str, JSONValue]:
     backend = engine.backend
     parallel = worker.parallelism
@@ -1334,7 +1476,7 @@ def _worker_engine_args(
         if capacity.type == "default" and cache.state_cache is None:
             # Fixed and polynomial timing have no estimator to pin this release.
             if engine.backend_version is not None:
-                version = _kv_geometry_version(engine)
+                version = geometry_version() if geometry_version is not None else _kv_geometry_version(engine)
                 if role in ("prefill", "decode") and worker.timing.type in ("fixed", "polynomial"):
                     from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
@@ -1359,117 +1501,7 @@ def _worker_engine_args(
         ):
             payload.pop(name, None)
     if worker.timing.type == "default" and engine.workers.encoder is None:
-        from aisim_core.data.ensure import pin_from_environment
-        from aisim_core.sdk import ForwardPassPerfModelConfig
-        from aisim_core.sdk.rust_engine_step import _ensure_dataset
-
-        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
-        from .sweeper.state_snapshot import (
-            resolve_snapshot_version,
-            saved_snapshot_config,
-            snapshot_pinned_controls,
-            spell_as_saved,
-        )
-
-        timing = worker.timing
-        sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
-        estimator_config = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
-        # A role timed by a state snapshot reads controls the sweeper never
-        # searches from the snapshot unless the engine states them, and its
-        # packed data from the snapshot wherever the configuration places it.
-        saved = saved_snapshot_config(estimator_config)
-        snapshot = snapshot_pinned_controls(saved)
-        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
-        # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
-        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
-        dataset_pinned = pin_from_environment() is not None
-        roots = timing.systems_paths or engine.systems_paths
-        explicit_default = any(path.strip().lower() == "default" for path in roots or ())
-        roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
-        canonical = ForwardPassPerfModelConfig(
-            model=engine.model,
-            fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
-            system=worker.hardware or engine.hardware,
-            backend=backend,
-            backend_version=engine.backend_version,
-            worker_type=role,
-            decoder_replay=engine.decoder_replay
-            if "decoder_replay" in engine.model_fields_set
-            else bool(snapshot.get("decoder_replay")),
-            enable_shared_layer=engine.enable_shared_layer
-            if engine.enable_shared_layer is not None
-            else snapshot.get("enable_shared_layer"),
-            strict_provenance=bool(
-                engine.strict_provenance if engine.strict_provenance is not None else snapshot.get("strict_provenance")
-            ),
-            fpm_fmha_quant_mode=snapshot.get("fpm_fmha_quant_mode"),
-            tp=parallel.tensor,
-            pp=parallel.pipeline,
-            attention_dp=parallel.attention_data,
-            dcp=parallel.decode_context,
-            moe_tp_size=parallel.moe_tensor if sharded_moe else None,
-            moe_ep_size=parallel.moe_expert if sharded_moe else None,
-            **_prefill_cp_knob(parallel, "cp_size"),
-            kv_block_size=block_size,
-            nextn=engine.nextn,
-            **{name: _worker_model_control(engine, worker, name, saved) for name in ENGINE_MODEL_CONTROL_FIELDS},
-            speculation=engine.speculation.cost_config() if engine.speculation is not None else None,
-            estimation_mode=timing.estimation_mode or engine.estimation_mode,
-            fallback_policy=timing.fallback_policy or engine.fallback_policy,
-            estimator_config=estimator_config,
-            database_mode=timing.database_mode or engine.database_mode,
-            transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=roots_for(roots, require_directories=not snapshot),
-            # A rank hosting the vision tower prices encoder calls through the same estimator.
-            encoder_parallel=vision.encoder_parallel if vision is not None else None,
-        )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
-        if saved:
-            # Restoration compares the saved identity exactly, including how
-            # it spells unset context parallelism, MoE and model controls.
-            timing_config.update(spell_as_saved(saved, timing_config))
-        # An entry must repeat the requested version, even when the snapshot
-        # restores an unknown version or the dataset resolves an alias.
-        requested = timing_config
-        if version_inferred or saved.get("backend_version") == UNKNOWN_IDENTITY:
-            # A common release inferred from both roles was never stated by the caller.
-            requested = {**timing_config, "backend_version": None if version_inferred else engine.backend_version}
-        check_entry_identity(engine.ais_perf_model, role, requested)
-        if saved and timing_config.get("backend_version") in {"current", "previous", "next"}:
-            timing_config["backend_version"] = resolve_snapshot_version(
-                timing_config["backend_version"],
-                saved.get("backend_version"),
-                system=worker.hardware or engine.hardware,
-                backend=backend,
-                roots=timing.systems_paths or engine.systems_paths,
-                role=role,
-            )
-
-        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
-        # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
-        # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
-        def with_fpm_parquet_path(config: dict) -> dict:
-            if timing.fpm_parquet_path is not None:
-                interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
-                if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
-                    raise ValueError(
-                        "conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path"
-                    )
-                interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
-            return config
-
-        timing_config = with_fpm_parquet_path(timing_config)
-        if dataset_pinned:
-            # Selection sees the user's library path, which staging keeps instead of supplying its own.
-            ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
-            if ensured is not None:
-                timing_config = omit_inactive_moe_controls(ensured.config)
-        # Selection has finished. Native replay (including explicit state-cache paths) requires directories,
-        # and a later environment/cache change must not select a different default dataset.
-        if "default" in (timing_config.get("systems_paths") or ()):
-            timing_config["systems_paths"] = list(
-                resolve_systems_paths(timing_config["systems_paths"], require_directories=not snapshot)
-            )
+        timing_config = _worker_timing_config(engine, worker, role, vision=vision, version_inferred=version_inferred)
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",
@@ -1498,6 +1530,7 @@ def _worker_engine_args(
             worker,
             cache.bytes_per_token,
             role=role,
+            geometry_version=geometry_version,
         )
     if transfer_bytes_per_token is not None:
         payload["kv_transfer_bytes_per_token"] = transfer_bytes_per_token
@@ -1678,7 +1711,7 @@ def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredict
     return dataset_config
 
 
-def _kv_geometry_version(engine: EnginePredictionConfig) -> str | None:
+def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredictionConfig | None = None) -> str | None:
     """Use the validated release for shared transfer and both workers' caches.
 
     Sizing runs before estimator construction. A fixed or unversioned peer
@@ -1707,6 +1740,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig) -> str | None:
 
     fitted = {}
     ordinary = None
+    ordinary_role = None
     roles = ("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode")
     for role in roles:
         worker = getattr(engine.workers, role)
@@ -1717,16 +1751,26 @@ def _kv_geometry_version(engine: EnginePredictionConfig) -> str | None:
             fitted[role] = worker
         else:
             ordinary = worker
+            ordinary_role = role
     if not fitted:
         return requested
     if ordinary is not None:
-        from aisim_core.sdk.perf_database import resolve_query_version
+        from aisim_core.sdk import RustForwardPassPerfModel
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
-
-        paths = ordinary.timing.systems_paths or engine.systems_paths
-        roots = resolve_systems_paths(paths, dataset_config=_worker_dataset_config(engine, ordinary))
-        return resolve_query_version(ordinary.hardware or engine.hardware, engine.backend, requested, list(roots))
+        # Core tries each root independently. A combined policy lookup can
+        # choose a release from a hardware-only root that timing skips.
+        model = RustForwardPassPerfModel.best_available(
+            _worker_timing_config(engine, ordinary, ordinary_role, vision=vision if ordinary_role != "decode" else None)
+        )
+        try:
+            diagnostics = model.diagnostics()
+        finally:
+            model.close()
+        if diagnostics["readiness"] != "ready":
+            raise ValueError(unready_estimator_message(diagnostics))
+        selected = diagnostics["provenance"]["config"]["backend_version"]
+        if selected != UNKNOWN_IDENTITY:
+            return selected
     for role, worker in fitted.items():
         versions.add(
             resolve_hardware_version_alias(
@@ -1750,6 +1794,7 @@ def _resolve_kv_bytes_per_token(
     configured: int | str,
     *,
     role: str,
+    geometry_version: Callable[[], str | None] | None = None,
 ) -> int:
     if configured != "auto":
         return configured
@@ -1763,7 +1808,7 @@ def _resolve_kv_bytes_per_token(
         moe_tp_size=parallel.moe_tensor if sharded_moe else None,
         moe_ep_size=parallel.moe_expert if sharded_moe else None,
         backend=engine.backend,
-        backend_version=_kv_geometry_version(engine),
+        backend_version=geometry_version() if geometry_version is not None else _kv_geometry_version(engine),
         attention_dp_size=parallel.attention_data,
         cp_size=_prefill_cp(parallel),
         dcp_size=_decode_cp(parallel),

@@ -1752,6 +1752,7 @@ def get_database(
                         database_mode=database_mode,
                         **extra_database_kwargs,
                     )
+                    database.dirless_next_load = False
                     databases_cache[cache_key][backend][version] = database
                     return database
                 except Exception:
@@ -1769,6 +1770,7 @@ def get_database(
                 if effective_strict and request_key not in _STRICT_VALIDATED_REQUESTS:
                     _check_strict_provenance_for_request(paths, backend, data_dir_abs, strict=True)
                     _STRICT_VALIDATED_REQUESTS.add(request_key)
+                database.dirless_next_load = False
                 return database
         else:
             # Directory-less NEXT candidate (design §14): the fleet-derived
@@ -1836,6 +1838,8 @@ def get_database(
         systems_root, cache_key = missing_data_candidate
         try:
             database = databases_cache[cache_key][backend][version]
+            # Eligibility belongs to this lookup, not a past policy promotion.
+            database.dirless_next_load = False
             return database
         except KeyError:
             logger.info(f"Loading estimate-only database for {system=}, {backend=}, {version=}")

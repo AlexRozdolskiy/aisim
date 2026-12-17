@@ -1119,6 +1119,16 @@ def _candidate_prediction(
                     if k != "parallelism"
                 },
             }
+            # Preserve the directories supplied to both pools without resolving an unused engine default.
+            worker = engine["workers"][public_role]
+            timing = worker.get("timing") or {}
+            roots = timing.get("systems_paths")
+            if "default" in (roots or engine.get("systems_paths") or ()):
+                selected = deployment.performance_model_metadata[public_role]["estimator"]["systems_paths"]
+                if roots:
+                    worker["timing"] = {**timing, "systems_paths": list(selected)}
+                else:
+                    engine["systems_paths"] = list(selected)
             continue
         block_size = resolve_block_size(sample["backend"], sample[f"{role}_block_size"])
         memory_fraction = sample[f"{role}_gpu_memory_utilization"]

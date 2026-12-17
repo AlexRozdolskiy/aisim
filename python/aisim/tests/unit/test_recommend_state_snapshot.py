@@ -1279,7 +1279,7 @@ def test_gemma_transfer_uses_explicit_default(tmp_path, monkeypatch, system):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-def test_memory_only_worker_uses_hardware_policy(tmp_path, monkeypatch, timing):
+def test_memory_only_worker_uses_hardware_policy(tmp_path, monkeypatch, synthetic_alias_data, timing):
     from aisim_core.sdk import perf_database
 
     root = _hardware_policy(tmp_path, "0.32.0")
@@ -1294,7 +1294,7 @@ def test_memory_only_worker_uses_hardware_policy(tmp_path, monkeypatch, timing):
     if timing == "fixed":
         worker["timing"].update(prefill_ms=1.0, decode_ms=1.0)
     blocks = []
-    for version in (None, "current", "0.32.0"):
+    for version in (None, "current", "next", "0.32.0"):
         if version is not None:
             engine["backend_version"] = version
         pred = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
@@ -1882,7 +1882,7 @@ def test_sdk_snapshot_alias_uses_configured_hardware_policy(
             SearchSpace(**request)
 
 
-def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
+def _mixed_afd_request(tmp_path):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     model = "Qwen/Qwen3-30B-A3B"
@@ -1913,6 +1913,39 @@ def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
     workers["prefill"]["parallelism"] = deepcopy(_DECODE_SHAPE)
     workers["prefill"]["timing"]["systems_paths"] = [str(hardware)]
     workers["decode"] = {"type": "afd", "afd": {"tp_a": 1, "a_batch_size": 18, "num_microbatches": 3}}
+    return raw, hardware, current
+
+
+@pytest.mark.parametrize("source", ["engine", "worker", "unused"])
+def test_mixed_afd_export_keeps_active_default(tmp_path, monkeypatch, source):
+    raw, _, _ = _mixed_afd_request(tmp_path)
+    engine = raw["engine"]
+    engine.update(backend_version="current", systems_paths=["default"])
+    selected = default_systems_path()
+    if source != "engine":
+        roots = ["default"] if source == "worker" else [selected]
+        engine["workers"]["decode"]["timing"] = {"systems_paths": roots}
+    if source == "unused":
+        _switch_to_empty_cache(tmp_path, monkeypatch)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    replay = _replay(candidate.prediction_config)
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+    exported = candidate.prediction_config["engine"]
+    if source == "engine":
+        assert exported["systems_paths"] == [selected]
+    else:
+        assert exported["workers"]["decode"]["timing"]["systems_paths"] == [selected]
+        assert exported["systems_paths"] == ["default"]
+
+
+def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
+    raw, hardware, current = _mixed_afd_request(tmp_path)
+    engine = raw["engine"]
+    workers = engine["workers"]
     [literal] = _planner_run(raw).selected_candidates
 
     prediction = deepcopy(literal.prediction_config)
@@ -3184,9 +3217,62 @@ def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing, operation
     assert _replay(prediction).metrics["completed_requests"] == 8
 
 
+@pytest.fixture
+def synthetic_gemma_alias_data(synthetic_alias_data, tmp_path, monkeypatch):
+    """Synthetic timing anchors for the two-layer Gemma geometry fixture, not silicon evidence."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tests.unit.data.test_op_publish import _build
+
+    root = synthetic_alias_data
+    version = "0.32.0"
+    gemm = root / f"data/{_SYSTEM}/gemm/vllm/{version}"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"gemm_dtype": "bfloat16", "m": m, "n": n, "k": k, "latency": 1.0}
+                for m in (1, 4, 8, 128, 384, 512)
+                for n in (1024, 1536, 2048, 3072, 4096)
+                for k in (1024, 2048)
+            ]
+        ),
+        gemm / "gemm_perf.parquet",
+    )
+    attention = root / f"data/{_SYSTEM}/attention/vllm/{version}"
+    for phase in ("context", "generation"):
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "batch_size": batch,
+                        "isl": context,
+                        **({"step": 0} if phase == "generation" else {}),
+                        "num_heads": 8,
+                        "num_key_value_heads": 8,
+                        "head_dim": 128,
+                        "attn_dtype": "bfloat16",
+                        "kv_cache_dtype": "bfloat16",
+                        "latency": 1.0,
+                    }
+                    for batch in (1, 4, 8)
+                    for context in (16, 128, 384, 512)
+                ]
+            ),
+            attention / f"{phase}_attention_perf.parquet",
+        )
+    published = tmp_path / "gemma-published"
+    _build(root, published)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    return root
+
+
 @pytest.mark.parametrize("missing_policy", [False, True])
 @pytest.mark.parametrize("fitted_role", ["prefill", "decode"])
-def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(tmp_path, missing_policy, fitted_role):
+@pytest.mark.parametrize("two_roots", [False, True])
+def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(
+    tmp_path, synthetic_gemma_alias_data, missing_policy, fitted_role, two_roots
+):
     raw, hardware = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
     policy = hardware / "query_versions.yaml"
     if missing_policy:
@@ -3214,6 +3300,10 @@ def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(tmp_path, 
             workers["prefill"]["timing"],
         )
         workers["prefill"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(path)
+    if two_roots:
+        ordinary_role = "decode" if fitted_role == "prefill" else "prefill"
+        workers[fitted_role]["timing"]["systems_paths"] = list(workers[ordinary_role]["timing"]["systems_paths"])
+        workers[ordinary_role]["timing"]["systems_paths"].insert(0, str(hardware))
     for worker in (workers["prefill"], workers["decode"]):
         worker["parallelism"] = deepcopy(_DECODE_SHAPE)
         worker["parallelism"].pop("preset", None)
@@ -3225,11 +3315,52 @@ def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(tmp_path, 
         prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
         deployment = prediction_to_replay_spec(prediction).backend_deployment
         assert deployment.backend_version == "0.32.0"
+        # At 0.32.0: two layers x K and V x eight KV heads x 128 x BF16.
         assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
         replay = _replay(prediction)
         assert replay.metrics["completed_requests"] == 8
         timings.append(replay.metrics["mean_ttft_ms"])
     assert timings[0] == timings[1]
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("shared_roots", [False, True])
+def test_multi_root_ordinary_peer_defers_companion_capacity(tmp_path, synthetic_gemma_alias_data, timing, shared_roots):
+    raw, hardware = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.25.0}}\n")
+    ordinary = _ordinary_policy(tmp_path, "0.32.0")
+    engine = raw["engine"]
+    engine.update(context_length=512, systems_paths=[ordinary])
+    raw["traffic"]["source"]["input_tokens"] = 384
+    workers = engine["workers"]
+    workers["prefill"]["timing"] = {
+        "type": timing,
+        **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {}),
+    }
+    workers["decode"]["timing"] = {"systems_paths": [str(hardware), ordinary]}
+    if shared_roots:
+        engine["systems_paths"] = [str(hardware), ordinary]
+    for worker in workers.values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    results = []
+    for version in ("0.32.0", "current"):
+        engine["backend_version"] = version
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.config["backend_version"] == "0.32.0"
+        replay = _replay(candidate.prediction_config)
+        assert replay.metrics["completed_requests"] == 8
+        assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+        results.append(replay.metrics["mean_ttft_ms"])
+    assert results[0] == results[1]
+
+    # Selection must still prune a pool that cannot hold one prompt. At this
+    # memory fraction, the selected release's eight-head geometry fits 19 blocks.
+    workers["prefill"]["kv_cache"]["capacity"]["memory_fraction"] = 0.03002
+    result = _planner_run(raw)
+    assert result.counts.feasible == 0
 
 
 def test_unknown_snapshot_resolves_geometry_before_capacity_filtering(tmp_path):
