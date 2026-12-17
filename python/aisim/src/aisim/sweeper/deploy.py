@@ -294,7 +294,9 @@ def _kv_geometry_args(
     # Snapshot sentinels pin restoration identity, not physical cache geometry.
     if result["system"] == "unknown":
         result["system"] = _role_hardware_sku(sample, role)
-    if result["backend_version"] == "unknown":
+    # Use the release already validated across roles. A saved alias is for
+    # restoration and may have no operation tables on the snapshot worker.
+    if result["backend_version"] in ("unknown", "current", "previous", "next"):
         result["backend_version"] = backend_version
     for name in ("attention_backend", "kvcache_quant_mode"):
         if result[name] == "unknown":

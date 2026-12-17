@@ -4909,10 +4909,10 @@ def test_unavailable_split_checks_ordinary_capacity_before_trial_budget(
 
 
 @pytest.mark.parametrize("release,blocks", [("0.32.0", 19), ("0.26.0", 269)])
-@pytest.mark.parametrize("snapshot_role", ["prefill", "decode"])
+@pytest.mark.parametrize(("snapshot_role", "transfer"), [("prefill", False), ("decode", False), ("prefill", True)])
 @pytest.mark.parametrize("saved_alias", [False, True])
 def test_saved_alias_capacity_uses_snapshot_policy(
-    tmp_path, synthetic_gemma_alias_data, release, blocks, snapshot_role, saved_alias
+    tmp_path, synthetic_gemma_alias_data, release, blocks, snapshot_role, transfer, saved_alias
 ):
     from aisim.sweeper.model_hw import NoViableParallelConfig
     from aisim.sweeper.search_space import enumerate_branches
@@ -4924,7 +4924,8 @@ def test_saved_alias_capacity_uses_snapshot_policy(
     peer = _ordinary_policy(tmp_path, other)
     engine = raw["engine"]
     engine.update(backend_version="current", context_length=512, systems_paths=[str(peer)])
-    engine.pop("kv_transfer")
+    if not transfer:
+        engine.pop("kv_transfer")
     raw["traffic"]["source"]["input_tokens"] = 384
     workers = engine["workers"]
     for worker in workers.values():
@@ -4960,6 +4961,9 @@ def test_saved_alias_capacity_uses_snapshot_policy(
     prediction = CorePredictionConfig.model_validate({"engine": prediction_engine, "traffic": raw["traffic"]})
     deployment = prediction_to_replay_spec(prediction).backend_deployment
     assert deployment.backend_version == release
+    if transfer:
+        # Two layers * K/V * (eight or two) heads * 128 dimensions * BF16.
+        assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == (8192 if release == "0.32.0" else 2048)
     snapshot_config = getattr(deployment, f"{snapshot_role}_engine_args")["timing_model"]["config"]
     assert snapshot_config["backend_version"] == saved_version
     assert getattr(deployment, f"{companion_role}_engine_args")["num_gpu_blocks"] == blocks
@@ -4967,9 +4971,13 @@ def test_saved_alias_capacity_uses_snapshot_policy(
         with pytest.raises(NoViableParallelConfig):
             enumerate_branches(recommendation_to_sweeper(config))
     else:
-        [candidate] = _planner_run(raw).selected_candidates
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
         assert candidate.config["backend_version"] == release
-        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+        replay = _replay(candidate.prediction_config)
+        assert replay.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
+        assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
 @pytest.mark.parametrize("larger_decode", [False, True])
