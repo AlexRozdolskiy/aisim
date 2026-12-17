@@ -667,7 +667,7 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
     return space.model_copy(update=updates)
 
 
-def _companion_capacity_check(space, backend, max_seq_len, ordinary):
+def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capacity_resolver, *, mode):
     """Prepare bounds once per search when an ordinary estimator is unavailable.
 
     Unknown bounds preserve the timing diagnostic. Only reject a shape when
@@ -680,15 +680,19 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary):
     from .forward_pass_estimator import resolve_systems_paths
     from .kv_estimate import IllegalParallelShape, estimate_kv_tokens
 
-    roles = tuple(
-        role
-        for role in ("prefill", "decode")
-        if (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
-        and getattr(space, f"{role}_num_gpu_blocks") is None
+    roles = (
+        ("agg",)
+        if mode == "agg"
+        else tuple(
+            role
+            for role in ("prefill", "decode")
+            if (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            and getattr(space, f"{role}_num_gpu_blocks") is None
+        )
     )
     if not roles:
         return lambda config: True  # Explicit token bounds were already applied.
-    versions = set()
+    options = set()
     requested = space.requested_backend_version(backend)
     for role in ordinary:
         for root in resolve_systems_paths(space.systems_paths_for(role)):
@@ -704,21 +708,28 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary):
                 return lambda config: True
             if not slots or requested not in slots:
                 return lambda config: True
-            versions.add(slots[requested])
-    if not versions:
+            options.add((slots[requested], (root,) if mode == "agg" else ()))
+    if not options:
         return lambda config: True
     best = _selected_capacity_space(space, {}, requested, backend=backend)
 
     @cache
     def fits(role, shape):
         tokens, sequences, fraction, _ = _role_runtime(best, backend, role)
-        minimum = getattr(space, f"{role}_context_length") or max_seq_len
+        minimum = (space.context_length if role == "agg" else getattr(space, f"{role}_context_length")) or max_seq_len
         if minimum is None:
             minimum = get_model_config_from_model_path(space.model_name).get("context")
             if minimum is None:
                 raise ValueError(f"max_seq_len is required: {space.model_name} config exposes no max context length")
+        blocks = getattr(space, f"{role}_num_gpu_blocks")
+        if blocks is not None:
+            return blocks * _largest_block_size(space, role, backend) > minimum
+        if fixed_capacity_resolver is not None:
+            capacity = fixed_capacity_resolver(backend, role, shape)
+            if capacity is not None:
+                return capacity > minimum
         capacities = []
-        for version in versions:
+        for version, roots in options:
             try:
                 capacity = estimate_kv_tokens(
                     shape,
@@ -726,7 +737,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary):
                     hardware_sku=space.hardware_sku_for(role),
                     backend=backend,
                     backend_version=_companion_capacity_version(version, version),
-                    systems_paths=list(resolve_systems_paths(space.systems_paths_for(role))),
+                    systems_paths=list(roots or resolve_systems_paths(space.systems_paths_for(role))),
                     max_num_tokens=tokens,
                     max_batch_size=sequences,
                     memory_fraction=fraction,
@@ -739,7 +750,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary):
             capacities.append(capacity)
         return any(capacity is not None and capacity > minimum for capacity in capacities)
 
-    return lambda config: all(fits(role, getattr(config, role).shape) for role in roles)
+    return lambda config: all(
+        fits(role, config.shape if mode == "agg" else getattr(config, role).shape) for role in roles
+    )
 
 
 def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver, *, mode="disagg"):
@@ -819,9 +832,11 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                 continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
-            if mode != "agg" and companion_fits is None:
-                companion_fits = _companion_capacity_check(space, backend, max_seq_len, ordinary)
-            if mode == "agg" or companion_fits(config):
+            if companion_fits is None:
+                companion_fits = _companion_capacity_check(
+                    space, backend, max_seq_len, ordinary, fixed_capacity_resolver, mode=mode
+                )
+            if companion_fits(config):
                 unavailable_shapes.add(shapes)
                 kept.add(config)
             else:

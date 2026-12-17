@@ -94,7 +94,7 @@ AliasPolicyRevision = tuple[tuple[tuple[str, tuple[int, ...]] | None, ...], int]
 
 def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...]) -> AliasPolicyRevision | None:
     """Bind cached aliases to policy edits and explicit measurement-fleet refreshes."""
-    if version not in ("current", "previous", "next"):
+    if version not in (None, "current", "previous", "next"):
         return None
     from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, VersionPolicyError, _version_policy_revision
 
@@ -350,6 +350,7 @@ class ForwardPassEstimatorResolver:
             requested,
             ordered,
             revisions,
+            tuple(resolve_systems_paths(request.systems_paths) for request in pools),
             tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
         )
         if key not in self._afd_versions:

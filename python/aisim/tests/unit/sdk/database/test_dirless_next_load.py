@@ -522,3 +522,59 @@ def test_missing_current_estimate_rechecks_source(systems_root, change):
         doc["overrides"] = {_ALPHA: {"vllm": {"current": "1.0.0"}}}
         policy.write_text(yaml.safe_dump(doc))
     assert lookup().dirless_next_load
+
+
+@pytest.mark.parametrize("first_request", ["next", "1.1.0"])
+def test_literal_next_admission_survives_discovery_eviction(systems_root, first_request):
+    db = pdb.get_database(_BETA, "vllm", first_request, systems_paths=systems_root)
+    _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    policy = pdb._version_policy_revision([systems_root])
+    # Fill the discovery working set with independent policy identities.
+    for index in range(256):
+        pdb._derive_fleet_next((), f"backend-{index}", "1.0.0", policy=policy)
+    assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root) is db
+    assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root).version == "1.2.0"
+    assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root) is db
+
+
+@pytest.mark.parametrize("addition", ["version", "family", "system", "measurement"])
+def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addition):
+    root = Path(systems_root)
+    shutil.rmtree(root / f"data/{_ALPHA}/gemm/vllm/1.1.0")
+    shutil.rmtree(root / f"data/{_BETA}/gemm/vllm/1.0.0")
+    _write_gemm(root, _BETA, "0.9.0")
+    if addition == "measurement":
+        marker = root / f"data/{_ALPHA}/gemm/vllm/1.1.0"
+        marker.mkdir()
+        (marker / "collection_meta.yaml").write_text("schema_version: 1\n")
+    actual = pdb._scan_fleet_next
+    scans = []
+
+    def scan(*args, **kwargs):
+        scans.append(1)
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(pdb, "_scan_fleet_next", scan)
+    db = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
+    assert db.dirless_next_load
+    for _ in range(50):
+        assert pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root) is db
+    assert len(scans) == 1
+    if addition == "system":
+        shutil.copy(root / f"{_ALPHA}.yaml", root / "new-system.yaml")
+        spec = yaml.safe_load((root / "new-system.yaml").read_text())
+        spec["data_dir"] = "data/new-system"
+        (root / "new-system.yaml").write_text(yaml.safe_dump(spec))
+        _write_gemm(root, "new-system", "1.1.0")
+    else:
+        _write_gemm(root, _ALPHA, "1.1.0")
+        if addition == "family":
+            (root / f"data/{_ALPHA}/gemm").rename(root / f"data/{_ALPHA}/new-family")
+    # The newly added measurement invalidates the negative probe immediately.
+    estimate = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root, allow_missing_data=True)
+    assert not estimate.dirless_next_load
+    assert len(scans) == 2
+    # The negative probe never admitted current on behalf of explicit next.
+    newer = pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root)
+    assert newer.version == "1.1.0"
+    assert len(scans) == 3

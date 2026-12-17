@@ -12,7 +12,7 @@ import traceback
 from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from stat import S_ISLNK, S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from threading import Lock
 from typing import ClassVar, NamedTuple, Optional
 
@@ -406,6 +406,7 @@ def _version_slots(
     snapshot_backed: bool = False,
     include_next: bool = True,
     dirless_version: str | None = None,
+    admit_next: bool = False,
 ) -> dict[str, str] | None:
     if systems_paths is None:
         systems_paths = get_systems_paths()
@@ -455,7 +456,11 @@ def _version_slots(
     # (frozen baselines like a100/b60) expose no next.
     if override_entry is None and include_next:
         # A missing older release cannot be next, even when no newer data exists.
-        if dirless_version is not None and _version_sort_tuple(dirless_version) < _version_sort_tuple(slots["current"]):
+        if (
+            dirless_version is not None
+            and not admit_next
+            and _version_sort_tuple(dirless_version) < _version_sort_tuple(slots["current"])
+        ):
             return slots
         # Override-governed systems (frozen baselines like a100/b60) are a
         # separate compatibility domain: their data drops must not advertise
@@ -470,6 +475,7 @@ def _version_slots(
             override_systems,
             policy=policy,
             dirless_version=dirless_version,
+            admit_next=admit_next,
         )
         if nxt is not None:
             slots["next"] = nxt
@@ -491,11 +497,37 @@ class _MeasuredDrop(NamedTuple):
             return False
 
 
+class _FleetObservation(dict):
+    """Filesystem dependencies of a negative fleet probe, without parsed YAMLs."""
+
+    complete = True
+
+    def observe(self, path: str) -> None:
+        try:
+            info = os.stat(path)
+            revision = (_stat_revision(info), tuple(sorted(os.listdir(path))) if S_ISDIR(info.st_mode) else None)
+        except FileNotFoundError:
+            revision = None
+        self.setdefault(path, revision)
+
+    def unchanged(self) -> bool:
+        if not self.complete:
+            return False
+        fresh = _FleetObservation()
+        try:
+            for path in self:
+                fresh.observe(path)
+        except OSError:
+            return False
+        return fresh == self
+
+
 def _scan_fleet_next(
     systems_paths: tuple[str, ...],
     backend: str,
     current: str,
     exclude_systems: frozenset[str],
+    observation: _FleetObservation | None = None,
 ) -> _MeasuredDrop | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
@@ -504,10 +536,14 @@ def _scan_fleet_next(
     actually dropped measurements somewhere."""
     current_key = _version_sort_tuple(current)
     candidates: dict[str, _MeasuredDrop] = {}
+    observe = observation.observe if observation is not None else lambda path: None
     for systems_root in systems_paths:
         try:
+            observe(systems_root)
             entries = os.listdir(systems_root)
         except Exception:
+            if observation is not None:
+                observation.complete = False
             continue
         for entry in entries:
             if not entry.endswith(".yaml"):
@@ -516,18 +552,23 @@ def _scan_fleet_next(
                 continue
             try:
                 system_path = os.path.join(systems_root, entry)
+                observe(system_path)
                 with open(system_path) as f:
                     revision = _stat_revision(os.fstat(f.fileno()))
                     system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
+                observe(data_dir)
                 if not os.path.isdir(data_dir):
                     continue
-                for version, version_path in _iter_backend_version_dirs(data_dir, backend):
-                    if _version_sort_tuple(version) > current_key and _database_version_dir_has_perf_files(
-                        version_path
-                    ):
+                for version, version_path in _iter_backend_version_dirs(data_dir, backend, observe=observe):
+                    if _version_sort_tuple(version) <= current_key:
+                        continue
+                    observe(version_path)
+                    if _database_version_dir_has_perf_files(version_path):
                         candidates[version] = _MeasuredDrop(version, system_path, revision, version_path)
             except Exception as e:
+                if observation is not None:
+                    observation.complete = False
                 logger.warning("could not derive next slot from %s: %s", entry, e)
     return candidates[max(set(candidates), key=_version_sort_tuple)] if candidates else None
 
@@ -539,11 +580,18 @@ class _FleetNextCache:
         self._lock = Lock()
         self._entries: OrderedDict[tuple, str] = OrderedDict()
         self._drops: OrderedDict[tuple, _MeasuredDrop] = OrderedDict()
+        self._negative: OrderedDict[tuple, _FleetObservation] = OrderedDict()
+        # Concrete admissions live until an explicit systems-cache refresh,
+        # independently of discovery's bounded working set. Retention scales
+        # with explicitly admitted releases, like the loaded database cache.
+        self._admissions: dict[tuple, set[str]] = {}
 
     def cache_clear(self) -> None:
         with self._lock:
             self._entries = OrderedDict()
             self._drops.clear()
+            self._negative.clear()
+            self._admissions.clear()
 
     def __call__(
         self,
@@ -554,15 +602,24 @@ class _FleetNextCache:
         *,
         policy: tuple[str, tuple[int, ...]],
         dirless_version: str | None = None,
+        admit_next: bool = False,
     ) -> str | None:
         """Pin next on explicit admission. A directory-less probe only needs a match."""
         key = (systems_paths, backend, current, exclude_systems, policy)
         with self._lock:
             entries = self._entries
+            if dirless_version in self._admissions.get(key, ()):
+                return dirless_version
             if key in entries:
                 entries.move_to_end(key)
                 return entries[key]
             drop = self._drops.get(key) if dirless_version == current else None
+            negative = self._negative.get(key) if dirless_version == current else None
+
+        if negative is not None and negative.unchanged():
+            with self._lock:
+                if entries is self._entries:
+                    return entries.get(key, current)
 
         # One live newer measurement proves current cannot be next. Its precise
         # rank can change as more drops arrive, so never use it to select next.
@@ -573,19 +630,28 @@ class _FleetNextCache:
 
         # Scan outside the lock. Reuse a concurrent admission, and never
         # repopulate a cleared cache with an in-flight scan.
-        drop = _scan_fleet_next(systems_paths, backend, current, exclude_systems)
+        observation = _FleetObservation()
+        drop = _scan_fleet_next(systems_paths, backend, current, exclude_systems, observation)
         # With no newer measurements, current doubles as next.
         value = drop.version if drop is not None else current
         with self._lock:
             if entries is not self._entries:
                 return value
-            if dirless_version is not None:
+            if dirless_version is not None and not (admit_next and dirless_version == value):
+                if drop is None and dirless_version == current:
+                    self._negative[key] = observation
+                    self._negative.move_to_end(key)
+                    if len(self._negative) > 256:
+                        self._negative.popitem(last=False)
+                else:
+                    self._negative.pop(key, None)
                 if drop is not None and dirless_version == current:
                     self._drops[key] = drop
                     if len(self._drops) > 256:
                         self._drops.popitem(last=False)
                 return entries.get(key, value)
             admitted = entries.setdefault(key, value)
+            self._admissions.setdefault(key, set()).add(admitted)
             if len(entries) > 256:
                 entries.popitem(last=False)
             return admitted
@@ -610,7 +676,7 @@ def resolve_query_version(
     # (and cache) fleet data until a request actually needs the next slot.
     slots = get_version_slots(system, backend, systems_paths=systems_paths, include_next=version == "next")
     if slots is not None and version not in _SLOT_ALIASES and version not in slots.values() and not allow_unlisted:
-        slots = get_version_slots(system, backend, systems_paths=systems_paths)
+        slots = _version_slots(system, backend, systems_paths, dirless_version=version, admit_next=True)
     if slots is None:
         if version in _SLOT_ALIASES:
             raise ValueError(
@@ -1300,7 +1366,7 @@ def _has_legacy_op_layout(version_path: str) -> bool:
     )
 
 
-def _iter_backend_version_dirs(data_dir: str, backend: str):
+def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
     """Yield (version, version_path) for a backend across BOTH tree layouts.
 
     Family layout: <data_dir>/<family>/<backend>/<version> — any first-level
@@ -1319,6 +1385,8 @@ def _iter_backend_version_dirs(data_dir: str, backend: str):
         if entry.startswith(".") or not os.path.isdir(entry_path):
             continue
         if entry == backend:  # canonical FPM or legacy OP layout
+            if observe is not None:
+                observe(entry_path)
             for version, version_path in _iter_version_subdirs(entry_path):
                 if data_dir not in _LEGACY_LAYOUT_WARNED and _has_legacy_op_layout(version_path):
                     _LEGACY_LAYOUT_WARNED.add(data_dir)
@@ -1330,6 +1398,8 @@ def _iter_backend_version_dirs(data_dir: str, backend: str):
                 yield version, version_path
         elif entry not in KNOWN_BACKEND_DIRS:  # family dir
             backend_path = os.path.join(entry_path, backend)
+            if observe is not None:
+                observe(backend_path)
             if os.path.isdir(backend_path):
                 yield from _iter_version_subdirs(backend_path)
 

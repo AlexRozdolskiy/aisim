@@ -106,7 +106,6 @@ def prediction_to_replay_spec(
     deployment = _deployment(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
-    deployment = _pin_estimator_version_aliases(deployment, config.engine)
     if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
@@ -173,7 +172,7 @@ def prediction_to_replay_spec(
 
 
 def _pin_estimator_version_aliases(
-    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
+    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, *, sized_version: str | None = None
 ) -> BackendDeploymentSpec:
     alias = deployment.backend_version in {"current", "previous", "next"}
     if not alias:
@@ -182,7 +181,9 @@ def _pin_estimator_version_aliases(
 
     updates = {}
     metadata = dict(deployment.performance_model_metadata)
-    versions = set()
+    # A policy promotion after sizing must not relabel blocks from the old
+    # release. Fixed-only timing can retain it; ordinary timing must agree.
+    versions = {sized_version} if sized_version not in (None, "current", "previous", "next") else set()
     unversioned = []
     for role, field in (
         ("aggregated", "agg_engine_args"),
@@ -460,6 +461,13 @@ def _deployment(
     def geometry_version() -> str | None:
         return _kv_geometry_version(engine, vision=vision)
 
+    def finish(deployment: BackendDeploymentSpec) -> BackendDeploymentSpec:
+        return _pin_estimator_version_aliases(
+            deployment,
+            engine,
+            sized_version=geometry_version() if geometry_version.cache_info().currsize else None,
+        )
+
     common: dict[str, Any] = {
         "deployment_mode": mode,
         "backend": engine.backend,
@@ -476,19 +484,23 @@ def _deployment(
         worker, state_size = _resolve_state_cache(
             engine, worker, "aggregated", default_estimate="aggregated" in estimated_roles
         )
-        return BackendDeploymentSpec(
-            parallel_config=parallel,
-            performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
-            agg_engine_args=_worker_engine_args(
-                engine,
-                worker,
-                "aggregated",
-                transfer_bytes_per_token=None,
-                vision=vision,
-                geometry_version=geometry_version,
-            ),
-            num_workers=worker.parallelism.replicas,
-            **common,
+        return finish(
+            BackendDeploymentSpec(
+                parallel_config=parallel,
+                performance_model_metadata={
+                    "aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}
+                },
+                agg_engine_args=_worker_engine_args(
+                    engine,
+                    worker,
+                    "aggregated",
+                    transfer_bytes_per_token=None,
+                    vision=vision,
+                    geometry_version=geometry_version,
+                ),
+                num_workers=worker.parallelism.replicas,
+                **common,
+            )
         )
     assert engine.workers.prefill is not None and engine.workers.decode is not None
     prefill, vl_metadata, vision = _host_worker(engine, engine.workers.prefill, workload)
@@ -520,32 +532,34 @@ def _deployment(
         **_parallel_mapping(prefill, prefix="prefill_"),
         **_parallel_mapping(decode, prefix="decode_"),
     }
-    return BackendDeploymentSpec(
-        parallel_config=parallel,
-        performance_model_metadata={
-            "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
-            "decode": _state_metadata(engine, decode, decode_state),
-        },
-        prefill_engine_args=_worker_engine_args(
-            engine,
-            prefill,
-            "prefill",
-            transfer_bytes_per_token=transfer_bytes_per_token,
-            vision=vision,
-            version_inferred=resolve_role_versions,
-            geometry_version=geometry_version,
-        ),
-        decode_engine_args=_worker_engine_args(
-            engine,
-            decode,
-            "decode",
-            transfer_bytes_per_token=transfer_bytes_per_token,
-            version_inferred=resolve_role_versions,
-            geometry_version=geometry_version,
-        ),
-        num_prefill_workers=prefill.parallelism.replicas,
-        num_decode_workers=decode.parallelism.replicas,
-        **common,
+    return finish(
+        BackendDeploymentSpec(
+            parallel_config=parallel,
+            performance_model_metadata={
+                "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
+                "decode": _state_metadata(engine, decode, decode_state),
+            },
+            prefill_engine_args=_worker_engine_args(
+                engine,
+                prefill,
+                "prefill",
+                transfer_bytes_per_token=transfer_bytes_per_token,
+                vision=vision,
+                version_inferred=resolve_role_versions,
+                geometry_version=geometry_version,
+            ),
+            decode_engine_args=_worker_engine_args(
+                engine,
+                decode,
+                "decode",
+                transfer_bytes_per_token=transfer_bytes_per_token,
+                version_inferred=resolve_role_versions,
+                geometry_version=geometry_version,
+            ),
+            num_prefill_workers=prefill.parallelism.replicas,
+            num_decode_workers=decode.parallelism.replicas,
+            **common,
+        )
     )
 
 
@@ -913,7 +927,18 @@ def _roles_with_afd_deployment(engine, *, workload):
                     # Restoring with None would violate the pinned identity.
                     # First resolve the pools' default, then compare and restore
                     # below with that literal release.
-                    snapshot_version = saved_version
+                    if saved_version in {"current", "previous", "next"}:
+                        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                        snapshot_version = resolve_hardware_version_alias(
+                            saved_version,
+                            system=worker.hardware or engine.hardware,
+                            backend=engine.backend,
+                            roots=worker.timing.systems_paths or engine.systems_paths,
+                            role=role,
+                        )
+                    else:
+                        snapshot_version = saved_version
             if (
                 snapshot_version is None
                 and worker.timing.type == "default"
@@ -1349,6 +1374,19 @@ def _worker_timing_config(
             roots=timing.systems_paths or engine.systems_paths,
             role=role,
         )
+    elif saved.get("backend_version") in {"current", "previous", "next"}:
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+        saved_version = saved["backend_version"]
+        resolved = resolve_hardware_version_alias(
+            saved_version,
+            system=worker.hardware or engine.hardware,
+            backend=backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+        if timing_config.get("backend_version") == resolved:
+            timing_config["backend_version"] = saved_version
 
     # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
     # so a literal `default` stays visible and native construction resolves unset roots to the default data. A

@@ -1761,6 +1761,16 @@ def _materialize_engine_role(
                 roots = [identity["systems_path"]]
             if roots is None and aic_timing_overrides.get("systems_path") is not None:
                 roots = [aic_timing_overrides["systems_path"]]
+            from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
+
+            if saved_snapshot_config(identity.get("estimator_config")):
+                return resolve_hardware_version_alias(
+                    value,
+                    system=identity.get("system", system),
+                    backend=backend,
+                    roots=roots,
+                    role=role,
+                )
             return resolve_query_version(
                 identity.get("system", system),
                 backend,
@@ -1782,8 +1792,16 @@ def _materialize_engine_role(
         if uses_aic_timing:
             timing_config = timing_model.get("config") if isinstance(timing_model, dict) else None
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            restore_alias = (
+                timing_backend_version in {"current", "previous", "next"}
+                and saved_snapshot_config(timing_config.get("estimator_config")).get("backend_version")
+                == timing_backend_version
+            )
+            restoration_version = timing_backend_version
             timing_backend_version = resolved_version(timing_backend_version)
-            if timing_backend_version is not None:
+            if timing_backend_version is not None and not restore_alias:
                 timing_model = {**timing_model, "config": {**timing_config, "backend_version": timing_backend_version}}
                 rank["timing_model"] = timing_model
             # A regression or learned identity may not know the version, which
@@ -1798,7 +1816,9 @@ def _materialize_engine_role(
                     f"{deployment_backend_version!r}"
                 )
             if timing_backend_version != UNKNOWN_IDENTITY:
-                aic_timing_overrides["backend_version"] = deployment_backend_version
+                aic_timing_overrides["backend_version"] = (
+                    restoration_version if restore_alias else deployment_backend_version
+                )
 
     if state_cache is not None and uses_aic_timing and isinstance(timing_model, dict):
         # Manual state geometry skips capacity materialization. Resolve the
