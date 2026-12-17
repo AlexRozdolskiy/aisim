@@ -699,14 +699,16 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
 
 def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roots: list[str] | None, role: str) -> str:
     """Resolve deployment geometry on hardware whose timing needs no operation tables."""
-    from aisim_core.sdk.perf_database import get_version_slots
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_version_slots
 
     from .forward_pass_estimator import resolve_systems_paths
 
     slots = get_version_slots(
         system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True, include_next=alias == "next"
     )
-    if not slots or alias not in slots:
+    if slots and alias not in slots:
+        raise UnlistedQueryVersionError(f"{backend} on {system} has no {alias!r} version; available slots: {slots}")
+    if not slots:
         raise ValueError(
             f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
         )

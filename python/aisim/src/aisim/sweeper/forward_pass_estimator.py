@@ -238,6 +238,14 @@ class ForwardPassEstimatorResolver:
             if role in sample["afd_roles"]:
                 topology = sample["afd_roles"][role]
                 settings = sample.get("afd_worker_settings", {}).get(role, {})
+                roots = resolve_systems_paths(
+                    (settings.get("timing") or {}).get("systems_paths") or space.systems_paths
+                )
+                if len(roots) <= 1 or requested not in (None, "current", "previous", "next"):
+                    systems.update(
+                        (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
+                    )
+                    continue
                 from aisim.afd_config import afd_worker_timing
 
                 timing = afd_worker_timing(

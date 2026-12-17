@@ -871,6 +871,16 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
+            roots = resolve_systems_paths(
+                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
+            )
+            # With one root there is no selection ambiguity. Keep version
+            # preflight ahead of model loading and pool construction.
+            if len(roots) <= 1 or engine.backend_version not in (None, "current", "previous", "next"):
+                systems.update(
+                    (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
+                )
+                continue
             prepared_afd[role] = _afd_role(engine, worker, role, workload, model_config=model_config)
             _, meta, topology = prepared_afd[role]
             pool_requests.extend(
@@ -936,7 +946,9 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = prepared_afd[role]
+            raw, meta, topology = prepared_afd.get(role) or _afd_role(
+                engine, worker, role, workload, model_config=model_config
+            )
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
