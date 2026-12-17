@@ -1204,6 +1204,79 @@ def test_gemma_transfer_uses_role_hardware(tmp_path, kv_dtype, expected, slot):
             assert replay.metrics[metric] == candidate.metrics[metric]
 
 
+@pytest.mark.parametrize("system", [_SYSTEM, "h100_pcie"])
+def test_gemma_transfer_uses_explicit_default(tmp_path, monkeypatch, system):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from tests.unit.sdk.database.test_dirless_next_load import _write_gemm
+
+    raw, hardware = _gemma_decode_request(tmp_path, "0.30.0", synthetic_observations=True)
+    engine = raw["engine"]
+    engine["backend_version"] = "previous"
+    workers = engine["workers"]
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0, previous: 0.30.0}\n")
+    prefill = _planner(
+        "prefill", kinds=("prefill",), model=engine["model"], tp=1, pp=1, attention_dp=1, synthetic_observations=True
+    )
+    path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+    workers["prefill"].update(
+        hardware=system,
+        timing={
+            "estimation_mode": "fpm_regression",
+            "fallback_policy": "deny",
+            "estimator_config": {"state_snapshot": {"path": str(path)}},
+        },
+    )
+    for worker in workers.values():
+        worker["kv_cache"] = {"block_size": _BLOCK}
+
+    if system == "h100_pcie":
+        # This SKU has no default tables. Only the ambient root has a synthetic
+        # collection describing the stock vLLM 0.30.0 image.
+        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{system}.yaml", hardware)
+        _write_gemm(hardware, system, "0.30.0")
+        sidecar = hardware / "data" / system / "gemm/vllm/0.30.0/collection_meta.yaml"
+        sidecar.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "runtime": {
+                        "framework": "vllm",
+                        "version": "0.30.0",
+                        "image": "vllm/vllm-openai:v0.30.0",
+                        "image_digest": "sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90",
+                    },
+                    "tables": {"gemm_perf": {"rows": 2, "status": "complete"}},
+                }
+            )
+        )
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    # The fitted prefill knows neither hardware nor release. Geometry uses
+    # the deployed GPU, the decode release, and the prefill's selected root.
+    stock_root = "default" if system == _SYSTEM else str(hardware)
+    for root in ("default", str(hardware)):
+        workers["prefill"]["timing"]["systems_paths"] = [root]
+        request = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        result = _planner_run(raw)
+        if root != stock_root:
+            with pytest.raises(ValueError, match="stock collection"):
+                prediction_to_replay_spec(request)
+            assert result.counts.feasible == 0
+            assert any("stock collection" in (r.reason or "") for r in result.candidates)
+            continue
+
+        deployment = prediction_to_replay_spec(request).backend_deployment
+        # Two full layers x K and V x eight heads x 128 elements x two bytes.
+        assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
+        assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "0.30.0"
+        resolved = candidate.config["forward_pass_estimators"]["prefill"]["config"]
+        assert resolved["system"] == resolved["backend_version"] == "unknown"
+        assert resolved["systems_paths"] == [default_systems_path() if root == "default" else root]
+        replay = _replay(candidate.prediction_config)
+        assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 def test_memory_only_worker_uses_hardware_policy(tmp_path, monkeypatch, timing):
     from aisim_core.sdk import perf_database
@@ -2510,7 +2583,40 @@ def _add_fleet_version(root, version):
     )
 
 
-def test_referenced_snapshot_preserves_explicit_default(tmp_path, monkeypatch):
+def test_ordinary_aggregate_default(tmp_path, monkeypatch):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+
+    root = _hardware_policy(tmp_path, "0.32.0")
+    spec = Path(root) / f"{_SYSTEM}.yaml"
+    data = yaml.safe_load(spec.read_text())
+    data["gpu"]["mem_capacity"] = 48 << 30
+    spec.write_text(yaml.safe_dump(data))
+    (Path(root) / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(backend="vllm", backend_version="current", context_length=1024)
+    raw["traffic"]["source"]["input_tokens"] = 384
+    raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.6}
+    raw["traffic"]["stop"]["requests"] = 256
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["timing"] = {"systems_paths": ["default"]}
+    worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.16}}
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+    [candidate] = result.selected_candidates
+    for version in ("current", "0.32.0"):
+        prediction = deepcopy(candidate.prediction_config)
+        prediction["engine"]["backend_version"] = version
+        pred = CorePredictionConfig.model_validate(prediction)
+        args = prediction_to_replay_spec(pred).backend_deployment.agg_engine_args
+        blocks = materialize_aic_num_gpu_blocks(args)["num_gpu_blocks"]
+        assert candidate.config["kv_load_capacity_tokens"] == blocks * _BLOCK
+        assert _replay(pred).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize("version", ["current", "0.32.0"])
+@pytest.mark.parametrize("manual", [False, True])
+def test_referenced_snapshot_preserves_explicit_default(tmp_path, monkeypatch, version, manual):
     model = _native(
         "aggregated",
         backend_version="0.32.0",
@@ -2519,19 +2625,25 @@ def test_referenced_snapshot_preserves_explicit_default(tmp_path, monkeypatch):
         transfer_policy=(),
     )
     raw = _request(_moved(model, tmp_path, "referenced", include_perf_db=False))
-    raw["engine"].update(backend="vllm", backend_version="current", systems_paths=["default"], transfer_policy=[])
+    raw["engine"].update(backend="vllm", backend_version=version, systems_paths=["default"], transfer_policy=[])
     raw["engine"]["workers"]["aggregated"]["timing"].update(estimation_mode="op_level", fallback_policy="deny")
     raw["engine"]["workers"]["aggregated"]["kv_cache"] = {"block_size": _BLOCK}
+    if manual:
+        raw["engine"]["workers"]["aggregated"]["kv_cache"].update(
+            capacity={"type": "fixed", "blocks": 1024}, bytes_per_token=1024, state_cache={"bytes_per_request": 1024}
+        )
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     prediction = {"engine": raw["engine"], "traffic": raw["traffic"]}
     control = _replay(prediction)
     root = _hardware_policy(tmp_path, "0.32.0")
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
     deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
     assert deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == ["default"]
-    assert (
-        deployment.performance_model_metadata["aggregated"]["selection"]["provenance"]["config"]["systems_paths"]
-        == model.diagnostics()["provenance"]["config"]["systems_paths"]
-    )
+    if version == "current":
+        assert (
+            deployment.performance_model_metadata["aggregated"]["selection"]["provenance"]["config"]["systems_paths"]
+            == model.diagnostics()["provenance"]["config"]["systems_paths"]
+        )
     replay = _replay(prediction)
     assert replay.metrics["completed_requests"] == 8
     assert replay.metrics["mean_ttft_ms"] == control.metrics["mean_ttft_ms"]

@@ -173,7 +173,8 @@ def prediction_to_replay_spec(
 def _pin_estimator_version_aliases(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
 ) -> BackendDeploymentSpec:
-    if deployment.backend_version not in {"current", "previous", "next"}:
+    alias = deployment.backend_version in {"current", "previous", "next"}
+    if not alias and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -190,7 +191,19 @@ def _pin_estimator_version_aliases(
         timing = (args or {}).get("timing_model", {})
         if timing.get("provider") != "aic" or "estimation_mode" not in timing.get("config", {}):
             continue
+        from .sweeper.forward_pass_estimator import selected_systems_paths
+
         config = dict(timing["config"])
+        # The unpinned adapter payload uses directories. Before another Python
+        # lookup, distinguish an explicit default from expanded, unset roots.
+        worker = getattr(engine.workers, role)
+        requested = worker.timing.systems_paths or engine.systems_paths
+        if requested and config.get("systems_paths"):
+            config["systems_paths"] = selected_systems_paths(requested, config["systems_paths"])
+        if not alias:
+            if config != timing["config"]:
+                updates[field] = {**args, "timing_model": {**timing, "config": config}}
+            continue
         memory = {
             name: config.pop(name)
             for name in (
@@ -219,8 +232,6 @@ def _pin_estimator_version_aliases(
         # selected default must stay explicit through that second lookup.
         replay_config = {**resolved, **memory}
         if resolved.get("systems_paths"):
-            from .sweeper.forward_pass_estimator import selected_systems_paths
-
             replay_config["systems_paths"] = selected_systems_paths(
                 config.get("systems_paths"), resolved["systems_paths"]
             )
@@ -1401,21 +1412,10 @@ def _worker_engine_args(
         # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
         # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
         # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
-        # A snapshot and its ordinary peer can intentionally use different
-        # hardware policies. With an environment override, the peer's explicit
-        # default must reach estimator selection intact. Otherwise keep the
-        # expanded directories consumed by unpinned replay adapters.
         dataset_pinned = pin_from_environment() is not None
         roots = timing.systems_paths or engine.systems_paths
         explicit_default = any(path.strip().lower() == "default" for path in roots or ())
         preserve_request = dataset_pinned or (explicit_default and bool(saved))
-        if explicit_default and "AICONFIGURATOR_SYSTEMS_PATH" in os.environ and role in ("prefill", "decode"):
-            peer = engine.workers.decode if role == "prefill" else engine.workers.prefill
-            if peer is not None and not is_afd_worker(peer) and peer.timing.type == "default":
-                controls = peer.timing.estimator_config
-                if controls is None:
-                    controls = engine.estimator_config
-                preserve_request = preserve_request or bool(controls and controls.get("state_snapshot"))
         roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,

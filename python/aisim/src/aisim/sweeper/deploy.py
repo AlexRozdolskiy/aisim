@@ -306,7 +306,12 @@ def _kv_geometry_args(
     if profile is not None:
         result["fpm_profile"] = profile
     else:
-        result["systems_paths"] = resolved.get("systems_paths", sample_systems_paths(sample, role))
+        from .forward_pass_estimator import selected_systems_paths
+
+        # The geometry lookup resolves its own roots, just like replay.
+        requested = sample_systems_paths(sample, role)
+        selected = resolved.get("systems_paths", requested)
+        result["systems_paths"] = selected_systems_paths(requested, selected) if selected else selected
     return result
 
 

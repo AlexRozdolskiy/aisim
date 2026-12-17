@@ -1800,6 +1800,18 @@ def _materialize_engine_role(
             if timing_backend_version != UNKNOWN_IDENTITY:
                 aic_timing_overrides["backend_version"] = deployment_backend_version
 
+    if state_cache is not None and uses_aic_timing and isinstance(timing_model, dict):
+        # Manual state geometry skips capacity materialization. Resolve the
+        # request token here, after version selection and before native replay.
+        config = timing_model.get("config") or {}
+        roots = config.get("systems_paths") or ()
+        if any(isinstance(path, str) and path.strip().lower() == "default" for path in roots):
+            from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+            config = {**config, "systems_paths": list(resolve_systems_paths(roots))}
+            timing_model = {**timing_model, "config": config}
+            rank["timing_model"] = timing_model
+
     # Identity and capacity inputs may coexist with a fixed/polynomial timing
     # model. They have already served their non-timing purposes and must not be
     # interpreted as an attempt to override that concrete timing model.
