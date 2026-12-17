@@ -630,15 +630,23 @@ def _materialize_one(
             known_versions = [
                 spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
             ]
-            backend_version = (
-                next(iter(known_versions), None)
-                if forward_pass_estimators
-                else config.search_space.requested_backend_version(selection["backend"])
+            backend_version = next(
+                iter(known_versions), config.search_space.requested_backend_version(selection["backend"])
             )
-            if backend_version is None and forward_pass_estimators:
-                backend_version = config.search_space.requested_backend_version(selection["backend"])
-                if backend_version in {"current", "previous", "next"}:
-                    backend_version = estimator_resolver.resolve_deployment_alias(sample, backend_version)
+            if not known_versions and backend_version in {"current", "previous", "next"}:
+                # Unknown estimator identities resolve on their own hardware. Fixed/polynomial peers do not
+                # contribute a timing release; with no estimators, only automatic capacity consumes the alias.
+                roles = tuple(forward_pass_estimators)
+                if not roles:
+                    active = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+                    roles = tuple(
+                        role
+                        for role in active
+                        if (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
+                        and sample.get(f"{role}_num_gpu_blocks") is None
+                    )
+                if roles:
+                    backend_version = estimator_resolver.resolve_deployment_alias(sample, backend_version, roles=roles)
         if backend_version is None:
             if sample["deployment_mode"] == "disagg":
                 role_hardware = {role: sample[f"{role}_hardware_sku"] for role in ("prefill", "decode")}

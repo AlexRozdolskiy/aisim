@@ -177,6 +177,9 @@ Omitted roots preserve configured SDK discovery (or the systems-path environment
 override when the SDK uses its default root, composed from the pinned op-latency
 dataset); an explicit `default` entry selects that default root.
 The resolved paths are shared by preflight, construction and capacity estimation.
+Concrete directories, including a resolved default root, remain pinned through
+replay and recommendation export; later environment or cache settings do not
+replace them. Keep roots omitted to request configured discovery on a new run.
 Selection occurs
 at construction; queries do not silently switch estimators on a data-domain error.
 

@@ -29,7 +29,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
-from .sweeper.forward_pass_estimator import request_systems_paths, selected_systems_paths
+from .sweeper.forward_pass_estimator import request_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -1155,8 +1155,7 @@ def _candidate_prediction(
                 if configured:
                     timing["systems_paths"] = list(request_systems_paths(configured))
             elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
-                requested = (raw_worker.get("timing") or {}).get("systems_paths") or source.engine.systems_paths
-                timing["systems_paths"] = selected_systems_paths(requested, resolved["systems_paths"])
+                timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
             timing["transfer_policy"] = list(policy) if policy is not None else None

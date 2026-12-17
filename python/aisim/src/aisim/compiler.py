@@ -174,7 +174,7 @@ def _pin_estimator_version_aliases(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
 ) -> BackendDeploymentSpec:
     alias = deployment.backend_version in {"current", "previous", "next"}
-    if not alias and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
+    if not alias:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -191,19 +191,7 @@ def _pin_estimator_version_aliases(
         timing = (args or {}).get("timing_model", {})
         if timing.get("provider") != "aic" or "estimation_mode" not in timing.get("config", {}):
             continue
-        from .sweeper.forward_pass_estimator import selected_systems_paths
-
         config = dict(timing["config"])
-        # The unpinned adapter payload uses directories. Before another Python
-        # lookup, distinguish an explicit default from expanded, unset roots.
-        worker = getattr(engine.workers, role)
-        requested = worker.timing.systems_paths or engine.systems_paths
-        if requested and config.get("systems_paths"):
-            config["systems_paths"] = selected_systems_paths(requested, config["systems_paths"])
-        if not alias:
-            if config != timing["config"]:
-                updates[field] = {**args, "timing_model": {**timing, "config": config}}
-            continue
         memory = {
             name: config.pop(name)
             for name in (
@@ -228,14 +216,7 @@ def _pin_estimator_version_aliases(
             versions.add(resolved["backend_version"])
         else:
             unversioned.append(role)
-        # Keep the concrete selection for replay. Only an active environment
-        # override requires the explicit token through Python KV sizing;
-        # otherwise replay must not rediscover data from a later cache setting.
         replay_config = {**resolved, **memory}
-        if "AICONFIGURATOR_SYSTEMS_PATH" in os.environ and resolved.get("systems_paths"):
-            replay_config["systems_paths"] = selected_systems_paths(
-                config.get("systems_paths"), resolved["systems_paths"]
-            )
         updates[field] = {**args, "timing_model": {**timing, "config": replay_config}}
         metadata[role] = {**metadata.get(role, {}), "provider": "aic", "config": resolved, "selection": diagnostics}
     if not versions and unversioned:
@@ -1416,7 +1397,6 @@ def _worker_engine_args(
         dataset_pinned = pin_from_environment() is not None
         roots = timing.systems_paths or engine.systems_paths
         explicit_default = any(path.strip().lower() == "default" for path in roots or ())
-        preserve_request = dataset_pinned or (explicit_default and bool(saved))
         roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
@@ -1455,7 +1435,7 @@ def _worker_engine_args(
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not preserve_request))
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
@@ -1496,6 +1476,12 @@ def _worker_engine_args(
             ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
             if ensured is not None:
                 timing_config = omit_inactive_moe_controls(ensured.config)
+        # Selection has finished. Native replay (including explicit state-cache paths) requires directories,
+        # and a later environment/cache change must not select a different default dataset.
+        if "default" in (timing_config.get("systems_paths") or ()):
+            timing_config["systems_paths"] = list(
+                resolve_systems_paths(timing_config["systems_paths"], require_directories=not snapshot)
+            )
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",

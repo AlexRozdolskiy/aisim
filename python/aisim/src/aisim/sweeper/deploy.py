@@ -194,13 +194,7 @@ def _engine_args_payload(
         ):
             payload.pop(name, None)
     if forward_pass_estimator is not None and sample.get(f"{role}_timing_model") is None:
-        from .forward_pass_estimator import selected_systems_paths
-
         config = omit_inactive_moe_controls(forward_pass_estimator.config)
-        if config.get("systems_paths"):
-            # Capacity and replay construct the model again. Preserve the
-            # explicit choice, while metadata keeps the concrete provenance.
-            config["systems_paths"] = selected_systems_paths(paths, config["systems_paths"])
         payload["timing_model"] = {
             "type": "external",
             "provider": "aic",
@@ -306,12 +300,7 @@ def _kv_geometry_args(
     if profile is not None:
         result["fpm_profile"] = profile
     else:
-        from .forward_pass_estimator import selected_systems_paths
-
-        # The geometry lookup resolves its own roots, just like replay.
-        requested = sample_systems_paths(sample, role)
-        selected = resolved.get("systems_paths", requested)
-        result["systems_paths"] = selected_systems_paths(requested, selected) if selected else selected
+        result["systems_paths"] = resolved.get("systems_paths", sample_systems_paths(sample, role))
     return result
 
 

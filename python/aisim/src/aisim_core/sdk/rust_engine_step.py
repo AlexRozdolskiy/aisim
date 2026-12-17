@@ -1116,25 +1116,20 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     """Whether the roots of ``config`` were chosen by someone: its ``systems_paths``, ``set_systems_paths`` or the
     ``AICONFIGURATOR_SYSTEMS_PATH`` environment variable.
 
-    Callers such as the Sweeper expand an unset ``systems_paths`` before construction, so the roots they hand over
-    may be that expansion rather than a choice. Only the default root is a default: any other roots, however
-    they were set, outrank the source saved by ``aisim init``.
+    Callers keep unset roots empty until selection. A concrete directory is a choice, including a default root
+    pinned by an earlier construction; it must survive reconstruction without consulting ambient defaults again.
     """
     named = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
-    # The literal ``default`` token is an explicit request for the default tables, not an unset value.
-    if any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in named or ()):
+    if named:
         return True
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
     if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
         return True
     # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
     # dataset: a saved source answers these runs, and offline hosts may have none cached.
-    if named:
-        roots = _resolve_forward_pass_systems_paths(tuple(named), require_directories=False)
-    else:
-        from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.perf_database import explicit_systems_paths
 
-        roots = explicit_systems_paths() or []
+    roots = explicit_systems_paths() or []
     return bool(roots) and not _is_default_systems_roots(roots)
 
 
@@ -1228,11 +1223,8 @@ def _resolve_forward_pass_systems_paths(
             if not resolve_default and perf_database.explicit_systems_paths() is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-    if env_root is not None and _is_default_systems_roots(entries):
-        # The default root alone is a caller's expansion of unset roots; preserve the environment's choice. A literal
-        # ``default`` is an explicit request for the default data (the sweeper keeps the token), so it never equals
-        # the root and the environment variable never replaces it.
-        entries = (env_root,)
+            if env_root is not None and _is_default_systems_roots(entries):
+                entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():

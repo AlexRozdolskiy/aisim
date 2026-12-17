@@ -2639,7 +2639,7 @@ def test_referenced_snapshot_preserves_explicit_default(tmp_path, monkeypatch, v
     root = _hardware_policy(tmp_path, "0.32.0")
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
     deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
-    assert deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == ["default"]
+    assert deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == [default_systems_path()]
     if version == "current":
         assert (
             deployment.performance_model_metadata["aggregated"]["selection"]["provenance"]["config"]["systems_paths"]
@@ -3043,12 +3043,25 @@ def test_predict_does_not_fall_back_past_broken_policy(tmp_path, synthetic_alias
 
 
 @pytest.mark.parametrize("version", ["current", "0.32.0"])
-def test_compiled_default_replay_keeps_selected_directory(tmp_path, monkeypatch, synthetic_alias_data, version):
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+def test_compiled_default_replay_keeps_selected_directory(
+    tmp_path, monkeypatch, synthetic_alias_data, version, snapshot, override
+):
     from aisim_core.data.default_systems import clear_default_systems_cache
 
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    raw = _planner_request(None, mode="aggregated")
+    path = None
+    if snapshot:
+        model = _native("aggregated", backend_version="0.32.0", estimator_config={}, transfer_policy=())
+        path = _moved(model, tmp_path, "referenced", include_perf_db=False)
+    raw = _planner_request(path, mode="aggregated")
     raw["engine"].update(backend="vllm", backend_version=version, systems_paths=["default"])
+    if snapshot:
+        raw["engine"].update(transfer_policy=[])
+        raw["engine"]["workers"]["aggregated"]["timing"].update(estimation_mode="op_level", fallback_policy="deny")
+    if override:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", _hardware_policy(tmp_path, "0.32.0"))
     raw["engine"]["workers"]["aggregated"]["parallelism"].pop("preset", None)
     prediction = CorePredictionConfig.model_validate({"engine": raw["engine"], "traffic": raw["traffic"]})
     spec = prediction_to_replay_spec(prediction)
@@ -3065,3 +3078,105 @@ def test_compiled_default_replay_keeps_selected_directory(tmp_path, monkeypatch,
     finally:
         runner.close()
     assert report.metrics["completed_requests"] == 8
+
+
+def test_exported_default_peer_keeps_selected_directory(tmp_path, monkeypatch, synthetic_alias_data):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.data.default_systems import clear_default_systems_cache
+    from tests.unit.data.test_op_publish import _build
+
+    decode = _planner("decode", kinds=("decode",), backend_version="0.32.0", synthetic_observations=True)
+    raw = _planner_request(_moved(decode, tmp_path, "decode", include_perf_db=False))
+    raw["engine"].update(backend_version="current", systems_paths=["default"])
+    raw["engine"]["workers"]["prefill"]["parallelism"] = deepcopy(_DECODE_SHAPE)
+    [candidate] = _planner_run(raw).selected_candidates
+    selected = default_systems_path()
+    assert candidate.prediction_config["engine"]["workers"]["prefill"]["timing"]["systems_paths"] == [selected]
+    control = _replay(candidate.prediction_config)
+    assert control.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+    # A different, valid collection makes rediscovery observable in timing,
+    # without changing the release, hardware, or original selected directory.
+    for table in synthetic_alias_data.glob("data/h200_sxm/gemm/vllm/*/gemm_perf.parquet"):
+        data = pq.read_table(table).to_pydict()
+        data["latency"] = [value * 4 for value in data["latency"]]
+        pq.write_table(pa.table(data), table)
+    other = tmp_path / "slower-published"
+    _build(synthetic_alias_data, other)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(other))
+    clear_default_systems_cache()
+    replay = _replay(candidate.prediction_config)
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_ttft_ms"] == control.metrics["mean_ttft_ms"]
+    moving = deepcopy(candidate.prediction_config)
+    moving["engine"]["workers"]["prefill"]["timing"]["systems_paths"] = ["default"]
+    assert _replay(moving).metrics["mean_ttft_ms"] > replay.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_unknown_snapshot_alias_ignores_unversioned_peer(tmp_path, synthetic_alias_data, timing):
+    decode = _planner("decode", kinds=("decode",), synthetic_observations=True)
+    raw = _planner_request(_moved(decode, tmp_path, "decode", include_perf_db=False))
+    hardware = Path(_hardware_policy(tmp_path, "0.32.0"))
+    (hardware / "query_versions.yaml").unlink()
+    raw["engine"].update(backend_version="current", systems_paths=[str(hardware)])
+    workers = raw["engine"]["workers"]
+    workers["decode"]["timing"]["systems_paths"] = [str(synthetic_alias_data)]
+    workers["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"type": timing, **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {})},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.prediction_config["engine"]["backend_version"] == "0.32.0"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
+    raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    # Automatic memory sizing requires stock-collection identities, but fixed/polynomial timing never prices these
+    # marker rows. Both releases must stay available when only the alias policy changes below.
+    for version in ("0.26.0", "0.32.0"):
+        _add_fleet_version(hardware, version)
+    engine = raw["engine"]
+    engine.update(
+        mode={"choices": ["aggregated", "disaggregated"]},
+        backend_version="current",
+        systems_paths=[str(hardware)],
+        context_length=512,
+    )
+    raw["traffic"]["source"]["input_tokens"] = 384
+    raw["optimizer"]["max_trials"] = 2
+    workers = engine["workers"]
+    workers["aggregated"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "timing": {"type": timing, **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {})},
+        "scheduler": {"max_batched_tokens": 8192, "max_sequences": 256},
+        "kv_cache": {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.03002}},
+    }
+    for role in ("prefill", "decode"):
+        workers[role]["parallelism"] = deepcopy(_DECODE_SHAPE)
+        workers[role]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    result = _planner_run(raw)
+    assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+    aggregates = [record for record in result.candidates if record.config["deployment_mode"] == "agg"]
+    assert len(aggregates) == 1, [record.config["deployment_mode"] for record in result.candidates]
+    [candidate] = aggregates
+    assert candidate.config["forward_pass_estimators"] == {}
+    assert candidate.config["backend_version"] == "0.26.0"
+    assert candidate.prediction_config["engine"]["backend_version"] == "0.26.0"
+    prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+    blocks = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["num_gpu_blocks"]
+    assert blocks * _BLOCK >= 384
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0, previous: 0.26.0}\n")
+    replay = prediction_to_replay_spec(prediction)
+    assert replay.backend_deployment.agg_engine_args["num_gpu_blocks"] == blocks
+    assert _replay(prediction).metrics["completed_requests"] == 8

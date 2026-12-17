@@ -103,12 +103,12 @@ def test_a_saved_source_never_replaces_the_roots_the_caller_named(monkeypatch, t
 
 
 @pytest.mark.parametrize("mode", ["auto", "op_level"])
-def test_a_saved_source_never_replaces_the_literal_default_roots(monkeypatch, mode):
-    # The literal token explicitly asks for the bundled tables, so the saved source must not replace them.
+def test_a_saved_source_never_replaces_explicit_default_roots(monkeypatch, mode):
+    # A token or a previously selected directory explicitly asks for the default tables.
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     seen = []
     monkeypatch.setattr(ensure_mod, "ensure_data", lambda payload, pin: seen.append(payload) or "ensured")
-    for spelling in ("default", "Default"):
+    for spelling in ("default", "Default", default_systems.default_systems_path()):
         explicit = {"estimation_mode": mode, "system": "h200_sxm", "systems_paths": [spelling]}
         assert res._ensure_dataset(explicit, None) is None and seen == []
     assert res._ensure_dataset({"estimation_mode": mode, "system": "h200_sxm"}, None) == "ensured"
@@ -401,8 +401,8 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
 
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
 @pytest.mark.parametrize("as_mapping", [False, True])
-@pytest.mark.parametrize("roots", ["expanded", "unset"])
-def test_environment_root_reaches_prediction_for_packaged_only_paths(
+@pytest.mark.parametrize("roots", ["sdk-default", "unset"])
+def test_environment_root_reaches_prediction_for_omitted_paths(
     native_dataset,  # noqa: F811
     monkeypatch,
     mode,
@@ -414,9 +414,10 @@ def test_environment_root_reaches_prediction_for_packaged_only_paths(
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     perf_database.set_systems_paths(None)
-    entries = {"expanded": tuple(perf_database.get_systems_paths()), "unset": ()}[roots]
+    if roots == "sdk-default":
+        perf_database.set_systems_paths("default")
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
-    config = replace(config, estimation_mode=mode, systems_paths=entries)
+    config = replace(config, estimation_mode=mode, systems_paths=())
     request = asdict(config) if as_mapping else config
 
     assert res._ensure_dataset(request, None) is None
@@ -434,7 +435,7 @@ def test_a_literal_default_stays_the_default_data_when_the_environment_names_a_r
     assert perf_database.get_systems_paths() == [default_root]
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     assert res._resolve_forward_pass_systems_paths(("default",)) == [default_root]  # an explicit request for it
-    assert res._resolve_forward_pass_systems_paths((default_root,)) == [str(tmp_path)]  # the expansion of unset roots
+    assert res._resolve_forward_pass_systems_paths((default_root,)) == [default_root]  # a pinned directory
     assert res._resolve_forward_pass_systems_paths(()) == [str(tmp_path)]
 
 
