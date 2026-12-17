@@ -1594,7 +1594,9 @@ def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, fir
     raw["engine"].update(backend_version="current", systems_paths=[root])
     fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
-    assert _space(raw).backend_version == "0.19.0"
+    space = _space(raw)
+    assert space.backend_version == "current"
+    assert space.state_snapshot_role("decode").identity["backend_version"] == "0.19.0"
     policy = Path(root) / "query_versions.yaml"
     policy.write_text(f"defaults:\n  vllm: {{current: {first}, current: {second}}}\n")
     with pytest.raises(ValueError, match="query_versions.yaml.*duplicate YAML key.*current"):
@@ -2682,23 +2684,22 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
     model = _planner("decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1)
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
     root = _hardware_policy(tmp_path, "0.32.0")
-    peer = _ordinary_policy(tmp_path, "0.32.0")
+    if mutate == "fleet":
+        # Isolate discovery from newer measurements already present on other GPUs.
+        folder = tmp_path / "peer"
+        folder.mkdir()
+        peer = _hardware_policy(folder, "0.32.0")
+        _add_fleet_version(root, "0.32.0")
+        source = Path(default_systems_path()) / "data" / _SYSTEM
+        for release in source.glob("*/vllm/0.32.0"):
+            target = Path(peer) / "data" / _SYSTEM / release.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(release, target_is_directory=True)
+    else:
+        peer = _ordinary_policy(tmp_path, "0.32.0")
     engine = raw["engine"]
     engine.update(backend_version="next" if mutate == "fleet" else "current", systems_paths=[root])
     engine["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": [peer]})
-    if mutate == "fleet":
-        # Own only the directory ancestors needed for the new release. Keep
-        # the measured tables linked instead of copying the whole dataset.
-        target, source = Path(peer) / "data", Path(default_systems_path()) / "data"
-        target.unlink()
-        for name in (_SYSTEM, "gemm", "vllm", None):
-            target.mkdir()
-            for entry in source.iterdir():
-                if entry.name != name:
-                    (target / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-            if name is not None:
-                target, source = target / name, source / name
-        _add_fleet_version(root, "0.32.0")
     space = _space(raw)
     resolver = ForwardPassEstimatorResolver(space)
     sample = dict(
