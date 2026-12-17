@@ -25,7 +25,7 @@ variants (the WideEP variants extrapolate only when their data was
 loaded — SGLang-only).
 
 Cache key matches every other migrated op:
-``(systems_root, system, backend, version, enable_shared_layer)``. For
+``(systems_root, system, backend, version, enable_shared_layer, hardware_identity)``. For
 WideEP variants, ``backend`` in the key naturally encodes the SGLang
 constraint (cache misses on non-SGLang backends).
 """

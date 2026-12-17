@@ -255,13 +255,14 @@ class OpShellKit:
 
     @classmethod
     def _cache_key(cls, database: PerfDatabase) -> tuple:
-        """Separate tables loaded from different roots or with different sibling-version reuse settings."""
+        """Separate tables by roots, sibling-version reuse, and the loaded hardware definition."""
         return (
             database.systems_root,
             database.system,
             database.backend,
             database.version,
             database.enable_shared_layer,
+            getattr(database, "_hardware_identity", None),
         )
 
     @classmethod

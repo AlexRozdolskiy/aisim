@@ -2171,11 +2171,14 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
     assert any("inconsistent backend versions" in (record.reason or "") for record in result.candidates)
 
 
-def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_export(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize("requested", [None, "current"])
+def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_export(
+    tmp_path, synthetic_alias_data, requested
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     shadow = tmp_path / "shadow"
     shutil.copytree(timing, shadow)
     # The first root has only a newer collection: shared-layer fallback cannot
@@ -2186,7 +2189,9 @@ def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_expo
     table["latency"] = [10 * value for value in table["latency"]]
     pq.write_table(pa.table(table), gemm)
     engine = raw["engine"]
-    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(shadow), str(timing)]
+    if requested is None:
+        engine.pop("backend_version")
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware), str(shadow), str(timing)]
     prediction = deepcopy({"engine": engine, "traffic": raw["traffic"]})
     prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
     prediction["engine"]["workers"]["prefill"]["timing"].update(
@@ -5074,3 +5079,157 @@ def test_afd_policy_revision_includes_ordinary_companion(
             resolved = resolver.resolve_candidate(sample)
             resolver.resolve_afd_version(sample, resolved)
     assert selections == ["0.5.23"]
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("block_domain", [64, {"choices": [16, 64]}, {"range": {"min": 16, "max": 64, "scale": "log"}}])
+def test_deferred_capacity_counts_whole_blocks(tmp_path, synthetic_gemma_alias_data, mode, block_domain):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=300)
+    role = "decode"
+    if mode == "agg":
+        aggregate = engine["workers"]["decode"]
+        engine.update(mode="aggregated", workers={"aggregated": aggregate})
+        role = "aggregated"
+    worker = engine["workers"][role]
+    worker["kv_cache"] = {"block_size": block_domain, "capacity": {"memory_fraction": 0.03002}}
+    worker["scheduler"]["max_batched_tokens"] = {"choices": [8192, 16384]}
+    raw["traffic"]["source"].update(input_tokens=270, output_tokens=16)
+    raw["optimizer"].update(max_trials=12, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    # Raw capacity at 8192 is 308: four 64-token pages cannot hold the
+    # 300-token context; nineteen 16-token pages can. At 16384 neither fits.
+    if block_domain == 64:
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config)
+        return
+    assert enumerate_branches(config)
+    result = _planner_run(raw)
+    assert result.counts.infeasible > 0
+    assert result.selected_candidates, [record.reason for record in result.candidates]
+    for candidate in result.selected_candidates:
+        size = candidate.config[f"{mode if mode == 'agg' else 'decode'}_block_size"]
+        assert 308 // size * size > 300
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("unavailable_role", ["agg", "decode"])
+def test_empty_unused_root_keeps_capacity_pruning(tmp_path, synthetic_gemma_alias_data, unavailable_role):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", mode={"choices": ["aggregated", "disaggregated"]})
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    role = "aggregated" if unavailable_role == "agg" else unavailable_role
+    empty = tmp_path / "empty-unused-root"
+    empty.mkdir()
+    workers[role]["timing"] = {
+        "systems_paths": [str(hardware), ordinary, str(empty)],
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+    }
+    workers[role]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    expected = "disagg" if unavailable_role == "agg" else "agg"
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {expected}
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["deployment_mode"] == expected
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing_available", [False, True])
+def test_deferred_explicit_pool_honors_sdk_capacity_resolver(tmp_path, synthetic_gemma_alias_data, timing_available):
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", mode={"choices": ["aggregated", "disaggregated"]})
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    if not timing_available:
+        workers["decode"]["timing"].update(estimation_mode="fpm_interpolation", fallback_policy="deny")
+    raw["optimizer"].update(max_trials=1, seed=42)
+    calls = []
+
+    def capacity(backend, role, shape):
+        calls.append(role)
+        return 128 if role == "decode" else None
+
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(), fixed_capacity_resolver=capacity, show_progress=False
+    ).run(config)
+    assert "decode" in calls
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    assert result.selected_candidates[0].config["deployment_mode"] == "agg"
+
+
+def test_trial_recheck_keeps_sdk_capacity_resolver(tmp_path, synthetic_gemma_alias_data, monkeypatch):
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    raw["engine"]["backend_version"] = "current"
+    raw["engine"]["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    available = True
+    original = ForwardPassEstimatorResolver.resolve_candidate
+
+    def resolve(resolver, sample):
+        nonlocal available
+        result = original(resolver, sample)
+        available = False
+        return result
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_candidate", resolve)
+
+    def capacity(backend, role, shape):
+        return (1024 if available else 128) if role == "decode" else None
+
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(), fixed_capacity_resolver=capacity, show_progress=False
+    ).run(config)
+    assert result.counts.infeasible == 1
+    assert not result.selected_candidates
+    assert result.candidates[0].reason_category.value == "kv_capacity"
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_automatic_page_range_keeps_interior_fit(tmp_path, synthetic_gemma_alias_data, unavailable):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=307)
+    worker = engine["workers"]["decode"]
+    worker["kv_cache"] = {"block_size": 16, "capacity": {"memory_fraction": 0.03002}}
+    if unavailable:
+        worker["timing"].update(estimation_mode="fpm_interpolation", fallback_policy="deny")
+    # 308 raw tokens hold 304 at size 16, 256 at size 64, and 308 at size 22.
+    for size in (16, 64):
+        worker["kv_cache"]["block_size"] = size
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config)
+    for domain in ({"choices": [16, 22, 64]}, {"range": {"min": 16, "max": 64, "scale": "log"}}):
+        worker["kv_cache"]["block_size"] = domain
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        assert enumerate_branches(config)
+    if not unavailable:
+        worker["kv_cache"]["block_size"] = 22
+        raw["traffic"]["source"].update(input_tokens=270, output_tokens=16)
+        [candidate] = _planner_run(raw).selected_candidates
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8

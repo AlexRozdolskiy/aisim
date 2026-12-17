@@ -625,9 +625,21 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
     monkeypatch.setattr(pdb, "_scan_fleet_next", scan)
     db = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
     assert db.dirless_next_load
+    _settle_directory_timestamps(monkeypatch)
+    listdir = pdb.os.listdir
+    fleet_reads = []
+    data_dir = root / "data"
+
+    def count_directory_reads(path):
+        if Path(path).is_relative_to(data_dir / _ALPHA):
+            fleet_reads.append(path)
+        return listdir(path)
+
+    monkeypatch.setattr(pdb.os, "listdir", count_directory_reads)
     for _ in range(50):
         assert pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root) is db
     assert len(scans) == 1
+    assert not fleet_reads  # Warm misses must not enumerate unrelated fleet directories.
     if addition == "symlink":
         # Publish the external target without modifying its link or directory.
         target.write_bytes((root / f"data/{_ALPHA}/gemm/vllm/1.0.0/gemm_perf.parquet").read_bytes())
@@ -649,3 +661,77 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
     newer = pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root)
     assert newer.version == "1.1.0"
     assert len(scans) == 3
+
+
+def test_hardware_data_directory_refreshes_operation_support(systems_root):
+    from aisim_core.sdk.common import GEMMQuantMode
+    from aisim_core.sdk.engine_table_view import fetch_table_view
+
+    root = Path(systems_root)
+    path = root / f"{_BETA}.yaml"
+    original = pdb.get_database_view(_BETA, "vllm", "current", systems_paths=systems_root)
+    assert original.supported_quant_mode["gemm"] == ["bfloat16"]
+    spec = yaml.safe_load(path.read_text())
+    alternate = root / "fp8-data/gemm/vllm/1.0.0"
+    alternate.mkdir(parents=True)
+    source = root / f"data/{_BETA}/gemm/vllm/1.0.0"
+    table = pq.read_table(source / "gemm_perf.parquet").to_pydict()
+    table["gemm_dtype"] = ["fp8"] * len(table["gemm_dtype"])
+    pq.write_table(pa.table(table), alternate / "gemm_perf.parquet")
+    shutil.copy(source / "collection_meta.yaml", alternate)
+    spec["data_dir"] = "fp8-data"
+    path.write_text(yaml.safe_dump(spec))
+    refreshed = pdb.get_database_view(_BETA, "vllm", "current", systems_paths=systems_root)
+    assert refreshed is not original
+    assert set(fetch_table_view(refreshed, "_gemm_data")) == {GEMMQuantMode.fp8}
+    assert refreshed.supported_quant_mode["gemm"] == ["fp8"]
+    # The retained view still owns its original hardware and BF16 table.
+    assert original.supported_quant_mode["gemm"] == ["bfloat16"]
+    assert pdb.get_database_view(_BETA, "vllm", "current", systems_paths=systems_root) is refreshed
+
+
+def test_warm_negative_probe_directory_reads_do_not_scale_with_fleet(systems_root, monkeypatch):
+    root = Path(systems_root)
+    shutil.rmtree(root / f"data/{_ALPHA}/gemm/vllm/1.1.0")
+    shutil.rmtree(root / f"data/{_BETA}/gemm/vllm/1.0.0")
+    _write_gemm(root, _BETA, "0.9.0")
+    spec = yaml.safe_load((root / f"{_ALPHA}.yaml").read_text())
+    for system in range(25):
+        spec["data_dir"] = f"data/fleet-{system}"
+        (root / f"fleet-{system}.yaml").write_text(yaml.safe_dump(spec))
+        for family in range(25):
+            (root / spec["data_dir"] / f"family-{family}/vllm/1.0.0").mkdir(parents=True)
+    database = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root)
+    assert database.dirless_next_load
+    _settle_directory_timestamps(monkeypatch)
+    listdir = pdb.os.listdir
+    fleet_reads = []
+
+    def counted(path):
+        if any(part.startswith("fleet-") for part in Path(path).parts):
+            fleet_reads.append(path)
+        return listdir(path)
+
+    monkeypatch.setattr(pdb.os, "listdir", counted)
+    for _ in range(50):
+        assert pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root) is database
+    assert not fleet_reads
+
+
+def test_negative_probe_detects_directory_edits_within_one_timestamp_tick(tmp_path, monkeypatch):
+    observation = pdb._FleetObservation()
+    observation.observe(str(tmp_path))
+    revision = observation[str(tmp_path)][0]
+    (tmp_path / "new-data.parquet").write_bytes(b"synthetic")
+    # Simulate a filesystem whose two mutations round to the same timestamp.
+    monkeypatch.setattr(pdb, "_stat_revision", lambda _: revision)
+    assert not observation.unchanged()
+
+
+def _settle_directory_timestamps(monkeypatch):
+    """Exercise steady-state lookups without sleeping through a filesystem tick."""
+    import time
+    from types import SimpleNamespace
+
+    settled = time.time_ns() + 10_000_000_000
+    monkeypatch.setattr(pdb, "time", SimpleNamespace(time_ns=lambda: settled), raising=False)

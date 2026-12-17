@@ -29,7 +29,7 @@ data-plane views (``_wideep_moe_compute_data`` / ``_trtllm_alltoall_data``)
 are rehomed onto ``moe_comm.MoEExpertCompute`` / ``moe_comm.MoEAllToAll``.
 
 Cache key matches every other migrated op:
-``(systems_root, system, backend, version, enable_shared_layer)``. The
+``(systems_root, system, backend, version, enable_shared_layer, hardware_identity)``. The
 WideEP tables are loaded only when ``database.backend == "sglang"`` (MoE /
 MoEDispatch SGLang-only WideEP slots); on other backends the corresponding
 cache slot is ``None`` and consumers must guard.

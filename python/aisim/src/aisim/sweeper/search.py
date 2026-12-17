@@ -600,6 +600,7 @@ def _materialize_one(
     prediction_config_factory: Callable[[dict[str, Any], ReplaySpec], dict[str, Any]] | None = None,
     encoder_catalog: Mapping[str, Any] | None = None,
     estimator_resolver: ForwardPassEstimatorResolver | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> tuple[_PreparedCandidate | None, _EvalResult | None]:
     """Build a complete replay specification on the main process."""
     epd_snapshot = None
@@ -720,13 +721,19 @@ def _materialize_one(
                             selection["backend"],
                             space.context_length,
                             [getattr(parallel_config, role)],
+                            fixed_capacity_resolver,
                         )
                         for role in ("prefill", "decode")
                         if role not in space.afd_roles
                     )
                 else:
                     legal = _legal_parallel_configs(
-                        selected_space, mode, selection["backend"], space.context_length, [parallel_config]
+                        selected_space,
+                        mode,
+                        selection["backend"],
+                        space.context_length,
+                        [parallel_config],
+                        fixed_capacity_resolver,
                     )
             except NoViableParallelConfig as exc:
                 raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc
@@ -1977,6 +1984,7 @@ class Sweeper:
                             suggestion.selection,
                             suggestion.parallel_config,
                             estimator_resolver=estimator_resolver,
+                            fixed_capacity_resolver=self._fixed_capacity_resolver,
                             config=config,
                             goal=goal,
                             providers=resolved_providers,

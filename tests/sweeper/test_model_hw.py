@@ -502,3 +502,13 @@ def test_pinned_roles_prepare_memory_only_for_authored_shapes(monkeypatch):
         == pinned
     )
     assert seen == [p.shape for p in pinned]
+
+
+@pytest.mark.parametrize("capacity,lower,upper", [(308, 16, 64), (330, 16, 33), (1, 16, 64), (308, 64, 64)])
+def test_automatic_page_range_matches_exhaustive_allocations(capacity, lower, upper):
+    from aisim.sweeper.model_hw import _block_capacity
+
+    # Enumerate physically allocatable whole-page token counts as an
+    # independent oracle for the quotient-interval search.
+    expected = max(tokens for size in range(lower, upper + 1) for tokens in range(0, capacity + 1, size))
+    assert _block_capacity(capacity, (lower, upper)) == expected

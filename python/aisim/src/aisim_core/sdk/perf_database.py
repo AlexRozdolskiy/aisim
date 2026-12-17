@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 import traceback
 from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
@@ -521,6 +522,10 @@ class _FleetObservation(dict):
     """Filesystem dependencies of a negative fleet probe, without parsed YAMLs."""
 
     complete = True
+    # Filesystems can round directory timestamps to a clock tick (up to two
+    # seconds on FAT). Keep checking entries while a recorded mutation is this
+    # recent, so a second mutation in the same tick cannot become a stale miss.
+    _DIRECTORY_SETTLE_NS = 2_000_000_000
 
     def observe(self, path: str) -> None:
         try:
@@ -538,13 +543,27 @@ class _FleetObservation(dict):
     def unchanged(self) -> bool:
         if not self.complete:
             return False
-        fresh = _FleetObservation()
+        now = time.time_ns()
         try:
-            for path in self:
-                fresh.observe(path)
+            for path, observed in self.items():
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:
+                    if observed is not None:
+                        return False
+                    continue
+                if observed is None or _stat_revision(info) != observed[0]:
+                    return False
+                entries = observed[1]
+                if (
+                    entries is not None
+                    and now - max(info.st_mtime_ns, info.st_ctime_ns) <= self._DIRECTORY_SETTLE_NS
+                    and tuple(sorted(os.listdir(path))) != entries
+                ):
+                    return False
         except OSError:
             return False
-        return fresh == self
+        return True
 
 
 def _scan_fleet_next(

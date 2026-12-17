@@ -134,6 +134,27 @@ def resolve_model_hardware(
     )
 
 
+def _block_capacity(capacity: int, sizes: int | list[int] | tuple[int, int]) -> int:
+    """Maximum usable tokens over choices or an inclusive integer page range."""
+    if isinstance(sizes, int):
+        return capacity // sizes * sizes
+    if isinstance(sizes, list):
+        return max(capacity // size * size for size in sizes)
+    size, upper = sizes
+    best = 0
+    # floor(capacity / size) is constant up to capacity // pages. Only
+    # the largest size in each such interval can maximize usable tokens.
+    # Jump between intervals rather than expanding a large search domain.
+    while size <= min(upper, capacity):
+        pages = capacity // size
+        last = min(upper, capacity // pages)
+        best = max(best, pages * last)
+        if best == capacity:
+            break
+        size = last + 1
+    return best
+
+
 def parallel_configs_for(
     model_name: str,
     hardware_sku: str,
@@ -149,6 +170,7 @@ def parallel_configs_for(
     memory_fraction: float = DEFAULT_MEMORY_FRACTION,
     role_runtime: dict[str, tuple[int, int, float] | tuple[int, int, float, int | None]] | None = None,
     role_max_seq_len: dict[str, int | None] | None = None,
+    role_block_sizes: dict[str, int | list[int] | tuple[int, int]] | None = None,
     systems_paths: list[str] | None = None,
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
@@ -189,6 +211,10 @@ def parallel_configs_for(
     their authored role pins.
 
     ``config_filter`` restricts the caller's topology domain before KV sizing.
+    ``role_block_sizes`` rounds automatic linear-pool capacity down to whole
+    pages. Search preflight supplies each role's choices or inclusive integer
+    range; a trial supplies its sampled page. Fixed resolvers and grouped pools
+    own their sizing.
     ``shape_estimates_by_role`` shares raw KV results across budget probes with
     otherwise identical role settings; it never caches a group's refusal policy.
     """
@@ -377,7 +403,12 @@ def parallel_configs_for(
                 else {}
             ),
         )
-        return set(linear_feasible) | grouped_feasible
+        block_sizes = (role_block_sizes or {}).get(role, 1)
+        return {
+            shape
+            for shape, capacity in linear_feasible.items()
+            if _block_capacity(capacity, block_sizes) > role_seq_len
+        } | grouped_feasible
 
     if deployment_mode == "agg":
         feasible = feasible_for("agg", [c.shape for c in configs])

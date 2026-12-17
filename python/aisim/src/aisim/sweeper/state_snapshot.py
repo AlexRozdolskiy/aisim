@@ -172,9 +172,9 @@ class SnapshotRole:
 
     def saved_spellings(self, request: dict[str, Any]) -> dict[str, Any]:
         result = spell_as_saved(self.identity, request)
-        # The sweep validated this alias against the requested policy.
-        # Other estimators still resolve it independently.
-        if request.get("backend_version") in _VERSION_ALIASES:
+        # Omission restores the saved release; explicit aliases were validated
+        # against the requested policy. Other estimators resolve independently.
+        if request.get("backend_version") is None or request.get("backend_version") in _VERSION_ALIASES:
             result["backend_version"] = self.identity["backend_version"]
         return result
 
@@ -812,7 +812,11 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             version = current
         elif current is not None and current != version:
             raise _conflict(owner, "engine.backend_version", current, version)
-        value["backend_version"] = version
+        # An omitted AFD version must reach pool probing as omitted, just as
+        # in Predict. Snapshot requests already restore their saved release;
+        # resolve_afd_version compares it with the selected pool release.
+        if current is not None or not value.get("afd_roles"):
+            value["backend_version"] = version
 
     for name in ENGINE_MODEL_CONTROL_FIELDS:
         saved, owner = _agreed(

@@ -10,7 +10,7 @@ values come from the compiled engine, #1357 PR-5).
 
 Lazy-load Pattern A: consumers trigger ``load_data`` on cache miss. ``_data_cache`` /
 ``_compute_scale_cache`` / ``_scale_matrix_cache`` are keyed by
-``(systems_root, system, backend, version, enable_shared_layer)`` so the
+``(systems_root, system, backend, version, enable_shared_layer, hardware_identity)`` so the
 same op class serves multiple databases in one process. ``systems_root``
 is part of the key because test fixtures swap to a fresh ``tmp_path``
 between tests and must get distinct cache entries.

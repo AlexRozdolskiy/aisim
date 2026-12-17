@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
 from heapq import merge
+from pathlib import Path
 from typing import Any
 
 from aisim.config.engine import PREFILL_INTERVAL_FIELDS
@@ -43,6 +44,7 @@ from .kv_estimate import NoPerfDatabase, ShapeTokenEstimates, resolve_backend_ve
 from .model_hw import (
     FixedCapacityResolver,
     NoViableParallelConfig,
+    _block_capacity,
     _profile_parallel_configs,
     parallel_configs_for,
     resolve_model_hardware,
@@ -647,6 +649,18 @@ def _largest_block_size(space, role, backend):
     return max(resolve_block_size(backend, value) for value in values)
 
 
+def _capacity_block_sizes(space, role, backend):
+    """Retain every allowed page size for automatic-pool rounding."""
+    from ..config.engine import resolve_block_size
+
+    name = f"{role}_block_size"
+    if bounds := space.engine_integer_log_ranges.get(name):
+        return tuple(bounds)
+    sizes = getattr(space, name)
+    values = sizes if isinstance(sizes, list) else [sizes]
+    return [resolve_block_size(backend, value) for value in values]
+
+
 def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
     """Pin each estimator's own roots without replacing its companion's hardware."""
     controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
@@ -676,6 +690,8 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
                         default = 0.88 if backend == "sglang" else 0.9
                         value = max(default if choice is None else choice for choice in choices)
                 elif knob == "block_size":
+                    if getattr(space, f"{role}_num_gpu_blocks") is None:
+                        continue  # Round each raw capacity across the original page domain.
                     value = _largest_block_size(space, role, backend)
                 else:
                     value = ranges.get(name, [min(concrete)])[0]
@@ -709,7 +725,6 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                 role in ordinary
                 or (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
             )
-            and getattr(space, f"{role}_num_gpu_blocks") is None
         )
     )
     if not roles:
@@ -719,6 +734,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     for role in ordinary:
         options_by_role[role] = set()
         for root in resolve_systems_paths(space.systems_paths_for(role)):
+            # An unused root without this SKU cannot supply timing or capacity.
+            if not (Path(root) / f"{space.hardware_sku_for(role)}.yaml").is_file():
+                continue
             try:
                 slots = get_version_slots(
                     space.hardware_sku_for(role),
@@ -745,13 +763,13 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
             minimum = get_model_config_from_model_path(space.model_name).get("context")
             if minimum is None:
                 raise ValueError(f"max_seq_len is required: {space.model_name} config exposes no max context length")
-        blocks = getattr(space, f"{role}_num_gpu_blocks")
-        if blocks is not None:
-            return blocks * _largest_block_size(space, role, backend) > minimum
         if fixed_capacity_resolver is not None:
             capacity = fixed_capacity_resolver(backend, "aggregated" if role == "agg" else role, shape)
             if capacity is not None:
                 return capacity > minimum
+        blocks = getattr(space, f"{role}_num_gpu_blocks")
+        if blocks is not None:
+            return blocks * _largest_block_size(space, role, backend) > minimum
         capacities = []
         for version, roots in options_by_role[role] if role in ordinary else options:
             try:
@@ -774,7 +792,11 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
             except ValueError:
                 capacity = math.inf  # An unsupported bound leaves this release unknown.
             capacities.append(capacity)
-        return any(capacity is not None and capacity > minimum for capacity in capacities)
+        block_sizes = _capacity_block_sizes(best, role, backend)
+        return any(
+            capacity is not None and (math.isinf(capacity) or _block_capacity(capacity, block_sizes) > minimum)
+            for capacity in capacities
+        )
 
     return lambda config: all(
         fits(role, config.shape if mode == "agg" else getattr(config, role).shape) for role in roles
@@ -1081,12 +1103,12 @@ def _heterogeneous_disagg_configs(
         fixed_tokens = blocks * block_size if blocks is not None and block_size is not None else None
 
         def deferred_capacity(backend, worker, shape):
-            if fixed_tokens is not None:
-                return fixed_tokens
             if fixed_capacity_resolver is not None:
                 capacity = fixed_capacity_resolver(backend, worker, shape)
                 if capacity is not None:
                     return capacity
+            if fixed_tokens is not None:
+                return fixed_tokens
             return math.inf
 
         try:
@@ -1113,6 +1135,7 @@ def _heterogeneous_disagg_configs(
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
+                role_block_sizes={"agg": _capacity_block_sizes(search_space, role, backend)},
                 **(
                     {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
                     if not complete_pins and (pinned_roles or candidate_configs is not None)
@@ -1438,6 +1461,10 @@ def _legal_parallel_configs(
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
+        role_block_sizes={
+            worker: _capacity_block_sizes(search_space, worker, backend)
+            for worker in (("agg",) if deployment_mode == "agg" else ("prefill", "decode"))
+        },
         **(
             {
                 "pinned_shapes_by_role": {
@@ -1482,7 +1509,7 @@ def _legal_parallel_configs(
     return configs
 
 
-def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates):
+def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_capacity_resolver=None):
     """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
     return parallel_configs_for(
         space.model_name,
@@ -1495,6 +1522,8 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates):
         min_gpu_budget=None,
         max_seq_len=max_seq_len,
         role_runtime={"agg": _role_runtime(space, backend, role)},
+        role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
+        fixed_capacity_resolver=fixed_capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
         **_engine_memory_kwargs(space),
         **_estimator_root_kwargs(space, role, backend),
