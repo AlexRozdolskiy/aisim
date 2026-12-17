@@ -2196,6 +2196,12 @@ def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(tmp_p
     assert config.search_space.backend_version is None  # AFD still probes the omitted default.
     assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
     assert config.search_space.backend_version is None
+    # The SDK can also omit the release with an empty per-backend map.
+    config.search_space = SearchSpace.model_validate(
+        {**config.search_space.model_dump(mode="json"), "backend_version": {}}
+    )
+    assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
+    assert config.search_space.backend_version == {}
     result = _planner_run(raw)
     assert result.counts.feasible == 2, [record.reason for record in result.candidates]
     candidates = {candidate.config["deployment_mode"]: candidate for candidate in result.selected_candidates}

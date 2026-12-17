@@ -1160,7 +1160,7 @@ class SearchSpace(BaseModel):
     def for_deployment_mode(self, mode: str) -> SearchSpace:
         """Restore an omitted snapshot release on branches without active AFD pools."""
         active = ("aggregated",) if mode == "agg" else ("prefill", "decode")
-        if self.backend_version is None and self.afd_roles and not any(role in self.afd_roles for role in active):
+        if not self.backend_version and self.afd_roles and not any(role in self.afd_roles for role in active):
             # Snapshot validation already requires all known releases to agree.
             # An inactive AFD worker must not remove this ordinary branch's pin;
             # an active pool still probes its own omitted default independently.
