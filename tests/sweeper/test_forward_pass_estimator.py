@@ -300,7 +300,9 @@ def test_invalid_discovered_roots_are_configuration_errors(monkeypatch, tmp_path
     import aisim_core
     from aisim_core.sdk import perf_database
 
-    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [default_systems_path()])
+    # A concrete directory would override discovery, even at the default path.
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    perf_database.set_systems_paths("default")
     root = str(tmp_path / invalid_root) if invalid_root else ""
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
     for policy in ["deny", "allow"]:

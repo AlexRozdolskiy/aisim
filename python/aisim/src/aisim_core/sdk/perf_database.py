@@ -101,6 +101,14 @@ def _default_systems_path() -> str:
     return default_systems_path()
 
 
+class _DefaultSystemsPath(str):
+    """Resolved SDK default token. Keep its origin across save/restore of SDK overrides."""
+
+
+def _has_named_systems_paths() -> bool:
+    return any(not isinstance(root, _DefaultSystemsPath) for root in _SYSTEMS_PATHS or ())
+
+
 def _normalize_systems_paths(raw_paths: str | Iterable[str] | None) -> list[str]:
     if raw_paths is None:
         return [_default_systems_path()]
@@ -109,11 +117,11 @@ def _normalize_systems_paths(raw_paths: str | Iterable[str] | None) -> list[str]
     else:
         entries = [os.fspath(entry) for entry in raw_paths if entry is not None]
     if not entries:
-        return [_default_systems_path()]
+        return [_DefaultSystemsPath(_default_systems_path())]
     resolved: list[str] = []
     for entry in entries:
         if str(entry).lower() == "default":
-            resolved.append(_default_systems_path())
+            resolved.append(_DefaultSystemsPath(_default_systems_path()))
         else:
             resolved.append(os.fspath(entry))
     return resolved
@@ -190,7 +198,7 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 
 def get_systems_paths() -> list[str]:
     # Resolving the default must not turn it into an override for later hardware-only lookups or staging.
-    return [_default_systems_path()] if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+    return [_default_systems_path()] if _SYSTEMS_PATHS is None else [str(root) for root in _SYSTEMS_PATHS]
 
 
 def hardware_systems_paths() -> list[str]:
@@ -329,6 +337,7 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
 
     # Only an absent file disables the policy. A corrupt revision must not
     # admit arbitrary literals or pick the last of two conflicting aliases.
+    f = None
     try:
         with open(path, "rb") as f:
             if _stat_revision(os.fstat(f.fileno())) != revision:
@@ -349,6 +358,9 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
                         raise ValueError(f"invalid {name} slot for {backend}")
         return doc
     except OSError as exc:
+        if f is None and isinstance(exc, FileNotFoundError):
+            # A publisher can replace the selected file between discovery and open.
+            raise _VersionPolicyChanged from exc
         raise VersionPolicyError(f"cannot read version policy {path}: {exc}") from exc
     except ValueError as exc:
         raise InvalidVersionPolicyError(f"invalid version policy {path}: {exc}") from exc

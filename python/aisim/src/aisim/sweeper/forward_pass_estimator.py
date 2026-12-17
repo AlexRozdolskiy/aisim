@@ -128,6 +128,12 @@ def _preserves_afd_selection(pair, expected_roots, version, ordered):
     return True
 
 
+def _afd_policy_revisions(requested, systems, pool_requests):
+    return tuple(alias_policy_revision(requested, roots) for _, roots in systems) + tuple(
+        alias_policy_revision(requested, resolve_systems_paths(request.systems_paths)) for request in pool_requests
+    )
+
+
 def resolve_afd_backend_version(
     backend: str,
     requested: str | None,
@@ -143,6 +149,9 @@ def resolve_afd_backend_version(
 
     from .kv_estimate import resolve_backend_version
 
+    # Pool probes read policies independently. Matching releases do not
+    # describe a valid deployment if the policy changed between probes.
+    revisions = _afd_policy_revisions(requested, systems, pool_requests)
     versions = {
         resolve_query_version(system, backend, requested, systems_paths=list(roots))
         if requested is not None
@@ -160,6 +169,8 @@ def resolve_afd_backend_version(
             raise ForwardPassEstimatorResolutionError(unready_estimator_message(diagnostics))
         versions.add(diagnostics["provenance"]["config"]["backend_version"])
         selected_roots.append(tuple(diagnostics["provenance"]["config"]["systems_paths"]))
+    if revisions != _afd_policy_revisions(requested, systems, pool_requests):
+        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD pools; retry the request")
     if len(versions) != 1:
         raise ForwardPassEstimatorResolutionError(
             "backend version alias or defaults resolve differently across AFD/P/D hardware; "
@@ -333,9 +344,7 @@ class ForwardPassEstimatorResolver:
                     (_role_hardware_sku(sample, legacy), resolve_systems_paths(space.systems_paths_for(legacy)))
                 )
         ordered = tuple(sorted(systems))
-        revisions = tuple(alias_policy_revision(requested, roots) for _, roots in ordered) + tuple(
-            alias_policy_revision(requested, resolve_systems_paths(request.systems_paths)) for request in pools
-        )
+        revisions = _afd_policy_revisions(requested, ordered, pools)
         key = (
             backend,
             requested,

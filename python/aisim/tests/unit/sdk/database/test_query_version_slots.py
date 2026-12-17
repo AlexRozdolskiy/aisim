@@ -112,6 +112,29 @@ def test_policy_cache_tracks_opened_symlink_target(tmp_path, systems_root, monke
     assert current() == "1.3.0rc20"
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_policy_disappears_after_discovery(tmp_path, systems_root, monkeypatch, replace):
+    link = tmp_path / "systems/query_versions.yaml"
+    target = link.rename(tmp_path / "target.yaml")
+    link.symlink_to(target)
+
+    def publish(path, mode):
+        monkeypatch.delattr(pdb, "open")
+        target.unlink()
+        try:
+            return open(path, mode)
+        finally:
+            if replace:
+                target.write_text("defaults: {trtllm: {current: 1.2.0rc5}}\n")
+
+    monkeypatch.setattr(pdb, "open", publish, raising=False)
+    if replace:
+        assert pdb.resolve_query_version("h200_sxm", "trtllm", "current", systems_root) == "1.2.0rc5"
+    else:
+        with pytest.raises(pdb.VersionPolicyError, match="cannot resolve version policy"):
+            pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
+
+
 @pytest.mark.parametrize("entry", ["dangling", "directory"])
 def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root, entry):
     first = tmp_path / "first"

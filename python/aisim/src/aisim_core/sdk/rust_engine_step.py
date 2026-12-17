@@ -21,7 +21,7 @@ import math
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
 from importlib import resources as pkg_resources
@@ -1146,12 +1146,11 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
     if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
         return True
-    # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
-    # dataset: a saved source answers these runs, and offline hosts may have none cached.
-    from aisim_core.sdk.perf_database import explicit_systems_paths
+    # SDK default tokens remain eligible for the saved source, even though
+    # they expand to the same path as a directory the caller could have named.
+    from aisim_core.sdk.perf_database import _has_named_systems_paths
 
-    roots = explicit_systems_paths() or []
-    return bool(roots) and not _is_default_systems_roots(roots)
+    return _has_named_systems_paths()
 
 
 def _forward_pass_config_json(
@@ -1216,19 +1215,6 @@ def _default_systems_root() -> str:
     return default_systems_path()
 
 
-def _is_default_systems_roots(roots: Iterable[str]) -> bool:
-    """Whether ``roots`` are only the default root this process has already composed.
-
-    Never composes or downloads it: a root list that was not expanded from the default cannot equal a root this
-    process has not built, and a comparison must not make a custom root depend on the dataset cache.
-    """
-    from aisim_core.data.default_systems import resolved_default_systems_path
-
-    default = resolved_default_systems_path()
-    roots = tuple(roots)
-    return default is not None and bool(roots) and all(root == default for root in roots)
-
-
 def _resolve_forward_pass_systems_paths(
     entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
 ) -> list[str]:
@@ -1238,14 +1224,12 @@ def _resolve_forward_pass_systems_paths(
 
         # Unset roots follow the SDK's configured roots. With no override held, an environment root is used before
         # the default dataset is composed (and, on a cold cache, fetched).
-        if env_root is not None and perf_database.explicit_systems_paths() is None:
+        if env_root is not None and not perf_database._has_named_systems_paths():
             entries = (env_root,)
         else:
             if not resolve_default and perf_database.explicit_systems_paths() is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-            if env_root is not None and _is_default_systems_roots(entries):
-                entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():

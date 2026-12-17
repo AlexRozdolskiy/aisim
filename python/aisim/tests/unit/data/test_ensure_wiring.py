@@ -174,8 +174,8 @@ def replay_dataset(native_dataset, tmp_path):  # noqa: F811
     return published, systems, config
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dataset, monkeypatch, explicit):
+@pytest.mark.parametrize("choice", ["token", "request", "sdk"])
+def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dataset, monkeypatch, choice):
     import pyarrow.parquet as pq
 
     from aisim.compiler import prediction_to_replay_spec
@@ -185,7 +185,11 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
     published, systems, config = replay_dataset
     monkeypatch.setattr(default_systems, "_resolved", {})
     monkeypatch.setattr(default_systems, "_compose", lambda *args, **kwargs: systems)
-    perf_database.set_systems_paths("default")
+    explicit = choice != "token"
+    perf_database.set_systems_paths(default_systems.default_systems_path() if choice == "sdk" else "default")
+    previous = perf_database.explicit_systems_paths()
+    perf_database.set_systems_paths(None)
+    perf_database.restore_systems_paths(previous)
     transport = FakeTransport(_tree(published))
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
@@ -197,7 +201,7 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
     import pyarrow as pa
 
     pq.write_table(pa.table(table), path)
-    roots = [str(systems)] if explicit else None
+    roots = [str(systems)] if choice == "request" else None
     direct = res.RustForwardPassPerfModel.best_available(
         replace(config, backend_version="current", systems_paths=tuple(roots or ()), worker_type="aggregated")
     )
@@ -235,7 +239,7 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
         model = res.RustForwardPassPerfModel.best_available(alternate.config)
         try:
             alternate_ms = model.predict_prefill_latency(1, 4)
-            assert (7.0 <= alternate_ms < 70.0) if explicit else (alternate_ms >= 70.0)
+            assert (7.0 <= alternate_ms < 70.0) if choice == "request" else (alternate_ms >= 70.0)
         finally:
             model.close()
         assert resolver._resolve(replace(request, backend_version="current"), "prefill").config == selected.config

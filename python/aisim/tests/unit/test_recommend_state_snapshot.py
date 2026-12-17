@@ -2147,6 +2147,51 @@ def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_expo
     assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
 
 
+def test_afd_rejects_matching_releases_from_different_policy_revisions(tmp_path, synthetic_alias_data, monkeypatch):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    f_system = "review_h200"
+    spec = yaml.safe_load((timing / f"{_SYSTEM}.yaml").read_text())
+    spec["data_dir"] = f"data/{f_system}"
+    (timing / f"{f_system}.yaml").write_text(yaml.safe_dump(spec))
+    for path in (timing / f"data/{_SYSTEM}").glob("*/sglang/0.5.23"):
+        shutil.copytree(path, path.with_name("0.5.25"))
+    shutil.copytree(timing / f"data/{_SYSTEM}", timing / f"data/{f_system}")
+    policy = timing / "query_versions.yaml"
+
+    def publish(a, f):
+        policy.write_text(
+            yaml.safe_dump(
+                {
+                    "defaults": {"sglang": {"current": a, "previous": "0.5.23"}},
+                    "overrides": {f_system: {"sglang": {"current": f, "previous": "0.5.23"}}},
+                }
+            )
+        )
+
+    publish("0.5.23", "0.5.25")
+    native = RustForwardPassPerfModel.best_available
+    selected = []
+
+    def replace_between_probes(request):
+        model = native(request)
+        if request.afd_pool_role in ("a", "f"):
+            selected.append((request.afd_pool_role, model.diagnostics()["provenance"]["config"]["backend_version"]))
+            if request.afd_pool_role == "a":
+                publish("0.5.25", "0.5.23")
+        return model
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(replace_between_probes))
+    engine = raw["engine"]
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    engine["workers"]["decode"]["afd"]["f_system"] = f_system
+    engine["workers"]["prefill"]["parallelism"].pop("preset")
+    engine["workers"]["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+    with pytest.raises(ValueError, match="policy changed while resolving AFD"):
+        prediction_to_replay_spec(prediction)
+    assert selected == [("a", "0.5.23"), ("f", "0.5.23")]
+
+
 @pytest.mark.parametrize("separate_sources", [False, True])
 def test_afd_preserves_both_pool_sources_or_rejects_literal_reordering(
     tmp_path, synthetic_alias_data, separate_sources
@@ -2182,11 +2227,23 @@ def test_afd_preserves_both_pool_sources_or_rejects_literal_reordering(
         estimation_mode="fpm_regression", fallback_policy="deny"
     )
     if separate_sources:
-        assert _replay(prediction).metrics["completed_requests"] == 8
+
+        def assert_selected_sources(config):
+            replay = _replay(config)
+            assert replay.metrics["completed_requests"] == 8
+            identity = replay.metadata["prediction_provenance"]["decode"]["data_identity"]
+            assert identity["a_pool"]["systems_root"] == str(timing)
+            assert identity["f_pool"]["systems_root"] == str(other)
+
+        assert_selected_sources(prediction)
         for name in ("n_a_nodes", "n_f_nodes"):
             worker["afd"].pop(name)
         [candidate] = _planner_run(raw).selected_candidates
-        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+        assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == [
+            str(other),
+            str(timing),
+        ]
+        assert_selected_sources(candidate.prediction_config)
         return
     with pytest.raises(ValueError, match="pool roots cannot be preserved"):
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
