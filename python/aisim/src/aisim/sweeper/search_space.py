@@ -611,6 +611,15 @@ def _capacity_peer(space, role):
     return None
 
 
+def _largest_block_size(space, role):
+    """Fixed blocks can hold the most tokens at the upper end of the search domain."""
+    name = f"{role}_block_size"
+    if bounds := space.engine_integer_log_ranges.get(name):
+        return bounds[1]
+    sizes = getattr(space, name)
+    return max((size for size in sizes if size is not None), default=None) if isinstance(sizes, list) else sizes
+
+
 def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
     """Pin each estimator's own roots without replacing its companion's hardware."""
     controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
@@ -640,7 +649,7 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
                         default = 0.88 if backend == "sglang" else 0.9
                         value = max(default if choice is None else choice for choice in choices)
                 elif knob == "block_size":
-                    value = max(concrete) if concrete else None
+                    value = _largest_block_size(space, role)
                 else:
                     value = ranges.get(name, [min(concrete)])[0]
             if value is not None:
@@ -652,9 +661,10 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
 
 def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver):
     """Resolve the ordinary peer before these pairs consume a branch or trial."""
-    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_version_slots
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError
 
     from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+    from .kv_estimate import _TP_DIVISIBILITY
     from .sample import unroll_sample
 
     resolver = ForwardPassEstimatorResolver(space)
@@ -671,15 +681,20 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
     ordinary = tuple(
         role
         for role in ("prefill", "decode")
-        if getattr(space, f"{role}_timing_model") is None and space.state_snapshot_role(role) is None
+        if role not in space.afd_roles
+        and getattr(space, f"{role}_timing_model") is None
+        and space.state_snapshot_role(role) is None
     )
 
     groups = {}
     kept = set()
     selected_by_shapes = {}
     unavailable_shapes = set()
+    illegal_shapes = set()
     for config in configs:
         shapes = (config.prefill.shape, config.decode.shape)
+        if shapes in illegal_shapes:
+            continue
         if shapes in unavailable_shapes:
             kept.add(config)
             continue
@@ -704,14 +719,19 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                 selected_by_shapes[shapes] = (key, _selected_capacity_space(space, resolved, version, backend=backend))
             key, selected = selected_by_shapes[shapes]
             groups.setdefault(key, (selected, []))[1].append(config)
-        except (ForwardPassEstimatorResolutionError, UnlistedQueryVersionError):
-            # A missing estimator is trial-local; malformed authored policy is
-            # not absence. Parse only on failure so unused later roots stay unused.
-            for role in ordinary:
-                for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
-                    get_version_slots(
-                        space.hardware_sku_for(role), backend, [root], snapshot_backed=True, include_next=False
-                    )
+        except (ForwardPassEstimatorResolutionError, UnlistedQueryVersionError) as exc:
+            # Inspect only the selection's actual failure. Opening unused roots
+            # here can turn an unrelated fallback policy into a global failure.
+            cause = exc.__cause__
+            while cause is not None:
+                if isinstance(cause, VersionPolicyError) and not isinstance(cause, UnlistedQueryVersionError):
+                    raise cause from None
+                cause = cause.__cause__
+            # The builder's TP-divisibility refusal is structural, even when
+            # release-dependent memory sizing has been deferred.
+            if _TP_DIVISIBILITY.search(str(exc)):
+                illegal_shapes.add(shapes)
+                continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
             unavailable_shapes.add(shapes)
@@ -924,6 +944,19 @@ def _heterogeneous_disagg_configs(
 
             capacity_version = _companion_capacity_version(capacity_version, snapshot.identity.get("backend_version"))
 
+        blocks = getattr(search_space, f"{role}_num_gpu_blocks")
+        block_size = _largest_block_size(search_space, role)
+        fixed_tokens = blocks * block_size if blocks is not None and block_size is not None else None
+
+        def deferred_capacity(backend, worker, shape):
+            if fixed_tokens is not None:
+                return fixed_tokens
+            if fixed_capacity_resolver is not None:
+                capacity = fixed_capacity_resolver(backend, worker, shape)
+                if capacity is not None:
+                    return capacity
+            return math.inf
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -937,7 +970,7 @@ def _heterogeneous_disagg_configs(
                     else {}
                 ),
                 **(
-                    {"fixed_capacity_resolver": lambda *_: math.inf}
+                    {"fixed_capacity_resolver": deferred_capacity}
                     if deferred_peer
                     else {"fixed_capacity_resolver": fixed_capacity_resolver}
                     if fixed_capacity_resolver
@@ -1303,6 +1336,26 @@ def _legal_parallel_configs(
     )
 
 
+def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates):
+    """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
+    return parallel_configs_for(
+        space.model_name,
+        space.hardware_sku_for(role),
+        backend=backend,
+        backend_version=_capacity_version(space, role, space.requested_backend_version(backend), backend),
+        deployment_mode="agg",
+        worker_type=role,
+        gpu_budget=space.gpu_budget,
+        min_gpu_budget=None,
+        max_seq_len=max_seq_len,
+        role_runtime={"agg": _role_runtime(space, backend, role)},
+        role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
+        **_engine_memory_kwargs(space),
+        **_estimator_root_kwargs(space, role, backend),
+        **({"candidate_configs": candidates} if candidates else {}),
+    )
+
+
 def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
     """Compose independently enumerated roles without materializing a Cartesian product."""
     from ..afd_config import matches_integer_domain
@@ -1427,24 +1480,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
         else:
             entries = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
             pinned = [_replica_from_dict(entry) for entry in entries] if entries else None
-            domain = parallel_configs_for(
-                ss.model_name,
-                ss.hardware_sku_for(legacy_role),
-                backend=backend,
-                backend_version=_capacity_version(ss, legacy_role, ss.requested_backend_version(backend), backend),
-                deployment_mode="agg",
-                worker_type=legacy_role,
-                gpu_budget=ss.gpu_budget,
-                min_gpu_budget=None,
-                max_seq_len=max_seq_len,
-                role_runtime={"agg": _role_runtime(ss, backend, legacy_role)},
-                role_max_seq_len={"agg": getattr(ss, f"{legacy_role}_context_length") or max_seq_len}
-                if legacy_role != "agg"
-                else None,
-                **_engine_memory_kwargs(ss),
-                **_estimator_root_kwargs(ss, legacy_role, backend),
-                **({"candidate_configs": pinned} if pinned else {}),
-            )
+            domain = _ordinary_afd_configs(ss, legacy_role, backend, max_seq_len, pinned)
             if pinned:
                 pinned_set = set(pinned)
                 domain = [c for c in domain if c in pinned_set]

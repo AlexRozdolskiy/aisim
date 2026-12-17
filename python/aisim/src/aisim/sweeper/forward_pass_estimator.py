@@ -117,11 +117,11 @@ def resolve_afd_backend_version(
     systems: tuple[tuple[str, tuple[str, ...]], ...],
     *,
     pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
-) -> str:
+) -> tuple[str, tuple[tuple[str, ...], ...]]:
     """Pin one version across the actual A/F and ordinary role data roots."""
     if requested is not None and requested not in {"current", "previous", "next"}:
         # Each pool's canonical constructor validates literal availability.
-        return requested
+        return requested, ()
     from aisim_core.sdk.perf_database import resolve_query_version
 
     from .kv_estimate import resolve_backend_version
@@ -132,6 +132,7 @@ def resolve_afd_backend_version(
         else resolve_backend_version(system, backend, systems_paths=list(roots))
         for system, roots in systems
     }
+    selected_roots = []
     for request in pool_requests:
         model = RustForwardPassPerfModel.best_available(request)
         try:
@@ -141,12 +142,20 @@ def resolve_afd_backend_version(
         if diagnostics["readiness"] != "ready":
             raise ForwardPassEstimatorResolutionError(unready_estimator_message(diagnostics))
         versions.add(diagnostics["provenance"]["config"]["backend_version"])
+        selected_roots.append(tuple(diagnostics["provenance"]["config"]["systems_paths"]))
     if len(versions) != 1:
         raise ForwardPassEstimatorResolutionError(
             "backend version alias or defaults resolve differently across AFD/P/D hardware; "
             "specify one common literal engine.backend_version"
         )
-    return versions.pop()
+    role_roots = []
+    for a_roots, f_roots in zip(selected_roots[::2], selected_roots[1::2], strict=True):
+        if a_roots != f_roots:
+            raise ForwardPassEstimatorResolutionError(
+                "AFD A/F pools selected different systems roots; specify one common timing.systems_paths root"
+            )
+        role_roots.append(a_roots)
+    return versions.pop(), tuple(role_roots)
 
 
 def afd_pool_requests(
@@ -224,7 +233,7 @@ class ForwardPassEstimatorResolver:
         validate_snapshot_aliases(search_space)
         self._search_space = search_space
         self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
-        self._afd_versions: dict[tuple, str] = {}
+        self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
 
     def resolve_afd_version(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> str:
         """Resolve pool aliases once per hardware/root identity, before replay."""
@@ -233,6 +242,7 @@ class ForwardPassEstimatorResolver:
         requested = space.requested_backend_version(backend)
         systems = set()
         pools = []
+        pool_roles = []
         roles = ("aggregated",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
         for role in roles:
             if role in sample["afd_roles"]:
@@ -248,6 +258,7 @@ class ForwardPassEstimatorResolver:
                     continue
                 from aisim.afd_config import afd_worker_timing
 
+                pool_roles.append(role)
                 timing = afd_worker_timing(
                     settings,
                     quant=sample["quant"],
@@ -296,7 +307,10 @@ class ForwardPassEstimatorResolver:
             self._afd_versions[key] = resolve_afd_backend_version(
                 backend, requested, ordered, pool_requests=tuple(pools)
             )
-        version = self._afd_versions[key]
+        version, roots_by_role = self._afd_versions[key]
+        sample["afd_selected_systems_paths"] = {
+            role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
+        }
         if any(spec.backend_version != version for spec in resolved.values()):
             raise ForwardPassEstimatorResolutionError(
                 "Core resolved inconsistent backend versions across AFD/P/D roles"

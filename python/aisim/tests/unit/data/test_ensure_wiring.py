@@ -209,6 +209,13 @@ def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dat
         )
         normalized = res.RustForwardPassPerfModel.normalize_config(request_config)
         assert bool(normalized["systems_paths"]) == explicit
+        serialized = request_config.to_dict()
+        assert bool(serialized["systems_paths"]) == explicit
+        serialized_model = res.RustForwardPassPerfModel.best_available(serialized)
+        try:
+            assert serialized_model.predict_prefill_latency(1, 4) == expected
+        finally:
+            serialized_model.close()
         round_trip = res.RustForwardPassPerfModel.best_available(normalized)
         try:
             assert round_trip.predict_prefill_latency(1, 4) == expected

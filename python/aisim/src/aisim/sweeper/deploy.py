@@ -571,6 +571,8 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
                     attention_backend=meta.get("attention_backend"),
                 )
             )
+            if roots := sample.get("afd_selected_systems_paths", {}).get(role):
+                meta["estimator"]["systems_paths"] = list(roots)
             raw = {
                 "afd": topology,
                 "aic_model_path": sample["model_name"],

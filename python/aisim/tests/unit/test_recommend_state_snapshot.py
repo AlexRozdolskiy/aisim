@@ -1983,7 +1983,7 @@ def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
-def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_data):
+def _synthetic_afd_request(tmp_path, synthetic_alias_data, *, snapshot_version="0.5.21"):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -2047,14 +2047,16 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
     hardware = tmp_path / "afd-hardware"
     hardware.mkdir()
     shutil.copy(timing / f"{_SYSTEM}.yaml", hardware)
-    (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21, previous: 0.5.23}}\n")
+    (hardware / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"sglang": {"current": snapshot_version, "previous": "0.5.23"}}})
+    )
     fitted = _planner(
         "prefill",
         kinds=("prefill",),
         model=str(model),
         system=_SYSTEM,
         backend="sglang",
-        backend_version="0.5.21",
+        backend_version=snapshot_version,
         tp=1,
         pp=1,
         attention_dp=1,
@@ -2083,6 +2085,12 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
         "timing": {"systems_paths": [str(hardware), str(timing)], "estimation_mode": "op_level"},
     }
     raw["optimization"]["constraints"]["max_candidate_gpus"] = 3
+    return raw, hardware, timing
+
+
+def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_data):
+    raw, _, _ = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    engine = raw["engine"]
     prediction = deepcopy({"engine": engine, "traffic": raw["traffic"]})
     prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
     prediction["engine"]["workers"]["prefill"]["timing"].update(
@@ -2095,6 +2103,64 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
     result = _planner_run(raw)
     assert result.counts.failed == 1
     assert any("inconsistent backend versions" in (record.reason or "") for record in result.candidates)
+
+
+def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_export(tmp_path, synthetic_alias_data):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    shadow = tmp_path / "shadow"
+    shutil.copytree(timing, shadow)
+    # The first root has only a newer collection: shared-layer fallback cannot
+    # answer its older alias, but a literal 0.5.23 would select its slower rows.
+    (shadow / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21, previous: 0.5.23}}\n")
+    gemm = shadow / f"data/{_SYSTEM}/gemm/sglang/0.5.23/gemm_perf.parquet"
+    table = pq.read_table(gemm).to_pydict()
+    table["latency"] = [10 * value for value in table["latency"]]
+    pq.write_table(pa.table(table), gemm)
+    engine = raw["engine"]
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(shadow), str(timing)]
+    prediction = deepcopy({"engine": engine, "traffic": raw["traffic"]})
+    prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
+    prediction["engine"]["workers"]["prefill"]["timing"].update(
+        estimation_mode="fpm_regression", fallback_policy="deny"
+    )
+    aliased = _replay(prediction)
+    control = deepcopy(prediction)
+    control["engine"]["backend_version"] = "0.5.23"
+    control["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    expected = _replay(control)
+    control["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(shadow)]
+    wrong_source = _replay(control)
+    assert aliased.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
+    assert aliased.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
+    assert wrong_source.metrics["mean_tpot_ms"] > expected.metrics["mean_tpot_ms"]
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == [str(timing)]
+    exported = _replay(candidate.prediction_config)
+    assert exported.metrics["completed_requests"] == 8
+    assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize("fixed_capacity", [False, True])
+def test_mixed_afd_rechecks_only_ordinary_companion_capacity(tmp_path, synthetic_alias_data, fixed_capacity):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    workers = raw["engine"]["workers"]
+    workers["prefill"]["timing"] = {"systems_paths": [str(timing), str(hardware)]}
+    workers["decode"]["timing"]["systems_paths"] = [str(timing)]
+    if not fixed_capacity:
+        workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.88}
+    for name in ("n_a_nodes", "n_f_nodes"):
+        workers["decode"]["afd"].pop(name)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
 def test_snapshot_alias_with_op_level_prefill(snapshots):
@@ -3485,6 +3551,63 @@ def _ordinary_companion_request(tmp_path, timing, *, multi_root=False):
     return raw, hardware, ordinary
 
 
+def test_deferred_capacity_prunes_impossible_tp_before_one_trial(tmp_path, synthetic_gemma_alias_data):
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    engine.update(backend_version="current", systems_paths=[ordinary])
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 17
+    for worker in engine["workers"].values():
+        worker["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    engine["workers"]["decode"]["parallelism"]["tensor"] = {"choices": [1, 16]}
+    raw["optimizer"].update(max_trials=1, seed=42)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["decode_tp"] == 1
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_unused_broken_fallback_policy_does_not_abort_viable_branch(tmp_path, synthetic_gemma_alias_data):
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    engine = raw["engine"]
+    engine.update(
+        backend_version="current", systems_paths=[ordinary], mode={"choices": ["aggregated", "disaggregated"]}
+    )
+    engine["workers"]["aggregated"] = deepcopy(engine["workers"]["prefill"])
+    engine["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    broken = tmp_path / "unused-broken"
+    broken.mkdir()
+    shutil.copy(hardware / f"{_SYSTEM}.yaml", broken)
+    (broken / "query_versions.yaml").write_text("defaults: [broken]\n")
+    prefill_root = tmp_path / "prefill-ordinary"
+    prefill_root.mkdir()
+    engine["workers"]["prefill"]["timing"] = {"systems_paths": [_ordinary_policy(prefill_root, "0.26.0")]}
+    engine["workers"]["decode"]["timing"]["systems_paths"].append(str(broken))
+    raw["optimizer"]["max_trials"] = 2
+    result = _planner_run(raw)
+    aggregates = [candidate for candidate in result.selected_candidates if candidate.config["deployment_mode"] == "agg"]
+    assert len(aggregates) == 1, [record.reason for record in result.candidates]
+    assert _replay(aggregates[0].prediction_config).metrics["completed_requests"] == 8
+
+
+def test_deferred_capacity_prunes_short_fixed_pool_even_without_timing(tmp_path, synthetic_gemma_alias_data):
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    engine.update(
+        backend_version="current", systems_paths=[ordinary], mode={"choices": ["aggregated", "disaggregated"]}
+    )
+    engine["workers"]["aggregated"] = deepcopy(engine["workers"]["prefill"])
+    engine["workers"]["prefill"]["kv_cache"]["capacity"]["blocks"] = 16  # 256 tokens < the 512-token window.
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    raw["optimizer"].update(max_trials=1, seed=42)
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["deployment_mode"] == "agg"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize("companion_role", ["prefill", "decode"])
 def test_predict_ordinary_peer_selects_companion_capacity_release(
@@ -3559,6 +3682,30 @@ def test_companion_capacity_keeps_viable_memory_fraction_choice(
     for candidate in result.selected_candidates:
         if domain == "choices":
             assert candidate.config[f"{companion_role}_gpu_memory_utilization"] == 0.08
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_companion_log_block_size_keeps_larger_samples(tmp_path, synthetic_gemma_alias_data):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, _, _ = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    engine = raw["engine"]
+    engine.update(context_length=768, backend_version="current")
+    cache = engine["workers"]["prefill"]["kv_cache"]
+    cache["capacity"]["blocks"] = 16
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    cache["block_size"] = 32
+    with pytest.raises(NoViableParallelConfig):
+        enumerate_branches(recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw)))
+
+    cache["block_size"] = {"range": {"min": 32, "max": 64, "scale": "log"}}
+    raw["optimizer"].update(max_trials=12, seed=42)
+    result = _planner_run(raw)
+    assert result.counts.feasible > 0, [item.reason for item in result.candidates]
+    assert result.counts.infeasible > 0
+    for candidate in result.selected_candidates:
+        assert 16 * candidate.config["prefill_block_size"] >= 768
         assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 

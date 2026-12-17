@@ -97,6 +97,7 @@ from .search_space import (
     ConditionalDimensionSpace,
     _defer_capacity_to_ordinary_peer,
     _legal_parallel_configs,
+    _ordinary_afd_configs,
     _selected_capacity_space,
     enumerate_branches,
 )
@@ -694,13 +695,27 @@ def _materialize_one(
             _defer_capacity_to_ordinary_peer(space, role, selection["backend"]) for role in ("prefill", "decode")
         ):
             try:
-                legal = _legal_parallel_configs(
-                    _selected_capacity_space(space, forward_pass_estimators, backend_version, sample=sample),
-                    "disagg",
-                    selection["backend"],
-                    space.context_length,
-                    [parallel_config],
+                selected_space = _selected_capacity_space(
+                    space, forward_pass_estimators, backend_version, sample=sample
                 )
+                if space.afd_roles:
+                    # AFD pools retain their native capacity validation. Recheck
+                    # only the ordinary companion through ordinary shape sizing.
+                    legal = all(
+                        _ordinary_afd_configs(
+                            selected_space,
+                            role,
+                            selection["backend"],
+                            space.context_length,
+                            [getattr(parallel_config, role)],
+                        )
+                        for role in ("prefill", "decode")
+                        if role not in space.afd_roles
+                    )
+                else:
+                    legal = _legal_parallel_configs(
+                        selected_space, "disagg", selection["backend"], space.context_length, [parallel_config]
+                    )
             except NoViableParallelConfig as exc:
                 raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc
             if not legal:

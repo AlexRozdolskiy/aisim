@@ -1123,7 +1123,9 @@ def _candidate_prediction(
             worker = engine["workers"][public_role]
             timing = worker.get("timing") or {}
             roots = timing.get("systems_paths")
-            if "default" in (roots or engine.get("systems_paths") or ()):
+            if selected := sample.get("afd_selected_systems_paths", {}).get(public_role):
+                worker["timing"] = {**timing, "systems_paths": list(selected)}
+            elif "default" in (roots or engine.get("systems_paths") or ()):
                 selected = deployment.performance_model_metadata[public_role]["estimator"]["systems_paths"]
                 if roots:
                     worker["timing"] = {**timing, "systems_paths": list(selected)}

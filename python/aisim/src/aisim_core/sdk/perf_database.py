@@ -318,6 +318,10 @@ def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, 
     return None
 
 
+class _VersionPolicyChanged(Exception):
+    """Retry discovery without caching data under another revision."""
+
+
 @functools.lru_cache(maxsize=256)
 def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
     from aisim_core.data.ensure import _validate_version_policy
@@ -327,7 +331,12 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
     # admit arbitrary literals or pick the last of two conflicting aliases.
     try:
         with open(path, "rb") as f:
-            doc = yaml_sidecar_value(f.read())
+            if _stat_revision(os.fstat(f.fileno())) != revision:
+                raise _VersionPolicyChanged
+            contents = f.read()
+            if _stat_revision(os.fstat(f.fileno())) != revision:
+                raise _VersionPolicyChanged
+        doc = yaml_sidecar_value(contents)
         _validate_version_policy(doc)
         if "defaults" not in doc and "overrides" not in doc:
             raise ValueError("expected defaults or overrides")
@@ -386,12 +395,17 @@ def _version_slots(
         systems_paths = get_systems_paths()
     elif isinstance(systems_paths, str):
         systems_paths = [systems_paths]
-    policy = _version_policy_revision(systems_paths)
-    if policy is None:
-        return None
-    doc = _load_query_slots_doc(*policy)
-    if not doc:
-        return None
+    for _ in range(3):
+        policy = _version_policy_revision(systems_paths)
+        if policy is None:
+            return None
+        try:
+            doc = _load_query_slots_doc(*policy)
+            break
+        except _VersionPolicyChanged:
+            continue
+    else:
+        raise VersionPolicyError(f"version policy {policy[0]} changed repeatedly while reading")
     override_entry = (doc.get("overrides") or {}).get(system, {}).get(backend)
     entry = override_entry if override_entry is not None else (doc.get("defaults") or {}).get(backend)
     if not entry or not entry.get("current"):

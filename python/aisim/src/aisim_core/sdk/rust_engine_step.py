@@ -262,7 +262,7 @@ class ForwardPassPerfModelConfig:
         return cls(**json.loads(payload))
 
     def to_dict(self, *, resolve_systems_paths: bool = True) -> dict[str, Any]:
-        """Wire form. ``resolve_systems_paths=False`` leaves an empty ``systems_paths`` for a dataset pin to fill."""
+        """Wire form. Omitted roots stay empty for dataset selection; named roots are resolved."""
         payload = asdict(self)
         # Additive identity stays out of payloads that do not set it.
         for name in (
@@ -275,8 +275,10 @@ class ForwardPassPerfModelConfig:
             if payload[name] is None:
                 payload.pop(name)
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
-        if resolve_systems_paths and (
-            self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
+        if (
+            resolve_systems_paths
+            and _names_systems_paths(self)
+            and (self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths)
         ):
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
                 self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)

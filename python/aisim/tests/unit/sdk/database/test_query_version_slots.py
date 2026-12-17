@@ -85,6 +85,33 @@ def test_authored_slots_skip_fleet_discovery(systems_root, monkeypatch):
     assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root) == {**slots, "next": "1.3.0rc23"}
 
 
+def test_policy_cache_tracks_opened_symlink_target(tmp_path, systems_root, monkeypatch):
+    link = tmp_path / "systems/query_versions.yaml"
+    original = link.rename(tmp_path / "original.yaml")
+    alternate = tmp_path / "alternate.yaml"
+    alternate.write_text("defaults: {trtllm: {current: 1.2.0rc5}}\n")
+    link.symlink_to(original)
+    discover = pdb._version_policy_revision
+
+    def retarget(roots):
+        revision = discover(roots)
+        monkeypatch.setattr(pdb, "_version_policy_revision", discover)
+        link.unlink()
+        link.symlink_to(alternate)
+        return revision
+
+    def current():
+        return pdb.get_version_slots("h200_sxm", "trtllm", systems_root, snapshot_backed=True, include_next=False)[
+            "current"
+        ]
+
+    monkeypatch.setattr(pdb, "_version_policy_revision", retarget)
+    assert current() == "1.2.0rc5"
+    link.unlink()
+    link.symlink_to(original)
+    assert current() == "1.3.0rc20"
+
+
 @pytest.mark.parametrize("entry", ["dangling", "directory"])
 def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root, entry):
     first = tmp_path / "first"

@@ -904,9 +904,11 @@ def _roles_with_afd_deployment(engine, *, workload):
             if snapshot_version is None:
                 paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
                 systems.add((worker.hardware or engine.hardware, paths))
-    version = resolve_afd_backend_version(
+    version, roots_by_role = resolve_afd_backend_version(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
+    for role, roots in zip(prepared_afd, roots_by_role, strict=True):
+        prepared_afd[role][1]["estimator"]["systems_paths"] = list(roots)
     if snapshot_version is not None and version != snapshot_version:
         raise ValueError(f"AFD pools resolve to {version!r}, but the companion snapshot records {snapshot_version!r}")
     # Literal-version availability is validated by each pool's canonical Rust
