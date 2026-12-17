@@ -1101,6 +1101,30 @@ def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
             assert args["kv_cache_bytes_per_token"] == expected
 
 
+def test_gemma_transfer_uses_role_hardware(tmp_path):
+    raw, hardware = _gemma_decode_request(tmp_path, "0.30.0")
+    engine = raw["engine"]
+    prefill = _planner(
+        "prefill", kinds=("prefill",), model=engine["model"], system="unknown", tp=1, pp=1, attention_dp=1
+    )
+    path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+    engine["workers"]["prefill"]["timing"] = {
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+        "estimator_config": {"state_snapshot": {"path": str(path)}},
+    }
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0, previous: 0.30.0}\n")
+    for version in ("previous", "0.30.0"):
+        engine["backend_version"] = version
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "0.30.0"
+        assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["backend_version"] == "unknown"
+        assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["system"] == "unknown"
+        assert _replay(candidate.prediction_config).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+
+
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing):
     from aisim.sweeper.search_space import enumerate_branches

@@ -281,6 +281,8 @@ def _kv_geometry_args(
         "kvcache_quant_mode": resolved.get("kvcache_quant_mode", sample.get("kvcache_quant_mode")),
     }
     # Snapshot sentinels pin restoration identity, not physical cache geometry.
+    if result["system"] == "unknown":
+        result["system"] = _role_hardware_sku(sample, role)
     if result["backend_version"] == "unknown":
         result["backend_version"] = backend_version
     for name in ("attention_backend", "kvcache_quant_mode"):
