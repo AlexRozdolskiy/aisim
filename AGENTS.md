@@ -93,6 +93,10 @@ Python, CLI, Sweeper, Replay, or Planner, MUST read and follow
 [`perfmodel-api.md`](python/aisim/.claude/rules/perfmodel-api.md).
 This includes new features and configuration migrations.
 
+For a requested fix to an existing performance model, use
+[`aisim-dev-improve-model`](.agents/skills/aisim-dev-improve-model/SKILL.md)
+to connect the gap analysis to a focused test, a change and a measured comparison.
+
 ### Multi-rank iteration queries
 
 - Every performance model's per-iteration query MUST accept the list of

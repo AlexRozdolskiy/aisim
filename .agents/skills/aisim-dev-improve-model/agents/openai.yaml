@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Dev: Improve a Model"
+  short_description: "Turn a measured prediction gap into a tested AISim fix"
+  default_prompt: "Use $aisim-dev-improve-model to diagnose and fix the discrepancy on my existing AISim model and compare the two revisions against the same measured cases."
+
+policy:
+  allow_implicit_invocation: true

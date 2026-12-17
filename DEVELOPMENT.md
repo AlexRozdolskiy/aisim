@@ -44,6 +44,22 @@ To activate the environment:
 source python/aisim/.venv/bin/activate
 ```
 
+### Improve an existing prediction
+
+Use the [model improvement workflow](.agents/skills/aisim-dev-improve-model/SKILL.md)
+to turn a measured discrepancy into a code change. These checkout tools run on CPU.
+
+| Task | Guide |
+| --- | --- |
+| Locate a model or preview tests for a diff | [Source and test selection](scripts/dev/model_change.md) |
+| Compare matched measurement and prediction exports | [Accuracy comparison](scripts/dev/compare_predictions.md) |
+| Compare small diagnostic eval records | [Evaluation handoff](scripts/dev/export_diagnostics.md) |
+| Save and recheck an improvement | [Regression cases](scripts/dev/regression_cases.md) |
+| Inspect a public dataset candidate against its base | [Dataset library](python/aisim/src/aisim_core/data/README.md) |
+
+Run `python -m pytest -q scripts/dev` in the development environment to check
+the tools themselves.
+
 ### Check the active development environment
 
 Run the [developer doctor](scripts/dev/doctor.py) in the interpreter you plan
