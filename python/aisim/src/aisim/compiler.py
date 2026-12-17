@@ -228,10 +228,11 @@ def _pin_estimator_version_aliases(
             versions.add(resolved["backend_version"])
         else:
             unversioned.append(role)
-        # Replay will construct the estimator again for KV sizing. A
-        # selected default must stay explicit through that second lookup.
+        # Keep the concrete selection for replay. Only an active environment
+        # override requires the explicit token through Python KV sizing;
+        # otherwise replay must not rediscover data from a later cache setting.
         replay_config = {**resolved, **memory}
-        if resolved.get("systems_paths"):
+        if "AICONFIGURATOR_SYSTEMS_PATH" in os.environ and resolved.get("systems_paths"):
             replay_config["systems_paths"] = selected_systems_paths(
                 config.get("systems_paths"), resolved["systems_paths"]
             )

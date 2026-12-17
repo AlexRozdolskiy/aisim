@@ -637,6 +637,8 @@ def _materialize_one(
             )
             if backend_version is None and forward_pass_estimators:
                 backend_version = config.search_space.requested_backend_version(selection["backend"])
+                if backend_version in {"current", "previous", "next"}:
+                    backend_version = estimator_resolver.resolve_deployment_alias(sample, backend_version)
         if backend_version is None:
             if sample["deployment_mode"] == "disagg":
                 role_hardware = {role: sample[f"{role}_hardware_sku"] for role in ("prefill", "decode")}

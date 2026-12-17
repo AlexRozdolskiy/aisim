@@ -94,7 +94,7 @@ def selected_systems_paths(requested: list[str] | None, selected: list[str]) -> 
     return list(selected)
 
 
-AliasPolicyRevision = tuple[tuple[str, tuple[int, ...]] | None, int]
+AliasPolicyRevision = tuple[tuple[tuple[str, tuple[int, ...]] | None, ...], int]
 
 
 def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...]) -> AliasPolicyRevision | None:
@@ -103,7 +103,9 @@ def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...
         return None
     from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, _version_policy_revision
 
-    return _version_policy_revision(list(roots)), _SYSTEMS_CACHE_GENERATION
+    # Core tries roots individually, each with its own policy. A higher root
+    # may have hardware but no tables, so every candidate policy matters.
+    return tuple(_version_policy_revision([root]) for root in roots), _SYSTEMS_CACHE_GENERATION
 
 
 def resolve_afd_backend_version(
@@ -197,6 +199,32 @@ class ForwardPassEstimatorResolver:
                 "Core resolved inconsistent backend versions across AFD/P/D roles"
             )
         return version
+
+    def resolve_deployment_alias(self, sample: dict[str, Any], alias: str) -> str:
+        """Resolve an alias on active hardware when all estimator releases are unknown."""
+        from aisim_core.sdk.perf_database import get_version_slots
+
+        roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+        versions = set()
+        for role in roles:
+            system = _role_hardware_sku(sample, role)
+            space = self._search_space
+            # Read the requested policy, rather than a snapshot's packed roots.
+            controls = space.role_estimator_controls.get(role, {})
+            roots = resolve_systems_paths(controls.get("systems_paths", space.systems_paths))
+            slots = get_version_slots(
+                system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"
+            )
+            if not slots or alias not in slots:
+                raise ForwardPassEstimatorResolutionError(
+                    f"cannot resolve backend version alias {alias!r} for {role} on {system}/{sample['backend']}"
+                )
+            versions.add(slots[alias])
+        if len(versions) != 1:
+            raise ForwardPassEstimatorResolutionError(
+                f"backend version alias resolves differently across candidate hardware: {sorted(versions)}"
+            )
+        return versions.pop()
 
     def _request(self, sample: dict[str, Any], role: str) -> ForwardPassPerfModelConfig:
         backend = str(sample["backend"])

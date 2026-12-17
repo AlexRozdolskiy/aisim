@@ -30,6 +30,7 @@ from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
 from tests.private_configs import require_model_config
+from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -2788,12 +2789,70 @@ def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path, refresh):
     assert concurrencies[0] > concurrencies[1]
 
 
-@pytest.mark.parametrize("mutate", ["hardware", "policy", "fleet"])
-def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
+@pytest.fixture
+def synthetic_alias_data(native_dataset, tmp_path, monkeypatch):  # noqa: F811
+    """A small local model and published operation fixture, independent of hosted data."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tests.unit.data.test_op_publish import _build
+
+    _, systems, config = native_dataset
+    generation = systems / "data/h200_sxm/attention/vllm/1.0/generation_attention_perf.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "batch_size": batch,
+                    "isl": context,
+                    "step": 0,
+                    "num_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 4,
+                    "attn_dtype": "bfloat16",
+                    "kv_cache_dtype": "bfloat16",
+                    "latency": 1.0 + batch * 0.01 + context * 0.001,
+                }
+                for batch in (1, 8)
+                for context in (16, 256)
+            ]
+        ),
+        generation,
+    )
+    for family in ("gemm", "attention"):
+        original = systems / f"data/h200_sxm/{family}/vllm/1.0"
+        for version in ("0.30.0", "0.32.0"):
+            shutil.copytree(original, original.with_name(version))
+        shutil.rmtree(original)
+    (systems / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults:\n  vllm: {current: 0.32.0, previous: 0.30.0}\noverrides: {}\n"
+    )
+    published = tmp_path / "alias-published"
+    _build(systems, published)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setitem(globals(), "_MODEL", config.model)
+    return systems
+
+
+@pytest.mark.parametrize("mutate", ["hardware", "policy", "later_policy", "fleet"])
+def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
 
-    model = _planner("decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1)
+    if mutate == "later_policy":
+        request.getfixturevalue("synthetic_alias_data")
+    model = _planner(
+        "decode",
+        kinds=("decode",),
+        backend_version="0.32.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=mutate == "later_policy",
+    )
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
     root = _hardware_policy(tmp_path, "0.32.0")
     if mutate == "fleet":
@@ -2811,7 +2870,10 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
         peer = _ordinary_policy(tmp_path, "0.32.0")
     engine = raw["engine"]
     engine.update(backend_version="next" if mutate == "fleet" else "current", systems_paths=[root])
-    engine["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": [peer]})
+    engine["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"systems_paths": [root, peer] if mutate == "later_policy" else [peer]},
+    )
     space = _space(raw)
     resolver = ForwardPassEstimatorResolver(space)
     sample = dict(
@@ -2832,7 +2894,7 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
         prefill_block_size=_BLOCK,
     )
     assert resolver.resolve_candidate(sample)["decode"].backend_version == "0.32.0"
-    if mutate == "policy":
+    if mutate in ("policy", "later_policy"):
         (Path(peer) / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.30.0}\n")
     elif mutate == "fleet":
         _add_fleet_version(peer, "0.34.0")
@@ -2843,7 +2905,11 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
             "defaults:\n  vllm: {current: 0.32.0}\noverrides:\n  b200_sxm:\n    vllm: {current: 0.30.0}\n"
         )
         sample["decode_hardware_sku"] = "b200_sxm"
-    expected = "inconsistent backend versions" if mutate in ("policy", "fleet") else "current.*0.30.0.*decode.*0.32.0"
+    expected = (
+        "inconsistent backend versions"
+        if mutate in ("policy", "later_policy", "fleet")
+        else "current.*0.30.0.*decode.*0.32.0"
+    )
     with pytest.raises(ValueError, match=expected):
         resolver.resolve_candidate(sample)
     with pytest.raises(ValueError, match=expected):
@@ -2888,3 +2954,98 @@ def test_fixed_peer_rechecks_snapshot_alias_after_sdk_hardware_edit(tmp_path):
     raw["engine"]["workers"]["decode"]["hardware"] = "b200_sxm"
     with pytest.raises(ValueError, match=expected):
         _space(raw)
+
+
+def test_mixed_search_resolves_unknown_aggregate_release_on_deployed_hardware(tmp_path, synthetic_alias_data):
+    aggregate = _planner("aggregated", synthetic_observations=True)
+    decode = _planner("decode", kinds=("decode",), backend_version="0.32.0", synthetic_observations=True)
+    aggregate_path = _moved(aggregate, tmp_path, "aggregate", include_perf_db=False)
+    decode_path = _moved(decode, tmp_path, "decode", include_perf_db=False)
+    raw = _planner_request(decode_path)
+    engine = raw["engine"]
+    engine.update(
+        mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[_hardware_policy(tmp_path, "0.32.0")]
+    )
+    workers = engine["workers"]
+    workers["aggregated"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "timing": {"estimator_config": {"state_snapshot": {"path": str(aggregate_path)}}},
+    }
+    workers["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"type": "fixed", "prefill_ms": 200.0, "decode_ms": 1.0},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    raw["optimizer"]["max_trials"] = 2
+    results = []
+    for version in ("0.32.0", "current"):
+        engine["backend_version"] = version
+        assert _space(raw).requested_backend_version("vllm") == version
+        result = _planner_run(raw)
+        assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+        best = result.selected_candidates[0]
+        assert best.config["deployment_mode"] == "agg"
+        assert best.config["backend_version"] == "0.32.0"
+        identity = best.config["forward_pass_estimators"]["agg"]["config"]
+        assert (identity["system"], identity["backend_version"]) == ("unknown", "unknown")
+        replay = _replay(best.prediction_config)
+        assert replay.metrics["completed_requests"] == 8
+        assert replay.metrics["request_throughput_rps"] == best.metrics["request_throughput_rps"]
+        results.append(best.metrics["request_throughput_rps"])
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("broken", ["duplicate", "syntax", "directory", "dangling"])
+def test_predict_does_not_fall_back_past_broken_policy(tmp_path, synthetic_alias_data, broken):
+    decode = _planner("decode", kinds=("decode",), backend_version="0.32.0", synthetic_observations=True)
+    raw = _planner_request(_moved(decode, tmp_path, "decode", include_perf_db=False))
+    roots = []
+    for name in ("first", "second"):
+        folder = tmp_path / name
+        folder.mkdir()
+        roots.append(_ordinary_policy(folder, "0.32.0"))
+    raw["engine"].update(backend_version="current", systems_paths=[roots[1]])
+    raw["engine"]["workers"]["decode"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": roots})
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    prediction = {"engine": raw["engine"], "traffic": raw["traffic"]}
+    assert _replay(prediction).metrics["completed_requests"] == 8
+    policy = Path(roots[0]) / "query_versions.yaml"
+    if broken == "duplicate":
+        policy.write_text("defaults:\n  vllm:\n    current: 0.32.0\n    current: 0.30.0\n")
+    elif broken == "syntax":
+        policy.write_text("defaults: [")
+    else:
+        policy.unlink()
+        if broken == "directory":
+            policy.mkdir()
+        else:
+            policy.symlink_to(policy.parent / "missing")
+    with pytest.raises(ValueError, match="[Vv]ersion policy .*query_versions.yaml"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
+@pytest.mark.parametrize("version", ["current", "0.32.0"])
+def test_compiled_default_replay_keeps_selected_directory(tmp_path, monkeypatch, synthetic_alias_data, version):
+    from aisim_core.data.default_systems import clear_default_systems_cache
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    raw = _planner_request(None, mode="aggregated")
+    raw["engine"].update(backend="vllm", backend_version=version, systems_paths=["default"])
+    raw["engine"]["workers"]["aggregated"]["parallelism"].pop("preset", None)
+    prediction = CorePredictionConfig.model_validate({"engine": raw["engine"], "traffic": raw["traffic"]})
+    spec = prediction_to_replay_spec(prediction)
+    selected = spec.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"]
+    assert selected == [default_systems_path()]
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    # The directory remains on disk. Only discovering the default data again would fail.
+    clear_default_systems_cache()
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(spec)
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 8

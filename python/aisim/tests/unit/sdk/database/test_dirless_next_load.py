@@ -21,14 +21,14 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk import perf_database as pdb
 
 pytestmark = pytest.mark.unit
 
 _ALPHA = "h200_sxm"  # real system specs so PerfDatabase can construct
 _BETA = "b200_sxm"
-_REAL_SYSTEMS = Path(default_systems_path())
+_REAL_SYSTEMS = PACKAGED_SYSTEMS_DIR
 
 
 def _write_gemm(root: Path, system: str, version: str) -> None:
@@ -245,3 +245,25 @@ def test_dirless_warm_next_reuses_admission(systems_root, monkeypatch):
     for _ in range(10):
         assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root) is db
     assert calls == 0
+
+
+@pytest.mark.parametrize("requested", ["current", "1.0.0"])
+def test_exact_later_root_does_not_probe_fleet_next(systems_root, tmp_path, monkeypatch, requested):
+    first = tmp_path / "hardware-only"
+    first.mkdir()
+    shutil.copy(Path(systems_root) / f"{_ALPHA}.yaml", first)
+    shutil.copy(Path(systems_root) / "query_versions.yaml", first)
+    roots = [str(first), systems_root]
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("exact data in a later root must not scan or admit fleet next")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdb, "_scan_fleet_next", unexpected_scan)
+        database = pdb.get_database(_ALPHA, "vllm", requested, systems_paths=roots)
+        assert database is not None and database.version == "1.0.0"
+        for _ in range(15):
+            assert pdb.get_database(_ALPHA, "vllm", requested, systems_paths=roots) is database
+    # Discovery remains unpinned too: a later explicit next sees a new drop.
+    _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    assert pdb.resolve_query_version(_ALPHA, "vllm", "next", systems_paths=roots) == "1.2.0"

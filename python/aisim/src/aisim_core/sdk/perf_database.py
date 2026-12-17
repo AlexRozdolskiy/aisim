@@ -20,7 +20,7 @@ import yaml
 
 from aisim_core.sdk import common
 from aisim_core.sdk.common import PerfDataFilename
-from aisim_core.sdk.errors import PerfDataNotAvailableError
+from aisim_core.sdk.errors import InvalidEngineConfigurationError, PerfDataNotAvailableError
 from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
@@ -282,8 +282,8 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
-class VersionPolicyError(ValueError):
-    """A selected version policy could not be read or validated."""
+class VersionPolicyError(InvalidEngineConfigurationError):
+    """A selected version policy is broken; estimator fallback must not hide it."""
 
 
 class InvalidVersionPolicyError(VersionPolicyError):
@@ -1716,10 +1716,6 @@ def get_database(
         extra_database_kwargs["strict_provenance"] = strict_provenance
     effective_strict = _strict_provenance_enabled(strict_provenance)
     missing_data_candidate = None
-    dirless_next_candidate = None
-    # A fixed/polynomial companion only needs memory sizing. It never uses
-    # directory-less next timing and must not prime fleet discovery.
-    is_advertised_next = False if companion else None
     for systems_root in systems_paths:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
@@ -1785,18 +1781,8 @@ def get_database(
             # exactly the advertised next slot — raw versions and the
             # authored current/previous keep the loud missing-directory gate,
             # and provenance labeling is untouched.
-            if is_advertised_next is None:
-                # Checking for a backward-fill fallback is not a request for
-                # next. Never prime the cache shared by validation and compilation.
-                slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
-                is_advertised_next = slots is not None and version == slots.get("next")
-            if is_advertised_next:
-                if dirless_next_candidate is None:
-                    dirless_next_candidate = (systems_root, cache_key)
-            elif allow_missing_data:
-                if missing_data_candidate is None:
-                    missing_data_candidate = (systems_root, cache_key)
-                continue
+            if missing_data_candidate is None:
+                missing_data_candidate = (systems_root, cache_key)
             if is_incomplete:
                 logger.warning(
                     f"data for {system=}, {backend=}, {version=} is marked incomplete in either layout, "
@@ -1807,8 +1793,16 @@ def get_database(
                     f"no data found for {system=}, {backend=}, {version=} in either layout, continuing searching"
                 )
 
-    if dirless_next_candidate is not None:
-        systems_root, cache_key = dirless_next_candidate
+    # All exact roots have missed. Only now check backward-fill eligibility;
+    # a hardware-only earlier root must not scan (or pin) the fleet on a warm
+    # exact lookup. A memory-only companion never needs directory-less timing.
+    if missing_data_candidate is not None and not companion:
+        slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
+        is_advertised_next = slots is not None and version == slots.get("next")
+    else:
+        is_advertised_next = False
+    if is_advertised_next:
+        systems_root, cache_key = missing_data_candidate
         try:
             database = databases_cache[cache_key][backend][version]
         except KeyError:
@@ -1838,7 +1832,7 @@ def get_database(
                 exc_info=True,
             )
 
-    if missing_data_candidate is not None:
+    if missing_data_candidate is not None and allow_missing_data:
         systems_root, cache_key = missing_data_candidate
         try:
             database = databases_cache[cache_key][backend][version]
