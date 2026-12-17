@@ -271,13 +271,29 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
-    if capacity_systems_path is None and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+    capacity_version = lowered.get("aic_backend_version")
+    if capacity_version is None:
+        capacity_version = lowered.get("backend_version")
+    if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        from aisim_core.sdk.perf_database import get_version_slots
+
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 
-        # The worker has no estimator to select its hardware. Honor the same
-        # SDK and environment roots as alias validation, without re-expanding
-        # an explicit default path that the caller already resolved.
-        capacity_systems_path = list(resolve_systems_paths(None))
+        # An explicit default has already been expanded by the caller.
+        if capacity_systems_path is None:
+            capacity_systems_path = list(resolve_systems_paths(None))
+        # The worker supplies its own timings. Hardware and policy suffice for
+        # sizing even when this root has no operation tables for the backend.
+        if capacity_version in (None, "current", "previous"):
+            slots = get_version_slots(
+                lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                backend,
+                capacity_systems_path,
+                snapshot_backed=True,
+                include_next=False,
+            )
+            if slots:
+                capacity_version = slots.get(capacity_version or "current", capacity_version)
     if timing_system_roots and canonical_result is None:
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 
@@ -330,11 +346,7 @@ def materialize_aic_num_gpu_blocks(
         gpu_memory_utilization=lowered.get("gpu_memory_utilization"),
         mem_fraction_static=lowered.get("mem_fraction_static"),
         free_gpu_memory_fraction=lowered.get("free_gpu_memory_fraction"),
-        backend_version=(
-            lowered.get("aic_backend_version")
-            if lowered.get("aic_backend_version") is not None
-            else lowered.get("backend_version")
-        ),
+        backend_version=capacity_version,
         pp_size=(lowered.get("aic_pp_size") if lowered.get("aic_pp_size") is not None else 1),
         moe_tp_size=lowered.get("aic_moe_tp_size"),
         moe_ep_size=lowered.get("aic_moe_ep_size"),

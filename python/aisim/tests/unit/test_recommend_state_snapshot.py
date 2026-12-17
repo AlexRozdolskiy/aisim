@@ -1205,6 +1205,36 @@ def test_gemma_transfer_uses_role_hardware(tmp_path, kv_dtype, expected, slot):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_memory_only_worker_uses_hardware_policy(tmp_path, monkeypatch, timing):
+    from aisim_core.sdk import perf_database
+
+    root = _hardware_policy(tmp_path, "0.32.0")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    raw = _request(None)
+    engine = raw["engine"]
+    engine["backend"] = "vllm"
+    worker = engine["workers"]["aggregated"]
+    worker["timing"] = {"type": timing}
+    if timing == "fixed":
+        worker["timing"].update(prefill_ms=1.0, decode_ms=1.0)
+    blocks = []
+    for version in (None, "current", "0.32.0"):
+        if version is not None:
+            engine["backend_version"] = version
+        pred = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(pred).backend_deployment
+        blocks.append(deployment.agg_engine_args["num_gpu_blocks"])
+        assert _replay(pred).metrics["completed_requests"] == 8
+    assert blocks[0] > 0 and len(set(blocks)) == 1
+    # An ordinary timing estimator still needs operation tables.
+    assert perf_database.get_version_slots(_SYSTEM, "vllm", root) is None
+    with pytest.raises(ValueError, match="cannot resolve alias"):
+        resolve_query_version(_SYSTEM, "vllm", "current", systems_paths=[root])
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize("empty_cache", [False, True])
 def test_companion_capacity_uses_environment_root(tmp_path, monkeypatch, timing, empty_cache):
     if empty_cache:
@@ -1441,12 +1471,29 @@ def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
     raw["engine"].update(backend_version="0.30.0", systems_paths=[hardware])
     raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    resolver = ForwardPassEstimatorResolver(config.search_space)
+    sample = dict(
+        deployment_mode="disagg",
+        backend="vllm",
+        hardware_sku=_SYSTEM,
+        decode_tp=1,
+        decode_pp=1,
+        decode_attention_dp=1,
+        decode_moe_tp=1,
+        decode_moe_ep=1,
+        decode_block_size=_BLOCK,
+        prefill_timing_model=fixed,
+    )
+    assert resolver.resolve_candidate(sample)["decode"].backend_version == "0.30.0"
     sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
     for request in ("current", {"vllm": "current"}):
         config.search_space.backend_version = request
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
+            resolver.resolve_candidate(sample)
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
             sweeper.run(config)
     config.search_space.backend_version = "previous"
+    assert resolver.resolve_candidate(sample)["decode"].backend_version == "0.30.0"
     assert sweeper.run(config).counts.feasible == 1
 
 
@@ -1553,39 +1600,53 @@ def test_referenced_replay_discovers_new_fleet_version(tmp_path, mode):
     from tests.unit.sdk.test_fpm_forward import _median_pair_request
     from tests.unit.sdk.test_fpm_state_snapshot import _interpolation_stream
 
-    release = "0.32.0"
-    if mode == "op_level":
-        system, other = _SYSTEM, "gb300"
-        root = Path(_hardware_policy(tmp_path, release))
-        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
-        (root / "data").mkdir()
-        (root / "data" / system).symlink_to(Path(default_systems_path()) / "data" / system, target_is_directory=True)
-        model = _calibrate(_native("aggregated", backend_version=release, systems_paths=[str(root)]), "aggregated")
-    else:
-        system, other = "gb300", _SYSTEM
-        base, _, _ = _median_pair_request(tmp_path, "vllm", model_path=_MODEL, version=release, tp=1)
-        root = tmp_path / "systems"
-        (root / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0}\n")
-        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
-        # Sizing an interpolation snapshot probes for a directory-less next
-        # when this GPU has only older operation tables.
-        _write_gemm(root, system, "0.30.0")
-        config = base.to_dict()
-        config.update(worker_type="aggregated", kv_block_size=_BLOCK)
-        config["estimator_config"]["correction"] = {"mode": "fixed", "min_observations": 3}
-        model = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
-        model.tune_with_fpms(_interpolation_stream(model, 11, 60, 0.8))
-    ref = _moved(model, tmp_path, "snapshot", include_perf_db=False)
-    raw = _planner_request(ref, mode="aggregated")
-    raw["engine"].update(backend_version=release, hardware=system, context_length=1024, systems_paths=[str(root)])
-    raw["traffic"]["source"]["input_tokens"] = 640
-    raw["traffic"]["load"]["concurrency"] = 1
-    [candidate] = _planner_run(raw).selected_candidates
-    prediction = deepcopy(candidate.prediction_config)
+    def exported(folder, release):
+        folder.mkdir()
+        if mode == "op_level":
+            system, other = _SYSTEM, "gb300"
+            root = Path(_hardware_policy(folder, release))
+            shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
+            (root / "data").mkdir()
+            (root / "data" / system).symlink_to(
+                Path(default_systems_path()) / "data" / system, target_is_directory=True
+            )
+            model = _calibrate(_native("aggregated", backend_version=release, systems_paths=[str(root)]), "aggregated")
+        else:
+            system, other = "gb300", _SYSTEM
+            base, _, _ = _median_pair_request(folder, "vllm", model_path=_MODEL, version=release, tp=1)
+            root = folder / "systems"
+            (root / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0}\n")
+            shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
+            # Sizing an interpolation snapshot probes for a directory-less next
+            # when this GPU has only older operation tables.
+            _write_gemm(root, system, "0.30.0")
+            if release == "0.34.0":
+                _write_gemm(root, other, release)
+            config = base.to_dict()
+            config.update(worker_type="aggregated", kv_block_size=_BLOCK)
+            config["estimator_config"]["correction"] = {"mode": "fixed", "min_observations": 3}
+            model = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
+            model.tune_with_fpms(_interpolation_stream(model, 11, 60, 0.8))
+        ref = _moved(model, folder, "snapshot", include_perf_db=False)
+        raw = _planner_request(ref, mode="aggregated")
+        raw["engine"].update(backend_version=release, hardware=system, context_length=1024, systems_paths=[str(root)])
+        raw["traffic"]["source"]["input_tokens"] = 640
+        raw["traffic"]["load"]["concurrency"] = 1
+        [candidate] = _planner_run(raw).selected_candidates
+        return deepcopy(candidate.prediction_config), root, other
+
+    prediction, root, other = exported(tmp_path / "old", "0.32.0")
     prediction["engine"]["backend_version"] = "current"
     assert _replay(prediction).metrics["completed_requests"] == 8
 
     _write_gemm(root, other, "0.34.0")
+    if mode == "interpolation":
+        # The first next must admit the new snapshot at compilation as well
+        # as reject the stale one. Keep both requests on the original root.
+        matching, _, _ = exported(tmp_path / "new", "0.34.0")
+        matching["engine"].update(backend_version="next", systems_paths=[str(root)])
+        matching["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(root)]
+        assert _replay(matching).metrics["completed_requests"] == 8
     prediction["engine"]["backend_version"] = "next"
     with pytest.raises(ValueError, match="next.*0.34.0.*0.32.0"):
         _replay(prediction)
@@ -2353,3 +2414,55 @@ def test_recommended_fitted_candidate_with_unknown_kv_dtype_generates_deployment
         for role in ("prefill", "decode"):
             assert "kv_cache_dtype" not in request.topology.roles[role].extra
             assert "--kv-cache-dtype" not in artifacts[f"patch-{role}.yaml"]
+
+
+@pytest.mark.parametrize("timing, fraction", [("fixed", 0.031075), ("polynomial", 0.031075), ("fixed", 0.0305)])
+def test_snapshot_companion_load_preserves_explicit_default(tmp_path, monkeypatch, timing, fraction):
+    raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    # The prefill snapshot uses the environment hardware. Decode explicitly selects the default,
+    # with enough memory for a higher load (or any load at the lower fraction).
+    spec = hardware / f"{_SYSTEM}.yaml"
+    data = yaml.safe_load(spec.read_text())
+    data["gpu"]["mem_capacity"] = 136 << 30
+    spec.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512, systems_paths=["default"])
+    raw["traffic"]["source"]["input_tokens"] = 384
+    raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.1}
+    raw["traffic"]["stop"]["requests"] = 128
+    workers = engine["workers"]
+    workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
+    fitted = _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=engine["model"],
+        system=_SYSTEM,
+        backend_version="0.26.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    path = _moved(fitted, tmp_path, "prefill", include_perf_db=False)
+    workers["prefill"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(path)
+    if timing == "polynomial":
+        workers["decode"]["timing"] = {"type": "polynomial"}
+    for worker in workers.values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+    workers["decode"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": fraction}}
+    workers["prefill"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+    [candidate] = result.selected_candidates
+    prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+    blocks = prediction_to_replay_spec(prediction).backend_deployment.decode_engine_args["num_gpu_blocks"]
+    replay = _replay(prediction)
+    # 384 prompt tokens plus half the 16-token completion per in-flight request.
+    expected = int(0.1 * (blocks * _BLOCK // 392))
+    assert expected > 1
+    assert candidate.config["kv_load_capacity_tokens"] == blocks * _BLOCK
+    assert candidate.config["concurrency"] == candidate.prediction_config["traffic"]["load"]["concurrency"] == expected
+    assert replay.metrics["request_throughput_rps"] == candidate.metrics["request_throughput_rps"]

@@ -29,6 +29,7 @@ but no timing database or analytical model.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Callable, Collection, Iterable
 from typing import Any, ParamSpec
@@ -92,6 +93,19 @@ def memory_fraction_kind(backend: str) -> str:
     return "of_free" if backend == "trtllm" else "of_total"
 
 
+def _capacity_roots(systems_paths: list[str] | None) -> list[str] | None:
+    # Enumeration and load sizing pass resolved directories. Resolving those
+    # again can replace a caller's explicit "default" with the environment.
+    # Direct calls can still supply raw roots, including the "default" token.
+    if systems_paths is None:
+        return None
+    if systems_paths and all(
+        isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path) for path in systems_paths
+    ):
+        return list(dict.fromkeys(systems_paths))
+    return list(resolve_systems_paths(systems_paths))
+
+
 def estimate_grouped_cache_budget(
     shape: ParallelShape,
     *,
@@ -130,7 +144,7 @@ def estimate_grouped_cache_budget(
             moe_ep_size=shape.moe_ep,
             nextn=nextn,
             **(model_controls or {}),
-            systems_path=list(resolve_systems_paths(systems_paths)) if systems_paths is not None else None,
+            systems_path=_capacity_roots(systems_paths),
             fpm_profile=fpm_profile,
             worker_type=worker_type,
         )
@@ -169,7 +183,7 @@ def resolve_backend_version(
 ) -> str:
     """Pinned or latest perf-DB version for the native memory estimate."""
 
-    resolved_paths = list(resolve_systems_paths(systems_paths)) if systems_paths is not None else None
+    resolved_paths = _capacity_roots(systems_paths)
     if requested_version is not None:
         from aisim_core.sdk.perf_database import get_supported_databases
 
@@ -234,7 +248,7 @@ def estimate_kv_tokens(
             moe_ep_size=shape.moe_ep,
             nextn=nextn,
             **(model_controls or {}),
-            systems_path=(list(resolve_systems_paths(systems_paths)) if systems_paths is not None else None),
+            systems_path=_capacity_roots(systems_paths),
             allow_naive_fallback=False,
             **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
             **({"context_length": context_length} if context_length is not None else {}),

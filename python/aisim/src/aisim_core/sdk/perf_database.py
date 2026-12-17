@@ -362,6 +362,20 @@ def get_version_slots(
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
     """
+    return _version_slots(
+        system, backend, systems_paths, snapshot_backed=snapshot_backed, include_next=include_next, cache_next=True
+    )
+
+
+def _version_slots(
+    system: str,
+    backend: str,
+    systems_paths: str | list[str] | None,
+    *,
+    snapshot_backed: bool = False,
+    include_next: bool = True,
+    cache_next: bool,
+) -> dict[str, str] | None:
     if systems_paths is None:
         systems_paths = get_systems_paths()
     elif isinstance(systems_paths, str):
@@ -410,17 +424,8 @@ def get_version_slots(
         override_systems = frozenset(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
-        # Directory-less database probes during replay can inspect the fleet
-        # for backward fill. Keep their cache separate so the first explicit
-        # snapshot request for next sees tables installed after that replay.
-        nxt = _derive_fleet_next(
-            tuple(systems_paths),
-            backend,
-            slots["current"],
-            override_systems,
-            policy=policy,
-            snapshot_backed=snapshot_backed,
-        )
+        derive = _derive_fleet_next if cache_next else _scan_fleet_next
+        nxt = derive(tuple(systems_paths), backend, slots["current"], override_systems, policy=policy)
         # next is the in-development version. When no version newer than
         # current has data anywhere on the fleet, there is nothing in
         # development and next resolves to current (query_versions.yaml).
@@ -428,15 +433,13 @@ def get_version_slots(
     return slots
 
 
-@functools.lru_cache(maxsize=256)
-def _derive_fleet_next(
+def _scan_fleet_next(
     systems_paths: tuple[str, ...],
     backend: str,
     current: str,
     exclude_systems: frozenset[str] = frozenset(),
     *,
     policy: tuple[str, tuple[int, ...]],
-    snapshot_backed: bool = False,
 ) -> str | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
@@ -469,6 +472,9 @@ def _derive_fleet_next(
             except Exception as e:
                 logger.warning("could not derive next slot from %s: %s", entry, e)
     return max(candidates, key=_version_sort_tuple) if candidates else None
+
+
+_derive_fleet_next = functools.lru_cache(maxsize=256)(_scan_fleet_next)
 
 
 def resolve_query_version(
@@ -1734,7 +1740,9 @@ def get_database(
             # authored current/previous keep the loud missing-directory gate,
             # and provenance labeling is untouched.
             if is_advertised_next is None:
-                slots = get_version_slots(system, backend, systems_paths=list(systems_paths))
+                # Checking for a backward-fill fallback is not a request for
+                # next. Never prime the cache shared by validation and compilation.
+                slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
                 is_advertised_next = slots is not None and version == slots.get("next")
             if is_advertised_next:
                 if dirless_next_candidate is None:

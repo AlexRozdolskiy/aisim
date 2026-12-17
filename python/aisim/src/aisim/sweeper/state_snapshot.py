@@ -725,7 +725,7 @@ def resolve_snapshot_version(
 
 
 def validate_snapshot_aliases(space: SearchSpace) -> None:
-    """Recheck aliases once per sweep because SDK callers can edit a validated search space."""
+    """Check effective role policies because SDK callers can edit a validated search space."""
     for role in _WORKER_TYPES:
         snapshot = space.state_snapshot_role(role)
         if snapshot is None:

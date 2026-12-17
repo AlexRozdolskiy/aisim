@@ -356,10 +356,15 @@ class ForwardPassEstimatorResolver:
 
     def resolve_candidate(self, sample: dict[str, Any]) -> dict[str, ForwardPassEstimatorSpec]:
         """Resolve every concrete engine role before replay trial execution."""
+        from .state_snapshot import validate_snapshot_aliases
 
         mode = sample["deployment_mode"]
         if mode not in {"agg", "disagg"} or self._search_space.encoder is not None:
             return {}
+        # A caller may reuse this resolver after editing the version, role
+        # hardware or roots. Validate before substituting saved spellings or
+        # reusing a cached estimator.
+        validate_snapshot_aliases(self._search_space)
         roles = ("agg",) if mode == "agg" else ("prefill", "decode")
         roles = tuple(
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})
