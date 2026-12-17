@@ -377,7 +377,7 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
 
 @pytest.mark.parametrize(
     ("nextn", "kernels", "extend_ms", "decode_ms"),
-    [(3, 26, 67.7e-3, 94.9e-3), (2, 26, 85.3e-3, 54.7e-3), (1, 8, 8 * 3e-3, 0.0)],
+    [(3, 26, 67.7e-3, 94.9e-3), (2, 26, 85.3e-3, 54.7e-3), (1, 8, 85.3e-3, 0.0)],
 )
 @pytest.mark.parametrize("database_mode", ["HYBRID", "SOL"])
 def test_mtp_draft_graphs_price_their_framework_kernels(
@@ -386,10 +386,11 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
     """Each replay of an MTP draft graph prices its framework kernels and idle gaps once:
     on SGLang 0.5.23 at nextn 3 an nsys-measured per-SKU and per-TP time (B200 TP1: 67.7 us
     per draft extend, 94.9 us per draft decode graph), at nextn 2 a CUPTI-measured one (85.3
-    and 54.7 us: one replay of the draft decode graph runs its one decode); otherwise, and for
-    a TP without its own cell, its kernel count at the system's constant latency (3 us in
-    b200_sxm.yaml). Without draft decodes (nextn 1) SGLang skips the 18 top-k capture kernels
-    and there is no draft decode graph. Nothing under SOL."""
+    and 54.7 us: one replay of the draft decode graph runs its one decode). A depth without a
+    cell reads the deployment's nearest measured depth (nextn 1 reads the nextn-2 draft extend
+    and verify terms); a deployment without any cell prices its kernel count at the system's
+    constant latency (3 us in b200_sxm.yaml). Without draft decodes (nextn 1) SGLang skips the
+    18 top-k capture kernels and there is no draft decode graph. Nothing under SOL."""
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=1, nextn=nextn)
     (glue,) = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["name"] == "draft_mtp_extend_glue"]
@@ -455,7 +456,9 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             # requests, held above); at nextn 2 the nextn-3 cell at 3-6 requests and the
             # nsys term (495.8 us) at 14-22, interpolated between (8 requests: 291.3 +
             # 204.5 * 2 / 8 us).
-            verify_ms = {3: {1: 277.4e-3, 8: 430.2e-3}[batch], 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(nextn, 0.0)
+            # nextn 1 has no cell and reads the nextn-2 term.
+            nextn2_ms = {1: 291.3e-3, 8: 342.425e-3}[batch]
+            verify_ms = {3: {1: 277.4e-3, 8: 430.2e-3}[batch], 2: nextn2_ms, 1: nextn2_ms}[nextn]
             if database_mode == "SOL":
                 verify_ms = 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
@@ -581,14 +584,28 @@ def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, sys
         estimator.close()
 
 
-@pytest.mark.parametrize(
-    ("nextn", "database_mode", "ssm"), [(1, "HYBRID", "bfloat16"), (3, "SOL", "bfloat16"), (3, "HYBRID", "float32")]
-)
+def test_mtp_iteration_terms_at_an_unmeasured_depth_read_the_nearest_measured_cell(checkpoint):
+    """B200 TP1 has iteration cells at nextn 2 and 3. nextn 1 has none and reads the nextn-2
+    row (sampling 271.0 + 24.20, state commit 13.9 + 35.66 and other 65.7 + 0.78 us per
+    request, host idle 108.8 us), here at 4 requests; the engine labels it as derived."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16"))
+    model = build(path, tp=1, nextn=1)
+    assert len(_kinds(model.generation_ops, "Qwen38MtpIteration")) == 4
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, "b200_sxm", 1, 1, 1, "HYBRID"))
+    try:
+        detail = estimator.estimate_forward_pass_detailed([_mtp_decode_step(4, 1)])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        terms = [o["latency_ms"] for o in operations if o["name"].startswith("iteration_")]
+        assert terms == pytest.approx([0.3678, 0.15654, 0.06882, 0.1088], rel=1e-9)
+    finally:
+        estimator.close()
+
+
+@pytest.mark.parametrize(("nextn", "database_mode", "ssm"), [(3, "SOL", "bfloat16"), (3, "HYBRID", "float32")])
 def test_mtp_iteration_terms_are_zero_where_not_measured(checkpoint, nextn, database_mode, ssm):
-    """The terms are measured at nextn 3 on SGLang 0.5.23 for the GDN verify lane and
-    state dtype each cell served with; another depth or another state dtype (B200 TP1
-    was measured with a BF16 state) prices none (the engine notes them as not
-    measured), and SOL prices none."""
+    """The terms are measured on SGLang 0.5.23 for the GDN verify lane and state dtype
+    each cell served with; another state dtype (B200 TP1 was measured with a BF16
+    state) prices none (the engine notes them as not measured), and SOL prices none."""
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype=ssm))
     model = build(path, tp=1, nextn=nextn)
     assert len(_kinds(model.generation_ops, "Qwen38MtpIteration")) == 4

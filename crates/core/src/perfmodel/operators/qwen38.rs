@@ -909,6 +909,11 @@ const VERIFY_GRAPH_NEXTN2_US: [VerifyGraphRange; 3] = [
     ("gb300", 1, 2, 2, 267.1, true),
 ];
 
+/// Start of the note of a graph term at a `nextn` the deployment has no cell for,
+/// followed by the source `nextn` ([`Qwen38MtpGraphOp::other_nextn_us`]).
+pub const MTP_GRAPH_OTHER_NEXTN_LABEL: &str =
+    "not measured at this nextn; derived from the deployment's term at nextn";
+
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
         if !matches!(
@@ -931,11 +936,65 @@ impl Qwen38MtpGraphOp {
         if db.backend != "sglang" || db.version != "0.5.23" {
             return None;
         }
+        self.own_us(db, requests)
+            .or_else(|| self.other_nextn_us(db, requests).map(|(us, _)| us))
+    }
+
+    /// The term of one replay measured at this op's own `nextn`, if it has one.
+    fn own_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
         match self.nextn {
             3 => self.nextn3_us(db, requests),
             2 => self.nextn2_us(db, requests),
             _ => None,
         }
+    }
+
+    /// The term of one replay at a `nextn` the deployment has no cell for, priced
+    /// from its nearest measured `nextn` (`nextn` 2 below 3 where the deployment has
+    /// `nextn` 2 ranges, else `nextn` 3), with that source `nextn`. Every depth
+    /// replays each graph once per decode iteration, so the draft extend and the
+    /// verify graph read the source term as it is; the draft decode graph runs
+    /// `nextn - 1` draft decodes, so its term is scaled by `(nextn - 1) / (source -
+    /// 1)`. A derivation, not a measurement ([`MTP_GRAPH_OTHER_NEXTN_LABEL`]): on
+    /// B200 TP1, the one deployment measured at both depths, the rule prices the
+    /// `nextn` 2 draft decode graph at 47.5 us from its `nextn` 3 cell against 54.7
+    /// measured, and the `nextn` 3 graph at 109.4 us from `nextn` 2 against 94.9.
+    fn other_nextn_us(&self, db: &PerfDatabase, requests: f64) -> Option<(f64, u32)> {
+        if db.backend != "sglang" || db.version != "0.5.23" || self.nextn == 0 {
+            return None;
+        }
+        let sources: [u32; 2] = if self.nextn < 3 { [2, 3] } else { [3, 2] };
+        sources
+            .into_iter()
+            .filter(|&source| source != self.nextn)
+            .find_map(|source| {
+                let us = if source == 2 {
+                    self.nextn2_us(db, requests)
+                } else {
+                    self.nextn3_us(db, requests)
+                }?;
+                let scale = if self.graph == "draft_decode" {
+                    f64::from(self.nextn - 1) / f64::from(source - 1)
+                } else {
+                    1.0
+                };
+                Some((us * scale, source))
+            })
+    }
+
+    /// The `nextn` whose cell prices this term when the deployment has none at its
+    /// own `nextn` ([`Self::other_nextn_us`]); `None` with a cell of its own or
+    /// without any.
+    fn other_nextn_source(&self, db: &PerfDatabase) -> Option<u32> {
+        if db.backend != "sglang" || db.version != "0.5.23" {
+            return None;
+        }
+        // A deployment's ranges are held outside the measured requests, so whether a
+        // term has a cell does not depend on the batch.
+        if self.own_us(db, 1.0).is_some() {
+            return None;
+        }
+        self.other_nextn_us(db, 1.0).map(|(_, source)| source)
     }
 
     /// The `nextn` 3 batch ranges of this graph on `db`, `(lo, hi, base, per)`,
@@ -1028,6 +1087,14 @@ impl Qwen38MtpGraphOp {
             || self.validate().is_err()
         {
             return None;
+        }
+        if let Some(source) = self.other_nextn_source(db) {
+            let scaled = if self.graph == "draft_decode" {
+                ", scaled by its draft decodes"
+            } else {
+                ""
+            };
+            return Some(format!("{MTP_GRAPH_OTHER_NEXTN_LABEL} {source}{scaled}"));
         }
         let ranges = match self.nextn {
             2 => self.nextn2_ranges(db),
@@ -1358,6 +1425,16 @@ pub const MTP_ITERATION_IDLE_FROM_FPM_LABEL: &str =
 pub const MTP_ITERATION_NOT_MEASURED: &str =
     "not measured for this system, TP/EP size, SGLang version or nextn; no term";
 
+/// Label of an iteration term priced from the deployment's cell at another `nextn`
+/// (the nearest measured one, the lower on a tie; same system, TP/EP size, GDN
+/// verify lane and state dtype). A derivation, not a measurement: the work between
+/// the phase timers (verify sampling, state commit, bookkeeping, host idle) runs once
+/// per iteration at every depth. On B200 TP1, the one deployment measured at both
+/// depths, the `nextn` 3 cell prices the four parts of a `nextn` 2 iteration at
+/// +3.7..+3.9 % of the `nextn` 2 cell over 1-22 requests (their sum).
+pub const MTP_ITERATION_OTHER_NEXTN: &str =
+    "not measured at this nextn; priced from the deployment's cell at the nearest measured nextn";
+
 /// Label of an iteration term whose deployment has a measured cell on another
 /// GDN verify lane or state dtype.
 pub const MTP_ITERATION_LANE_NOT_MEASURED: &str =
@@ -1477,7 +1554,8 @@ struct MtpIterationTable {
     apportioned: &'static [(&'static str, u32, u32)],
 }
 
-/// The iteration cells by `nextn`; any other `nextn` has no term.
+/// The iteration cells by `nextn`; any other `nextn` reads the deployment's cell at
+/// the nearest measured one ([`MTP_ITERATION_OTHER_NEXTN`]).
 const MTP_ITERATION_TABLES: [MtpIterationTable; 2] = [
     MtpIterationTable {
         nextn: 3,
@@ -1512,35 +1590,38 @@ impl Qwen38MtpIterationOp {
         Ok(())
     }
 
-    /// The measured cells of this op's `nextn` on `db`, if any.
-    fn table(&self, db: &PerfDatabase) -> Option<&'static MtpIterationTable> {
+    /// The measured iteration tables on `db`: SGLang 0.5.23 only.
+    fn tables(&self, db: &PerfDatabase) -> &'static [MtpIterationTable] {
         if db.backend != "sglang" || db.version != "0.5.23" {
-            return None;
+            return &[];
         }
-        MTP_ITERATION_TABLES
-            .iter()
-            .find(|table| table.nextn == self.nextn)
+        &MTP_ITERATION_TABLES
     }
 
     /// The deployment whose measured cells this op reads on `db`, if any: same
-    /// `nextn`, system, TP/EP size, resolved GDN verify lane and state dtype.
+    /// system, TP/EP size, resolved GDN verify lane and state dtype, at this op's
+    /// `nextn` or, without a cell there, at the nearest measured `nextn` (the lower
+    /// on a tie; [`MTP_ITERATION_OTHER_NEXTN`]).
     fn deployment(
         &self,
         db: &PerfDatabase,
     ) -> Option<(&'static MtpIterationTable, (&'static str, u32, u32))> {
-        let table = self.table(db)?;
         let lane = self.verify_lane(db)?;
         let dtype = self.gdn_verify_lane.as_ref()?.mamba_ssm_dtype.as_str();
-        let key = table
-            .lanes
+        self.tables(db)
             .iter()
-            .find(|(cell, cell_lane, cell_dtype)| {
-                *cell == (db.system.as_str(), self.tp_size, self.moe_ep_size)
-                    && *cell_lane == lane
-                    && *cell_dtype == dtype
-            })?
-            .0;
-        Some((table, key))
+            .filter_map(|table| {
+                table
+                    .lanes
+                    .iter()
+                    .find(|(cell, cell_lane, cell_dtype)| {
+                        *cell == (db.system.as_str(), self.tp_size, self.moe_ep_size)
+                            && *cell_lane == lane
+                            && *cell_dtype == dtype
+                    })
+                    .map(|(key, ..)| (table, *key))
+            })
+            .min_by_key(|(table, _)| (table.nextn.abs_diff(self.nextn), table.nextn))
     }
 
     /// The measured cells (ranges) this op reads on `db`, ordered by range; empty
@@ -1650,14 +1731,15 @@ impl Qwen38MtpIterationOp {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
             return None;
         }
-        let table = self.table(db);
-        let Some((_, key)) = self.deployment(db) else {
+        let Some((table, key)) = self.deployment(db) else {
             let deployment = (db.system.as_str(), self.tp_size, self.moe_ep_size);
             // Blame the lane only when the deployment resolves to one: a
-            // measured system and TP/EP size on SGLang 0.5.23 at a measured
-            // nextn whose lane or dtype differs from its cell's.
-            let measured_elsewhere = table
-                .is_some_and(|table| table.lanes.iter().any(|(cell, ..)| *cell == deployment))
+            // measured system and TP/EP size on SGLang 0.5.23 whose lane or
+            // dtype differs from its cells'.
+            let measured_elsewhere = self
+                .tables(db)
+                .iter()
+                .any(|table| table.lanes.iter().any(|(cell, ..)| *cell == deployment))
                 && self.verify_lane(db).is_some();
             return Some(if measured_elsewhere {
                 MTP_ITERATION_LANE_NOT_MEASURED
@@ -1665,7 +1747,9 @@ impl Qwen38MtpIterationOp {
                 MTP_ITERATION_NOT_MEASURED
             });
         };
-        let table = table?;
+        if table.nextn != self.nextn {
+            return Some(MTP_ITERATION_OTHER_NEXTN);
+        }
         if self.part == "host_idle" {
             table
                 .idle_from_fpm
@@ -2431,8 +2515,30 @@ pub(crate) mod tests {
         assert!((us(mtp_graph("draft_extend", 2, 3)) - 64.1).abs() < 1e-9);
         assert!((us(mtp_graph("draft_decode", 2, 3)) - 86.2).abs() < 1e-9);
         assert!((us(mtp_graph("draft_extend", 4, 3)) - 26.0 * 3.0).abs() < 1e-9);
-        // Measured at nextn 3 only: other depths keep the kernel count at 3 us.
-        assert!((us(mtp_graph("draft_extend", 1, 1)) - 26.0 * 3.0).abs() < 1e-9);
+        // A depth without a cell reads the deployment's nearest measured one: nextn 1
+        // the nextn 2 ranges (B200 TP1 has them), nextn 4 the nextn 3 cells; the
+        // draft decode graph scales with its draft decodes (none at nextn 1, three
+        // against two at nextn 4).
+        assert!((us(mtp_graph("draft_extend", 1, 1)) - 85.3).abs() < 1e-9);
+        assert_eq!(us(mtp_graph("draft_decode", 1, 1)), 0.0);
+        assert!((us(mtp_graph("draft_extend", 1, 4)) - 67.7).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 1, 4)) - 94.9 * 1.5).abs() < 1e-9);
+        assert_eq!(
+            mtp_graph("draft_decode", 1, 4).range_label(&db).as_deref(),
+            Some(
+                "not measured at this nextn; derived from the deployment's term at nextn 3, scaled by its draft decodes"
+            )
+        );
+        // B200 TP2 has no nextn 2 ranges: nextn 2 reads its nextn 3 cells.
+        assert!((us(mtp_graph("draft_extend", 2, 2)) - 64.1).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 2, 2)) - 86.2 / 2.0).abs() < 1e-9);
+        assert_eq!(
+            mtp_graph("draft_extend", 2, 2).range_label(&db).as_deref(),
+            Some("not measured at this nextn; derived from the deployment's term at nextn 3")
+        );
+        // TP4 has no cell at any depth and still counts its kernels.
+        assert!((us(mtp_graph("draft_extend", 4, 2)) - 26.0 * 3.0).abs() < 1e-9);
+        assert_eq!(mtp_graph("draft_extend", 4, 2).range_label(&db), None);
         let (_other, v24) = b200_db("0.5.24");
         assert!(
             (mtp_graph("draft_extend", 1, 3)
@@ -2509,7 +2615,7 @@ pub(crate) mod tests {
 
     /// The GB300 TP4/EP4 lookup reads the CUPTI-measured draft graph terms (80.4 and
     /// 123.3 us per replay, the table cell), the derived verify term (the GB300 TP1
-    /// value, 267.1 us), and, at another depth, the kernel-count fallback.
+    /// value, 267.1 us), and, at another depth, its `nextn` 3 cell.
     #[test]
     fn gb300_tp4_mtp_graph_lookup_reads_its_measured_cells() {
         let (_root, db) = system_db("gb300", "0.5.23");
@@ -2518,8 +2624,8 @@ pub(crate) mod tests {
         assert!((us(mtp_graph("draft_decode", 4, 3)) - 123.3).abs() < 1e-9);
         assert!((us(mtp_graph("verify", 4, 3)) - 267.1).abs() < 1e-9);
         assert!((us(mtp_graph("draft_extend", 1, 3)) - 63.8).abs() < 1e-9);
-        let kernel_us = query_mem_op(&db, 0.0).latency_ms * 1000.0;
-        assert!((us(mtp_graph("draft_extend", 4, 2)) - 26.0 * kernel_us).abs() < 1e-9);
+        // GB300 TP4 has no nextn 2 ranges: nextn 2 reads its nextn 3 cell.
+        assert!((us(mtp_graph("draft_extend", 4, 2)) - 80.4).abs() < 1e-9);
         let draft = |batch| {
             Qwen38QsaOp {
                 role: "mtp_draft".into(),
@@ -2780,11 +2886,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mtp_iteration_has_no_term_off_the_measured_deployments() {
+    fn mtp_iteration_off_the_measured_deployments_has_no_term_or_reads_another_nextn() {
         let (_root, db) = b200_db("0.5.23");
         for part in MTP_ITERATION_PARTS {
-            // Another nextn or TP size: no cell, no term, labelled not measured.
-            for op in [iteration(part, 1, 1, 1), iteration(part, 4, 1, 3)] {
+            // Another TP size: no cell at any nextn, no term, labelled not measured.
+            for op in [iteration(part, 4, 1, 3), iteration(part, 4, 1, 1)] {
                 assert_eq!(op.query(&db, 32).unwrap().latency_ms, 0.0);
                 assert_eq!(
                     op.pricing_label(&db),
@@ -2793,6 +2899,37 @@ pub(crate) mod tests {
                     )
                 );
             }
+            // Another nextn of a measured deployment reads its nearest measured cell
+            // at the same running requests, labelled: nextn 1 the nextn 2 cell, nextn
+            // 4 and 5 the nextn 3 cell.
+            for (nextn, source) in [(1, 2), (4, 3), (5, 3)] {
+                let op = iteration(part, 1, 1, nextn);
+                for requests in [1, 8, 30] {
+                    assert_eq!(
+                        iteration_us(&op, &db, requests),
+                        iteration_us(&iteration(part, 1, 1, source), &db, requests),
+                        "{part} nextn {nextn} at {requests} requests"
+                    );
+                }
+                assert!(iteration_us(&op, &db, 8) > 0.0, "{part} nextn {nextn}");
+                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_OTHER_NEXTN));
+                assert_eq!(
+                    op.range_label(&db),
+                    iteration(part, 1, 1, source).range_label(&db)
+                );
+            }
+        }
+        // The rule against the one deployment measured at both depths (B200 TP1): the
+        // nextn 3 cell prices a nextn 2 iteration at +3.7..+3.9 % of the nextn 2 cell.
+        for requests in [1, 8, 22] {
+            let total = |nextn| -> f64 {
+                MTP_ITERATION_PARTS
+                    .iter()
+                    .map(|part| iteration_us(&iteration(part, 1, 1, nextn), &db, requests))
+                    .sum()
+            };
+            let ratio = total(3) / total(2);
+            assert!((1.036..1.040).contains(&ratio), "{requests}: {ratio}");
         }
         // Another SGLang version.
         let (_other, v24) = b200_db("0.5.24");
@@ -3482,12 +3619,39 @@ pub(crate) mod tests {
         assert_eq!(mtp_graph("verify", 1, 3).range_label(&gb300), None);
     }
 
-    /// At nextn 2 every system and TP without a nextn-2 cell prices as before: the
-    /// draft graphs count their framework kernels, the verify graph and the
-    /// iteration have no term (noted not measured), and the draft QSA reads the
-    /// nextn-3 cell. Other depths keep their behaviour on the nextn-2 systems too.
+    /// At nextn 2 every system and TP without a nextn-2 cell reads its nextn-3 cells:
+    /// the draft extend, the verify graph and the iteration as measured there at the
+    /// same running requests, the draft decode graph at half (one draft decode
+    /// against two), and the draft QSA its nextn-3 cell. Other depths on the nextn-2
+    /// systems read their nearest measured depth the same way; another SGLang
+    /// version keeps the kernel count and has no iteration term.
     #[test]
-    fn nextn2_without_a_cell_prices_as_before() {
+    fn nextn_without_a_cell_reads_the_nearest_measured_nextn() {
+        // A graph term at `nextn` equals the `source` term at the same running
+        // requests times `scale`.
+        let derived =
+            |db: &PerfDatabase, graph: &str, tp: u32, nextn: u32, source: u32, scale: f64| {
+                for requests in [1, 6, 20] {
+                    let us = |nextn: u32| {
+                        mtp_graph(graph, tp, nextn)
+                            .query(db, requests * (nextn + 1))
+                            .unwrap()
+                            .latency_ms
+                    };
+                    assert!(
+                        (us(nextn) - us(source) * scale).abs() < 1e-12,
+                        "{} TP{tp} nextn {nextn} {graph} at {requests} requests",
+                        db.system
+                    );
+                }
+                assert!(
+                    mtp_graph(graph, tp, nextn)
+                        .range_label(db)
+                        .is_some_and(|label| label.starts_with(MTP_GRAPH_OTHER_NEXTN_LABEL)),
+                    "{} TP{tp} nextn {nextn} {graph}",
+                    db.system
+                );
+            };
         let fallback = |db: &PerfDatabase, graph: &str, tp: u32, nextn: u32, kernels: u32| {
             let op = Qwen38MtpGraphOp {
                 fallback_kernels: kernels,
@@ -3510,8 +3674,12 @@ pub(crate) mod tests {
                 continue;
             }
             let (_root, db) = system_db(system, "0.5.23");
-            for (graph, kernels) in [("draft_extend", 26), ("draft_decode", 8), ("verify", 0)] {
-                fallback(&db, graph, tp, 2, kernels);
+            for (graph, scale) in [
+                ("draft_extend", 1.0),
+                ("draft_decode", 0.5),
+                ("verify", 1.0),
+            ] {
+                derived(&db, graph, tp, 2, 3, scale);
             }
         }
         for &(system, tp, ..) in &DRAFT_QSA_ATTENTION_US {
@@ -3538,23 +3706,33 @@ pub(crate) mod tests {
             let (_root, db) = system_db(system, "0.5.23");
             for part in MTP_ITERATION_PARTS {
                 let op = iteration_on(system, part, tp, ep, 2);
-                assert_eq!(op.query(&db, 24).unwrap().latency_ms, 0.0);
-                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
-                assert_eq!(op.range_label(&db), None);
+                let nextn3 = iteration_on(system, part, tp, ep, 3);
+                assert_eq!(iteration_us(&op, &db, 8), iteration_us(&nextn3, &db, 8));
+                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_OTHER_NEXTN));
+                assert_eq!(op.range_label(&db), nextn3.range_label(&db));
             }
         }
-        // B200 TP1 and GB300 TP1 at another depth: no graph or iteration cell; the
-        // draft QSA reads the nextn-3 cell.
+        // B200 TP1 and GB300 TP1 at another depth: nextn 1 reads the nextn-2 cells
+        // (no draft decode), nextn 4 the nextn-3 cells (three draft decodes against
+        // two); the draft QSA reads the nextn-3 cell.
         for system in ["b200_sxm", "gb300"] {
             let (_root, db) = system_db(system, "0.5.23");
-            for nextn in [1, 4] {
-                fallback(&db, "draft_extend", 1, nextn, 26);
-                fallback(&db, "draft_decode", 1, nextn, 8 * (nextn - 1));
-                fallback(&db, "verify", 1, nextn, 0);
+            for (nextn, source) in [(1, 2), (4, 3)] {
+                derived(&db, "draft_extend", 1, nextn, source, 1.0);
+                derived(
+                    &db,
+                    "draft_decode",
+                    1,
+                    nextn,
+                    source,
+                    f64::from(nextn - 1) / f64::from(source - 1),
+                );
+                derived(&db, "verify", 1, nextn, source, 1.0);
                 for part in MTP_ITERATION_PARTS {
                     let op = iteration_on(system, part, 1, 1, nextn);
-                    assert_eq!(op.query(&db, 40).unwrap().latency_ms, 0.0);
-                    assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
+                    let measured = iteration_on(system, part, 1, 1, source);
+                    assert_eq!(iteration_us(&op, &db, 8), iteration_us(&measured, &db, 8));
+                    assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_OTHER_NEXTN));
                 }
                 assert_eq!(
                     draft_qsa(1, Some(nextn)).draft_attention_ms(&db, 6),

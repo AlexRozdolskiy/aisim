@@ -395,11 +395,19 @@ the GB300 TP4 MTP cells and the `nextn` 2 cells with CUPTI):
   op covers plus the idle time inside the graph window, minus the model's own
   small ops of that kind. Kernels inside a MoE block belong to the MoE op and
   are not counted. Measured at `nextn` 3, and at `nextn` 2 on B200 TP1 and
-  GB300 TP1; another `nextn`, another SGLang version or an unmeasured GPU or
-  TP size counts the framework kernels instead (26 per draft extend, 8 at
-  `nextn` 1 when SGLang skips the top-k capture, 8 per draft decode) at
-  `mem_empirical_constant_latency`. Each decode iteration replays each graph
-  once; the draft-decode graph runs all `nextn - 1` decodes in that replay.
+  GB300 TP1. Each decode iteration replays each graph once; the draft-decode
+  graph runs all `nextn - 1` decodes in that replay. So a measured GPU and TP
+  at another `nextn` derives each term from its nearest measured `nextn` (`nextn`
+  2 below 3 where the deployment has `nextn` 2 ranges, else `nextn` 3): the
+  draft extend as measured there, the draft-decode graph scaled by its draft
+  decodes, `(nextn - 1) / (source nextn - 1)`. The prediction provenance notes
+  such a term `not measured at this nextn; derived from the deployment's term
+  at nextn N` (`, scaled by its draft decodes` for the draft-decode graph). On
+  B200 TP1, measured at both depths, the rule prices the `nextn` 2 draft-decode
+  graph at 47.5 us from the `nextn` 3 cell against 54.7 us measured. Another
+  SGLang version or an unmeasured GPU or TP size counts the framework kernels
+  instead (26 per draft extend, 8 at `nextn` 1 when SGLang skips the top-k
+  capture, 8 per draft decode) at `mem_empirical_constant_latency`.
 - **The draft decode's QSA call apart from its projection GEMMs** (sparse
   attention over the captured selection, K/V preparation, Q/K norm with RoPE,
   output gate, draft-graph QSA metadata), per decode and layer, linear in the
@@ -469,8 +477,9 @@ requests) gives 82.6 and 57.2 us for the two graph terms and a draft QSA
 line within -5.1..+1.4 % of the CUPTI one; it validates the B200 cells and
 does not enter them.
 
-At `nextn` 2 every other GPU and TP counts its draft graphs' framework
-kernels, as at any other `nextn`, and its draft decodes read the `nextn` 3
+At `nextn` 2 every other measured GPU and TP derives its draft graph terms
+from its `nextn` 3 cells (the draft-decode graph at half, one draft decode
+against two), as at any other `nextn`, and its draft decodes read the `nextn` 3
 draft QSA cell above (measured with two draft decodes per graph). Every
 `nextn` other than 2 and 3 reads the `nextn` 3 draft QSA cells too. The draft
 QSA cell's depth comes from the op's `draft_nextn`; an op serialized without
@@ -510,8 +519,10 @@ own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
 from the same captures. Each `nextn` 3 verify cell below is nearly flat in
 batch within its measured range; three deployments step with the batch and
 are read by batch (below the table). On SGLang 0.5.23 at `nextn` 3, and at
-`nextn` 2 on B200 TP1 and GB300 TP1 (below); elsewhere the verify forward has
-no such term. The GDN gated RMSNorm is a GDN kernel, so the
+`nextn` 2 on B200 TP1 and GB300 TP1 (below); a measured GPU and TP at another
+`nextn` reads the term of its nearest measured `nextn` at the same running
+requests (noted `not measured at this nextn; derived from the deployment's
+term at nextn N`); elsewhere the verify forward has no such term. The GDN gated RMSNorm is a GDN kernel, so the
 term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
 QSA block, which the module rows may already time: at most 55-135 us per
 verify on Blackwell and 510-540 us on H200. The derivation, the per-batch medians and that bound are in
@@ -734,11 +745,18 @@ of point 447621) and +1.8 % at 1 request. The per-bucket tables, the FPM
 tables, the nsys validation and the script that prints these rows are in
 `aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-mtp-iteration-nextn2/`.
 
-Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
-or `nextn` has no such term (0 ms), and the prediction provenance notes each
+A deployment with a cell at another `nextn` only (same system, TP/EP size, GDN
+verify lane and state dtype) reads its cell at the nearest measured `nextn`
+(the lower on a tie) at the same running requests, noted `not measured at this
+nextn; priced from the deployment's cell at the nearest measured nextn`: this
+work runs once per iteration at every depth, and on B200 TP1, measured at both
+depths, the `nextn` 3 cell prices a `nextn` 2 iteration at +3.7..+3.9 % of the
+`nextn` 2 cell over 1-22 requests. It is a derivation, not a measurement.
+Every other system, TP/EP size, GDN verify lane, state dtype or SGLang version
+has no such term (0 ms), and the prediction provenance notes each
 `iteration_*` operation with why: `not measured on this GDN verify lane / state
-dtype; no term` when the system and TP/EP size have a cell on SGLang 0.5.23 at
-the deployment's `nextn` and the deployment's GDN verify lane resolves to
+dtype; no term` when the system and TP/EP size have a cell on SGLang 0.5.23
+and the deployment's GDN verify lane resolves to
 another lane or its state dtype differs, else `not measured for this system,
 TP/EP size, SGLang version or nextn; no term`. The GB300 `nextn` 3 kernel
 parts are noted "per-request part from B300 (same SM103 kernels)" and the
@@ -1087,12 +1105,14 @@ are resident.
   requests.
 - The decode iteration terms are measured at `nextn` 3 per system, TP/EP size,
   GDN verify lane and state dtype, and at `nextn` 2 on B200 TP1 and GB300 TP1
-  only. Elsewhere they price 0 (noted `not measured for this system, TP/EP
-  size, SGLang version or nextn; no term` or `not measured on this GDN verify
-  lane / state dtype; no term`), so a comparison across `nextn` or TP/EP sizes,
-  as a Sweeper ranking makes, favours the unmeasured configuration: B300 TP1 at
-  8 requests adds about 995 us per decode iteration at `nextn` 3 and nothing at
-  `nextn` 2.
+  only. Another `nextn` of a measured deployment reads the nearest measured
+  cell (a derivation, noted as such), so a comparison across `nextn` no longer
+  favours the unmeasured depth; its error is unmeasured beyond the one
+  deployment with both depths (B200 TP1, +3.7..+3.9 %). An unmeasured system,
+  TP/EP size, lane or state dtype still prices 0 (noted `not measured for this
+  system, TP/EP size, SGLang version or nextn; no term` or `not measured on
+  this GDN verify lane / state dtype; no term`), so a comparison across TP/EP
+  sizes, as a Sweeper ranking makes, favours the unmeasured configuration.
 - A decode iteration cell is keyed by system, TP/EP size, `nextn`, GDN verify
   lane and state dtype, so a configuration must declare the lane and state
   it serves (`linear_attention_replayssm_spec`,
