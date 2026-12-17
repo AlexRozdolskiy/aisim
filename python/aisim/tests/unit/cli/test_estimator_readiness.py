@@ -271,3 +271,52 @@ def test_prediction_lowering_reports_cause_instead_of_untrained_regression(tmp_p
 
     with pytest.raises(ValueError, match=r"^no timing data for sglang on gb300; backends with data on gb300: none$"):
         materialize_aic_num_gpu_blocks(raw)
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_predict_reports_unusable_version_policy(tmp_path, capsys, dangling):
+    import json
+
+    from aisim.main import main
+
+    policy = tmp_path / "query_versions.yaml"
+    if dangling:
+        policy.symlink_to(tmp_path / "missing.yaml")
+    else:
+        policy.write_text("defaults: [")
+    # Exercise readiness even when the private model fixtures are unavailable.
+    model = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "max_position_embeddings": 4096,
+        "vocab_size": 1024,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model))
+    config = {
+        "engine": {
+            "mode": "aggregated",
+            "model": str(tmp_path),
+            "hardware": "gb300",
+            "backend": "sglang",
+            "backend_version": "0.5.17",
+            "context_length": 2048,
+            "systems_paths": [str(tmp_path)],
+            "workers": {"aggregated": {}},
+        },
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 7},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 1},
+        },
+    }
+    path = tmp_path / "predict.json"
+    path.write_text(json.dumps(config))
+    assert main(["predict", "-c", str(path), "--output-dir", str(tmp_path / "out")]) == 1
+    err = capsys.readouterr().err
+    assert str(policy) in err
+    assert ("cannot resolve version policy" if dangling else "invalid version policy") in err
+    assert "Traceback" not in err
