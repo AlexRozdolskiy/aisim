@@ -285,6 +285,7 @@ class ForwardPassEstimatorResolver:
         self._search_space = search_space
         self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
+        self._afd_candidate_policy: tuple | None = None
 
     def resolve_afd_version(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> str:
         """Resolve pool aliases once per hardware/root identity, before replay."""
@@ -361,10 +362,23 @@ class ForwardPassEstimatorResolver:
         sample["afd_selected_systems_paths"] = {
             role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
         }
-        if any(spec.backend_version != version for spec in resolved.values()):
+        if any(self.resolved_role_version(sample, role, spec) != version for role, spec in resolved.items()):
             raise ForwardPassEstimatorResolutionError(
                 "Core resolved inconsistent backend versions across AFD/P/D roles"
             )
+        if self._afd_candidate_policy is not None:
+            candidate, roots, revisions = self._afd_candidate_policy
+            if candidate is sample and revisions != tuple(alias_policy_revision(requested, root) for root in roots):
+                raise ForwardPassEstimatorResolutionError(
+                    "version policy changed while resolving AFD roles; retry the request"
+                )
+        return version
+
+    def resolved_role_version(self, sample: dict[str, Any], role: str, spec: ForwardPassEstimatorSpec) -> str:
+        """Concrete deployed release, separate from a snapshot's restoration spelling."""
+        version = spec.backend_version
+        if version in {"current", "previous", "next"}:
+            return self.resolve_deployment_alias(sample, version, roles=(role,))
         return version
 
     def resolve_deployment_alias(self, sample: dict[str, Any], alias: str, *, roles: tuple[str, ...]) -> str:
@@ -582,11 +596,31 @@ class ForwardPassEstimatorResolver:
         # A caller may reuse this resolver after editing the version, role
         # hardware or roots. Validate before substituting saved spellings or
         # reusing a cached estimator.
-        validate_snapshot_aliases(self._search_space, sample)
         roles = ("agg",) if mode == "agg" else ("prefill", "decode")
         roles = tuple(
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})
         )
+        self._afd_candidate_policy = None
+        space = self._search_space
+        requested = space.requested_backend_version(sample["backend"])
+        if roles and sample.get("afd_roles") and requested in (None, "current", "previous", "next"):
+            roots = [
+                resolve_systems_paths(
+                    space.role_estimator_controls.get(role, {}).get("systems_paths", space.systems_paths)
+                )
+                for role in roles
+            ]
+            roots.extend(
+                resolve_systems_paths((settings.get("timing") or {}).get("systems_paths") or space.systems_paths)
+                for role in sample["afd_roles"]
+                for settings in (sample.get("afd_worker_settings", {}).get(role, {}),)
+            )
+            self._afd_candidate_policy = (
+                sample,
+                roots,
+                tuple(alias_policy_revision(requested, root) for root in roots),
+            )
+        validate_snapshot_aliases(self._search_space, sample)
         resolved = {
             role: self._resolve(
                 self._request(sample, role),
@@ -600,7 +634,9 @@ class ForwardPassEstimatorResolver:
             if sample.get(f"{role}_timing_model") is None
         }
         # A regression or learned role may not know its version; the others agree.
-        versions = {spec.backend_version for spec in resolved.values()} - {UNKNOWN_IDENTITY}
+        versions = {self.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
+            UNKNOWN_IDENTITY
+        }
         if len(versions) > 1:
             raise ForwardPassEstimatorResolutionError(
                 f"Core resolved inconsistent backend versions across candidate roles: {sorted(versions)}"

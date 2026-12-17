@@ -537,7 +537,7 @@ def test_literal_next_admission_survives_discovery_eviction(systems_root, first_
     assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root) is db
 
 
-@pytest.mark.parametrize("addition", ["version", "family", "system", "measurement"])
+@pytest.mark.parametrize("addition", ["version", "family", "system", "measurement", "symlink"])
 def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addition):
     root = Path(systems_root)
     shutil.rmtree(root / f"data/{_ALPHA}/gemm/vllm/1.1.0")
@@ -547,6 +547,12 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
         marker = root / f"data/{_ALPHA}/gemm/vllm/1.1.0"
         marker.mkdir()
         (marker / "collection_meta.yaml").write_text("schema_version: 1\n")
+    target = root.parent / "external/gemm_perf.parquet"
+    if addition == "symlink":
+        target.parent.mkdir()
+        marker = root / f"data/{_ALPHA}/gemm/vllm/1.1.0"
+        marker.mkdir()
+        (marker / "gemm_perf.parquet").symlink_to(target)
     actual = pdb._scan_fleet_next
     scans = []
 
@@ -560,7 +566,10 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
     for _ in range(50):
         assert pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root) is db
     assert len(scans) == 1
-    if addition == "system":
+    if addition == "symlink":
+        # Publish the external target without modifying its link or directory.
+        target.write_bytes((root / f"data/{_ALPHA}/gemm/vllm/1.0.0/gemm_perf.parquet").read_bytes())
+    elif addition == "system":
         shutil.copy(root / f"{_ALPHA}.yaml", root / "new-system.yaml")
         spec = yaml.safe_load((root / "new-system.yaml").read_text())
         spec["data_dir"] = "data/new-system"

@@ -686,7 +686,10 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
         else tuple(
             role
             for role in ("prefill", "decode")
-            if (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            if (
+                role in ordinary
+                or (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            )
             and getattr(space, f"{role}_num_gpu_blocks") is None
         )
     )
@@ -708,7 +711,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                 return lambda config: True
             if not slots or requested not in slots:
                 return lambda config: True
-            options.add((slots[requested], (root,) if mode == "agg" else ()))
+            options.add((slots[requested], (root,)))
     if not options:
         return lambda config: True
     best = _selected_capacity_space(space, {}, requested, backend=backend)
@@ -725,7 +728,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
         if blocks is not None:
             return blocks * _largest_block_size(space, role, backend) > minimum
         if fixed_capacity_resolver is not None:
-            capacity = fixed_capacity_resolver(backend, role, shape)
+            capacity = fixed_capacity_resolver(backend, "aggregated" if role == "agg" else role, shape)
             if capacity is not None:
                 return capacity > minimum
         capacities = []
@@ -737,7 +740,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                     hardware_sku=space.hardware_sku_for(role),
                     backend=backend,
                     backend_version=_companion_capacity_version(version, version),
-                    systems_paths=list(roots or resolve_systems_paths(space.systems_paths_for(role))),
+                    systems_paths=list(
+                        roots if role in ordinary else resolve_systems_paths(space.systems_paths_for(role))
+                    ),
                     max_num_tokens=tokens,
                     max_batch_size=sequences,
                     memory_fraction=fraction,

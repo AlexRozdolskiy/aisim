@@ -1766,7 +1766,7 @@ def _materialize_engine_role(
             if saved_snapshot_config(identity.get("estimator_config")):
                 return resolve_hardware_version_alias(
                     value,
-                    system=identity.get("system", system),
+                    system=system if identity.get("system") in (None, UNKNOWN_IDENTITY) else identity["system"],
                     backend=backend,
                     roots=roots,
                     role=role,
@@ -2059,7 +2059,12 @@ def _materialize_engine_role(
         and host_offload.get("scope") == "cluster_shared"
         and host_offload.get("kv_layout_id") is None
     ):
-        rank["native_host_offload"] = {**host_offload, "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size)}
+        rank["native_host_offload"] = {
+            **host_offload,
+            "kv_layout_id": _kv_layout_id(
+                rank, model, tensor_parallel_size, backend_version=deployment_backend_version
+            ),
+        }
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}
@@ -2078,7 +2083,9 @@ def _materialize_engine_role(
     }
 
 
-def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int) -> str:
+def _kv_layout_id(
+    rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int, *, backend_version: str | None = None
+) -> str:
     """Identity of stored KV bytes: ranks may share a G2 pool only when equal.
 
     Uses the resolved timing identity, so per-worker quantization and attention
@@ -2097,6 +2104,8 @@ def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parall
             for name in ("backend_version", "pp", "dcp", "kvcache_quant_mode", "attention_backend")
         },
     }
+    if backend_version:
+        identity["backend_version"] = backend_version
     return json.dumps({k: v for k, v in identity.items() if v is not None}, sort_keys=True, separators=(",", ":"))
 
 

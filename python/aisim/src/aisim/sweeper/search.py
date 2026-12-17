@@ -636,7 +636,9 @@ def _materialize_one(
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
             known_versions = [
-                spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
+                estimator_resolver.resolved_role_version(sample, role, spec)
+                for role, spec in forward_pass_estimators.items()
+                if spec.backend_version != "unknown"
             ]
             backend_version = next(
                 iter(known_versions), config.search_space.requested_backend_version(selection["backend"])

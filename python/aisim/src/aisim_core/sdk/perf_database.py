@@ -159,6 +159,7 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
 def _drop_systems_caches() -> None:
     global _SYSTEMS_CACHE_GENERATION
     _SYSTEMS_CACHE_GENERATION += 1
+    _STRICT_VALIDATED_REQUESTS.clear()
     _load_system_spec_from_paths.cache_clear()
     # New measurements can change the fleet's next release without a policy edit.
     _derive_fleet_next.cache_clear()
@@ -564,7 +565,7 @@ def _scan_fleet_next(
                     if _version_sort_tuple(version) <= current_key:
                         continue
                     observe(version_path)
-                    if _database_version_dir_has_perf_files(version_path):
+                    if _database_version_dir_has_perf_files(version_path, observe=observe):
                         candidates[version] = _MeasuredDrop(version, system_path, revision, version_path)
             except Exception as e:
                 if observation is not None:
@@ -1032,7 +1033,7 @@ def _iter_database_version_paths(
                 yield version_path, data_dir
 
 
-def _database_version_dir_has_perf_files(version_path: str) -> bool:
+def _database_version_dir_has_perf_files(version_path: str, *, observe=None) -> bool:
     try:
         entries = os.listdir(version_path)
     except Exception:
@@ -1040,7 +1041,12 @@ def _database_version_dir_has_perf_files(version_path: str) -> bool:
     for entry in entries:
         if entry.startswith(".") or entry in _DATABASE_VERSION_METADATA_FILES:
             continue
-        if os.path.isfile(os.path.join(version_path, entry)):
+        path = os.path.join(version_path, entry)
+        # Directory metadata does not change when an external symlink target
+        # appears. Include the followed file in negative-probe dependencies.
+        if observe is not None and os.path.islink(path):
+            observe(path)
+        if os.path.isfile(path):
             return True
     return False
 
@@ -1869,6 +1875,15 @@ def get_database(
         except Exception:
             logger.warning(f"failed to read system spec at {system_yaml_path}, continuing searching")
             continue
+
+        # A template owns its hardware definition, including when it was
+        # loaded before any exact measurements existed. Reuse the YAML this
+        # lookup already read so refreshes rebuild changed hardware without
+        # discarding unchanged templates or adding another filesystem scan.
+        backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
+        cached = backend_cache.get(version)
+        if cached is not None and getattr(cached, "system_spec", system_spec) != system_spec:
+            backend_cache.pop(version)
 
         data_dir_abs = os.path.join(systems_root, data_dir)
         paths = [p for v, p in _iter_backend_version_dirs(data_dir_abs, backend) if v == version]

@@ -228,7 +228,19 @@ def _pin_estimator_version_aliases(
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:
-            versions.add(resolved["backend_version"])
+            version = resolved["backend_version"]
+            if version in {"current", "previous", "next"}:
+                from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                worker = getattr(engine.workers, role)
+                version = resolve_hardware_version_alias(
+                    version,
+                    system=worker.hardware or engine.hardware,
+                    backend=deployment.backend,
+                    roots=worker.timing.systems_paths or engine.systems_paths,
+                    role=role,
+                )
+            versions.add(version)
         else:
             unversioned.append(role)
         replay_config = {**resolved, **memory}
@@ -903,7 +915,25 @@ def _roles_with_afd_deployment(engine, *, workload):
             raise ValueError(f"AFD companion ({role}) workers do not support context parallelism; set both to 1")
     model_config = validate_afd_model(engine.model)
     # All role hardware uses one literal backend version. Check each unique data root.
-    from .sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_backend_version, resolve_systems_paths
+    from .sweeper.forward_pass_estimator import (
+        ForwardPassEstimatorResolutionError,
+        afd_pool_requests,
+        alias_policy_revision,
+        resolve_afd_backend_version,
+        resolve_systems_paths,
+    )
+
+    # Bind the entire selection, including the ordinary companion chosen
+    # before the A/F probes. The pool resolver alone cannot detect that race.
+    policy_roots = tuple(
+        resolve_systems_paths(
+            (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
+        )
+        for role in roles
+        if engine.backend_version in (None, "current", "previous", "next")
+        for worker in (getattr(engine.workers, role),)
+    )
+    revisions = tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots)
 
     systems = set()
     snapshot_version = None
@@ -971,6 +1001,8 @@ def _roles_with_afd_deployment(engine, *, workload):
     version, roots_by_role = resolve_afd_backend_version(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
+    if revisions != tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots):
+        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD roles; retry the request")
     for role, roots in zip(prepared_afd, roots_by_role, strict=True):
         prepared_afd[role][1]["estimator"]["systems_paths"] = list(roots)
     if snapshot_version is not None and version != snapshot_version:
@@ -1621,6 +1653,14 @@ def _worker_engine_args(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+        if timing_config.get("system") == UNKNOWN_IDENTITY and timing_config.get("backend_version") in {
+            "current",
+            "previous",
+            "next",
+        }:
+            # The restoration sentinel cannot resolve a saved release alias
+            # at replay startup. Keep the deployed SKU outside that identity.
+            payload["aic_system"] = worker.hardware or engine.hardware
     if engine.enable_chunked_prefill is not None and role != "decode":
         payload["enable_chunked_prefill"] = engine.enable_chunked_prefill
     if engine.nextn:

@@ -209,6 +209,9 @@ def _engine_args_payload(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+        if config.get("system") == "unknown" and config.get("backend_version") in {"current", "previous", "next"}:
+            # Preserve deployed hardware separately from snapshot identity.
+            payload["aic_system"] = _role_hardware_sku(sample, role)
     if sample.get("enable_chunked_prefill") is not None and role != "decode":
         payload["enable_chunked_prefill"] = sample["enable_chunked_prefill"]
     if sample.get("nextn_accepted") is not None:
