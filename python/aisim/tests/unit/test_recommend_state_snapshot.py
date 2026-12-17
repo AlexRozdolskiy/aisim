@@ -1385,7 +1385,8 @@ def _hardware_policy(tmp_path, version, **aliases):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing):
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing, heterogeneous):
     release = "0.32.0"
     model = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version=release, tp=1, pp=1, attention_dp=1)
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
@@ -1400,12 +1401,19 @@ def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing):
     workers["prefill"]["timing"] = {"type": timing}
     if timing == "fixed":
         workers["prefill"]["timing"].update(prefill_ms=1.0, decode_ms=1.0)
+    if heterogeneous:
+        engine["hardware"] = "b200_sxm"
+        for role in ("prefill", "decode"):
+            workers[role]["hardware"] = _SYSTEM
     for version in (release, "current"):
         engine["backend_version"] = version
         space = _space(raw)
         assert space.requested_backend_version("vllm") == version
         assert space.systems_paths_for("prefill") == space.systems_paths_for("decode")
-        assert _planner_run(raw).counts.feasible == 2
+        result = _planner_run(raw)
+        assert result.counts.feasible == 2, [r.reason for r in result.candidates]
+        for candidate in result.selected_candidates:
+            assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
 def test_predict_transfer_rejects_conflicting_snapshot_releases(tmp_path):
@@ -1461,7 +1469,7 @@ def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
 
         space = direct_space("previous")
         assert space.deployment_mode == ["disagg"]
-        assert space.backend_version == "0.30.0"
+        assert space.backend_version == "previous"
         assert space.state_snapshot_role("decode") is not None
         with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
             direct_space("current")
@@ -1704,7 +1712,7 @@ def test_refreshing_next_after_snapshot_lookup(tmp_path, first, initial):
     raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [root]
     fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
-    assert _space(raw).backend_version == "0.30.0"
+    assert _space(raw).backend_version == first
 
     # Sizing the fixed companion with existing tables used to prime next,
     # even when the only authored request was current or previous.
@@ -2478,6 +2486,55 @@ def _ordinary_policy(tmp_path, release):
     return str(root)
 
 
+def _add_fleet_version(root, version):
+    """Expose a synthetic GEMM collection for fleet discovery, not timing accuracy."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    data = Path(root) / "data" / _SYSTEM / "gemm" / "vllm" / version
+    data.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "m": [128],
+                "n": [256],
+                "k": [256],
+                "latency": [0.01],
+                "gemm_dtype": ["bfloat16"],
+                "kernel_source": ["synthetic"],
+            }
+        ),
+        data / "gemm_perf.parquet",
+    )
+
+
+def test_referenced_snapshot_preserves_explicit_default(tmp_path, monkeypatch):
+    model = _native(
+        "aggregated",
+        backend_version="0.32.0",
+        systems_paths=(default_systems_path(),),
+        estimator_config={},
+        transfer_policy=(),
+    )
+    raw = _request(_moved(model, tmp_path, "referenced", include_perf_db=False))
+    raw["engine"].update(backend="vllm", backend_version="current", systems_paths=["default"], transfer_policy=[])
+    raw["engine"]["workers"]["aggregated"]["timing"].update(estimation_mode="op_level", fallback_policy="deny")
+    raw["engine"]["workers"]["aggregated"]["kv_cache"] = {"block_size": _BLOCK}
+    prediction = {"engine": raw["engine"], "traffic": raw["traffic"]}
+    control = _replay(prediction)
+    root = _hardware_policy(tmp_path, "0.32.0")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.agg_engine_args["timing_model"]["config"]["systems_paths"] == ["default"]
+    assert (
+        deployment.performance_model_metadata["aggregated"]["selection"]["provenance"]["config"]["systems_paths"]
+        == model.diagnostics()["provenance"]["config"]["systems_paths"]
+    )
+    replay = _replay(prediction)
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_ttft_ms"] == control.metrics["mean_ttft_ms"]
+
+
 def test_predict_preserves_explicit_default_of_ordinary_peer(tmp_path, monkeypatch):
     model = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
@@ -2497,7 +2554,11 @@ def test_predict_preserves_explicit_default_of_ordinary_peer(tmp_path, monkeypat
     assert _replay({"engine": engine, "traffic": raw["traffic"]}).metrics["completed_requests"] == 8
 
 
-def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sequential", [False, True])
+def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch, sequential):
+    from aisim.recommend import _candidate_prediction
+    from aisim.sweeper.search import Sweeper
+
     model = _planner(
         "prefill", kinds=("prefill",), system=_SYSTEM, backend_version="0.32.0", tp=1, pp=1, attention_dp=1
     )
@@ -2517,13 +2578,34 @@ def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch):
     workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
     workers["prefill"]["timing"]["systems_paths"] = [root]
     workers["decode"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": ["default"]})
-    [control] = _planner_run(raw).selected_candidates
+
+    def run():
+        if not sequential:
+            return _planner_run(raw)
+        cfg = CoreRecommendationConfig.model_validate(raw)
+        sweep = recommendation_to_sweeper(cfg)
+        sweep.sweep.parallel_evals = 1
+        sweep.sweep.max_eval_seconds = None
+        return Sweeper(
+            runner_factory=EngineReplayRunnerFactory(),
+            show_progress=False,
+            prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                cfg, sample, spec, adapter_sections={}
+            ),
+        ).run(sweep)
+
+    [control] = run().selected_candidates
+    # Let an erroneous environment-root substitution still construct a model,
+    # so the replay metrics expose its different capacity as well.
+    (Path(root) / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
-    [candidate] = _planner_run(raw).selected_candidates
+    [candidate] = run().selected_candidates
     pred = CorePredictionConfig.model_validate(candidate.prediction_config)
     assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == ["default"]
     tokens = control.config["kv_load_capacity_tokens"]
+    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["systems_paths"] == [default_systems_path()]
     replay = _replay(pred)
+    assert candidate.metrics["request_throughput_rps"] == control.metrics["request_throughput_rps"]
     assert candidate.config["kv_load_capacity_tokens"] == tokens
     assert candidate.config["concurrency"] == control.config["concurrency"] == int(0.005 * (tokens // 392))
     assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
@@ -2532,9 +2614,11 @@ def test_ordinary_decode_load_uses_selected_root(tmp_path, monkeypatch):
     assert _replay(alias).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
-def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path):
+@pytest.mark.parametrize("refresh", ["policy", "fleet"])
+def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path, refresh):
     from aisim.recommend import _candidate_prediction
     from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import perf_database
 
     raw, _ = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
     fitted = _planner(
@@ -2548,9 +2632,11 @@ def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path):
         synthetic_observations=True,
     )
     path = _moved(fitted, tmp_path, "prefill", include_perf_db=False)
-    root = _ordinary_policy(tmp_path, "0.26.0")
+    root = _ordinary_policy(tmp_path, "0.26.0") if refresh == "policy" else _hardware_policy(tmp_path, "0.26.0")
     engine = raw["engine"]
-    engine.update(backend_version="current", context_length=512, systems_paths=[root])
+    engine.update(
+        backend_version="current" if refresh == "policy" else "next", context_length=512, systems_paths=[root]
+    )
     raw["traffic"]["source"]["input_tokens"] = 384
     raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.1}
     raw["traffic"]["stop"]["requests"] = 128
@@ -2572,7 +2658,11 @@ def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path):
     )
     concurrencies = []
     for version in ("0.26.0", "0.32.0"):
-        (Path(root) / "query_versions.yaml").write_text(f"defaults:\n  vllm: {{current: {version}}}\n")
+        if refresh == "policy":
+            (Path(root) / "query_versions.yaml").write_text(f"defaults:\n  vllm: {{current: {version}}}\n")
+        else:
+            _add_fleet_version(root, version)
+            perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
         [candidate] = sweeper.run(recommendation_to_sweeper(cfg)).selected_candidates
         pred = CorePredictionConfig.model_validate(candidate.prediction_config)
         blocks = prediction_to_replay_spec(pred).backend_deployment.decode_engine_args["num_gpu_blocks"]
@@ -2584,17 +2674,31 @@ def test_snapshot_load_refreshes_policy_between_sweeps(tmp_path):
     assert concurrencies[0] > concurrencies[1]
 
 
-@pytest.mark.parametrize("mutate", ["hardware", "policy"])
+@pytest.mark.parametrize("mutate", ["hardware", "policy", "fleet"])
 def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
 
     model = _planner("decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1)
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
     root = _hardware_policy(tmp_path, "0.32.0")
     peer = _ordinary_policy(tmp_path, "0.32.0")
     engine = raw["engine"]
-    engine.update(backend_version="current", systems_paths=[root])
+    engine.update(backend_version="next" if mutate == "fleet" else "current", systems_paths=[root])
     engine["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": [peer]})
+    if mutate == "fleet":
+        # Own only the directory ancestors needed for the new release. Keep
+        # the measured tables linked instead of copying the whole dataset.
+        target, source = Path(peer) / "data", Path(default_systems_path()) / "data"
+        target.unlink()
+        for name in (_SYSTEM, "gemm", "vllm", None):
+            target.mkdir()
+            for entry in source.iterdir():
+                if entry.name != name:
+                    (target / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            if name is not None:
+                target, source = target / name, source / name
+        _add_fleet_version(root, "0.32.0")
     space = _space(raw)
     resolver = ForwardPassEstimatorResolver(space)
     sample = dict(
@@ -2617,12 +2721,57 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate):
     assert resolver.resolve_candidate(sample)["decode"].backend_version == "0.32.0"
     if mutate == "policy":
         (Path(peer) / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.30.0}\n")
+    elif mutate == "fleet":
+        _add_fleet_version(peer, "0.34.0")
+        perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
     else:
         shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", root)
         (Path(root) / "query_versions.yaml").write_text(
             "defaults:\n  vllm: {current: 0.32.0}\noverrides:\n  b200_sxm:\n    vllm: {current: 0.30.0}\n"
         )
         sample["decode_hardware_sku"] = "b200_sxm"
-    expected = "inconsistent backend versions" if mutate == "policy" else "current.*0.30.0.*decode.*0.32.0"
+    expected = "inconsistent backend versions" if mutate in ("policy", "fleet") else "current.*0.30.0.*decode.*0.32.0"
     with pytest.raises(ValueError, match=expected):
         resolver.resolve_candidate(sample)
+    with pytest.raises(ValueError, match=expected):
+        ForwardPassEstimatorResolver(space).resolve_candidate(sample)
+
+
+def test_fixed_peer_rechecks_snapshot_alias_after_sdk_hardware_edit(tmp_path):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    model = _planner(
+        "decode", kinds=("decode",), backend_version="0.32.0", tp=1, pp=1, attention_dp=1, synthetic_observations=True
+    )
+    raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
+    root = _hardware_policy(tmp_path, "0.32.0")
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", root)
+    (Path(root) / "query_versions.yaml").write_text(
+        "defaults:\n  vllm: {current: 0.32.0}\noverrides:\n  b200_sxm:\n    vllm: {current: 0.30.0}\n"
+    )
+    raw["engine"].update(backend_version="current", systems_paths=[root])
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    space = config.search_space
+    resolver = ForwardPassEstimatorResolver(space)
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    result = sweeper.run(config)
+    assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+    [candidate] = result.selected_candidates
+    assert resolver.resolve_candidate(candidate.config)["decode"].backend_version == "0.32.0"
+
+    sample = {**candidate.config, "decode_hardware_sku": "b200_sxm"}
+    expected = "current.*0.30.0.*decode.*0.32.0"
+    with pytest.raises(ValueError, match=expected):
+        resolver.resolve_candidate(sample)
+    space.decode_hardware_sku = "b200_sxm"
+    with pytest.raises(ValueError, match=expected):
+        sweeper.run(config)
+    raw["engine"]["workers"]["decode"]["hardware"] = "b200_sxm"
+    with pytest.raises(ValueError, match=expected):
+        _space(raw)

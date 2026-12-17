@@ -218,7 +218,7 @@ def _pin_estimator_version_aliases(
         # Replay will construct the estimator again for KV sizing. A
         # selected default must stay explicit through that second lookup.
         replay_config = {**resolved, **memory}
-        if resolved.get("systems_paths") and not (config.get("estimator_config") or {}).get("state_snapshot"):
+        if resolved.get("systems_paths"):
             from .sweeper.forward_pass_estimator import selected_systems_paths
 
             replay_config["systems_paths"] = selected_systems_paths(
@@ -1408,14 +1408,14 @@ def _worker_engine_args(
         dataset_pinned = pin_from_environment() is not None
         roots = timing.systems_paths or engine.systems_paths
         explicit_default = any(path.strip().lower() == "default" for path in roots or ())
-        preserve_request = dataset_pinned
+        preserve_request = dataset_pinned or (explicit_default and bool(saved))
         if explicit_default and "AICONFIGURATOR_SYSTEMS_PATH" in os.environ and role in ("prefill", "decode"):
             peer = engine.workers.decode if role == "prefill" else engine.workers.prefill
             if peer is not None and not is_afd_worker(peer) and peer.timing.type == "default":
                 controls = peer.timing.estimator_config
                 if controls is None:
                     controls = engine.estimator_config
-                preserve_request = dataset_pinned or bool(controls and controls.get("state_snapshot"))
+                preserve_request = preserve_request or bool(controls and controls.get("state_snapshot"))
         roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,

@@ -94,15 +94,16 @@ def selected_systems_paths(requested: list[str] | None, selected: list[str]) -> 
     return list(selected)
 
 
-def alias_policy_revision(
-    version: str | None, roots: list[str] | tuple[str, ...]
-) -> tuple[str, tuple[int, ...]] | None:
-    """Keep cached alias results tied to the policy that selected their release."""
+AliasPolicyRevision = tuple[tuple[str, tuple[int, ...]] | None, int]
+
+
+def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...]) -> AliasPolicyRevision | None:
+    """Bind cached aliases to policy edits and explicit measurement-fleet refreshes."""
     if version not in ("current", "previous", "next"):
         return None
-    from aisim_core.sdk.perf_database import _version_policy_revision
+    from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, _version_policy_revision
 
-    return _version_policy_revision(list(roots))
+    return _version_policy_revision(list(roots)), _SYSTEMS_CACHE_GENERATION
 
 
 def resolve_afd_backend_version(

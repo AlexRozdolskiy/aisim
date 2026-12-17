@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
-from .forward_pass_estimator import alias_policy_revision, resolve_systems_paths
+from .forward_pass_estimator import AliasPolicyRevision, alias_policy_revision, resolve_systems_paths
 from .kv_estimate import (
     DEFAULT_MEMORY_FRACTION,
     NoGroupedKVCapacity,
@@ -69,7 +69,7 @@ def _per_rank_capacity_tokens(
     worker_type: str = "aggregated",
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
-    policy_revision: tuple[str, tuple[int, ...]] | None = None,
+    policy_revision: AliasPolicyRevision | None = None,
 ) -> int:
     try:
         tokens = estimate_kv_tokens(

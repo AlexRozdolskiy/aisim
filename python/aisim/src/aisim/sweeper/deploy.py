@@ -194,10 +194,17 @@ def _engine_args_payload(
         ):
             payload.pop(name, None)
     if forward_pass_estimator is not None and sample.get(f"{role}_timing_model") is None:
+        from .forward_pass_estimator import selected_systems_paths
+
+        config = omit_inactive_moe_controls(forward_pass_estimator.config)
+        if config.get("systems_paths"):
+            # Capacity and replay construct the model again. Preserve the
+            # explicit choice, while metadata keeps the concrete provenance.
+            config["systems_paths"] = selected_systems_paths(paths, config["systems_paths"])
         payload["timing_model"] = {
             "type": "external",
             "provider": "aic",
-            "config": omit_inactive_moe_controls(forward_pass_estimator.config),
+            "config": config,
         }
         if memory_fraction_field in payload:
             payload["timing_model"]["config"][memory_fraction_field] = payload[memory_fraction_field]

@@ -218,6 +218,9 @@ versions before the next search. This also applies to explicit roots. To
 keep the current root selection, call
 `perf_database.restore_systems_paths(perf_database.explicit_systems_paths())`
 from `aisim_core.sdk`. Changing `query_versions.yaml` itself triggers a reload.
+The refresh also invalidates cached alias-based estimator and KV-load results.
+Startup checks every configured snapshot role; each candidate rechecks only the
+roles active in its deployment mode, using that candidate's hardware.
 
 Grouped FPM scheduler domains stay attached to each selected topology through
 sampling and deployment. Measured memory requires the recorded token and sequence

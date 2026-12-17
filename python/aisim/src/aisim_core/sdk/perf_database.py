@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 # Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
 _SYSTEMS_PATHS: list[str] | None = None
+# Consumers caching resolved aliases must observe explicit fleet refreshes too.
+_SYSTEMS_CACHE_GENERATION = 0
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
 # factor an element count into ``x * per_token_elements`` with both in range
@@ -147,6 +149,8 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
 
 
 def _drop_systems_caches() -> None:
+    global _SYSTEMS_CACHE_GENERATION
+    _SYSTEMS_CACHE_GENERATION += 1
     _load_system_spec_from_paths.cache_clear()
     # New measurements can change the fleet's next release without a policy edit.
     _derive_fleet_next.cache_clear()

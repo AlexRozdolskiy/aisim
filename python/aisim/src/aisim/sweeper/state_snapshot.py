@@ -728,7 +728,10 @@ def validate_snapshot_aliases(space: SearchSpace, sample: dict[str, Any] | None 
     """Check effective role policies because SDK callers can edit a validated search space."""
     from .deploy import _role_hardware_sku
 
-    for role in _WORKER_TYPES:
+    roles = (
+        _WORKER_TYPES if sample is None else (("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode"))
+    )
+    for role in roles:
         snapshot = space.state_snapshot_role(role)
         if snapshot is None:
             continue
@@ -794,11 +797,10 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     roots=role_roots,
                     role=snapshot.role,
                 )
-            # Fixed and polynomial peers size memory at the validated release.
-            # Ordinary estimators and AFD pools still check their own policies.
-            peers = _active_roles(value) - {snapshot.role for snapshot in snapshots}
-            if any(value.get(f"{role}_timing_model") is None for role in peers):
-                version = current
+            # Keep the alias for revalidation when an SDK caller changes the
+            # hardware or policy. Each snapshot request takes its saved release;
+            # fixed/polynomial peers use that release for capacity only.
+            version = current
         elif current is not None and current != version:
             raise _conflict(owner, "engine.backend_version", current, version)
         value["backend_version"] = version
