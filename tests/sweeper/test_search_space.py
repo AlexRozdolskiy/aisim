@@ -249,6 +249,7 @@ def test_runner_incompatible_backend_is_removed_before_perf_lookup(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         calls.append((deployment_mode, backend))
@@ -287,9 +288,11 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
         config_filter=None,
     ):
+        assert set(role_block_sizes) == set(role_runtime) == {"agg"}
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         candidates = [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
         return [candidate for candidate in candidates if config_filter is None or config_filter(candidate)]
@@ -2391,6 +2394,7 @@ def test_infeasible_mode_is_skipped_while_viable_mode_remains(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         if deployment_mode == "disagg":
@@ -2440,6 +2444,7 @@ def test_backend_without_perf_database_is_dropped(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         if backend == "vllm":

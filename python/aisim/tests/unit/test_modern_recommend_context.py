@@ -152,7 +152,8 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 
     def feasible(shapes, **kwargs):
         seen[kwargs["max_seq_len"]] = True
-        return dict.fromkeys(shapes, 1)
+        # feasible_shape_tokens returns usable capacities above the role limit.
+        return dict.fromkeys(shapes, kwargs["max_seq_len"] + 1)
 
     monkeypatch.setattr(model_hw, "feasible_shape_tokens", feasible)
 
