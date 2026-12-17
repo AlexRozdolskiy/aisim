@@ -101,11 +101,19 @@ def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...
     """Bind cached aliases to policy edits and explicit measurement-fleet refreshes."""
     if version not in ("current", "previous", "next"):
         return None
-    from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, _version_policy_revision
+    from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, VersionPolicyError, _version_policy_revision
 
     # Core tries roots individually, each with its own policy. A higher root
     # may have hardware but no tables, so every candidate policy matters.
-    return tuple(_version_policy_revision([root]) for root in roots), _SYSTEMS_CACHE_GENERATION
+    def revision(root: str) -> tuple[str, tuple[int, ...]] | None:
+        try:
+            return _version_policy_revision([root])
+        except VersionPolicyError:
+            # Native selection reports a broken policy only if it reaches this
+            # root. An empty stamp differs from both a missing and a valid file.
+            return root, ()
+
+    return tuple(revision(root) for root in roots), _SYSTEMS_CACHE_GENERATION
 
 
 def resolve_afd_backend_version(

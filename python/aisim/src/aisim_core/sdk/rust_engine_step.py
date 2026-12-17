@@ -497,7 +497,19 @@ class RustForwardPassPerfModel:
         ensured = _ensure_dataset(config, dataset) if state_snapshot is None else None
         if ensured is not None:
             config = ensured.config
-        model = cls(aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config)))
+        payload = _forward_pass_config_json(config)
+        try:
+            model = cls(aisim_core.RustForwardPassPerfModel.best_available(payload))
+        except ValueError as exc:
+            # Core stops selection on an invalid policy but its PyO3 boundary
+            # flattens the compile error to ValueError. Preserve the SDK input
+            # error so Predict reports malformed YAML as a configuration error.
+            from aisim_core.sdk.perf_database import InvalidVersionPolicyError
+
+            prefix = f"invalid engine config: compile_engine: {InvalidVersionPolicyError.__name__}: "
+            if str(exc).startswith(prefix):
+                raise InvalidVersionPolicyError(str(exc).removeprefix(prefix)) from exc
+            raise
         model.dataset_revisions = {} if ensured is None else ensured.revisions
         return model
 

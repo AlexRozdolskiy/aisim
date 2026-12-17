@@ -2837,12 +2837,12 @@ def synthetic_alias_data(native_dataset, tmp_path, monkeypatch):  # noqa: F811
     return systems
 
 
-@pytest.mark.parametrize("mutate", ["hardware", "policy", "later_policy", "fleet"])
+@pytest.mark.parametrize("mutate", ["hardware", "policy", "later_policy", "unused", "fleet"])
 def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
 
-    if mutate == "later_policy":
+    if mutate in ("later_policy", "unused"):
         request.getfixturevalue("synthetic_alias_data")
     model = _planner(
         "decode",
@@ -2851,7 +2851,7 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
         tp=1,
         pp=1,
         attention_dp=1,
-        synthetic_observations=mutate == "later_policy",
+        synthetic_observations=mutate in ("later_policy", "unused"),
     )
     raw = _planner_request(_moved(model, tmp_path, "decode", include_perf_db=False))
     root = _hardware_policy(tmp_path, "0.32.0")
@@ -2870,10 +2870,12 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
         peer = _ordinary_policy(tmp_path, "0.32.0")
     engine = raw["engine"]
     engine.update(backend_version="next" if mutate == "fleet" else "current", systems_paths=[root])
-    engine["workers"]["prefill"].update(
-        parallelism=deepcopy(_DECODE_SHAPE),
-        timing={"systems_paths": [root, peer] if mutate == "later_policy" else [peer]},
-    )
+    roots = [root, peer] if mutate == "later_policy" else [peer]
+    if mutate == "unused":
+        unused = tmp_path / "unused"
+        unused.mkdir()
+        roots.append(_hardware_policy(unused, "0.32.0"))
+    engine["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing={"systems_paths": roots})
     space = _space(raw)
     resolver = ForwardPassEstimatorResolver(space)
     sample = dict(
@@ -2894,6 +2896,20 @@ def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
         prefill_block_size=_BLOCK,
     )
     assert resolver.resolve_candidate(sample)["decode"].backend_version == "0.32.0"
+    if mutate == "unused":
+        # An unreadable policy only matters if selection reaches that root.
+        policy = Path(roots[-1]) / "query_versions.yaml"
+        policy.unlink()
+        policy.symlink_to(policy.parent / "missing")
+        for check in (resolver, ForwardPassEstimatorResolver(space)):
+            assert check.resolve_candidate(sample)["prefill"].backend_version == "0.32.0"
+        # A cached success must not hide the same error at the selected root.
+        policy = Path(peer) / "query_versions.yaml"
+        policy.unlink()
+        policy.symlink_to(policy.parent / "missing")
+        with pytest.raises(ValueError, match="cannot resolve version policy"):
+            resolver.resolve_candidate(sample)
+        return
     if mutate in ("policy", "later_policy"):
         (Path(peer) / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.30.0}\n")
     elif mutate == "fleet":
