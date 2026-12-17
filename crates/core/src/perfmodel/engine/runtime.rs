@@ -3138,32 +3138,35 @@ impl Engine {
 
     /// Whether a generation op prices with the longest decode request's KV
     /// length ([`RuntimeContext::max_decode_kv`]): a Qwen3.8 target QSA
-    /// decode op with measured indexer rows
-    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv`]),
-    /// at the verify width those rows were measured at
+    /// decode op that reads it at this engine's verify width
+    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv_at`]):
+    /// with measured indexer rows at the width they were measured at
     /// ([`crate::operators::qwen38::indexer_term_measured_at`]: MTP at
-    /// `nextn` 3). Callers carry per-request decode lengths only to such an
+    /// `nextn` 3), or deriving the longest request's cost from its QSA rows
+    /// at every width. Callers carry per-request decode lengths only to such an
     /// engine.
     pub(crate) fn reads_longest_decode_kv(&self) -> bool {
-        fn reads(op: &Op, db: &PerfDatabase) -> bool {
+        fn reads(op: &Op, db: &PerfDatabase, width: u32) -> bool {
             match op {
-                Op::Qwen38Qsa(qsa) => qsa.reads_longest_decode_kv(db),
-                Op::TokenScale(scale) => reads(&scale.op, db),
-                Op::TokenSwitch(switch) => switch.ops().any(|op| reads(op, db)),
+                Op::Qwen38Qsa(qsa) => qsa.reads_longest_decode_kv_at(db, width),
+                Op::TokenScale(scale) => reads(&scale.op, db, width),
+                Op::TokenSwitch(switch) => switch.ops().any(|op| reads(op, db, width)),
                 Op::Overlap(overlap) => overlap
                     .group_a
                     .iter()
                     .chain(&overlap.group_b)
-                    .any(|op| reads(op, db)),
+                    .any(|op| reads(op, db, width)),
                 Op::Fallback(fallback) => std::iter::once(fallback.primary.as_ref())
                     .chain(&fallback.fallback)
-                    .any(|op| reads(op, db)),
+                    .any(|op| reads(op, db, width)),
                 _ => false,
             }
         }
         *self.reads_longest_decode_kv.get_or_init(|| {
-            crate::operators::qwen38::indexer_term_measured_at(self.nextn.saturating_add(1))
-                && self.generation_ops.iter().any(|op| reads(op, &self.db))
+            let width = self.nextn.saturating_add(1);
+            self.generation_ops
+                .iter()
+                .any(|op| reads(op, &self.db, width))
         })
     }
 
@@ -7765,8 +7768,13 @@ pub(crate) mod tests {
 
     /// [`qwen38_qsa_engine`] at MTP depth `nextn` (`None`: plain decode).
     fn qwen38_qsa_engine_at(db: PerfDatabase, nextn: Option<u32>) -> Engine {
+        qwen38_qsa_engine_on("b300_sxm", db, nextn)
+    }
+
+    /// [`qwen38_qsa_engine_at`] on `system`.
+    fn qwen38_qsa_engine_on(system: &str, db: PerfDatabase, nextn: Option<u32>) -> Engine {
         let mut config = fixture_engine_config(nextn);
-        config.system_name = "b300_sxm".into();
+        config.system_name = system.into();
         config.backend = BackendKind::Sglang;
         config.backend_version = Some("0.5.23".into());
         config.parallel.tp_size = 2;
@@ -7898,6 +7906,56 @@ pub(crate) mod tests {
             assert_eq!(engine.longest_decode_kv(&with_lists.scheduled_requests), 0);
             assert_eq!(ms(&engine, &with_lists), op_ms(0), "nextn {nextn:?}");
             assert_eq!(ms(&engine, &without), op_ms(0), "nextn {nextn:?}");
+        }
+    }
+
+    /// B200 has no `qsa_indexer` rows and derives the longest request's cost
+    /// from its QSA rows past the CTA switch, at every verify width: 42 query
+    /// rows price as the op given the longest request, 36 rows (below the
+    /// switch) as the mean.
+    #[test]
+    fn b200_longest_decode_request_reaches_the_qsa_op_at_every_width() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, module_db, qsa};
+        let ms = |engine: &Engine, metrics: &ForwardPassMetrics| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(metrics))
+                .unwrap()
+        };
+        for nextn in [Some(2), Some(3), Some(1), None] {
+            let (_root, db) = module_db("b200_sxm", &DECODE_ROWS);
+            let engine = qwen38_qsa_engine_on("b200_sxm", db, nextn);
+            assert!(engine.reads_longest_decode_kv(), "nextn {nextn:?}");
+            let op_ms = |rows: u32, mean: u32, max_decode_kv| {
+                qsa(false)
+                    .query(
+                        engine.database(),
+                        &RuntimeContext {
+                            batch_size: rows,
+                            num_tokens: rows,
+                            s: mean,
+                            max_decode_kv,
+                            ..RuntimeContext::default()
+                        },
+                    )
+                    .unwrap()
+                    .latency_ms
+            };
+            // 42 rows: 39 at 2048 and 3 at 65536 (mean 6582).
+            let mut lengths = vec![2048_u64; 39];
+            lengths.extend([65536; 3]);
+            let mean = (lengths.iter().sum::<u64>() / 42) as u32;
+            let with_lists = decode_rank_with_lengths(&lengths, true);
+            let without = decode_rank_with_lengths(&lengths, false);
+            assert!(op_ms(42, mean, 65536) > op_ms(42, mean, 0));
+            assert_eq!(ms(&engine, &with_lists), op_ms(42, mean, 65536));
+            assert_eq!(ms(&engine, &without), op_ms(42, mean, 0));
+            // 36 rows, below the switch: the lists change nothing.
+            let mut below = vec![2048_u64; 33];
+            below.extend([65536; 3]);
+            assert_eq!(
+                ms(&engine, &decode_rank_with_lengths(&below, true)),
+                ms(&engine, &decode_rank_with_lengths(&below, false))
+            );
         }
     }
 

@@ -326,13 +326,32 @@ The term remains an approximation in these ways:
 - Between grid points `idx` is piecewise linear. The kernel's 1-CTA-per-row
   step from `4 * SMs` rows (592 on B300) is not modeled.
 
+B200 has no `qsa_indexer` rows. From the switch each of its target decode QSA
+ops adds per layer, at every verify width,
+
+`max(0, qsa(R_switch, L_max) - qsa(R_switch, L_mean))`
+
+with `qsa` the op's own `qsa` rows read at the switch's 37 query rows. This is
+a derivation, not a measurement, and the op reports its price as estimated.
+It rests on the B300 rows, which share B200's SM count: one request at
+`L_long` adds the same time from 40 to 512 query rows, so the term does not
+grow with the batch. The `qsa` rows time every request at one length, and
+their growth with the KV length at the switch stands in for the long request.
+It prices the excess over `L_mean` rather than over `L_rest`, holds the sparse
+attention and projections in that growth, and prices several long requests as
+one. With `qsa_indexer` rows for B200 the measured term above replaces it.
+Against SGLang servers on B200 it leaves the decode step 0 to 6 % short at 42
+to 72 query rows, where the mean alone was 9 to 18 % short
+([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-decode-step-b200/README.md#the-longest-request-term)).
+
 The per-request lengths come from the
 `ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
 without prefill tokens, one entry per query row like the operation-level
 counters: a verify request's `nextn + 1` rows each at its length, one token
 each. Replay's iteration pricing passes them for every decode-only rank when
-the table has the rows and the deployment runs MTP at `nextn` 3; its
-per-phase decode pricing passes only the mean and gets no term. The AgentX step scorer's operation-level query
+the table has the rows and the deployment runs MTP at `nextn` 3, and on B200
+at every verify width; its per-phase decode pricing passes only the mean and
+gets no term. The AgentX step scorer's operation-level query
 (`scripts/e2e_accuracy/agentx_learned.py`) packs a recorded decode step's
 lists the same way.
 

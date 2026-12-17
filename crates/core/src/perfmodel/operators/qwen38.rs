@@ -394,24 +394,47 @@ impl Qwen38QsaOp {
         } else {
             indexer_cta_switch_rows(&db.system)
         };
-        let measured = db
-            .qwen38
-            .query_qsa(self, batch, prefix, x, switch, &|b, p, w| {
-                Ok(self.sol(spec, b, p, w)?.latency_ms)
-            })?;
+        let rows_at = |rows: u32, kv: u32| {
+            db.qwen38
+                .query_qsa(self, rows, prefix, kv, switch, &|b, p, w| {
+                    Ok(self.sol(spec, b, p, w)?.latency_ms)
+                })
+        };
+        let measured = rows_at(batch, x)?;
+        // Past the switch on a deployment of [`LONGEST_REQUEST_FROM_QSA_ROWS`]
+        // the longest request adds what the rows at the switch grow by from
+        // the batch's mean KV length to its longest: a derivation, reported as
+        // estimated.
+        let derived = match switch {
+            Some(switch)
+                if batch >= switch
+                    && ctx.max_decode_kv > x
+                    && self.derives_longest_request_from_qsa_rows(db) =>
+            {
+                match (rows_at(switch, ctx.max_decode_kv)?, rows_at(switch, x)?) {
+                    (Some(longest), Some(mean)) => Some((longest - mean).max(0.0)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         // Without a measured draft cell the MTP draft decode borrows the target
         // decode rows, read at the indexer budget: report it as estimated. Those
         // rows still hold the indexer stage the draft skips, so they price it high.
         let borrowed = db.qwen38.borrows_target_rows(self)?;
-        let source = if borrowed {
+        let source = if borrowed || derived.is_some() {
             Source::Estimated
         } else {
             Source::Silicon
         };
         match measured {
             Some(latency) => {
-                let longest =
-                    self.longest_request_indexer_ms(db, batch, x, ctx.max_decode_kv, switch)?;
+                let longest = match derived {
+                    Some(derived) => derived,
+                    None => {
+                        self.longest_request_indexer_ms(db, batch, x, ctx.max_decode_kv, switch)?
+                    }
+                };
                 Ok(PerformanceResult::new(
                     (latency + longest) * self.scale_factor,
                     source,
@@ -488,16 +511,79 @@ impl Qwen38QsaOp {
     /// Whether [`Self::query`] reads the longest request's KV length
     /// ([`RuntimeContext::max_decode_kv`]) on `db`: a target decode op on a
     /// system with a known indexer CTA switch whose key has `qsa_indexer`
-    /// rows. A table that fails to load reads nothing here; its QSA query
-    /// reports the failure. The engine also requires the measured verify
-    /// width ([`indexer_term_measured_at`]).
+    /// rows, or which derives the longest request's cost from its QSA rows
+    /// ([`LONGEST_REQUEST_FROM_QSA_ROWS`]). A table that fails to load reads
+    /// nothing here; its QSA query reports the failure. For the `qsa_indexer`
+    /// rows the engine also requires the measured verify width
+    /// ([`Self::reads_longest_decode_kv_at`]).
     pub fn reads_longest_decode_kv(&self, db: &PerfDatabase) -> bool {
         !self.is_context
             && self.role == "target"
             && indexer_cta_switch_rows(&db.system).is_some()
-            && db.qwen38.covers_qsa_indexer(self).unwrap_or(false)
+            && (db.qwen38.covers_qsa_indexer(self).unwrap_or(false)
+                || self.derives_longest_request_from_qsa_rows(db))
+    }
+
+    /// [`Self::reads_longest_decode_kv`] at a decode's verify width (query
+    /// rows per request): the `qsa_indexer` rows answer only the width they
+    /// were measured at ([`indexer_term_measured_at`]); the derivation from
+    /// the QSA rows ([`LONGEST_REQUEST_FROM_QSA_ROWS`]) is keyed by query rows
+    /// and answers every width.
+    pub(crate) fn reads_longest_decode_kv_at(&self, db: &PerfDatabase, verify_width: u32) -> bool {
+        self.derives_longest_request_from_qsa_rows(db)
+            || (indexer_term_measured_at(verify_width) && self.reads_longest_decode_kv(db))
+    }
+
+    /// Whether this op derives the longest request's cost past the indexer's
+    /// CTA switch from its QSA rows: a target decode op on a system of
+    /// [`LONGEST_REQUEST_FROM_QSA_ROWS`] whose key has no `qsa_indexer` rows
+    /// (with them the measured longest-request term applies instead).
+    fn derives_longest_request_from_qsa_rows(&self, db: &PerfDatabase) -> bool {
+        !self.is_context
+            && self.role == "target"
+            && LONGEST_REQUEST_FROM_QSA_ROWS.contains(&db.system.as_str())
+            && !db.qwen38.covers_qsa_indexer(self).unwrap_or(false)
     }
 }
+
+/// Systems that have no `qsa_indexer` rows and whose target decode QSA op,
+/// from the indexer's CTA switch ([`indexer_cta_switch_rows`]), adds for the
+/// batch's longest request, per layer, in ms:
+///
+/// `max(0, qsa(R_switch, L_max) - qsa(R_switch, L_mean))`
+///
+/// with `qsa` the op's QSA rows (`query_qsa`), `R_switch` the switch's query
+/// rows, `L_mean` the batch's mean KV length (the `x` the rows are read at)
+/// and `L_max` its longest request's. A derivation, not a measurement,
+/// reported as estimated. Past the switch the score kernel's time follows the
+/// longest request (B300 serving traces, see
+/// [`Qwen38QsaOp::longest_request_indexer_ms`]), and the measured B300
+/// `qsa_indexer` rows show the shape: one request at `L_long` adds the same
+/// time from 40 to 512 query rows (`L_short` 131072, `L_long` 262144: 0.138,
+/// 0.151, 0.147, 0.140 and 0.144 ms at 40, 48, 64, 96 and 128 rows). The QSA
+/// rows time every request at one length, so their growth with the KV length
+/// at the switch stands in for that request, and it is not scaled with the
+/// batch's rows. B300 has the SM count of B200 (the same switch and CTA
+/// layout), and the two systems' QSA rows agree within a few percent where
+/// both are measured.
+///
+/// Approximations: the rows at `R_switch` are read past the switch at the
+/// boundary utilization of the first measured row there (`query_qsa`), and
+/// beyond the rows' longest measured KV length they follow the analytical
+/// scaling; the growth also holds the sparse attention and projections, which
+/// do not depend on the KV length above the indexer budget; the excess is
+/// taken over `L_mean`, not over the other requests' mean as the measured
+/// term does (`L_rest`), which prices it slightly low; several long requests
+/// are priced as one.
+///
+/// - `b200_sxm`: decode-only stretches of one-hour AgentX runs of the
+///   published SGLang image on single B200 GPUs (TP1, FP8 KV cache, HiCache)
+///   and a hold ladder with short contexts on the same image. With long
+///   contexts the step rises by 3.5 ms between 36 and 42 query rows (12 and
+///   14 requests at `nextn` 2); with contexts under 12k tokens by 0.6 ms.
+///   `aisim-data:audit/qwen38-sglang-b200/qwen38-sglang-decode-step-b200/` holds the steps
+///   and the check of this term against them.
+const LONGEST_REQUEST_FROM_QSA_ROWS: [&str; 1] = ["b200_sxm"];
 
 /// Query rows per request in the `qsa_indexer` rows' layout: the long
 /// request's rows at `L_long` (MTP verify at `nextn` 3).
@@ -4276,11 +4362,13 @@ pub(crate) mod tests {
 
     /// Without `qsa_indexer` rows the target decode QSA op prices
     /// bit-identically whatever the longest request, on every system with a
-    /// listed switch and one without, and does not read it.
+    /// listed switch and one without, and does not read it. B200 is left
+    /// out: it derives the longest request's cost from its QSA rows
+    /// ([`LONGEST_REQUEST_FROM_QSA_ROWS`]).
     #[test]
     fn qsa_prices_ignore_the_longest_request_without_indexer_rows() {
         let op = qsa(false);
-        for system in ["h200_sxm", "b200_sxm", "b300_sxm", "gb300", "h100_sxm"] {
+        for system in ["h200_sxm", "b300_sxm", "gb300", "h100_sxm"] {
             let (_root, db) = module_db(system, &DECODE_ROWS);
             assert!(!op.reads_longest_decode_kv(&db));
             for rows in [1, 8, 32, 33, 36, 37, 38, 40, 48, 96, 128, 512] {
@@ -4292,6 +4380,68 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// On B200, without `qsa_indexer` rows, the target decode QSA op adds
+    /// from the CTA switch (37 query rows) what its rows at the switch grow
+    /// by from the batch's mean KV length to its longest, the same at every
+    /// row count and verify width, and reports the price as estimated; below
+    /// the switch, without a longer request, for the MTP draft decode and
+    /// with `qsa_indexer` rows it prices the mean as before.
+    #[test]
+    fn b200_adds_the_longest_request_from_the_qsa_rows_at_the_switch() {
+        let op = qsa(false);
+        let (_root, db) = module_db("b200_sxm", &DECODE_ROWS);
+        let at = |rows, mean, longest| op.query(&db, &decode_ctx(rows, mean, longest)).unwrap();
+        assert!(op.reads_longest_decode_kv(&db));
+        for width in [1, 2, 3, 4, 5] {
+            assert!(op.reads_longest_decode_kv_at(&db, width), "width {width}");
+        }
+        // The rows at the switch from the mean to the longest KV length.
+        let excess = at(37, 65536, 0).latency_ms - at(37, 8396, 0).latency_ms;
+        assert!(excess > 0.0);
+        for rows in [37, 40, 42, 96] {
+            let longest = at(rows, 8396, 65536);
+            let mean = at(rows, 8396, 0);
+            let gap = longest.latency_ms - (mean.latency_ms + excess);
+            assert!(gap.abs() < 1e-12, "{rows}: {gap}");
+            assert_eq!(longest.source, Source::Estimated, "{rows}");
+            // A longest request at or under the mean changes nothing.
+            assert_eq!(at(rows, 8396, 8396), mean, "{rows}");
+            assert_eq!(at(rows, 8396, 2048), mean, "{rows}");
+            assert_eq!(mean.source, Source::Silicon, "{rows}");
+        }
+        // At the switch itself that is the QSA rows read at the longest KV length.
+        let at_switch = at(37, 8396, 65536).latency_ms - at(37, 65536, 0).latency_ms;
+        assert!(at_switch.abs() < 1e-12, "{at_switch}");
+        // Below the switch the 256 CTAs per row follow the mean.
+        for rows in [1, 8, 32, 36] {
+            assert_eq!(at(rows, 8396, 65536), at(rows, 8396, 0), "{rows}");
+        }
+        // The MTP draft decode skips the indexer and the context op has no
+        // decode batch: neither reads the longest request.
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        assert!(!draft.reads_longest_decode_kv(&db));
+        assert!(!draft.reads_longest_decode_kv_at(&db, 3));
+        assert!(!qsa(true).reads_longest_decode_kv(&db));
+        // With `qsa_indexer` rows the measured term applies instead, at the
+        // width it was measured at.
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_indexer_root, indexer) = module_db("b200_sxm", &rows);
+        assert!(op.reads_longest_decode_kv(&indexer));
+        assert!(op.reads_longest_decode_kv_at(&indexer, 4));
+        assert!(!op.reads_longest_decode_kv_at(&indexer, 3));
+        let with_rows = |longest| op.query(&indexer, &decode_ctx(40, 8396, longest)).unwrap();
+        assert_eq!(with_rows(65536).source, Source::Silicon);
+        assert_ne!(with_rows(65536).latency_ms, at(40, 8396, 65536).latency_ms);
+        // Another system without `qsa_indexer` rows keeps the mean.
+        let (_b300_root, b300) = module_db("b300_sxm", &DECODE_ROWS);
+        assert!(!op.reads_longest_decode_kv_at(&b300, 3));
+        assert_eq!(
+            op.query(&b300, &decode_ctx(40, 8396, 65536)).unwrap(),
+            op.query(&b300, &decode_ctx(40, 8396, 0)).unwrap()
+        );
     }
 
     /// The published B300 `qsa_indexer` rows (aisim-data 58c88c64) key the
