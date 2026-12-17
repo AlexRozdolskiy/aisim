@@ -5054,6 +5054,51 @@ def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_dat
     assert any("inconsistent backend versions" in (record.reason or "") for record in result.candidates)
 
 
+@pytest.mark.parametrize("frozen_role", ["prefill", "decode", "both"])
+def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias_data, monkeypatch, frozen_role):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw = _planner_request(None)
+    engine = raw["engine"]
+    engine.update(backend_version="0.32.0", systems_paths=[str(synthetic_alias_data)])
+    for role in ("prefill", "decode"):
+        frozen = frozen_role in (role, "both")
+        engine["workers"][role].update(
+            parallelism={key: value for key, value in _DECODE_SHAPE.items() if key != "preset"},
+            timing=_frozen_role_controls(tmp_path, role) if frozen else {"estimation_mode": "op_level"},
+            kv_cache={
+                "block_size": _BLOCK,
+                "capacity": {"type": "fixed", "blocks": 1024},
+                "bytes_per_token": 2048,
+                "host_offload": {"num_host_blocks": 1024, "scope": "cluster_shared"},
+            },
+        )
+    prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+    spec = prediction_to_replay_spec(prediction)
+    deployment = spec.backend_deployment
+    # Direct ReplaySpec callers can supply unresolved aliases. The standalone
+    # forests have no operation roots, even when the other role has one.
+    for role in ("prefill", "decode"):
+        if frozen_role in (role, "both"):
+            getattr(deployment, f"{role}_engine_args")["timing_model"]["config"]["systems_paths"] = []
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+        for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+            args["timing_model"]["config"]["backend_version"] = "current"
+        aliased = replace(spec, backend_deployment=replace(deployment, backend_version="current"))
+        if frozen_role == "both":
+            assert runner.run(aliased).metrics["completed_requests"] == 8
+        else:
+            with pytest.raises(ValueError, match="cluster_shared.*concrete backend_version"):
+                _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+    finally:
+        runner.close()
+
+
 def test_saved_alias_and_literal_share_host_cache_layout(tmp_path, synthetic_alias_data):
     from aisim.runner import _materialize_engine_role
 

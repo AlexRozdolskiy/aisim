@@ -859,7 +859,7 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
-def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics):
+def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions=None):
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
@@ -871,6 +871,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         raw,
         role,
         memory_diagnostics=memory_diagnostics,
+        shared_versions=shared_versions,
     )
 
 
@@ -914,8 +915,19 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        prefill = _materialize_deployment_role(deployment, spec, raw_prefill, "prefill", memory_diagnostics)
-        decode = _materialize_deployment_role(deployment, spec, raw_decode, "decode", memory_diagnostics)
+        shared_versions = set() if deployment.backend_version in {"current", "previous", "next"} else None
+        prefill = _materialize_deployment_role(
+            deployment, spec, raw_prefill, "prefill", memory_diagnostics, shared_versions
+        )
+        decode = _materialize_deployment_role(
+            deployment, spec, raw_decode, "decode", memory_diagnostics, shared_versions
+        )
+        # Standalone frozen peers can share an alias offline. A forest and a
+        # resolved peer cannot join one pool under two different layout IDs.
+        if shared_versions and len(shared_versions) > 1 and deployment.backend_version in shared_versions:
+            raise ValueError(
+                "cluster_shared host_offload with mixed frozen and resolved roles requires a concrete backend_version"
+            )
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1440,6 +1452,7 @@ def _materialize_engine_role(
     role: str,
     *,
     memory_diagnostics: dict[str, Any] | None = None,
+    shared_versions: set[str] | None = None,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -2072,6 +2085,8 @@ def _materialize_engine_role(
         and host_offload.get("scope") == "cluster_shared"
         and host_offload.get("kv_layout_id") is None
     ):
+        if shared_versions is not None and uses_aic_timing and deployment_backend_version:
+            shared_versions.add(deployment_backend_version)
         rank["native_host_offload"] = {
             **host_offload,
             "kv_layout_id": _kv_layout_id(
