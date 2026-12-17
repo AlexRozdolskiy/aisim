@@ -1391,10 +1391,13 @@ def _worker_engine_args(
         snapshot = snapshot_pinned_controls(saved)
         # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
         # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
-        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
-        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
+        # An explicit default also needs to reach estimator selection intact. Re-expanding its directory
+        # would allow the environment to override the worker's choice.
         dataset_pinned = pin_from_environment() is not None
-        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
+        roots = timing.systems_paths or engine.systems_paths
+        preserve_request = dataset_pinned or any(path.strip().lower() == "default" for path in roots or ())
+        roots_for = request_systems_paths if preserve_request else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1428,11 +1431,11 @@ def _worker_engine_args(
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
+            systems_paths=roots_for(roots, require_directories=not snapshot),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not preserve_request))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.

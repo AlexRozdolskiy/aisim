@@ -724,8 +724,10 @@ def resolve_snapshot_version(
     return saved
 
 
-def validate_snapshot_aliases(space: SearchSpace) -> None:
+def validate_snapshot_aliases(space: SearchSpace, sample: dict[str, Any] | None = None) -> None:
     """Check effective role policies because SDK callers can edit a validated search space."""
+    from .deploy import _role_hardware_sku
+
     for role in _WORKER_TYPES:
         snapshot = space.state_snapshot_role(role)
         if snapshot is None:
@@ -738,7 +740,7 @@ def validate_snapshot_aliases(space: SearchSpace) -> None:
             resolve_snapshot_version(
                 alias,
                 snapshot.identity["backend_version"],
-                system=space.hardware_sku_for(role),
+                system=space.hardware_sku_for(role) if sample is None else _role_hardware_sku(sample, role),
                 backend=backend,
                 roots=controls.get("systems_paths", space.systems_paths),
                 role=role,

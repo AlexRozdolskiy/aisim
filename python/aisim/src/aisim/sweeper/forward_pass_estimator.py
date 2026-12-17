@@ -85,6 +85,17 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
     return tuple(dict.fromkeys(normalize(entry) for entry in entries))
 
 
+def alias_policy_revision(
+    version: str | None, roots: list[str] | tuple[str, ...]
+) -> tuple[str, tuple[int, ...]] | None:
+    """Keep cached alias results tied to the policy that selected their release."""
+    if version not in ("current", "previous", "next"):
+        return None
+    from aisim_core.sdk.perf_database import _version_policy_revision
+
+    return _version_policy_revision(list(roots))
+
+
 def resolve_afd_backend_version(
     backend: str, requested: str | None, systems: tuple[tuple[str, tuple[str, ...]], ...]
 ) -> str:
@@ -165,9 +176,11 @@ class ForwardPassEstimatorResolver:
                 systems.add(
                     (_role_hardware_sku(sample, legacy), resolve_systems_paths(space.systems_paths_for(legacy)))
                 )
-        key = (backend, requested, tuple(sorted(systems)))
+        ordered = tuple(sorted(systems))
+        revisions = tuple(alias_policy_revision(requested, roots) for _, roots in ordered)
+        key = (backend, requested, ordered, revisions)
         if key not in self._afd_versions:
-            self._afd_versions[key] = resolve_afd_backend_version(backend, requested, key[2])
+            self._afd_versions[key] = resolve_afd_backend_version(backend, requested, ordered)
         version = self._afd_versions[key]
         if any(spec.backend_version != version for spec in resolved.values()):
             raise ForwardPassEstimatorResolutionError(
@@ -268,7 +281,8 @@ class ForwardPassEstimatorResolver:
                 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory
 
                 _require_forward_pass_profile_memory(request_payload)
-            cache_key = json.dumps((request_payload, warm_decode, max_model_len), sort_keys=True)
+            revision = alias_policy_revision(request.backend_version, request_payload.get("systems_paths") or [])
+            cache_key = json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True)
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
@@ -364,7 +378,7 @@ class ForwardPassEstimatorResolver:
         # A caller may reuse this resolver after editing the version, role
         # hardware or roots. Validate before substituting saved spellings or
         # reusing a cached estimator.
-        validate_snapshot_aliases(self._search_space)
+        validate_snapshot_aliases(self._search_space, sample)
         roles = ("agg",) if mode == "agg" else ("prefill", "decode")
         roles = tuple(
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})

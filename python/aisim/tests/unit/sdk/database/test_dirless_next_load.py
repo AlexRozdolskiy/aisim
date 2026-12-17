@@ -200,3 +200,48 @@ def test_advertised_next_marks_a_cached_missing_data_candidate(systems_root):
     assert db is not None and db.version == "1.2.0"
     assert getattr(db, "dirless_next_load", False)
     assert EngineHandle.for_database(db, systems_path=systems_root) is not None
+
+
+@pytest.mark.parametrize("admitted", ["0.34.0", "0.32.0"])
+@pytest.mark.parametrize("request_alias", [True, False])
+def test_dirless_load_keeps_admitted_next(tmp_path, admitted, request_alias):
+    root = tmp_path / "systems"
+    root.mkdir()
+    for system in ("gb300", "h200_sxm"):
+        shutil.copy(_REAL_SYSTEMS / f"{system}.yaml", root)
+    (root / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0}\n")
+    # GB300 carries only older data. A fleet without any development drop
+    # advertises current as next, which must survive the cache lookup too.
+    _write_gemm(root, "gb300", "0.30.0")
+    _write_gemm(root, "h200_sxm", admitted)
+    paths = [str(root)]
+    assert pdb.resolve_query_version("gb300", "vllm", "next", systems_paths=paths) == admitted
+    _write_gemm(root, "h200_sxm", "0.36.0")
+
+    db = pdb.get_database("gb300", "vllm", "next" if request_alias else admitted, systems_paths=paths)
+    assert db is not None and db.version == admitted and db.dirless_next_load
+    pdb._derive_fleet_next.cache_clear()
+    assert pdb.resolve_query_version("gb300", "vllm", "next", systems_paths=paths) == "0.36.0"
+
+
+def test_dirless_probe_does_not_admit_next(systems_root):
+    assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root, allow_unlisted_version=True)
+    _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root).version == "1.2.0"
+
+
+def test_dirless_warm_next_reuses_admission(systems_root, monkeypatch):
+    db = pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root)
+    assert db is not None and db.version == "1.1.0" and db.dirless_next_load
+    scan = pdb._scan_fleet_next
+    calls = 0
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(pdb, "_scan_fleet_next", counted)
+    for _ in range(10):
+        assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root) is db
+    assert calls == 0

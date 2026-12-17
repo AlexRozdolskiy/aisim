@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import traceback
-from collections import UserDict, defaultdict
+from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from stat import S_ISLNK, S_ISREG
+from threading import Lock
 from typing import ClassVar, Optional
 
 import yaml
@@ -424,8 +425,9 @@ def _version_slots(
         override_systems = frozenset(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
-        derive = _derive_fleet_next if cache_next else _scan_fleet_next
-        nxt = derive(tuple(systems_paths), backend, slots["current"], override_systems, policy=policy)
+        nxt = _derive_fleet_next(
+            tuple(systems_paths), backend, slots["current"], override_systems, policy=policy, cache_next=cache_next
+        )
         # next is the in-development version. When no version newer than
         # current has data anywhere on the fleet, there is nothing in
         # development and next resolves to current (query_versions.yaml).
@@ -437,9 +439,7 @@ def _scan_fleet_next(
     systems_paths: tuple[str, ...],
     backend: str,
     current: str,
-    exclude_systems: frozenset[str] = frozenset(),
-    *,
-    policy: tuple[str, tuple[int, ...]],
+    exclude_systems: frozenset[str],
 ) -> str | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
@@ -474,7 +474,49 @@ def _scan_fleet_next(
     return max(candidates, key=_version_sort_tuple) if candidates else None
 
 
-_derive_fleet_next = functools.lru_cache(maxsize=256)(_scan_fleet_next)
+class _FleetNextCache:
+    """Explicit next requests pin a release. Backward-fill probes only read existing pins."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._entries: OrderedDict[tuple, str | None] = OrderedDict()
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries = OrderedDict()
+
+    def __call__(
+        self,
+        systems_paths: tuple[str, ...],
+        backend: str,
+        current: str,
+        exclude_systems: frozenset[str] = frozenset(),
+        *,
+        policy: tuple[str, tuple[int, ...]],
+        cache_next: bool = True,
+    ) -> str | None:
+        key = (systems_paths, backend, current, exclude_systems, policy)
+        with self._lock:
+            entries = self._entries
+            if key in entries:  # A cached None means next is current.
+                entries.move_to_end(key)
+                return entries[key]
+
+        # Scan outside the lock. Reuse a concurrent admission, and never
+        # repopulate a cleared cache with an in-flight scan.
+        value = _scan_fleet_next(systems_paths, backend, current, exclude_systems)
+        with self._lock:
+            if entries is not self._entries:
+                return value
+            if not cache_next:
+                return entries.get(key, value)
+            admitted = entries.setdefault(key, value)
+            if len(entries) > 256:
+                entries.popitem(last=False)
+            return admitted
+
+
+_derive_fleet_next = _FleetNextCache()
 
 
 def resolve_query_version(

@@ -14,7 +14,7 @@ from copy import deepcopy
 from functools import cache
 from typing import Any
 
-from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
+from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY, _is_default_systems_roots
 
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
@@ -1155,7 +1155,15 @@ def _candidate_prediction(
                 if configured:
                     timing["systems_paths"] = list(request_systems_paths(configured))
             elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
-                timing["systems_paths"] = list(resolved["systems_paths"])
+                # Keep a selected explicit default distinct from an expansion of
+                # unset roots, which Predict may replace with the environment.
+                requested = (raw_worker.get("timing") or {}).get("systems_paths") or source.engine.systems_paths
+                selected = resolved["systems_paths"]
+                if any(path.strip().lower() == "default" for path in requested or ()) and _is_default_systems_roots(
+                    selected
+                ):
+                    selected = ["default"]
+                timing["systems_paths"] = list(selected)
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
             timing["transfer_policy"] = list(policy) if policy is not None else None

@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
-from .forward_pass_estimator import resolve_systems_paths
+from .forward_pass_estimator import alias_policy_revision, resolve_systems_paths
 from .kv_estimate import (
     DEFAULT_MEMORY_FRACTION,
     NoGroupedKVCapacity,
@@ -69,6 +69,7 @@ def _per_rank_capacity_tokens(
     worker_type: str = "aggregated",
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
+    policy_revision: tuple[str, tuple[int, ...]] | None = None,
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -102,6 +103,17 @@ def _per_rank_capacity_tokens(
     return tokens
 
 
+def _load_roots(sample: dict[str, Any], role: str, resolved: dict[str, Any]) -> tuple[str, ...]:
+    roots = resolved.get("systems_paths")
+    if not roots and resolved.get("systems_path"):
+        roots = [resolved["systems_path"]]
+    # An estimator pins a concrete directory. Re-expansion can exchange an
+    # explicit default for an unrelated environment root.
+    if roots and (sample.get("forward_pass_estimators") or {}).get(role):
+        return tuple(roots)
+    return resolve_systems_paths(roots or sample_systems_paths(sample, role))
+
+
 def _role_capacity_tokens(
     sample: dict[str, Any],
     *,
@@ -131,11 +143,8 @@ def _role_capacity_tokens(
                     raise ValueError(f"{role} external AIC timing config must be a mapping")
             else:
                 resolved = {}
-        roots = resolved.get("systems_paths")
-        if not roots and resolved.get("systems_path"):
-            roots = [resolved["systems_path"]]
-        if not roots:
-            roots = sample_systems_paths(sample, role)
+        paths = _load_roots(sample, role, resolved)
+        version = sample_capacity_version(sample, role, resolved.get("backend_version") or backend_version, peer_config)
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))
@@ -157,10 +166,9 @@ def _role_capacity_tokens(
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
             hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
             backend=str(resolved.get("backend", sample["backend"])),
-            backend_version=sample_capacity_version(
-                sample, role, resolved.get("backend_version") or backend_version, peer_config
-            ),
-            systems_paths=resolve_systems_paths(roots),
+            backend_version=version,
+            systems_paths=paths,
+            policy_revision=alias_policy_revision(version, paths),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(
@@ -230,9 +238,6 @@ def _role_grouped_budget(
         return None
     if sample.get(f"{role}_num_gpu_blocks") is not None:
         raise ValueError("grouped FPM cache requires replay without fixed scalar blocks")
-    roots = resolved.get("systems_paths")
-    if not roots and resolved.get("systems_path"):
-        roots = [resolved["systems_path"]]
     controls = {
         name: resolved.get(name, sample.get(name))
         for name in ENGINE_MODEL_CONTROL_FIELDS
@@ -258,7 +263,7 @@ def _role_grouped_budget(
                 if sample.get(f"{role}_gpu_memory_utilization") is not None
                 else DEFAULT_MEMORY_FRACTION
             ),
-            systems_paths=list(resolve_systems_paths(roots or sample_systems_paths(sample, role))),
+            systems_paths=list(_load_roots(sample, role, resolved)),
             model_controls=controls,
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
         )
