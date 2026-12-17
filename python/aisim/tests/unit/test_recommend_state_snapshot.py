@@ -1150,6 +1150,41 @@ def test_predict_transfer_rejects_conflicting_snapshot_releases(tmp_path):
         prediction_to_replay_spec(prediction)
 
 
+@pytest.mark.parametrize("source", ["set", "edited"])
+def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
+    from aisim.sweeper.search import Sweeper
+
+    fitted = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
+    path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
+    hardware = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
+    fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    if source == "set":
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
+            SearchSpace(
+                model_name=_MODEL,
+                hardware_sku=_SYSTEM,
+                deployment_mode={"disagg"},
+                backend=["vllm"],
+                backend_version="current",
+                systems_paths=[hardware],
+                prefill_timing_model=fixed,
+                role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(path)}}}},
+            )
+        return
+
+    raw = _planner_request(path)
+    raw["engine"].update(backend_version="0.30.0", systems_paths=[hardware])
+    raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    for request in ("current", {"vllm": "current"}):
+        config.search_space.backend_version = request
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
+            sweeper.run(config)
+    config.search_space.backend_version = "previous"
+    assert sweeper.run(config).counts.feasible == 1
+
+
 def test_unknown_snapshot_hardware_uses_sdk_field_validation(tmp_path):
     fitted = _planner("decode", kinds=("decode",), backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     path = _moved(fitted, tmp_path, "decode", include_perf_db=False)

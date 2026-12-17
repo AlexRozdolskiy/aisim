@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -33,9 +33,13 @@ from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY as UNKNOWN
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, SystemsPath, SystemsRoot, is_active_engine_model_control
 from ..config.engine import MtpDepthSearch
 
+if TYPE_CHECKING:
+    from .config import SearchSpace
+
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _VERSION_ALIASES = ("current", "previous", "next")
+_DEPLOYMENT_MODES = TypeAdapter(list[str])
 _HARDWARE_SKU = TypeAdapter(str)
 _SYSTEMS_PATH = TypeAdapter(SystemsPath)
 _SYSTEMS_ROOTS = TypeAdapter(list[SystemsRoot])
@@ -168,8 +172,8 @@ class SnapshotRole:
 
     def saved_spellings(self, request: dict[str, Any]) -> dict[str, Any]:
         result = spell_as_saved(self.identity, request)
-        # _pin_engine_identity validated this alias. Only the other estimator
-        # still needs to resolve it independently.
+        # The sweep validated this alias against the requested policy.
+        # Other estimators still resolve it independently.
         if request.get("backend_version") in _VERSION_ALIASES:
             result["backend_version"] = self.identity["backend_version"]
         return result
@@ -388,9 +392,8 @@ def _conflict(snapshot: SnapshotRole, setting: str, value: Any, saved: Any) -> V
     )
 
 
-def _modes(value: dict[str, Any]) -> list[Any]:
-    modes = value.get("deployment_mode", ["disagg", "agg"])
-    return list(modes) if isinstance(modes, (list, tuple)) else [modes]
+def _modes(value: dict[str, Any]) -> list[str]:
+    return value.get("deployment_mode", ["disagg", "agg"])
 
 
 def _active_roles(value: dict[str, Any]) -> set[str]:
@@ -417,6 +420,12 @@ def derive_snapshot_roles(value: dict[str, Any]) -> dict[str, Any]:
 
     reject_engine_wide_snapshot(value)
     controls = value.get("role_estimator_controls") or {}
+    if not any(state_snapshot_reference(settings) is not None for settings in controls.values()):
+        return value
+    # Match SearchSpace's list coercion before deciding which snapshots to
+    # pin. Keep the normalized list for one-shot iterables too.
+    if "deployment_mode" in value:
+        value["deployment_mode"] = _DEPLOYMENT_MODES.validate_python(value["deployment_mode"])
     active = _active_roles(value)
     snapshots: dict[str, SnapshotRole] = {}
     for role, settings in controls.items():
@@ -711,6 +720,27 @@ def resolve_snapshot_version(
             f"but the {role} snapshot records {saved!r}"
         )
     return saved
+
+
+def validate_snapshot_aliases(space: SearchSpace) -> None:
+    """Recheck aliases once per sweep because SDK callers can edit a validated search space."""
+    for role in _WORKER_TYPES:
+        snapshot = space.state_snapshot_role(role)
+        if snapshot is None:
+            continue
+        backend = snapshot.identity["backend"]
+        alias = space.requested_backend_version(backend)
+        if alias in _VERSION_ALIASES:
+            # systems_paths_for may return the packed data instead of the requested policy.
+            controls = space.role_estimator_controls[role]
+            resolve_snapshot_version(
+                alias,
+                snapshot.identity["backend_version"],
+                system=space.hardware_sku_for(role),
+                backend=backend,
+                roots=controls.get("systems_paths", space.systems_paths),
+                role=role,
+            )
 
 
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:

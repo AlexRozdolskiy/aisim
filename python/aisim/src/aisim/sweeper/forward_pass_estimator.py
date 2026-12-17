@@ -128,6 +128,9 @@ class ForwardPassEstimatorResolver:
     """
 
     def __init__(self, search_space: SearchSpace) -> None:
+        from .state_snapshot import validate_snapshot_aliases
+
+        validate_snapshot_aliases(search_space)
         self._search_space = search_space
         self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple, str] = {}
