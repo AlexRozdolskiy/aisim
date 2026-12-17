@@ -39,6 +39,7 @@ from collector.fpm_forward.planner import (
     backend_identity_columns,
     build_collection_plan,
 )
+from collector.fpm_forward.runner import RUNTIME_ENV_FILENAME, _render_cell
 from collector.fpm_forward.topology import enumerate_fpm_topologies
 from collector.fpm_forward.types import ParallelTopology
 
@@ -2586,6 +2587,74 @@ def test_model_config_content_changes_the_frozen_plan_hash(monkeypatch, tmp_path
     assert first_plan.capability.model_config.sha256 != second_plan.capability.model_config.sha256
     assert first_plan.sha256 != second_plan.sha256
     assert first_plan.sha256 == same_content_plan.sha256
+
+
+@pytest.mark.parametrize(
+    ("backend", "is_moe", "declaration", "expected"),
+    [
+        ("vllm", True, None, "sharegpt_chain"),
+        ("vllm", True, "extra_env", "random"),
+        ("vllm", True, "worker_extra_pod_spec", "random"),
+        ("vllm", False, None, None),
+        ("sglang", True, None, "''"),
+    ],
+)
+def test_prefill_content_default(monkeypatch, tmp_path, backend, is_moe, declaration, expected):
+    config_path = tmp_path / "config.json"
+    config = _unknown_fp8_moe_config()
+    if not is_moe:
+        del config["n_routed_experts"]
+    config_path.write_text(json.dumps(config))
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("memory estimate intentionally unavailable")
+
+    monkeypatch.setattr(
+        "collector.fpm_forward.memory_admission.KVCacheEstimator.from_request",
+        unavailable,
+    )
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    entries = [{"name": name, "value": "random"}]
+    overrides = {}
+    if declaration == "extra_env":
+        overrides = {"K8sConfig": {"extra_env": entries}}
+    elif declaration == "worker_extra_pod_spec":
+        overrides = {"K8sConfig": {"worker_extra_pod_spec": {"mainContainer": {"env": entries}}}}
+    elif backend == "sglang":
+        overrides = {"K8sConfig": {"k8s_image": "lmsysorg/sglang:v0.5.23"}}
+    common = {
+        "backend": backend,
+        "model_path": "test-org/runtime-only-model",
+        "model_architecture": "NewMoeDsaForCausalLM",
+        "system": "b200_sxm",
+        "selected_ops": {"attention_context", "attention_generation"},
+        "options": FPMCollectionOptions.from_args(_args(backend=backend, fpm_prefill_cudagraph_policy="runtime")),
+        "model_config_path": str(config_path),
+        "generator_overrides": overrides,
+        "collector_config": (
+            {"aic_database_version": "0.5.23", "runtime_backend_version": "0.5.23"}
+            if backend == "sglang"
+            else {"aic_database_version": "0.27.0"}
+        ),
+    }
+    plan = build_collection_plan(**common)
+
+    assert plan.capability.is_moe is is_moe
+    default_content = "sharegpt_chain" if expected == "sharegpt_chain" else None
+    assert plan.to_dict()["options"].get("default_prefill_content") == default_content
+    _render_cell(plan, plan.cells[0], tmp_path, overrides)
+    startup = expected if backend == "vllm" and declaration != "worker_extra_pod_spec" else None
+    for filename, content in ((RUNTIME_ENV_FILENAME, startup), ("run.sh", expected)):
+        exports = (tmp_path / filename).read_text().splitlines()
+        assert [line for line in exports if line.startswith(f"export {name}=")] == (
+            [] if content is None else [f"export {name}={content}"]
+        )
+
+    # Rebuild with the same inputs and the previous default to isolate its effect on plan identity.
+    monkeypatch.setattr(FPMCollectionOptions, "resolve_prefill_content", lambda self, **kwargs: self)
+    previous = build_collection_plan(**common)
+    assert "default_prefill_content" not in previous.to_dict()["options"]
+    assert (plan.sha256 != previous.sha256) is (default_content is not None)
 
 
 def test_unregistered_dense_model_keeps_gqa_bootstrap_template(tmp_path):

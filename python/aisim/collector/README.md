@@ -342,6 +342,31 @@ plan or checkpoint to bypass the mismatch.
 attempt ID, timestamps, final status, and partial phase timings for failed
 attempts; a no-op resume writes no historical attempts.
 
+### Prompt content
+
+`DYN_BENCH_PREFILL_CONTENT` selects prompts for Dynamo's standard vLLM
+benchmark and the SGLang launcher. Seeded random token IDs can distribute
+tokens across experts differently from text. Dedicated producers supply
+their own prompts. GLM-5.3-Flash uses a fixed seeded token stream, and
+DeepSeek V4.1 uses a fixed text corpus.
+
+| Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | SGLang |
+|---|---|---|
+| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
+| Empty string | Seeded token IDs. | Same as unset. |
+| `random` | Seeded token IDs for any model. | Seeded token IDs for dense models. Rejected for MoE models. |
+| `sharegpt` | A window of token IDs from the dataset. | Rejected. |
+| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. |
+
+The collector records the vLLM MoE default as `default_prefill_content` in
+the plan options. This field changes the plan hash. Explicit deployment
+values take precedence and are already part of the plan identity. If you
+rebuild an older vLLM MoE plan without an explicit setting, the new hash
+prevents `--resume` from using its checkpoint. Collect in a fresh directory.
+Repeatability runs that load the original plan keep its prompt settings.
+
+[dynamo-bench-content]: https://github.com/ai-dynamo/dynamo/blob/b20fe6fe94021b854597965c7305931175e8f482/components/src/dynamo/vllm/instrumented_scheduler.py
+
 ### SGLang cells
 
 `--backend sglang`, on either route, collects cells from SGLang itself: the
@@ -988,18 +1013,9 @@ token of the launcher's choosing. This was added on 2026-11-30 and has run
 in the unit tests only; every MoE cell named in this file sent an id of the
 launcher's choosing as that token.
 
-`DYN_BENCH_PREFILL_CONTENT` chooses the content of a cell:
-
-| Value | Content |
-|---|---|
-| unset or empty | Dataset text for a model with expert layers, seeded token ids for any other model. |
-| `random` | Seeded token ids. The launcher refuses this value for a model with expert layers. |
-| `sharegpt_chain` | Dataset text for any model. Set it to collect a dense model with text, for example to try the text path on a small model. |
-
-Any other value is refused, `sharegpt` and another spelling of the two words
-included. A cell whose `K8sConfig.extra_env` sets a refused value, or sets
-`random` in the plan of an MoE model, is refused when it is rendered, before a
-pod is scheduled. The launcher makes the same test in the pod and exits with
+The collector validates the [prompt content](#prompt-content) when it renders
+an SGLang cell. Accepted values are case-sensitive. The launcher makes the
+same test in the pod and exits with
 status 64. Only that test catches `random` for a model that the plan does not
 take for an MoE model and the launcher does: the launcher counts a truthy
 value of any of six expert keys of the model config (`EXPERT_KEYS` in

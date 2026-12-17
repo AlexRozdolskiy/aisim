@@ -51,6 +51,7 @@ from aisim.fpm_contract import (
 )
 
 from .config import (
+    PREFILL_CONTENT_ENV,
     archive_generator_overrides,
     bind_generator_environment,
     resolve_archived_generator_overrides,
@@ -1748,6 +1749,10 @@ def _cell_generator_overrides(
         if existing is not None and existing != item:
             raise ValueError(f"conflicting FPM environment value for {name}")
         resolved_env[name] = copy.deepcopy(item)
+    # A deployment input or the backend policy wins over the plan's default content.
+    default_content = getattr(plan.options, "default_prefill_content", None)
+    if default_content is not None and PREFILL_CONTENT_ENV not in resolved_env:
+        resolved_env[PREFILL_CONTENT_ENV] = {"name": PREFILL_CONTENT_ENV, "value": default_content}
     # Only the frozen plan decides the power window; Dynamo would otherwise read
     # DYN_BENCHMARK_POWER_WINDOW_S as the flag.
     if {POWER_WINDOW_ENV, POWER_WINDOW_REQUIRED_ENV} & set(resolved_env):

@@ -212,14 +212,15 @@ def _prepare_collection(
     framework_version: str = "0.27.0",
     *,
     declared_memory: bool = False,
+    moe: bool = False,
 ) -> tuple[SupportRequest, Path]:
     source = tmp_path / "config.json"
     _write(
         source,
         {
             "_name_or_path": "example/runtime-memory-test",
-            "architectures": ["LlamaForCausalLM"],
-            "model_type": "llama",
+            "architectures": ["MixtralForCausalLM" if moe else "LlamaForCausalLM"],
+            "model_type": "mixtral" if moe else "llama",
             "hidden_size": 16,
             "intermediate_size": 32,
             "num_hidden_layers": 2,
@@ -229,6 +230,7 @@ def _prepare_collection(
             "vocab_size": 64,
             "max_position_embeddings": 128,
             "torch_dtype": "bfloat16",
+            **({"num_local_experts": 4, "num_experts_per_tok": 2} if moe else {}),
         },
     )
     # Keep checkpoint metadata independently available after the onboarding
@@ -461,15 +463,28 @@ def test_public_finalize_binds_reviewed_collection_options(
         assert SupportRequest.from_yaml(target / "request.yaml").collection.max_prefill_cudagraph_size == 64
 
 
-@pytest.mark.parametrize("tamper", [None, "image", "mounts", "executor", "worker"])
-def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, monkeypatch, capsys, tamper):
+@pytest.mark.parametrize(
+    ("tamper", "model"),
+    [
+        (None, "dense"),
+        ("image", "dense"),
+        ("mounts", "dense"),
+        ("executor", "dense"),
+        ("worker", "dense"),
+        (None, "moe"),
+        (None, "legacy_moe"),
+        ("prefill_inputs", "moe"),
+    ],
+)
+def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, monkeypatch, capsys, tamper, model):
     """Real CLI, Slurm campaign and finalizer; only cluster/runtime output is synthetic."""
     from collector.fpm_forward import runner
+    from collector.fpm_forward.config import FPMCollectionOptions
     from collector.fpm_forward.runtime import fpm_memory_observer as observer
 
     from .collector.test_fpm_cpu_affinity import _snapshot as cpu_snapshot
 
-    request, root = _prepare_collection(tmp_path)
+    request, root = _prepare_collection(tmp_path, moe=model != "dense")
     image = "registry.example/fpm@sha256:" + "a" * 64
     commands = []
 
@@ -545,18 +560,27 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
         "/models:/models",
         "--execute",
     ]
-    assert cli.main([*command, "--smoke"]) == 0
-    smoke = json.loads((root / "fpm-readiness.json").read_text())
-    assert smoke["ready_for_full_collection"]
-    assert {item["cell"]["workload_kind"] for item in smoke["selected_cells"]} == {"prefill", "decode"}
-    assert cli.main(command) == 0
+    with monkeypatch.context() as patch:
+        if model == "legacy_moe":
+            patch.setattr(FPMCollectionOptions, "resolve_prefill_content", lambda self, **kwargs: self)
+        assert cli.main([*command, "--smoke"]) == 0
+        smoke = json.loads((root / "fpm-readiness.json").read_text())
+        assert smoke["ready_for_full_collection"]
+        assert {item["cell"]["workload_kind"] for item in smoke["selected_cells"]} == {"prefill", "decode"}
+        assert cli.main(command) == 0
     collection_path = next(root.glob("fpm-artifacts/*/collection-plan.json"))
     payload = json.loads(collection_path.read_text())
+    assert payload["options"].get("default_prefill_content") == ("sharegpt_chain" if model == "moe" else None)
     assert payload["options"]["executor"] == "slurm"
     assert payload["options"]["slurm_container_image"] == image
     assert payload["options"]["slurm_container_mounts"] == ["/cache:/cache", "/models:/models"]
     if tamper == "worker":
         next(root.glob("fpm-artifacts/*/cells/*/raw/node0000/fpm-memory-worker*.json")).unlink()
+    elif tamper == "prefill_inputs":
+        overrides_path = collection_path.with_name("generator-overrides.json")
+        overrides = json.loads(overrides_path.read_text())
+        overrides["K8sConfig"]["extra_env"].append({"name": "DYN_BENCH_PREFILL_CONTENT", "value": "random"})
+        _write(overrides_path, overrides)
     elif tamper is not None:
         key, value = {
             "image": ("slurm_container_image", "changed-image"),
@@ -587,7 +611,10 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
     assert _snapshot(root) == before
     assert commands == calls  # Finalization never starts or reconnects to the executor.
     if tamper:
-        diagnostic = "worker rank evidence is incomplete" if tamper == "worker" else "SHA-256"
+        diagnostic = {
+            "worker": "worker rank evidence is incomplete",
+            "prefill_inputs": "archived deployment inputs differ from the source plan",
+        }.get(tamper, "SHA-256")
         assert diagnostic in capsys.readouterr().err
         assert not target.exists()
     else:

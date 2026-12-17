@@ -1413,7 +1413,8 @@ def build_collection_plan(
         )
     # Freeze resolved warm-up defaults as well as explicit deployment inputs;
     # changing the default must not resume a campaign under its old plan hash.
-    generator_config_sha256 = _canonical_hash(semantic_generator_overrides(generator_overrides or {}))
+    generator_config = semantic_generator_overrides(generator_overrides or {})
+    generator_config_sha256 = _canonical_hash(generator_config)
     capability = resolve_model_capability(
         backend=backend,
         model_path=model_path,
@@ -1432,6 +1433,9 @@ def build_collection_plan(
     if capability.template_id == GENERIC_RUNTIME_TEMPLATE_ID:
         _require_real_prefix_seeding(capability, generator_overrides)
     options = options.resolve_model_execution(capability.architecture)
+    options = options.resolve_prefill_content(
+        backend=backend, is_moe=capability.is_moe, generator_overrides=generator_config
+    )
     execution = execution_identity(
         capability.model_config.payload,
         decoder_replay=options.decoder_replay,
