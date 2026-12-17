@@ -343,6 +343,9 @@ one. With `qsa_indexer` rows for B200 the measured term above replaces it.
 Against SGLang servers on B200 it leaves the decode step 0 to 6 % short at 42
 to 72 query rows, where the mean alone was 9 to 18 % short
 ([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-decode-step-b200/README.md#the-longest-request-term)).
+A kernel profile of held requests on B200 shows one kernel carrying the step
+(0.29 ms per decode step at 36 query rows with one 162k-token request, 2.57 ms
+at 42), and a hold ladder at `nextn` 3 is priced within 6 %.
 
 The per-request lengths come from the
 `ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
@@ -1101,6 +1104,56 @@ has a pool model fitted to four B200 server logs (within 0.5 %, and within
 ### Limits
 
 - Text only; the vision tower contributes memory, not timing.
+- Replay bounds prefix reuse by KV tokens. An SGLang server can reuse a prefix
+  only where it still holds a recurrent-state checkpoint, and its state pool
+  can fill before its KV pool does. On B200 runs that cap
+  `--max-running-requests` below the concurrency with a 192-slot state pool,
+  no host cache and SGLang's default checkpoint settings, the server's cache
+  hit rate was 4.2 to 8.1 points below replay's prefix reuse, which put
+  replay up to 28 % too high on p90 interactivity and up to 3.2 times too low
+  on p90 TTFT. The same configs with
+  `--hybrid-cache-checkpoints-level 2 --mamba-track-interval 262144 --strip-thinking-cache`
+  or with a host cache are within 0.9 points of replay's reuse, and replay is
+  within 2 % of the flagged runs on interactivity and throughput
+  ([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-prefix-reuse-b200/README.md)).
+  Replay's results therefore stand for a server that sets these flags or has
+  a host cache. With a host cache and the default settings the server still
+  drops a conversation's checkpoints after 7 to 11 minutes (GPU and host
+  state slots over the rate it writes them), and a request that returns
+  later reads nothing from the cache; replay keeps most of that prefix. A
+  conversation whose cache hit falls behind the end of its previous prompt
+  stays behind on such a server in about 84 % of its next requests, until
+  one prefills a full `--chunked-prefill-size` chunk (replay: 14 %), which
+  costs 180 to 290 prefilled tokens per request. The flags above recover the
+  first and halve the second; on two measured pairs with a host cache and 20
+  and 24 running requests they raised p90 interactivity by 0.8 % and 2.7 %.
+  A smaller `--max-mamba-cache-size` shortens that time: with 160 slots and
+  a 150 or 200 GB host cache the pools held 4.2 to 4.9 minutes of
+  checkpoints, under the AgentX client's 300 s idle cap; the server's hit
+  rate was 4.1 to 5.2 points below replay's reuse and replay was 25 to 42 %
+  too high on p90 interactivity. The evidence has two fitted lines that
+  give this time for a config from replay's request rate and KV pool before
+  it is run; replay does not apply them.
+  The
+  native
+  [`sglang.mamba_cache`](../../replay/engine/kv-cache.md#native-sglang-mamba-checkpoints)
+  state pool does not cover speculative decoding or HiCache.
+- On B200 TP1 the decode step is priced within 6 % of SGLang servers up to 8
+  running requests and, with the derived
+  [longest-request term](#qsa-indexer-cta-switch-and-the-longest-request),
+  within 8 % from 14 to 24 at `nextn` 2. Not priced: a batch runs on the CUDA
+  graph of the next captured batch size, and at `nextn` 2 the step from 10 to
+  12 requests is about 0.9 ms larger than its neighbours
+  ([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-decode-step-b200/README.md)).
+  Replay's p90 interactivity was 7 to 9 % too high on one-hour AgentX runs
+  with 12 to 24 running requests and 10 % on the published concurrency-24
+  point, and from 3 % under to 11 % over on twelve later runs with 12 to 32
+  running requests; read it as up to 11 % too high from 12 running requests.
+  Most of
+  that is prefix reuse, not the step: those servers prefilled about a fifth
+  more uncached tokens per request than replay, and with replay's reuse set
+  to the server's it was within 4 %
+  ([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-prefix-reuse-b200/README.md#host-cache-runs-at-12-to-24-running-requests)).
 - `--qsa-indexer-dtype` is not expressible: AISim models the BF16 indexer.
   The deployment overrides above are config fields, not yet canonical
   configuration fields.
