@@ -271,6 +271,13 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
+    if capacity_systems_path is None and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        # The worker has no estimator to select its hardware. Honor the same
+        # SDK and environment roots as alias validation, without re-expanding
+        # an explicit default path that the caller already resolved.
+        capacity_systems_path = list(resolve_systems_paths(None))
     if timing_system_roots and canonical_result is None:
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 

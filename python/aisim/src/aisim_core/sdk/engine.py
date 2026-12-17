@@ -351,7 +351,9 @@ def _literal_backend_version(
         return str(resolved)
     from aisim_core.sdk import perf_database
 
-    slots = perf_database.get_version_slots(system, backend, systems_paths=systems_path)
+    # Only check whether a policy applies. resolve_query_version handles next
+    # when the caller actually requests it.
+    slots = perf_database.get_version_slots(system, backend, systems_paths=systems_path, include_next=False)
     if slots is None:
         return (
             backend_version

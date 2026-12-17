@@ -1205,6 +1205,47 @@ def test_gemma_transfer_uses_role_hardware(tmp_path, kv_dtype, expected, slot):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("empty_cache", [False, True])
+def test_companion_capacity_uses_environment_root(tmp_path, monkeypatch, timing, empty_cache):
+    if empty_cache:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    spec = hardware / f"{_SYSTEM}.yaml"
+    data = yaml.safe_load(spec.read_text())
+    data["gpu"]["mem_capacity"] = 136 << 30
+    spec.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512)
+    raw["traffic"]["source"]["input_tokens"] = 384
+    workers = engine["workers"]
+    workers["decode"]["timing"].pop("systems_paths")
+    if timing == "polynomial":
+        workers["prefill"]["timing"] = {"type": "polynomial"}
+    for worker in workers.values():
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+    workers["prefill"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.031075}}
+    workers["decode"]["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+
+    def run(request):
+        prediction = CorePredictionConfig.model_validate({"engine": request["engine"], "traffic": request["traffic"]})
+        direct = prediction_to_replay_spec(prediction).backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        for worker in request["engine"]["workers"].values():
+            worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        [candidate] = _planner_run(request).selected_candidates
+        exported = CorePredictionConfig.model_validate(candidate.prediction_config)
+        blocks = prediction_to_replay_spec(exported).backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        assert blocks == direct
+        assert candidate.metrics["mean_ttft_ms"] == _replay(exported).metrics["mean_ttft_ms"]
+        return blocks, candidate.metrics["mean_ttft_ms"]
+
+    explicit = deepcopy(raw)
+    explicit["engine"]["systems_paths"] = [str(hardware)]
+    assert run(raw) == run(explicit)
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize("listed", [False, True])
 def test_snapshot_version_sizes_automatic_prefill_capacity(tmp_path, timing, listed, monkeypatch):
     from aisim.sweeper.search_space import enumerate_branches
@@ -1503,6 +1544,51 @@ def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, fir
     policy.write_text(f"defaults:\n  vllm: {{current: {first}, current: {second}}}\n")
     with pytest.raises(ValueError, match="query_versions.yaml.*duplicate YAML key.*current"):
         _space(raw)
+
+
+@pytest.mark.parametrize("mode", ["interpolation", "op_level"])
+def test_referenced_replay_discovers_new_fleet_version(tmp_path, mode):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from tests.unit.sdk.database.test_dirless_next_load import _write_gemm
+    from tests.unit.sdk.test_fpm_forward import _median_pair_request
+    from tests.unit.sdk.test_fpm_state_snapshot import _interpolation_stream
+
+    release = "0.32.0"
+    if mode == "op_level":
+        system, other = _SYSTEM, "gb300"
+        root = Path(_hardware_policy(tmp_path, release))
+        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
+        (root / "data").mkdir()
+        (root / "data" / system).symlink_to(Path(default_systems_path()) / "data" / system, target_is_directory=True)
+        model = _calibrate(_native("aggregated", backend_version=release, systems_paths=[str(root)]), "aggregated")
+    else:
+        system, other = "gb300", _SYSTEM
+        base, _, _ = _median_pair_request(tmp_path, "vllm", model_path=_MODEL, version=release, tp=1)
+        root = tmp_path / "systems"
+        (root / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0}\n")
+        shutil.copy(PACKAGED_SYSTEMS_DIR / f"{other}.yaml", root)
+        # Sizing an interpolation snapshot probes for a directory-less next
+        # when this GPU has only older operation tables.
+        _write_gemm(root, system, "0.30.0")
+        config = base.to_dict()
+        config.update(worker_type="aggregated", kv_block_size=_BLOCK)
+        config["estimator_config"]["correction"] = {"mode": "fixed", "min_observations": 3}
+        model = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
+        model.tune_with_fpms(_interpolation_stream(model, 11, 60, 0.8))
+    ref = _moved(model, tmp_path, "snapshot", include_perf_db=False)
+    raw = _planner_request(ref, mode="aggregated")
+    raw["engine"].update(backend_version=release, hardware=system, context_length=1024, systems_paths=[str(root)])
+    raw["traffic"]["source"]["input_tokens"] = 640
+    raw["traffic"]["load"]["concurrency"] = 1
+    [candidate] = _planner_run(raw).selected_candidates
+    prediction = deepcopy(candidate.prediction_config)
+    prediction["engine"]["backend_version"] = "current"
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+    _write_gemm(root, other, "0.34.0")
+    prediction["engine"]["backend_version"] = "next"
+    with pytest.raises(ValueError, match="next.*0.34.0.*0.32.0"):
+        _replay(prediction)
 
 
 @pytest.mark.parametrize(

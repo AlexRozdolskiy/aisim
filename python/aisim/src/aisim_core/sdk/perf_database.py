@@ -410,7 +410,17 @@ def get_version_slots(
         override_systems = frozenset(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
-        nxt = _derive_fleet_next(tuple(systems_paths), backend, slots["current"], override_systems, policy=policy)
+        # Directory-less database probes during replay can inspect the fleet
+        # for backward fill. Keep their cache separate so the first explicit
+        # snapshot request for next sees tables installed after that replay.
+        nxt = _derive_fleet_next(
+            tuple(systems_paths),
+            backend,
+            slots["current"],
+            override_systems,
+            policy=policy,
+            snapshot_backed=snapshot_backed,
+        )
         # next is the in-development version. When no version newer than
         # current has data anywhere on the fleet, there is nothing in
         # development and next resolves to current (query_versions.yaml).
@@ -426,6 +436,7 @@ def _derive_fleet_next(
     exclude_systems: frozenset[str] = frozenset(),
     *,
     policy: tuple[str, tuple[int, ...]],
+    snapshot_backed: bool = False,
 ) -> str | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
