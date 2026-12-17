@@ -2147,7 +2147,10 @@ def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_expo
     assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
 
 
-def test_afd_rejects_matching_releases_from_different_policy_revisions(tmp_path, synthetic_alias_data, monkeypatch):
+@pytest.mark.parametrize("relink", [False, True])
+def test_afd_rejects_matching_releases_from_different_policy_revisions(
+    tmp_path, synthetic_alias_data, monkeypatch, relink
+):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     f_system = "review_h200"
     spec = yaml.safe_load((timing / f"{_SYSTEM}.yaml").read_text())
@@ -2158,8 +2161,8 @@ def test_afd_rejects_matching_releases_from_different_policy_revisions(tmp_path,
     shutil.copytree(timing / f"data/{_SYSTEM}", timing / f"data/{f_system}")
     policy = timing / "query_versions.yaml"
 
-    def publish(a, f):
-        policy.write_text(
+    def publish(path, a, f):
+        path.write_text(
             yaml.safe_dump(
                 {
                     "defaults": {"sglang": {"current": a, "previous": "0.5.23"}},
@@ -2168,7 +2171,12 @@ def test_afd_rejects_matching_releases_from_different_policy_revisions(tmp_path,
             )
         )
 
-    publish("0.5.23", "0.5.25")
+    first, second = tmp_path / "first.yaml", tmp_path / "second.yaml"
+    publish(policy, "0.5.23", "0.5.25")
+    if relink:
+        policy.rename(first)
+        publish(second, "0.5.25", "0.5.23")
+        policy.symlink_to(first)
     native = RustForwardPassPerfModel.best_available
     selected = []
 
@@ -2176,8 +2184,14 @@ def test_afd_rejects_matching_releases_from_different_policy_revisions(tmp_path,
         model = native(request)
         if request.afd_pool_role in ("a", "f"):
             selected.append((request.afd_pool_role, model.diagnostics()["provenance"]["config"]["backend_version"]))
-            if request.afd_pool_role == "a":
-                publish("0.5.25", "0.5.23")
+            if relink:
+                # Each probe sees a different policy. Restore the original
+                # target before the resolver compares revisions.
+                replacement = tmp_path / "replacement"
+                replacement.symlink_to(second if request.afd_pool_role == "a" else first)
+                replacement.replace(policy)
+            elif request.afd_pool_role == "a":
+                publish(policy, "0.5.25", "0.5.23")
         return model
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(replace_between_probes))
@@ -4502,3 +4516,33 @@ def test_unavailable_peer_prunes_definite_companion_failure(tmp_path, synthetic_
     engine["context_length"] = 512
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
     assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg", "disagg"}
+
+
+def test_unavailable_peer_checks_each_companion_shape_once_per_search(
+    tmp_path, synthetic_gemma_alias_data, monkeypatch
+):
+    from aisim.sweeper import kv_estimate, search_space
+    from aisim_core.sdk import perf_database
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    engine.update(backend_version="current", systems_paths=[ordinary])
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
+    engine["workers"]["decode"]["parallelism"]["tensor"] = {"choices": [1, 2, 4]}
+    engine["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 5
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    actual = kv_estimate.estimate_kv_tokens
+    estimates = []
+
+    def count_estimates(shape, **kwargs):
+        if isinstance(kwargs.get("backend_version"), perf_database._CompanionRelease):
+            estimates.append(shape)
+        return actual(shape, **kwargs)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_tokens", count_estimates)
+    for _ in range(2):
+        estimates.clear()
+        [branch] = search_space.enumerate_branches(config)
+        assert {pair.decode.shape.tp for pair in branch.parallel_configs} == {1, 2, 4}
+        assert len(estimates) == 1

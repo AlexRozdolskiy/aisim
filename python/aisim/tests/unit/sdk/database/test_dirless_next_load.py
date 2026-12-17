@@ -463,3 +463,62 @@ def test_missing_previous_estimate_does_not_scan_fleet(systems_root, monkeypatch
         db = pdb.get_database(_BETA, "vllm", "previous", systems_paths=systems_root, allow_missing_data=True)
         assert db.version == "0.9.0"
         assert not getattr(db, "dirless_next_load", False)
+
+
+@pytest.mark.parametrize("spelling", ["current", "1.0.0"])
+def test_missing_current_estimate_reuses_only_live_newer_data(systems_root, monkeypatch, spelling):
+    root = Path(systems_root)
+    shutil.rmtree(root / "data" / _BETA / "gemm/vllm/1.0.0")
+    _write_gemm(root, _BETA, "0.9.0")
+    scan = pdb._scan_fleet_next
+    scans = 0
+
+    def counted(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return scan(*args, **kwargs)
+
+    def lookup():
+        return pdb.get_database(_BETA, "vllm", spelling, systems_paths=systems_root, allow_missing_data=True)
+
+    monkeypatch.setattr(pdb, "_scan_fleet_next", counted)
+    estimate = lookup()
+    assert not getattr(estimate, "dirless_next_load", False)
+    for _ in range(30):
+        assert lookup() is estimate
+    assert scans == 1
+
+    pdb.restore_systems_paths(pdb.explicit_systems_paths())
+    assert lookup() is estimate
+    assert scans == 2
+
+    # A metadata-only version cannot keep current from becoming next.
+    (root / "data" / _ALPHA / "gemm/vllm/1.1.0/gemm_perf.parquet").unlink()
+    assert lookup().dirless_next_load
+    _write_gemm(root, _ALPHA, "1.1.0")
+    assert lookup() is estimate
+    assert scans == 3
+    # The estimate-only lookup did not pin 1.1.0 on the caller's behalf.
+    _write_gemm(root, _ALPHA, "1.2.0")
+    assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root).version == "1.2.0"
+
+
+@pytest.mark.parametrize("change", ["system", "policy"])
+def test_missing_current_estimate_rechecks_source(systems_root, change):
+    root = Path(systems_root)
+    shutil.rmtree(root / "data" / _BETA / "gemm/vllm/1.0.0")
+    _write_gemm(root, _BETA, "0.9.0")
+
+    def lookup():
+        return pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root, allow_missing_data=True)
+
+    assert not getattr(lookup(), "dirless_next_load", False)
+    # Keep the measured file in place but remove its contribution to the fleet.
+    if change == "system":
+        (root / f"{_ALPHA}.yaml").write_text("data_dir: elsewhere\n")
+    else:
+        policy = root / "query_versions.yaml"
+        doc = yaml.safe_load(policy.read_text())
+        doc["overrides"] = {_ALPHA: {"vllm": {"current": "1.0.0"}}}
+        policy.write_text(yaml.safe_dump(doc))
+    assert lookup().dirless_next_load

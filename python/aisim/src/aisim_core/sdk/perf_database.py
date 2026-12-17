@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from stat import S_ISLNK, S_ISREG
 from threading import Lock
-from typing import ClassVar, Optional
+from typing import ClassVar, NamedTuple, Optional
 
 import yaml
 
@@ -315,14 +315,18 @@ def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, 
             continue
         except OSError as exc:
             raise VersionPolicyError(f"cannot inspect version policy {path}: {exc}") from exc
+        link_revision = ()
         if S_ISLNK(info.st_mode):
+            # A link can switch targets and switch back between two pool
+            # probes. The target's metadata alone misses that replacement.
+            link_revision = _stat_revision(info)
             try:
                 info = os.stat(path)
             except OSError as exc:
                 raise VersionPolicyError(f"cannot resolve version policy {path}: {exc}") from exc
         if not S_ISREG(info.st_mode):
             raise VersionPolicyError(f"version policy {path} must be a regular file")
-        return path, _stat_revision(info)
+        return path, _stat_revision(info) + link_revision
     return None
 
 
@@ -340,10 +344,12 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
     f = None
     try:
         with open(path, "rb") as f:
-            if _stat_revision(os.fstat(f.fileno())) != revision:
+            # The descriptor identifies the target, not the optional link.
+            opened = _stat_revision(os.fstat(f.fileno()))
+            if revision[: len(opened)] != opened:
                 raise _VersionPolicyChanged
             contents = f.read()
-            if _stat_revision(os.fstat(f.fileno())) != revision:
+            if _stat_revision(os.fstat(f.fileno())) != opened:
                 raise _VersionPolicyChanged
         doc = yaml_sidecar_value(contents)
         _validate_version_policy(doc)
@@ -389,9 +395,7 @@ def get_version_slots(
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
     """
-    return _version_slots(
-        system, backend, systems_paths, snapshot_backed=snapshot_backed, include_next=include_next, cache_next=True
-    )
+    return _version_slots(system, backend, systems_paths, snapshot_backed=snapshot_backed, include_next=include_next)
 
 
 def _version_slots(
@@ -401,7 +405,7 @@ def _version_slots(
     *,
     snapshot_backed: bool = False,
     include_next: bool = True,
-    cache_next: bool,
+    dirless_version: str | None = None,
 ) -> dict[str, str] | None:
     if systems_paths is None:
         systems_paths = get_systems_paths()
@@ -450,6 +454,9 @@ def _version_slots(
     # rows the retired reuse markers used to graft). Override systems
     # (frozen baselines like a100/b60) expose no next.
     if override_entry is None and include_next:
+        # A missing older release cannot be next, even when no newer data exists.
+        if dirless_version is not None and _version_sort_tuple(dirless_version) < _version_sort_tuple(slots["current"]):
+            return slots
         # Override-governed systems (frozen baselines like a100/b60) are a
         # separate compatibility domain: their data drops must not advertise
         # a fleet-wide next that defaults-governed systems cannot load.
@@ -457,13 +464,31 @@ def _version_slots(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
         nxt = _derive_fleet_next(
-            tuple(systems_paths), backend, slots["current"], override_systems, policy=policy, cache_next=cache_next
+            tuple(systems_paths),
+            backend,
+            slots["current"],
+            override_systems,
+            policy=policy,
+            dirless_version=dirless_version,
         )
-        # next is the in-development version. When no version newer than
-        # current has data anywhere on the fleet, there is nothing in
-        # development and next resolves to current (query_versions.yaml).
-        slots["next"] = nxt if nxt is not None else slots["current"]
+        if nxt is not None:
+            slots["next"] = nxt
     return slots
+
+
+class _MeasuredDrop(NamedTuple):
+    version: str
+    system_path: str
+    revision: tuple[int, ...]
+    version_path: str
+
+    def still_measured(self) -> bool:
+        try:
+            return _stat_revision(os.stat(self.system_path)) == self.revision and _database_version_dir_has_perf_files(
+                self.version_path
+            )
+        except OSError:
+            return False
 
 
 def _scan_fleet_next(
@@ -471,14 +496,14 @@ def _scan_fleet_next(
     backend: str,
     current: str,
     exclude_systems: frozenset[str],
-) -> str | None:
+) -> _MeasuredDrop | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
     excluded — their frozen baselines are not part of the fleet upgrade
     cadence). Marker-only directories do not qualify — next means a developer
     actually dropped measurements somewhere."""
     current_key = _version_sort_tuple(current)
-    candidates: set[str] = set()
+    candidates: dict[str, _MeasuredDrop] = {}
     for systems_root in systems_paths:
         try:
             entries = os.listdir(systems_root)
@@ -490,7 +515,9 @@ def _scan_fleet_next(
             if entry[: -len(".yaml")] in exclude_systems:
                 continue
             try:
-                with open(os.path.join(systems_root, entry)) as f:
+                system_path = os.path.join(systems_root, entry)
+                with open(system_path) as f:
+                    revision = _stat_revision(os.fstat(f.fileno()))
                     system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
                 if not os.path.isdir(data_dir):
@@ -499,10 +526,10 @@ def _scan_fleet_next(
                     if _version_sort_tuple(version) > current_key and _database_version_dir_has_perf_files(
                         version_path
                     ):
-                        candidates.add(version)
+                        candidates[version] = _MeasuredDrop(version, system_path, revision, version_path)
             except Exception as e:
                 logger.warning("could not derive next slot from %s: %s", entry, e)
-    return max(candidates, key=_version_sort_tuple) if candidates else None
+    return candidates[max(set(candidates), key=_version_sort_tuple)] if candidates else None
 
 
 class _FleetNextCache:
@@ -510,11 +537,13 @@ class _FleetNextCache:
 
     def __init__(self):
         self._lock = Lock()
-        self._entries: OrderedDict[tuple, str | None] = OrderedDict()
+        self._entries: OrderedDict[tuple, str] = OrderedDict()
+        self._drops: OrderedDict[tuple, _MeasuredDrop] = OrderedDict()
 
     def cache_clear(self) -> None:
         with self._lock:
             self._entries = OrderedDict()
+            self._drops.clear()
 
     def __call__(
         self,
@@ -524,22 +553,37 @@ class _FleetNextCache:
         exclude_systems: frozenset[str] = frozenset(),
         *,
         policy: tuple[str, tuple[int, ...]],
-        cache_next: bool = True,
+        dirless_version: str | None = None,
     ) -> str | None:
+        """Pin next on explicit admission. A directory-less probe only needs a match."""
         key = (systems_paths, backend, current, exclude_systems, policy)
         with self._lock:
             entries = self._entries
-            if key in entries:  # A cached None means next is current.
+            if key in entries:
                 entries.move_to_end(key)
                 return entries[key]
+            drop = self._drops.get(key) if dirless_version == current else None
+
+        # One live newer measurement proves current cannot be next. Its precise
+        # rank can change as more drops arrive, so never use it to select next.
+        if drop is not None and drop.still_measured():
+            with self._lock:
+                if entries is self._entries:
+                    return entries.get(key)
 
         # Scan outside the lock. Reuse a concurrent admission, and never
         # repopulate a cleared cache with an in-flight scan.
-        value = _scan_fleet_next(systems_paths, backend, current, exclude_systems)
+        drop = _scan_fleet_next(systems_paths, backend, current, exclude_systems)
+        # With no newer measurements, current doubles as next.
+        value = drop.version if drop is not None else current
         with self._lock:
             if entries is not self._entries:
                 return value
-            if not cache_next:
+            if dirless_version is not None:
+                if drop is not None and dirless_version == current:
+                    self._drops[key] = drop
+                    if len(self._drops) > 256:
+                        self._drops.popitem(last=False)
                 return entries.get(key, value)
             admitted = entries.setdefault(key, value)
             if len(entries) > 256:
@@ -1825,14 +1869,8 @@ def get_database(
     # a hardware-only earlier root must not scan (or pin) the fleet on a warm
     # exact lookup. A memory-only companion never needs directory-less timing.
     if missing_data_candidate is not None and not companion:
-        slots = _version_slots(system, backend, list(systems_paths), include_next=False, cache_next=False)
-        # NEXT is never older than current. Missing authored previous data
-        # cannot qualify, including on repeated estimate-only lookups.
-        if slots is not None and _version_sort_tuple(version) >= _version_sort_tuple(slots["current"]):
-            slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
-            is_advertised_next = slots is not None and version == slots.get("next")
-        else:
-            is_advertised_next = False
+        slots = _version_slots(system, backend, list(systems_paths), dirless_version=version)
+        is_advertised_next = slots is not None and version == slots.get("next")
     else:
         is_advertised_next = False
     if is_advertised_next:
