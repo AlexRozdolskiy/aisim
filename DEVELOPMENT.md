@@ -44,6 +44,35 @@ To activate the environment:
 source python/aisim/.venv/bin/activate
 ```
 
+### Check the active development environment
+
+Run the [developer doctor](scripts/dev/doctor.py) in the interpreter you plan
+to use for testing. It uses local files and tools without installing packages,
+downloading data or running predictions.
+
+```bash
+python scripts/dev/doctor.py
+python scripts/dev/doctor.py --json --require-systems --require-fixtures
+```
+
+The first command checks Python, pytest, uv, Rust, Cargo and whether the
+native extension and SDK wrapper load from this checkout. Rebuild after Rust
+changes even when imports pass. The systems check looks for an operation
+table and compares the composition marker under
+`AICONFIGURATOR_SYSTEMS_PATH` with the pinned repository and revision.
+It does not verify every table or query.
+
+Missing optional test configurations produce a warning because dependent
+tests can skip. The doctor checks the reviewed sizes and hashes in
+`AICONFIGURATOR_MODEL_CONFIGS_PATH` or the checkout's default configuration
+directory. Inspect actual skips with `pytest -rs`.
+
+Use `--require-systems` to require the pinned operation data root without
+overrides, and `--require-fixtures` to require every reviewed configuration.
+The command exits 1 if any check fails and 0 otherwise. With `--json`,
+inspect `checks` for warnings even when `ok` is true. The `fixtures` entry
+reports `counts.total`, `counts.missing` and `counts.invalid`.
+
 ### Operation data for offline Python tests
 
 The DeepSeek V4.1 SILICON geometry tests run offline. They require the
