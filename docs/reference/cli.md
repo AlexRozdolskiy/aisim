@@ -255,19 +255,19 @@ loads, the run fails with a missing-data error that names this variable; it neve
 A source saved by `aisim init` is a default for runs that read operation tables and name no roots. A
 configuration with `estimation_mode` `fpm_interpolation`, `fpm_regression` or `fpm_learned`, or one that sets its
 own `systems_paths` in any mode (`auto` reads FPM tables from them as a fallback), keeps its data. Roots set with
-`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH` count as your own too; only the default root, which the
-Sweeper fills in when you set none, does not. Name the source with
+`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH` count as your own too; SDK setup with
+`set_systems_paths("default")` leaves omitted request roots eligible for the saved source. Name the source with
 `AISIM_DATASET` or a pin to apply it to the configurations that keep their data.
-`AICONFIGURATOR_SYSTEMS_PATH` also supplies the root when `systems_paths` is unset or holds only the expanded
-default root. A literal `default` (the default operation data) and explicit custom `systems_paths` retain their
+`AICONFIGURATOR_SYSTEMS_PATH` also supplies the root when `systems_paths` is unset and the SDK has no custom roots.
+A literal `default` (the default operation data) and explicit directory `systems_paths` retain their
 precedence over the environment variable.
 
 When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
 selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
 in the replay specification) names the selected roots. When a source saved by `aisim init` yields to roots the
-configuration names, those roots are kept as requested: the roots set with `set_systems_paths` or
-`AICONFIGURATOR_SYSTEMS_PATH` are written out, a literal `default` stays `default` and still selects the default
-operation data, and a relative root such as `./systems` is written as an absolute path, so a moved specification
+configuration names, those roots are kept as requested: custom roots set with `set_systems_paths` or
+`AICONFIGURATOR_SYSTEMS_PATH` are written out, a literal `default` selects the default operation data and is then
+expanded to its directory, and a relative root such as `./systems` is written as an absolute path, so a moved specification
 still names the original directory. An FPM estimation mode with no roots keeps `[]`, which selects the default
 data. Without a pin, every root is expanded to a directory when the prediction is compiled, as before.
 

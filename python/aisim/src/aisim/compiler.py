@@ -427,19 +427,7 @@ def _deployment(
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
             if worker is not None and worker.timing.type == "default":
-                dataset_config = {
-                    "model": engine.model,
-                    "system": worker.hardware or engine.hardware,
-                    "backend": engine.backend,
-                    "backend_version": engine.backend_version,
-                    "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
-                    "estimator_config": worker.timing.estimator_config
-                    if worker.timing.estimator_config is not None
-                    else engine.estimator_config,
-                }
-                # Dataset selection must honor the same shared-layer choice as construction.
-                if engine.enable_shared_layer is not None:
-                    dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+                dataset_config = _worker_dataset_config(engine, worker)
             root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
             if (
                 worker is not None
@@ -1673,6 +1661,23 @@ def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredic
     )
 
 
+def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredictionConfig) -> dict[str, Any]:
+    dataset_config = {
+        "model": engine.model,
+        "system": worker.hardware or engine.hardware,
+        "backend": engine.backend,
+        "backend_version": engine.backend_version,
+        "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+        "estimator_config": worker.timing.estimator_config
+        if worker.timing.estimator_config is not None
+        else engine.estimator_config,
+    }
+    # Dataset selection must honor the same shared-layer choice as construction.
+    if engine.enable_shared_layer is not None:
+        dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+    return dataset_config
+
+
 def _kv_geometry_version(engine: EnginePredictionConfig) -> str | None:
     """Use the validated release for shared transfer and both workers' caches.
 
@@ -1690,6 +1695,48 @@ def _kv_geometry_version(engine: EnginePredictionConfig) -> str | None:
             version = _snapshot_alias_version(engine, worker, role)
             if version is not None:
                 versions.add(version)
+    if len(versions) > 1:
+        raise ValueError(
+            f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
+        )
+    if versions:
+        return versions.pop()
+    # A fitted identity with an unknown version defers to an ordinary
+    # estimator. Only fall back to hardware policy if neither knows a release.
+    from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
+
+    fitted = {}
+    ordinary = None
+    roles = ("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode")
+    for role in roles:
+        worker = getattr(engine.workers, role)
+        if worker is None or is_afd_worker(worker) or worker.timing.type != "default":
+            continue
+        controls = worker.timing.estimator_config
+        if saved_snapshot_config(controls if controls is not None else engine.estimator_config):
+            fitted[role] = worker
+        else:
+            ordinary = worker
+    if not fitted:
+        return requested
+    if ordinary is not None:
+        from aisim_core.sdk.perf_database import resolve_query_version
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        paths = ordinary.timing.systems_paths or engine.systems_paths
+        roots = resolve_systems_paths(paths, dataset_config=_worker_dataset_config(engine, ordinary))
+        return resolve_query_version(ordinary.hardware or engine.hardware, engine.backend, requested, list(roots))
+    for role, worker in fitted.items():
+        versions.add(
+            resolve_hardware_version_alias(
+                requested,
+                system=worker.hardware or engine.hardware,
+                backend=engine.backend,
+                roots=worker.timing.systems_paths or engine.systems_paths,
+                role=role,
+            )
+        )
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"

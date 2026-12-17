@@ -635,7 +635,7 @@ def _materialize_one(
             )
             if not known_versions and backend_version in {"current", "previous", "next"}:
                 # Unknown estimator identities resolve on their own hardware. Fixed/polynomial peers do not
-                # contribute a timing release; with no estimators, only automatic capacity consumes the alias.
+                # contribute a timing release; with no estimators, capacity and automatic transfer consume it.
                 roles = tuple(forward_pass_estimators)
                 if not roles:
                     active = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
@@ -645,6 +645,8 @@ def _materialize_one(
                         if (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
                         and sample.get(f"{role}_num_gpu_blocks") is None
                     )
+                    if sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto":
+                        roles = tuple(dict.fromkeys((*roles, "prefill")))
                 if roles:
                     backend_version = estimator_resolver.resolve_deployment_alias(sample, backend_version, roles=roles)
         if backend_version is None:

@@ -202,6 +202,48 @@ def test_advertised_next_marks_a_cached_missing_data_candidate(systems_root):
     assert EngineHandle.for_database(db, systems_path=systems_root) is not None
 
 
+def test_policy_reload_promotes_an_already_configured_view(systems_root):
+    from aisim_core.sdk.engine import EngineHandle
+
+    root = Path(systems_root)
+    shutil.rmtree(root / "data" / _BETA / "gemm/vllm/1.0.0")
+    _write_gemm(root, _BETA, "0.9.0")
+    cached = pdb.get_database_view(
+        _BETA,
+        "vllm",
+        "current",
+        systems_paths=systems_root,
+        allow_missing_data=True,
+        database_mode="HYBRID",
+    )
+    assert cached is not None and not getattr(cached, "dirless_next_load", False)
+    policy = yaml.safe_load((root / "query_versions.yaml").read_text())
+    policy["overrides"] = {_ALPHA: {"vllm": {"current": "1.0.0"}}}
+    (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    assert pdb.get_version_slots(_BETA, "vllm", systems_root)["next"] == "1.0.0"
+    promoted = pdb.get_database_view(
+        _BETA,
+        "vllm",
+        "next",
+        systems_paths=systems_root,
+        allow_missing_data=True,
+        database_mode="HYBRID",
+    )
+    assert promoted is not None and promoted.dirless_next_load
+    assert EngineHandle.for_database(promoted, systems_path=systems_root) is not None
+    assert (
+        pdb.get_database_view(
+            _BETA,
+            "vllm",
+            "next",
+            systems_paths=systems_root,
+            allow_missing_data=True,
+            database_mode="HYBRID",
+        )
+        is promoted
+    )
+
+
 @pytest.mark.parametrize("admitted", ["0.34.0", "0.32.0"])
 @pytest.mark.parametrize("request_alias", [True, False])
 def test_dirless_load_keeps_admitted_next(tmp_path, admitted, request_alias):

@@ -61,9 +61,13 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
     configuration is built, so keeping it in the request only keeps that choice visible.
     """
 
-    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+    from aisim_core.sdk.rust_engine_step import _names_systems_paths, _resolve_forward_pass_systems_paths
 
     entries = tuple(configured or ())
+    if not entries and not _names_systems_paths({}):
+        # SDK default setup is still an omitted choice. Preserve it until the
+        # saved source has had the same chance to answer as in best_available.
+        return ()
     if not any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries):
         return tuple(
             _resolve_forward_pass_systems_paths(entries, require_directories=require_directories, resolve_default=False)

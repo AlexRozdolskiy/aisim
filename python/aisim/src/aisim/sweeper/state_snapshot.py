@@ -697,18 +697,12 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
-def resolve_snapshot_version(
-    alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
-) -> str:
-    """Validate a version alias against the concrete identity of one snapshot."""
+def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roots: list[str] | None, role: str) -> str:
+    """Resolve deployment geometry on hardware whose timing needs no operation tables."""
     from aisim_core.sdk.perf_database import get_version_slots
 
     from .forward_pass_estimator import resolve_systems_paths
 
-    if saved in (None, UNKNOWN, alias):
-        return alias
-    # Use the requested policy. A packed snapshot only contains one system
-    # and cannot establish the fleet-wide next version.
     slots = get_version_slots(
         system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True, include_next=alias == "next"
     )
@@ -716,9 +710,21 @@ def resolve_snapshot_version(
         raise ValueError(
             f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
         )
-    if slots[alias] != saved:
+    return slots[alias]
+
+
+def resolve_snapshot_version(
+    alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
+) -> str:
+    """Validate a version alias against the concrete identity of one snapshot."""
+    if saved in (None, UNKNOWN, alias):
+        return alias
+    # Use the requested policy. A packed snapshot only contains one system
+    # and cannot establish the fleet-wide next version.
+    resolved = resolve_hardware_version_alias(alias, system=system, backend=backend, roots=roots, role=role)
+    if resolved != saved:
         raise ValueError(
-            f"engine.backend_version={alias!r} resolves to {slots[alias]!r} for {system}/{backend}, "
+            f"engine.backend_version={alias!r} resolves to {resolved!r} for {system}/{backend}, "
             f"but the {role} snapshot records {saved!r}"
         )
     return saved

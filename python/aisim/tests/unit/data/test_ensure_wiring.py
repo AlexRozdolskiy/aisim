@@ -174,6 +174,79 @@ def replay_dataset(native_dataset, tmp_path):  # noqa: F811
     return published, systems, config
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dataset, monkeypatch, explicit):
+    import pyarrow.parquet as pq
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+
+    published, systems, config = replay_dataset
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    monkeypatch.setattr(default_systems, "_compose", lambda *args, **kwargs: systems)
+    perf_database.set_systems_paths("default")
+    transport = FakeTransport(_tree(published))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    # The saved source still has 7 ms attention. The SDK default and a directory
+    # explicitly pinning that default have a separate 70 ms measurement.
+    path = systems / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    table = pq.read_table(path).to_pydict()
+    table["latency"] = [70.0] * len(table["latency"])
+    import pyarrow as pa
+
+    pq.write_table(pa.table(table), path)
+    roots = [str(systems)] if explicit else None
+    direct = res.RustForwardPassPerfModel.best_available(
+        replace(config, backend_version="current", systems_paths=tuple(roots or ()), worker_type="aggregated")
+    )
+    try:
+        expected = direct.predict_prefill_latency(1, 4)
+        assert (expected >= 70.0) if explicit else (7.0 <= expected < 70.0)
+        resolver, request = _sweeper_request(config.model, systems_paths=roots)
+        selected = resolver._resolve(replace(request, backend_version="current"), "prefill")
+        model = res.RustForwardPassPerfModel.best_available(selected.config)
+        try:
+            assert model.predict_prefill_latency(1, 4) == expected
+        finally:
+            model.close()
+        prediction = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "model": config.model,
+                    "hardware": "h200_sxm",
+                    "backend": "vllm",
+                    "backend_version": "current",
+                    "context_length": 128,
+                    "enable_shared_layer": False,
+                    **({"systems_paths": roots} if roots else {}),
+                    "workers": {
+                        "aggregated": {
+                            "kv_cache": {"capacity": {"type": "fixed", "blocks": 16}},
+                            "scheduler": {"max_batched_tokens": 4},
+                        }
+                    },
+                },
+                "traffic": {
+                    "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                    "load": {"type": "concurrency", "concurrency": 1},
+                    "stop": {"requests": 1},
+                },
+            }
+        )
+        replay = prediction_to_replay_spec(prediction)
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            report = runner.run(replay)
+            assert report.metrics["completed_requests"] == 1
+            assert report.metrics["mean_ttft_ms"] == pytest.approx(expected)
+        finally:
+            runner.close()
+    finally:
+        direct.close()
+
+
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
 @pytest.mark.parametrize("configure_defaults", [False, True])
 def test_the_recommendation_consumer_gets_the_saved_source_unless_the_user_names_roots(

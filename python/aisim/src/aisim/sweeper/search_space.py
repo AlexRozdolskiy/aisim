@@ -525,17 +525,58 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
-def _capacity_version(search_space, role: str, requested: str | None) -> str | None:
+def _capacity_version(search_space, role: str, requested: str | None, backend: str) -> str | None:
     # A validated snapshot supplies its release even when the referenced
     # root has no operation tables. A fixed or polynomial peer shares it.
     if requested in ("current", "previous", "next"):
-        if role in ("prefill", "decode") and getattr(search_space, f"{role}_timing_model") is not None:
-            role = "decode" if role == "prefill" else "prefill"
-        snapshot = search_space.state_snapshot_role(role)
+        # Explicit block counts need no release for shape filtering. Timing
+        # and automatic transfer still resolve their own active roles later.
+        if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+            return requested
+        source_role = role
+        timing = getattr(search_space, f"{role}_timing_model")
+        if role in ("prefill", "decode") and timing is not None:
+            peer = "decode" if role == "prefill" else "prefill"
+            if search_space.state_snapshot_role(peer) is not None:
+                source_role = peer
+        snapshot = search_space.state_snapshot_role(source_role)
         if snapshot is not None:
             saved = snapshot.identity.get("backend_version")
             if saved not in (None, "unknown"):
                 return saved
+            if source_role in ("prefill", "decode"):
+                peer = search_space.state_snapshot_role("decode" if source_role == "prefill" else "prefill")
+                if peer is not None and peer.identity.get("backend_version") not in (None, "unknown"):
+                    return peer.identity["backend_version"]
+        if snapshot is not None or (timing or {}).get("type") in ("fixed", "polynomial"):
+            from .state_snapshot import resolve_hardware_version_alias
+
+            # Use the version supplied by an ordinary estimator before
+            # consulting a companion's hardware-only policy.
+            if source_role in ("prefill", "decode"):
+                other = "decode" if source_role == "prefill" else "prefill"
+                if (
+                    other not in search_space.afd_roles
+                    and getattr(search_space, f"{other}_timing_model") is None
+                    and search_space.state_snapshot_role(other) is None
+                ):
+                    from aisim_core.sdk.perf_database import resolve_query_version
+
+                    return resolve_query_version(
+                        search_space.hardware_sku_for(other),
+                        backend,
+                        requested,
+                        **_estimator_root_kwargs(search_space, other, backend),
+                    )
+
+            controls = search_space.role_estimator_controls.get(source_role, {})
+            return resolve_hardware_version_alias(
+                requested,
+                system=search_space.hardware_sku_for(source_role),
+                backend=backend,
+                roots=controls.get("systems_paths", search_space.systems_paths),
+                role=source_role,
+            )
     return requested
 
 
@@ -734,7 +775,7 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
-        capacity_version = _capacity_version(search_space, role, backend_version)
+        capacity_version = _capacity_version(search_space, role, backend_version, backend)
         if (snapshot := _capacity_peer(search_space, role)) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
@@ -1057,7 +1098,7 @@ def _legal_parallel_configs(
     bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
     version = search_space.requested_backend_version(backend)
     if deployment_mode == "agg":
-        version = _capacity_version(search_space, role, version)
+        version = _capacity_version(search_space, role, version, backend)
     else:
         # Shared P/D roots size both workers in one call. Keep the alias for
         # an ordinary estimator, otherwise either snapshot can know the release.
@@ -1068,7 +1109,7 @@ def _legal_parallel_configs(
             for worker in workers
         ):
             for worker in workers:
-                version = _capacity_version(search_space, worker, version)
+                version = _capacity_version(search_space, worker, version, backend)
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -1238,7 +1279,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 ss.model_name,
                 ss.hardware_sku_for(legacy_role),
                 backend=backend,
-                backend_version=_capacity_version(ss, legacy_role, ss.requested_backend_version(backend)),
+                backend_version=_capacity_version(ss, legacy_role, ss.requested_backend_version(backend), backend),
                 deployment_mode="agg",
                 worker_type=legacy_role,
                 gpu_budget=ss.gpu_budget,

@@ -3158,11 +3158,13 @@ def _mixed_fixed_aggregate_request(tmp_path, timing):
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
-def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
+@pytest.mark.parametrize("operation_data", [False, True])
+def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing, operation_data):
     raw, hardware = _mixed_fixed_aggregate_request(tmp_path, timing)
     # Both releases must stay available when only the alias policy changes.
-    for version in ("0.26.0", "0.32.0"):
-        _add_fleet_version(hardware, version)
+    if operation_data:
+        for version in ("0.26.0", "0.32.0"):
+            _add_fleet_version(hardware, version)
     result = _planner_run(raw)
     assert result.counts.feasible == 2, [record.reason for record in result.candidates]
     aggregates = [record for record in result.candidates if record.config["deployment_mode"] == "agg"]
@@ -3180,6 +3182,169 @@ def test_mixed_fixed_aggregate_pins_capacity_release(tmp_path, timing):
     replay = prediction_to_replay_spec(prediction)
     assert replay.backend_deployment.agg_engine_args["num_gpu_blocks"] == blocks
     assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("missing_policy", [False, True])
+@pytest.mark.parametrize("fitted_role", ["prefill", "decode"])
+def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(tmp_path, missing_policy, fitted_role):
+    raw, hardware = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    policy = hardware / "query_versions.yaml"
+    if missing_policy:
+        policy.unlink()
+    else:
+        policy.write_text("defaults: {vllm: {current: 0.26.0}}\n")
+    engine = raw["engine"]
+    engine.update(systems_paths=[str(hardware)], kv_transfer={"bandwidth_gb_per_second": 0.05})
+    workers = engine["workers"]
+    workers["prefill"]["timing"] = {"systems_paths": [_ordinary_policy(tmp_path, "0.32.0")]}
+    if fitted_role == "prefill":
+        model = _planner(
+            "prefill",
+            kinds=("prefill",),
+            model=engine["model"],
+            system=_SYSTEM,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+        )
+        path = _moved(model, tmp_path, "prefill", include_perf_db=False)
+        workers["prefill"]["timing"], workers["decode"]["timing"] = (
+            workers["decode"]["timing"],
+            workers["prefill"]["timing"],
+        )
+        workers["prefill"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(path)
+    for worker in (workers["prefill"], workers["decode"]):
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["parallelism"].pop("preset", None)
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+
+    timings = []
+    for requested in ("0.32.0", "current"):
+        engine["backend_version"] = requested
+        prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.backend_version == "0.32.0"
+        assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
+        replay = _replay(prediction)
+        assert replay.metrics["completed_requests"] == 8
+        timings.append(replay.metrics["mean_ttft_ms"])
+    assert timings[0] == timings[1]
+
+
+def test_unknown_snapshot_resolves_geometry_before_capacity_filtering(tmp_path):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+
+    raw, decode = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    prefill = tmp_path / "prefill"
+    prefill.mkdir()
+    shutil.copy(decode / f"{_SYSTEM}.yaml", prefill)
+    for root, current in ((prefill, "0.26.0"), (decode, "0.32.0")):
+        (root / "query_versions.yaml").write_text(f"defaults:\n  vllm: {{current: {current}}}\n")
+        for version in ("0.26.0", "0.32.0"):
+            _add_fleet_version(root, version)
+    engine = raw["engine"]
+    engine["context_length"] = 512
+    engine["systems_paths"] = [str(prefill)]
+    raw["traffic"]["source"]["input_tokens"] = 384
+    workers = engine["workers"]
+    for worker in workers.values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    for version in ("0.32.0", "current"):
+        engine["backend_version"] = version
+        concrete = deepcopy(engine)
+        for worker in concrete["workers"].values():
+            worker["parallelism"].pop("preset")
+        prediction = CorePredictionConfig.model_validate({"engine": concrete, "traffic": raw["traffic"]})
+        spec = prediction_to_replay_spec(prediction)
+        # The literal control uses the release's eight KV heads (8192 B/token),
+        # leaving only 19 blocks: too few for the 384-token prompt.
+        assert spec.backend_deployment.prefill_engine_args["num_gpu_blocks"] == 19
+        with pytest.raises((NoViableParallelConfig, RuntimeError), match="[Nn]o.*(viable|feasible)"):
+            _planner_run(raw)
+
+    # A fitting pool must execute every request and retain the fitted identity.
+    workers["prefill"]["kv_cache"]["capacity"]["memory_fraction"] = 0.08
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "unknown"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("mode", ["aggregate", "explicit_transfer", "no_transfer"])
+def test_explicit_blocks_skip_unused_alias_policy(tmp_path, timing, mode):
+    raw, hardware = _mixed_fixed_aggregate_request(tmp_path, timing)
+    engine = raw["engine"]
+    workers = engine["workers"]
+    # Only the fitted role has a version policy. The other mode never needs
+    # to price operations, size blocks or infer transfer geometry.
+    bare = Path(_hardware_policy(tmp_path, "0.26.0"))
+    (bare / "query_versions.yaml").unlink()
+    engine["systems_paths"] = [str(bare)]
+    workers["aggregated"]["kv_cache"] = deepcopy(workers["prefill"]["kv_cache"])
+    if mode != "aggregate":
+        fitted = _planner(
+            "aggregated", model=engine["model"], system=_SYSTEM, backend_version="0.26.0", synthetic_observations=True
+        )
+        path = _moved(fitted, tmp_path, "aggregate", include_perf_db=False)
+        workers["aggregated"]["timing"] = {
+            "estimator_config": {"state_snapshot": {"path": str(path)}},
+            "systems_paths": [str(hardware)],
+        }
+        if mode == "no_transfer":
+            engine.pop("kv_transfer")
+        else:
+            engine["kv_transfer"]["bytes_per_token"] = 2048
+        for role in ("prefill", "decode"):
+            workers[role]["timing"] = {
+                "type": timing,
+                **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {}),
+            }
+
+    result = _planner_run(raw)
+    assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+    for candidate in result.candidates:
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_mixed_fixed_split_pins_automatic_transfer_with_explicit_blocks(tmp_path):
+    raw, hardware = _mixed_fixed_aggregate_request(tmp_path, "fixed")
+    for version in ("0.26.0", "0.32.0"):
+        _add_fleet_version(hardware, version)
+    engine = raw["engine"]
+    fitted = _planner(
+        "aggregated",
+        model=engine["model"],
+        system=_SYSTEM,
+        backend_version="0.26.0",
+        synthetic_observations=True,
+    )
+    engine["workers"]["aggregated"]["timing"] = {
+        "estimator_config": {
+            "state_snapshot": {"path": str(_moved(fitted, tmp_path, "aggregate", include_perf_db=False))}
+        }
+    }
+    engine["kv_transfer"]["bandwidth_gb_per_second"] = 0.05
+    for role in ("prefill", "decode"):
+        engine["workers"][role]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    result = _planner_run(raw)
+    assert result.counts.feasible == 2, [record.reason for record in result.candidates]
+    [candidate] = [record for record in result.candidates if record.config["deployment_mode"] == "disagg"]
+    prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+    assert prediction.engine.backend_version == "0.26.0"
+    before = _replay(prediction)
+    # Moving the alias changes Gemma's geometry from two to eight KV heads.
+    # The saved split must continue transferring 2048 B/token at its scored release.
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0, previous: 0.26.0}\n")
+    spec = prediction_to_replay_spec(prediction)
+    assert spec.backend_deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 2048
+    assert _replay(prediction).metrics["mean_ttft_ms"] == before.metrics["mean_ttft_ms"]
+    assert before.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+    assert before.metrics["completed_requests"] == 8
 
 
 def _switch_to_empty_cache(tmp_path, monkeypatch):

@@ -1891,9 +1891,11 @@ def _cached_configured_database_view(
     root_template: PerfDatabase,
     mode: common.DatabaseMode,
     policy: frozenset[common.TransferKind],
+    dirless_next_load: bool,
 ) -> PerfDatabase:
     """Build one lightweight immutable query view per normalized configuration."""
     view = copy.copy(root_template)
+    view.dirless_next_load = dirless_next_load
     view._root_database_template = root_template
     view._default_database_mode = mode
     view._transfer_policy = policy
@@ -1932,7 +1934,9 @@ def _get_configured_database_view(
             "so the correct data template is selected."
         )
 
-    return _cached_configured_database_view(root_template, normalized_mode, policy)
+    return _cached_configured_database_view(
+        root_template, normalized_mode, policy, bool(getattr(root_template, "dirless_next_load", False))
+    )
 
 
 def get_database_view(
