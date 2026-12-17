@@ -2744,6 +2744,19 @@ impl TimingModel for AicTimingModel {
     }
 }
 
+/// Whether the SDK's analytical KV capacity for this checkpoint depends on the
+/// speculative depth. The SDK owns the answer; other analytical capacities
+/// omit NextN.
+fn analytical_capacity_prices_depth(py: Python<'_>, config: &AicTimingConfig) -> PyResult<bool> {
+    if config.backend != "sglang" {
+        return Ok(false);
+    }
+    PyModule::import(py, "aisim_core.sdk.memory")?
+        .getattr("capacity_prices_speculative_depth")?
+        .call1((config.model.as_str(), config.backend.as_str()))?
+        .extract()
+}
+
 fn aic_capacity_kwargs<'py>(
     py: Python<'py>,
     config: &AicTimingConfig,
@@ -2819,7 +2832,11 @@ fn aic_capacity_kwargs<'py>(
     // Legacy analytical capacity still omits NextN. Profile resources have
     // already been validated by materialize_aic_capacity; nonzero depth here
     // identifies measured SD memory, whose recorded pool must not be re-priced.
-    if config.fpm_profile.is_some() && config.nextn > 0 {
+    // The one analytical exception is a checkpoint whose SDK capacity prices
+    // the depth itself (SGLang Qwen3.8-Flash-Next state and draft-KV pools).
+    if config.nextn > 0
+        && (config.fpm_profile.is_some() || analytical_capacity_prices_depth(py, config)?)
+    {
         kwargs.set_item("nextn", config.nextn)?;
     }
     kwargs.set_item("systems_path", config.systems_path.as_deref())?;
@@ -8738,6 +8755,49 @@ mod tests {
                     .unwrap()
             );
         });
+    }
+
+    #[test]
+    fn sglang_qwen38_analytical_capacity_forwards_depth() {
+        pyo3::Python::initialize();
+        if let Err(error) = Python::attach(|py| py.import("aisim_core.sdk.memory").map(|_| ())) {
+            eprintln!("skipping: the Python SDK is not importable ({error})");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let role = aggregated_role(&ReplayEngineConfig::default());
+        for (name, architecture, backend, forwarded) in [
+            ("qwen38", "Qwen4ExpForConditionalGeneration", "sglang", true),
+            (
+                "qwen38-vllm",
+                "Qwen4ExpForConditionalGeneration",
+                "vllm",
+                false,
+            ),
+            ("llama", "LlamaForCausalLM", "sglang", false),
+        ] {
+            let checkpoint = dir.path().join(name);
+            std::fs::create_dir(&checkpoint).unwrap();
+            std::fs::write(
+                checkpoint.join("config.json"),
+                serde_json::to_vec(&serde_json::json!({"architectures": [architecture]})).unwrap(),
+            )
+            .unwrap();
+            let mut config = aic_config();
+            config.model = checkpoint.to_str().unwrap().into();
+            config.backend = backend.into();
+            Python::attach(|py| {
+                for depth in [0, 3] {
+                    config.nextn = depth;
+                    let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+                    assert_eq!(
+                        kwargs.contains("nextn").unwrap(),
+                        forwarded && depth > 0,
+                        "{name} depth {depth}"
+                    );
+                }
+            });
+        }
     }
 
     #[test]

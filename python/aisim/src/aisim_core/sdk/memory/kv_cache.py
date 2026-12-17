@@ -4448,6 +4448,19 @@ def estimate_kv_cache(
     return estimate
 
 
+def capacity_prices_speculative_depth(model_path: str, backend: str) -> bool:
+    """Whether the analytical KV capacity of this checkpoint depends on the speculative depth.
+
+    Analytical capacity otherwise omits NextN. SGLang keeps one recurrent state per verified token of every
+    running Qwen3.8-Flash-Next request and a draft KV layer, so its pool cannot be sized without the depth
+    (``Qwen4ExpSglangModel.get_kvcache_batch_capacity``). Replay forwards ``nextn`` only where this is true.
+    """
+    if backend != "sglang":
+        return False
+    architectures = _load_model_config_from_model_path(model_path).get("architectures") or ()
+    return any(ARCHITECTURE_TO_MODEL_FAMILY.get(name) == "QWEN4EXP" for name in architectures)
+
+
 def estimate_num_gpu_blocks(
     model_path: str,
     system: str,

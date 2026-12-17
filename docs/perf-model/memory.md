@@ -88,6 +88,27 @@ accounting.
 vLLM and TRT-LLM continue to deduct activation memory under their own budget
 semantics. No measured server capacity is required by this calculation.
 
+For Qwen3.8-Flash-Next on SGLang the estimator also splits that pool the way
+the server does before it sizes the KV pool. The recurrent-state (Mamba) pool
+takes an estimated 26.15 % of it, fitted to SGLang v0.5.23 logs with
+`--max-mamba-cache-size` unset. With MTP, every running request (`max_batch_size`) keeps one fixed state
+per verified token (`nextn + 1`), and each token also holds the MTP layer's
+draft KV. Replay forwards `nextn` to this estimate for this model family only;
+every other analytical capacity still omits it. Against four recorded B200
+server logs the default capacity is 1.3 % to 3.4 % above the logged pool;
+without the split it was 40 % to 59 % above
+([evidence](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-kv-pool-b200/README.md)).
+An explicit `--max-mamba-cache-size` is not an input: pass that pool as fixed
+`kv_cache.capacity` blocks.
+
+The estimator does not check that the memory outside `mem_fraction_static`
+holds the server's CUDA graphs. For Qwen3.8-Flash-Next on a B200 at TP1 the
+target prefill graph needs 14.5 GiB at its capture peak with
+`--chunked-prefill-size 16384` and 7.7 GiB with 8192, so the server runs out of
+memory at `mem_fraction_static` 0.92 with the larger chunk and starts with the
+smaller one
+([measured starts](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-kv-pool-b200/README.md#will-the-server-start-memory-outside-the-pools)).
+
 `estimate_kv_cache` and `estimate_num_gpu_blocks` accept
 `cuda_graph_reserved_bytes=<rank-local bytes>`. The value must be a
 non-negative integer no greater than `2**53` and defaults to zero. It is treated

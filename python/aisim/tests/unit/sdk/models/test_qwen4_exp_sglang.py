@@ -17,8 +17,9 @@ import pytest
 import aisim_core._native as core
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine
 from aisim_core.sdk.config import ModelConfig
+from aisim_core.sdk.memory import capacity_prices_speculative_depth
 from aisim_core.sdk.models import get_model
-from aisim_core.sdk.models.qwen4_exp_sglang import Qwen4ExpSglangModel, ple_table_rows
+from aisim_core.sdk.models.qwen4_exp_sglang import SGLANG_STATE_POOL_SHARE, Qwen4ExpSglangModel, ple_table_rows
 from aisim_core.sdk.operations.base import resolve_op_data_path
 from aisim_core.sdk.perf_database import get_database_view
 from aisim_core.sdk.rust_engine_step import estimate_mixed_step_breakdown_with_rust
@@ -1724,3 +1725,34 @@ def test_fused_in_proj_keeps_the_resident_weights(checkpoint, monkeypatch, nextn
     in_proj = sum(op.get_weights() for op in split.context_ops if op._name.startswith("context_gdn_in_proj"))
     assert switch.get_weights() == in_proj
     assert fused.get_resident_weights_bytes() == split.get_resident_weights_bytes()
+
+
+def test_sglang_capacity_reserves_the_state_pool_and_the_speculative_states(checkpoint):
+    """SGLang's KV pool is its static pool less the recurrent-state share and, with MTP, one fixed state per
+    verified token of every running request. See the B200 capacity study linked in the memory guide."""
+    budget = 64 * 2**30
+    kept = 1.0 - SGLANG_STATE_POOL_SHARE
+    plain = build(checkpoint(), tp=1)
+    state, per_token = plain._fixed_state_bytes_per_request(), plain._qsa_kv_bytes_per_token()
+    assert plain.get_kvcache_batch_capacity(budget, 16) == int(budget * kept // per_token)
+    # Without speculation the running requests reserve nothing outside the state pool.
+    assert plain.get_kvcache_batch_capacity(budget, 2) == plain.get_kvcache_batch_capacity(budget, 16)
+    assert plain.get_kvcache_batch_capacity(budget, 0) == 0
+
+    mtp = build(checkpoint(name="mtp"), tp=1, nextn=3)
+    draft_token = mtp._qsa_kv_bytes_per_token()
+    assert draft_token == per_token * 13 / 12  # 12 target QSA layers and the MTP layer's draft KV
+    assert mtp._fixed_state_bytes_per_request() == state
+    assert mtp.get_kvcache_batch_capacity(budget, 16) == int((budget * kept - 16 * 4 * state) // draft_token)
+    assert mtp.get_kvcache_batch_capacity(budget, 2) > mtp.get_kvcache_batch_capacity(budget, 16)
+    assert mtp.get_kvcache_batch_capacity(16 * 4 * state / kept, 16) == 0
+
+
+def test_only_sglang_qwen38_capacity_prices_the_speculative_depth(checkpoint, tmp_path):
+    path = checkpoint()
+    assert capacity_prices_speculative_depth(path, "sglang")
+    assert not capacity_prices_speculative_depth(path, "vllm")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}))
+    assert not capacity_prices_speculative_depth(str(other), "sglang")

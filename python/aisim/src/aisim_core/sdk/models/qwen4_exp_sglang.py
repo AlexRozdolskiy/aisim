@@ -117,6 +117,14 @@ _REPLACED_SUFFIXES = (
 _GDN_IN_PROJ_FUSED_MAX_TOKENS = 1024
 
 
+# Share of SGLang's static pool (the memory left after the weights) that v0.5.23
+# gives the recurrent-state (Mamba) pool when --max-mamba-cache-size is unset.
+# Fitted to two B200 server logs: 289 state slots at TP1 and 949 at TP2
+# (see the B200 study in docs/perf-model/memory.md). The slot size itself is
+# ``Qwen4ExpSglangModel._fixed_state_bytes_per_request``.
+SGLANG_STATE_POOL_SHARE = 0.2615
+
+
 def _native(kind: str, **values):
     return core.op_from_spec_json(json.dumps({kind: values}))
 
@@ -802,5 +810,25 @@ class Qwen4ExpSglangModel(Qwen35Model):
         per_token = self._qsa_kv_bytes_per_token()
         budget = kv_budget_bytes - self._fixed_state_bytes_per_request()
         if budget <= 0 or per_token <= 0:
+            return 0
+        return int(budget // per_token)
+
+    def get_kvcache_batch_capacity(self, kv_budget_bytes: float, max_batch_size: int) -> int:
+        """Tokens of SGLang's GPU KV pool with ``max_batch_size`` running requests.
+
+        SGLang splits its static pool (the memory left after the weights) before it
+        sizes the KV pool. The recurrent-state (Mamba) pool takes
+        ``SGLANG_STATE_POOL_SHARE`` of it when ``--max-mamba-cache-size`` is unset.
+        With speculation every running request also keeps one fixed state per
+        verified token (``nextn + 1``). The rest holds the token KV, which includes
+        the MTP layer's draft KV (``_qsa_kv_bytes_per_token``). An explicit
+        ``--max-mamba-cache-size`` is not an input here: pass that pool as fixed
+        ``kv_cache.capacity`` blocks.
+        """
+        per_token = self._qsa_kv_bytes_per_token()
+        depth = int(self._nextn or 0)
+        speculative = max_batch_size * (depth + 1) * self._fixed_state_bytes_per_request() if depth else 0.0
+        budget = float(kv_budget_bytes) * (1.0 - SGLANG_STATE_POOL_SHARE) - speculative
+        if max_batch_size <= 0 or budget <= 0 or per_token <= 0:
             return 0
         return int(budget // per_token)

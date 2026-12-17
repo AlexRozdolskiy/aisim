@@ -1062,10 +1062,22 @@ Per token, each QSA layer (and the MTP layer when `nextn > 0`) stores full K/V
 for its rank's KV heads plus one compressed indexer key per
 `indexer_compress_ratio` tokens. Each request also holds the GDN recurrent and
 convolution state (in the checkpoint's `mamba_ssm_dtype`), the PLE
-convolution state and n-gram context, and the QSA pending-key ring. Speculative
-GDN verification buffers are not counted. The vision tower is loaded for
+convolution state and n-gram context, and the QSA pending-key ring. The per-sequence byte estimate
+excludes speculative GDN verification buffers. The batch capacity estimate
+reserves them as described below. The vision tower is loaded for
 text-only serving unless the checkpoint is language-model-only, so its weights
 are resident.
+
+SGLang reserves a recurrent-state pool and speculative state buffers before it
+sizes the GPU KV pool. `kv_cache.capacity: {type: default}` reserves them too
+(see [KV cache capacity reservation](../memory.md#kv-cache-capacity-reservation)):
+on four recorded B200 logs it is 1.3 % to 3.4 % above the pool the server
+allocated. A replay of a recorded run should pass the measured pool as
+`capacity: {type: fixed, blocks: ...}`. `--max-mamba-cache-size` is not an
+engine field; for a what-if with that flag,
+[the B200 capacity study](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/0dc6ececb81dc9bd6ed686a1c65ccc899b6d59e9/audit/qwen38-sglang-b200/qwen38-sglang-kv-pool-b200/README.md)
+has a pool model fitted to four B200 server logs (within 0.5 %, and within
+0.3 % of twelve later pools).
 
 ### Limits
 
