@@ -12,6 +12,7 @@ import traceback
 from collections import UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from stat import S_ISREG
 from typing import ClassVar, Optional
 
 import yaml
@@ -270,18 +271,32 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
-@functools.cache
-def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
+def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _query_slots_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
+    # Recheck precedence on every lookup, but parse and scan the fleet only
+    # once per policy revision, including in-place edits and replacements.
     for systems_root in systems_paths:
         path = os.path.join(systems_root, _QUERY_VERSIONS_BASENAME)
-        if os.path.isfile(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
-            except Exception as e:
-                logger.warning(f"failed to parse {path}: {e}; version slots disabled")
-                return None
+        try:
+            info = os.stat(path)
+        except (OSError, ValueError):
+            continue
+        if S_ISREG(info.st_mode):
+            return path, _stat_revision(info)
     return None
+
+
+@functools.lru_cache(maxsize=256)
+def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
+    except Exception as e:
+        logger.warning(f"failed to parse {path}: {e}; version slots disabled")
+        return None
 
 
 def get_version_slots(
@@ -294,6 +309,10 @@ def get_version_slots(
     newer has data. Override-governed systems (frozen baselines) carry no
     'next'.
 
+    A system normally needs operation data for the backend. With
+    ``snapshot_backed=True``, the snapshot supplies timings, so the hardware
+    YAML and a matching policy entry suffice. Fleet-wide 'next' is unchanged.
+
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
     """
@@ -301,7 +320,10 @@ def get_version_slots(
         systems_paths = get_systems_paths()
     elif isinstance(systems_paths, str):
         systems_paths = [systems_paths]
-    doc = _load_query_slots_doc(tuple(systems_paths))
+    policy = _query_slots_policy(systems_paths)
+    if policy is None:
+        return None
+    doc = _load_query_slots_doc(*policy)
     if not doc:
         return None
     override_entry = (doc.get("overrides") or {}).get(system, {}).get(backend)
@@ -342,7 +364,7 @@ def get_version_slots(
         override_systems = frozenset(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
-        nxt = _derive_fleet_next(tuple(systems_paths), backend, slots["current"], override_systems)
+        nxt = _derive_fleet_next(tuple(systems_paths), backend, slots["current"], override_systems, policy=policy)
         # next is the in-development version. When no version newer than
         # current has data anywhere on the fleet, there is nothing in
         # development and next resolves to current (query_versions.yaml).
@@ -350,9 +372,14 @@ def get_version_slots(
     return slots
 
 
-@functools.cache
+@functools.lru_cache(maxsize=256)
 def _derive_fleet_next(
-    systems_paths: tuple[str, ...], backend: str, current: str, exclude_systems: frozenset[str] = frozenset()
+    systems_paths: tuple[str, ...],
+    backend: str,
+    current: str,
+    exclude_systems: frozenset[str] = frozenset(),
+    *,
+    policy: tuple[str, tuple[int, ...]],
 ) -> str | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
@@ -823,8 +850,7 @@ def _parse_reuse_yaml(path: str) -> dict:
 
 
 def _file_revision(path: str | os.PathLike) -> tuple[int, ...]:
-    stat = os.stat(path)
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return _stat_revision(os.stat(path))
 
 
 def _load_collection_meta_yaml(path: str, *, cache: bool = False) -> dict:

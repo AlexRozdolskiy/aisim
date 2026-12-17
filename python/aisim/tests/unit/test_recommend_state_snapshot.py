@@ -1122,6 +1122,34 @@ def test_mixed_search_with_shared_hardware_only_root(tmp_path, timing):
         assert _planner_run(raw).counts.feasible == 2
 
 
+def test_predict_transfer_rejects_conflicting_snapshot_releases(tmp_path):
+    raw, _ = _gemma_decode_request(tmp_path, "0.32.0")
+    engine = raw["engine"]
+    engine["backend_version"] = "current"
+    prefill = _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=engine["model"],
+        system=_SYSTEM,
+        backend_version="0.30.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+    )
+    path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
+    engine["workers"]["prefill"]["timing"] = {
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+        "systems_paths": [_hardware_policy(tmp_path, "0.30.0")],
+        "estimator_config": {"state_snapshot": {"path": str(path)}},
+    }
+    for worker in engine["workers"].values():
+        worker["kv_cache"] = {"block_size": _BLOCK}
+    prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+    with pytest.raises(ValueError, match="different backend versions across roles.*0.30.0.*0.32.0"):
+        prediction_to_replay_spec(prediction)
+
+
 def test_unknown_snapshot_hardware_uses_sdk_field_validation(tmp_path):
     fitted = _planner("decode", kinds=("decode",), backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
     path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
@@ -1160,6 +1188,7 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
     assert get_version_slots(_SYSTEM, "vllm", str(hardware)) is None
+    assert get_version_slots(_SYSTEM, "vllm", str(hardware), snapshot_backed=True)["current"] == "0.19.0"
 
     raw = _planner_request(planner_snapshots["known"])
     raw["engine"].update(backend_version="0.19.0", kv_transfer={"bandwidth_gb_per_second": 50})
@@ -1187,6 +1216,20 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     prediction["engine"]["backend_version"] = "previous"
     with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+    # Reload the same root as a frozen baseline. An override has no next release.
+    override = {"overrides": {_SYSTEM: {"vllm": {"current": "0.20.0", "previous": "0.19.0"}}}}
+    (hardware / "query_versions.yaml").write_text(yaml.safe_dump(override))
+    for alias, message in (
+        ("current", "current.*0.20.0.*decode.*0.19.0"),
+        ("next", "cannot resolve engine[.]backend_version='next'.*decode"),
+    ):
+        raw["engine"]["backend_version"] = alias
+        prediction["engine"]["backend_version"] = alias
+        with pytest.raises(ValueError, match=message):
+            _space(raw)
+        with pytest.raises(ValueError, match=message):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
 @pytest.mark.parametrize("spelling", ["singular", "plural", "local-default", "composed-default"])

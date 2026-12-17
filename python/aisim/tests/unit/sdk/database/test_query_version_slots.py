@@ -69,6 +69,19 @@ def test_slots_resolution_and_fleet_dev(systems_root):
     assert slots == {"current": "1.3.0rc20", "previous": "1.2.0rc5", "next": "1.3.0rc23"}
 
 
+def test_policy_reload_refreshes_fleet_next(systems_root):
+    from pathlib import Path
+
+    root = Path(systems_root)
+    assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root)["next"] == "1.3.0rc23"
+    _touch_data(root, "h200_sxm", "gemm", "trtllm", "1.3.0rc24")
+    # The updated policy still has the same current version and overrides.
+    policy = yaml.safe_load((root / "query_versions.yaml").read_text())
+    del policy["defaults"]["trtllm"]["previous"]
+    (root / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    assert pdb.get_version_slots("h200_sxm", "trtllm", systems_root)["next"] == "1.3.0rc24"
+
+
 def test_marker_only_dirs_do_not_qualify_as_dev(systems_root):
     slots = pdb.get_version_slots("h200_sxm", "trtllm", systems_root)
     assert slots["next"] != "1.4.0rc1"
