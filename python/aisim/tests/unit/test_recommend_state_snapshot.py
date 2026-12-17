@@ -1365,7 +1365,7 @@ def test_predict_transfer_rejects_conflicting_snapshot_releases(tmp_path):
         prediction_to_replay_spec(prediction)
 
 
-@pytest.mark.parametrize("source", ["set", "edited"])
+@pytest.mark.parametrize("source", ["list", "set", "iterator", "edited"])
 def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
     from aisim.sweeper.search import Sweeper
 
@@ -1373,18 +1373,27 @@ def test_sdk_checks_effective_snapshot_alias_before_search(tmp_path, source):
     path = _moved(fitted, tmp_path, "decode", include_perf_db=False)
     hardware = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
     fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
-    if source == "set":
-        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
-            SearchSpace(
+    if source != "edited":
+        modes = {"list": list, "set": set, "iterator": iter}[source]
+
+        def direct_space(version):
+            return SearchSpace(
                 model_name=_MODEL,
                 hardware_sku=_SYSTEM,
-                deployment_mode={"disagg"},
+                deployment_mode=modes(["disagg"]),
                 backend=["vllm"],
-                backend_version="current",
+                backend_version=version,
                 systems_paths=[hardware],
                 prefill_timing_model=fixed,
                 role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(path)}}}},
             )
+
+        space = direct_space("previous")
+        assert space.deployment_mode == ["disagg"]
+        assert space.backend_version == "0.30.0"
+        assert space.state_snapshot_role("decode") is not None
+        with pytest.raises(ValueError, match="current.*0.32.0.*decode.*0.30.0"):
+            direct_space("current")
         return
 
     raw = _planner_request(path)
