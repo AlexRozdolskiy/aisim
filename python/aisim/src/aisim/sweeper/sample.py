@@ -109,7 +109,13 @@ def sample_capacity_version(sample: dict[str, Any], role: str, version: str, pee
 
         other = "decode" if role == "prefill" else "prefill"
         if sample.get(f"{other}_timing_model") is None and state_snapshot_reference(peer_config) is not None:
-            return _companion_capacity_version(version, peer_config.get("backend_version")) or version
+            saved = peer_config.get("backend_version")
+            if saved in ("current", "previous", "next"):
+                # Candidate resolution already checked this deployment release
+                # against the snapshot's requested policy. Its config retains
+                # the saved alias solely for restoration.
+                saved = version
+            return _companion_capacity_version(version, saved) or version
     return version
 
 

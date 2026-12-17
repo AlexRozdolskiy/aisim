@@ -4922,7 +4922,6 @@ def test_saved_alias_capacity_uses_snapshot_policy(
     (hardware / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {release}}}}}\n")
     other = "0.26.0" if release == "0.32.0" else "0.32.0"
     peer = _ordinary_policy(tmp_path, other)
-    (Path(peer) / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {other}, previous: {release}}}}}\n")
     engine = raw["engine"]
     engine.update(backend_version="current", context_length=512, systems_paths=[str(peer)])
     engine.pop("kv_transfer")

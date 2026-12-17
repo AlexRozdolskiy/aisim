@@ -1617,13 +1617,23 @@ def _worker_engine_args(
                 if role in ("prefill", "decode") and worker.timing.type in ("fixed", "polynomial"):
                     from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
-                    from .sweeper.state_snapshot import saved_snapshot_config
+                    from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
 
-                    peer = engine.workers.decode if role == "prefill" else engine.workers.prefill
+                    peer_role = "decode" if role == "prefill" else "prefill"
+                    peer = getattr(engine.workers, peer_role)
                     if peer is not None and not is_afd_worker(peer) and peer.timing.type == "default":
                         controls = peer.timing.estimator_config
                         saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
-                        version = _companion_capacity_version(version, saved.get("backend_version"))
+                        saved_version = saved.get("backend_version")
+                        if saved_version in ("current", "previous", "next"):
+                            saved_version = resolve_hardware_version_alias(
+                                saved_version,
+                                system=peer.hardware or engine.hardware,
+                                backend=backend,
+                                roots=peer.timing.systems_paths or engine.systems_paths,
+                                role=peer_role,
+                            )
+                        version = _companion_capacity_version(version, saved_version)
                 payload["aic_backend_version"] = version
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
