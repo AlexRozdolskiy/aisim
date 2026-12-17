@@ -173,19 +173,27 @@ def resolve_afd_backend_version(
             # are representable only if replaying the literal preserves both
             # selections. Drop unselected roots and verify the possible orders
             # through Core; this rare preparation path does no query-time work.
-            roots = tuple(dict.fromkeys((*a_roots, *f_roots)))
             pair = pool_requests[2 * index : 2 * index + 2]
-
+            selected = tuple(dict.fromkeys((*a_roots, *f_roots)))
+            configured = resolve_systems_paths(pair[0].systems_paths)
+            roots = tuple(root for root in configured if root in selected)
+            roots += tuple(root for root in selected if root not in roots)
             expected = (a_roots, f_roots)
-            if _preserves_afd_selection(pair, expected, version, roots):
-                a_roots = roots
-            elif _preserves_afd_selection(pair, expected, version, roots[::-1]):
-                a_roots = roots[::-1]
+            failure = None
+            for ordered in (roots, roots[::-1]):
+                try:
+                    if _preserves_afd_selection(pair, expected, version, ordered):
+                        a_roots = ordered
+                        break
+                except ValueError as exc:
+                    # The original pool requests succeeded. An attempted literal
+                    # ordering can fail before reaching a later selected root.
+                    failure = exc
             else:
                 raise ForwardPassEstimatorResolutionError(
                     "AFD A/F pool roots cannot be preserved at one literal backend version; "
-                    "specify one common timing.systems_paths root"
-                )
+                    "specify one common timing.systems_paths root" + (f": {failure}" if failure is not None else "")
+                ) from failure
         role_roots.append(a_roots)
     return version, tuple(role_roots)
 
@@ -314,12 +322,12 @@ class ForwardPassEstimatorResolver:
             else:
                 legacy = "agg" if role == "aggregated" else role
                 if (
-                    requested in {"current", "previous", "next"}
-                    and space.state_snapshot_role(legacy) is not None
+                    requested in {None, "current", "previous", "next"}
+                    and legacy in resolved
                     and resolved[legacy].backend_version != UNKNOWN_IDENTITY
                 ):
-                    # SearchSpace validated the snapshot policy. Compare its
-                    # restored release with the A/F pools below.
+                    # Compare the canonical companion selection below. A
+                    # combined policy lookup can select a hardware-only root.
                     continue
                 systems.add(
                     (_role_hardware_sku(sample, legacy), resolve_systems_paths(space.systems_paths_for(legacy)))

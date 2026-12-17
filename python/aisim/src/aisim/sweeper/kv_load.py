@@ -70,6 +70,7 @@ def _per_rank_capacity_tokens(
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
     policy_revision: AliasPolicyRevision | None = None,
+    systems_generation: int = 0,
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -161,6 +162,8 @@ def _role_capacity_tokens(
                 reserved_bytes=int(vision["cache_mib"]) << 20,
                 encoder_parallel=str(vision["encoder_parallel"]),
             )
+        from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
+
         per_rank_tokens = _per_rank_capacity_tokens(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
@@ -169,6 +172,7 @@ def _role_capacity_tokens(
             backend_version=version,
             systems_paths=paths,
             policy_revision=alias_policy_revision(version, paths),
+            systems_generation=_SYSTEMS_CACHE_GENERATION,
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(

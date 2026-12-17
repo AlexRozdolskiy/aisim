@@ -530,7 +530,7 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
 
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
     """Ordinary timing selects the roots/release before either pool is sized."""
-    if role not in ("prefill", "decode") or search_space.requested_backend_version(backend) not in (
+    if search_space.requested_backend_version(backend) not in (
         "current",
         "previous",
         "next",
@@ -542,6 +542,8 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     if snapshot is not None and snapshot.identity.get("backend_version") not in (None, "unknown"):
         return False
     custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
+    if role == "agg":
+        return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
     return any(
         other not in search_space.afd_roles
         and getattr(search_space, f"{other}_timing_model") is None
@@ -635,7 +637,7 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
     updates = {"backend_version": version, "role_estimator_controls": controls}
     ranges = dict(space.engine_integer_log_ranges)
     backend = sample["backend"] if sample is not None else backend or space.backend[0]
-    for role in ("prefill", "decode"):
+    for role in ("agg", "prefill", "decode"):
         for knob in ("max_num_batched_tokens", "max_num_seqs", "gpu_memory_utilization", "block_size"):
             name = f"{role}_{knob}"
             values = getattr(space, name)
@@ -665,7 +667,70 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
     return space.model_copy(update=updates)
 
 
-def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver):
+def _independent_companion_fits(space, backend, max_seq_len, config, ordinary):
+    """Keep a timing failure only if no companion proves the pair impossible.
+
+    Bound memory at every release the unavailable ordinary request's roots
+    could select. Missing or invalid policy evidence leaves the bound unknown;
+    it must not turn an unused fallback into a new global error.
+    """
+    from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+    from aisim_core.sdk.perf_database import VersionPolicyError, get_version_slots
+
+    from .forward_pass_estimator import resolve_systems_paths
+    from .kv_estimate import estimate_kv_tokens
+
+    versions = set()
+    requested = space.requested_backend_version(backend)
+    for role in ordinary:
+        for root in resolve_systems_paths(space.systems_paths_for(role)):
+            try:
+                slots = get_version_slots(
+                    space.hardware_sku_for(role),
+                    backend,
+                    [root],
+                    snapshot_backed=True,
+                    include_next=requested == "next",
+                )
+            except VersionPolicyError:
+                return True
+            if not slots or requested not in slots:
+                return True
+            versions.add(slots[requested])
+    if not versions:
+        return True
+    best = _selected_capacity_space(space, {}, requested, backend=backend)
+    for role in ("prefill", "decode"):
+        if (getattr(space, f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial"):
+            continue
+        if getattr(space, f"{role}_num_gpu_blocks") is not None:
+            continue  # Explicit token bounds were applied before timing resolution.
+        tokens, sequences, fraction, _ = _role_runtime(best, backend, role)
+        minimum = getattr(space, f"{role}_context_length") or max_seq_len or 0
+        try:
+            capacities = [
+                estimate_kv_tokens(
+                    getattr(config, role).shape,
+                    model_name=space.model_name,
+                    hardware_sku=space.hardware_sku_for(role),
+                    backend=backend,
+                    backend_version=_companion_capacity_version(version, version),
+                    systems_paths=list(resolve_systems_paths(space.systems_paths_for(role))),
+                    max_num_tokens=tokens,
+                    max_batch_size=sequences,
+                    memory_fraction=fraction,
+                    **_engine_memory_kwargs(space),
+                )
+                for version in versions
+            ]
+        except ValueError:
+            continue  # An unsupported bound is not proof of insufficient memory.
+        if all(capacity is None or capacity <= minimum for capacity in capacities):
+            return False
+    return True
+
+
+def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver, *, mode="disagg"):
     """Resolve the ordinary peer before these pairs consume a branch or trial."""
     from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError
 
@@ -674,8 +739,9 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
     from .sample import unroll_sample
 
     resolver = ForwardPassEstimatorResolver(space)
-    selection = {"deployment_mode": "disagg", "backend": backend}
-    for role in ("prefill", "decode"):
+    selection = {"deployment_mode": mode, "backend": backend}
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
         tokens, sequences, _, _ = _role_runtime(space, backend, role)
         selection[f"{role}_max_num_batched_tokens"] = tokens
         selection[f"{role}_max_num_seqs"] = sequences
@@ -686,7 +752,7 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
         selection["mtp_depth"] = max(space.speculation.depth.choices)
     ordinary = tuple(
         role
-        for role in ("prefill", "decode")
+        for role in roles
         if role not in space.afd_roles
         and getattr(space, f"{role}_timing_model") is None
         and space.state_snapshot_role(role) is None
@@ -698,7 +764,7 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
     unavailable_shapes = set()
     illegal_shapes = set()
     for config in configs:
-        shapes = (config.prefill.shape, config.decode.shape)
+        shapes = (config.shape,) if mode == "agg" else (config.prefill.shape, config.decode.shape)
         if shapes in illegal_shapes:
             continue
         if shapes in unavailable_shapes:
@@ -740,13 +806,14 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                 continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
-            unavailable_shapes.add(shapes)
-            kept.add(config)
+            if mode == "agg" or _independent_companion_fits(space, backend, max_seq_len, config, ordinary):
+                unavailable_shapes.add(shapes)
+                kept.add(config)
+            else:
+                illegal_shapes.add(shapes)
     for selected, group in groups.values():
         try:
-            kept.update(
-                _legal_parallel_configs(selected, "disagg", backend, max_seq_len, group, fixed_capacity_resolver)
-            )
+            kept.update(_legal_parallel_configs(selected, mode, backend, max_seq_len, group, fixed_capacity_resolver))
         except NoViableParallelConfig:
             pass
         except UnlistedQueryVersionError:
@@ -1301,7 +1368,8 @@ def _legal_parallel_configs(
         ):
             for worker in workers:
                 version = _capacity_version(search_space, worker, version, backend)
-    return parallel_configs_for(
+    deferred_aggregate = deployment_mode == "agg" and _defer_capacity_to_ordinary_peer(search_space, role, backend)
+    configs = parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
         gpu_budget=search_space.gpu_budget,
@@ -1326,7 +1394,13 @@ def _legal_parallel_configs(
             if choices or bounds
             else {}
         ),
-        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+        **(
+            {"fixed_capacity_resolver": lambda *_: math.inf}
+            if deferred_aggregate
+            else {"fixed_capacity_resolver": fixed_capacity_resolver}
+            if fixed_capacity_resolver
+            else {}
+        ),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role, backend),
         **(
@@ -1340,6 +1414,13 @@ def _legal_parallel_configs(
         ),
         **({"candidate_configs": candidate_configs} if candidate_configs is not None else {}),
     )
+    if deferred_aggregate:
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, mode="agg"
+        )
+        if not configs:
+            raise NoViableParallelConfig("ordinary aggregate has no legal shape at its selected release")
+    return configs
 
 
 def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates):

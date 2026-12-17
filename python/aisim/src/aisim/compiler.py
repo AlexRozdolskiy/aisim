@@ -866,6 +866,7 @@ def _roles_with_afd_deployment(engine, *, workload):
 
     systems = set()
     snapshot_version = None
+    companion_kind = "snapshot"
     prepared_afd = {}
     pool_requests = []
     for role in roles:
@@ -901,6 +902,28 @@ def _roles_with_afd_deployment(engine, *, workload):
             # A fitted snapshot can validate its alias without operation
             # tables. Resolve the A/F pools independently and compare below.
             snapshot_version = _snapshot_alias_version(engine, worker, role)
+            if (
+                snapshot_version is None
+                and worker.timing.type == "default"
+                and engine.backend_version in (None, "current", "previous", "next")
+            ):
+                from aisim_core.sdk import RustForwardPassPerfModel
+
+                model = RustForwardPassPerfModel.best_available(_worker_timing_config(engine, worker, role))
+                try:
+                    diagnostics = model.diagnostics()
+                finally:
+                    model.close()
+                if diagnostics["readiness"] != "ready":
+                    raise ValueError(unready_estimator_message(diagnostics))
+                selected = diagnostics["provenance"]["config"]
+                if selected["backend_version"] != UNKNOWN_IDENTITY:
+                    snapshot_version = selected["backend_version"]
+                    companion_kind = "estimator"
+                worker = worker.model_copy(
+                    update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
+                )
+                engine = engine.model_copy(update={"workers": engine.workers.model_copy(update={role: worker})})
             if snapshot_version is None:
                 paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
                 systems.add((worker.hardware or engine.hardware, paths))
@@ -910,7 +933,9 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role, roots in zip(prepared_afd, roots_by_role, strict=True):
         prepared_afd[role][1]["estimator"]["systems_paths"] = list(roots)
     if snapshot_version is not None and version != snapshot_version:
-        raise ValueError(f"AFD pools resolve to {version!r}, but the companion snapshot records {snapshot_version!r}")
+        raise ValueError(
+            f"AFD pools resolve to {version!r}, but the companion {companion_kind} records {snapshot_version!r}"
+        )
     # Literal-version availability is validated by each pool's canonical Rust
     # model constructor. Rechecking it through the global Python catalog scans
     # unrelated platforms and duplicates the same validation at replay startup.
@@ -1811,6 +1836,13 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
             if getattr(engine.workers, role) is not None
             and (
                 getattr(engine.workers, role).kv_cache.capacity.type != "fixed"
+                or (
+                    getattr(engine.workers, role).kv_cache.bytes_per_token == "auto"
+                    and (
+                        getattr(engine.workers, role).kv_cache.host_offload is not None
+                        or getattr(engine.workers, role).kv_cache.hicache is not None
+                    )
+                )
                 or (
                     role == "prefill"
                     and engine.kv_transfer is not None

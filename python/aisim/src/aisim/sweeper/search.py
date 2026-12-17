@@ -651,7 +651,13 @@ def _materialize_one(
                         role
                         for role in active
                         if (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
-                        and sample.get(f"{role}_num_gpu_blocks") is None
+                        and (
+                            sample.get(f"{role}_num_gpu_blocks") is None
+                            or (
+                                sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto"
+                                and sample.get(f"{role}_native_host_offload") is not None
+                            )
+                        )
                     )
                     if sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto":
                         roles = tuple(dict.fromkeys((*roles, "prefill")))

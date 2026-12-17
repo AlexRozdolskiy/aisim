@@ -1813,8 +1813,14 @@ def get_database(
     # a hardware-only earlier root must not scan (or pin) the fleet on a warm
     # exact lookup. A memory-only companion never needs directory-less timing.
     if missing_data_candidate is not None and not companion:
-        slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
-        is_advertised_next = slots is not None and version == slots.get("next")
+        slots = _version_slots(system, backend, list(systems_paths), include_next=False, cache_next=False)
+        # NEXT is never older than current. Missing authored previous data
+        # cannot qualify, including on repeated estimate-only lookups.
+        if slots is not None and _version_sort_tuple(version) >= _version_sort_tuple(slots["current"]):
+            slots = _version_slots(system, backend, list(systems_paths), cache_next=False)
+            is_advertised_next = slots is not None and version == slots.get("next")
+        else:
+            is_advertised_next = False
     else:
         is_advertised_next = False
     if is_advertised_next:

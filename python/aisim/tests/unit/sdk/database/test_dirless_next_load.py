@@ -404,3 +404,17 @@ def test_exact_later_root_does_not_probe_fleet_next(systems_root, tmp_path, monk
     # Discovery remains unpinned too: a later explicit next sees a new drop.
     _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
     assert pdb.resolve_query_version(_ALPHA, "vllm", "next", systems_paths=roots) == "1.2.0"
+
+
+def test_missing_previous_estimate_does_not_scan_fleet(systems_root, monkeypatch):
+    policy = Path(systems_root) / "query_versions.yaml"
+    policy.write_text("defaults: {vllm: {current: 1.0.0, previous: 0.9.0}}\n")
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("a release older than current cannot be NEXT")
+
+    monkeypatch.setattr(pdb, "_scan_fleet_next", unexpected_scan)
+    for _ in range(30):
+        db = pdb.get_database(_BETA, "vllm", "previous", systems_paths=systems_root, allow_missing_data=True)
+        assert db.version == "0.9.0"
+        assert not getattr(db, "dirless_next_load", False)
