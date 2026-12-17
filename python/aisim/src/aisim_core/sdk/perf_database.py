@@ -155,6 +155,7 @@ def _drop_systems_caches() -> None:
     # New measurements can change the fleet's next release without a policy edit.
     _derive_fleet_next.cache_clear()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
     clear_all_op_caches()
@@ -1916,13 +1917,25 @@ def _cached_configured_database_view(
     return view
 
 
+@functools.cache
+def _mutable_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """A separate mutable template for a different lookup eligibility."""
+    template = copy.copy(database)
+    template.dirless_next_load = eligible
+    supported = getattr(database, "supported_quant_mode", None)
+    if isinstance(supported, _LazySupportMatrix):
+        template.supported_quant_mode = _LazySupportMatrix(template)
+        template.supported_quant_mode._resolved = {key: list(value) for key, value in supported._resolved.items()}
+    elif isinstance(supported, dict):
+        template.supported_quant_mode = copy.deepcopy(supported)
+    return template
+
+
 def _database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
     """Keep lookup policy off a template another caller may already hold."""
     if bool(getattr(database, "dirless_next_load", False)) == eligible:
         return database
-    return _cached_configured_database_view(
-        database, database.get_default_database_mode(), database.transfer_policy, eligible
-    )
+    return _mutable_database_with_dirless_eligibility(database, eligible)
 
 
 def _get_configured_database_view(
@@ -2134,6 +2147,7 @@ def _store_loaded_database(
 
     engine._clear_probe_handle_cache()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     database_dict[system][backend][version] = database
     # get_all_databases() constructs the default (shared-enabled) view. Preserve
     # that identity when importing a database from a worker; putting it in the
@@ -2173,6 +2187,7 @@ def clear_database_runtime_caches(system: str, backend: str, version: str) -> No
 
     clear_all_op_caches()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
 
 
 def unload_database(system: str, backend: str, version: str) -> None:
@@ -2207,6 +2222,7 @@ def unload_database(system: str, backend: str, version: str) -> None:
 
     clear_all_op_caches()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     # A future get_database() for this triple must re-validate under strict
     # mode; the memo is coarse (keyed by primary paths), so drop it wholesale.
     _STRICT_VALIDATED_REQUESTS.clear()

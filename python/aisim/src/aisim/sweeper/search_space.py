@@ -526,7 +526,7 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
 
 
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
-    """Multi-root timing must select its release before a companion is pruned."""
+    """Ordinary timing selects the roots/release before either pool is sized."""
     if role not in ("prefill", "decode") or search_space.requested_backend_version(backend) not in (
         "current",
         "previous",
@@ -536,18 +536,15 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
         return False
     snapshot = search_space.state_snapshot_role(role)
-    timing = getattr(search_space, f"{role}_timing_model") or {}
-    if snapshot is not None:
-        if snapshot.identity.get("backend_version") not in (None, "unknown"):
-            return False
-    elif timing.get("type") not in ("fixed", "polynomial"):
+    if snapshot is not None and snapshot.identity.get("backend_version") not in (None, "unknown"):
         return False
-    other = "decode" if role == "prefill" else "prefill"
-    return (
+    custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
+    return any(
         other not in search_space.afd_roles
         and getattr(search_space, f"{other}_timing_model") is None
         and search_space.state_snapshot_role(other) is None
-        and len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1
+        and (custom or len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1)
+        for other in ("prefill", "decode")
     )
 
 
@@ -614,18 +611,48 @@ def _capacity_peer(space, role):
     return None
 
 
-def _selected_capacity_space(space, resolved, version):
+def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
     """Pin each estimator's own roots without replacing its companion's hardware."""
     controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
     for role, spec in resolved.items():
         if roots := spec.config.get("systems_paths"):
             controls.setdefault(role, {})["systems_paths"] = list(roots)
-    return space.model_copy(update={"backend_version": version, "role_estimator_controls": controls})
+    updates = {"backend_version": version, "role_estimator_controls": controls}
+    ranges = dict(space.engine_integer_log_ranges)
+    backend = sample["backend"] if sample is not None else backend or space.backend[0]
+    for role in ("prefill", "decode"):
+        for knob in ("max_num_batched_tokens", "max_num_seqs", "gpu_memory_utilization", "block_size"):
+            name = f"{role}_{knob}"
+            values = getattr(space, name)
+            if sample is not None:
+                value = sample.get(name)
+                if value is None and knob == "gpu_memory_utilization":
+                    value = 0.88 if backend == "sglang" else 0.9
+            else:
+                choices = values if isinstance(values, list) else [values]
+                concrete = [value for value in choices if value is not None]
+                # Existential preflight: independent runtime domains can use
+                # the least scheduler reservation and largest memory budget.
+                if knob == "gpu_memory_utilization":
+                    if name in space.engine_float_ranges:
+                        value = space.engine_float_ranges[name][1]
+                    else:
+                        default = 0.88 if backend == "sglang" else 0.9
+                        value = max(default if choice is None else choice for choice in choices)
+                elif knob == "block_size":
+                    value = max(concrete) if concrete else None
+                else:
+                    value = ranges.get(name, [min(concrete)])[0]
+            if value is not None:
+                updates[name] = [value] if isinstance(values, list) else value
+                ranges.pop(name, None)
+    updates["engine_integer_log_ranges"] = ranges
+    return space.model_copy(update=updates)
 
 
 def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver):
     """Resolve the ordinary peer before these pairs consume a branch or trial."""
-    from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_version_slots
 
     from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
     from .sample import unroll_sample
@@ -641,42 +668,64 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
             selection[f"{role}_block_size"] = min(blocks)
     if space.speculation is not None and space.speculation.kind == "mtp":
         selection["mtp_depth"] = max(space.speculation.depth.choices)
-    ordinary = next(
+    ordinary = tuple(
         role
         for role in ("prefill", "decode")
         if getattr(space, f"{role}_timing_model") is None and space.state_snapshot_role(role) is None
     )
 
-    def has_capacity(config):
+    groups = {}
+    kept = set()
+    selected_by_shapes = {}
+    unavailable_shapes = set()
+    for config in configs:
+        shapes = (config.prefill.shape, config.decode.shape)
+        if shapes in unavailable_shapes:
+            kept.add(config)
+            continue
         try:
-            sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
-            spec = resolver._resolve(resolver._request(sample, ordinary), ordinary)
-            version = spec.backend_version
-            if version == "unknown":
-                version = resolver.resolve_deployment_alias(
-                    sample, space.requested_backend_version(backend), roles=(ordinary,)
+            if shapes not in selected_by_shapes:
+                sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
+                resolved = {role: resolver._resolve(resolver._request(sample, role), role) for role in ordinary}
+                versions = {spec.backend_version for spec in resolved.values()} - {"unknown"}
+                if len(versions) > 1:
+                    raise ForwardPassEstimatorResolutionError("inconsistent backend versions across candidate roles")
+                version = (
+                    next(iter(versions))
+                    if versions
+                    else resolver.resolve_deployment_alias(
+                        sample, space.requested_backend_version(backend), roles=ordinary
+                    )
                 )
-            selected = _selected_capacity_space(space, {ordinary: spec}, version)
-            return bool(
-                _legal_parallel_configs(selected, "disagg", backend, max_seq_len, [config], fixed_capacity_resolver)
-            )
-        except NoViableParallelConfig:
-            return False
+                key = (
+                    version,
+                    tuple((role, tuple(spec.config.get("systems_paths", ()))) for role, spec in resolved.items()),
+                )
+                selected_by_shapes[shapes] = (key, _selected_capacity_space(space, resolved, version, backend=backend))
+            key, selected = selected_by_shapes[shapes]
+            groups.setdefault(key, (selected, []))[1].append(config)
         except (ForwardPassEstimatorResolutionError, UnlistedQueryVersionError):
+            # A missing estimator is trial-local; malformed authored policy is
+            # not absence. Parse only on failure so unused later roots stay unused.
+            for role in ordinary:
+                for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
+                    get_version_slots(
+                        space.hardware_sku_for(role), backend, [root], snapshot_backed=True, include_next=False
+                    )
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
-            return True
-
-    fits_by_shapes = {}
-    kept = []
-    for config in configs:
-        # Replicas do not change per-worker KV capacity or estimator selection.
-        shapes = (config.prefill.shape, config.decode.shape)
-        if shapes not in fits_by_shapes:
-            fits_by_shapes[shapes] = has_capacity(config)
-        if fits_by_shapes[shapes]:
-            kept.append(config)
-    return kept
+            unavailable_shapes.add(shapes)
+            kept.add(config)
+    for selected, group in groups.values():
+        try:
+            kept.update(
+                _legal_parallel_configs(selected, "disagg", backend, max_seq_len, group, fixed_capacity_resolver)
+            )
+        except NoViableParallelConfig:
+            pass
+        except UnlistedQueryVersionError:
+            kept.update(group)
+    return [config for config in configs if config in kept]
 
 
 def _heterogeneous_disagg_configs(
@@ -901,7 +950,7 @@ def _heterogeneous_disagg_configs(
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
                 **(
                     {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
-                    if pinned_roles and not complete_pins
+                    if not complete_pins and (pinned_roles or candidate_configs is not None)
                     else {}
                 ),
                 role_max_seq_len=(
@@ -1229,7 +1278,7 @@ def _legal_parallel_configs(
                     role: {_shape_from_dict(entry) for entry in entries} for role, entries in pinned_roles.items()
                 }
             }
-            if pinned_roles and not complete_pins
+            if not complete_pins and (pinned_roles or candidate_configs is not None)
             else {}
         ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),

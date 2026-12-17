@@ -224,20 +224,23 @@ def _pin_estimator_version_aliases(
     if not versions and unversioned:
         # No role knows its version: the alias resolves on the hardware those
         # roles run on, which their identities do not record.
-        from aisim_core.sdk.perf_database import resolve_query_version
-
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
 
         for role in unversioned:
             worker = getattr(engine.workers, role)
             versions.add(
-                resolve_query_version(
-                    worker.hardware or engine.hardware,
-                    deployment.backend,
+                resolve_hardware_version_alias(
                     deployment.backend_version,
-                    systems_paths=list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
+                    system=worker.hardware or engine.hardware,
+                    backend=deployment.backend,
+                    roots=worker.timing.systems_paths or engine.systems_paths,
+                    role=role,
                 )
             )
+    if not versions:
+        geometry = _kv_geometry_version(engine)
+        if geometry not in (None, "current", "previous", "next"):
+            versions.add(geometry)
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
@@ -859,23 +862,30 @@ def _roles_with_afd_deployment(engine, *, workload):
             raise ValueError(f"AFD companion ({role}) workers do not support context parallelism; set both to 1")
     model_config = validate_afd_model(engine.model)
     # All role hardware uses one literal backend version. Check each unique data root.
-    from .sweeper.forward_pass_estimator import resolve_afd_backend_version, resolve_systems_paths
+    from .sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_backend_version, resolve_systems_paths
 
     systems = set()
     snapshot_version = None
+    prepared_afd = {}
+    pool_requests = []
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            role_paths = list(
-                resolve_systems_paths(
-                    worker.timing.systems_paths
-                    if worker.timing is not None and worker.timing.systems_paths
-                    else engine.systems_paths
+            prepared_afd[role] = _afd_role(engine, worker, role, workload, model_config=model_config)
+            _, meta, topology = prepared_afd[role]
+            pool_requests.extend(
+                afd_pool_requests(
+                    model=engine.model,
+                    backend=engine.backend,
+                    version=engine.backend_version,
+                    topology=topology.provenance()["topology"],
+                    hardware=engine.hardware,
+                    quant=meta["quant"],
+                    estimator=meta["estimator"],
+                    nextn=meta["nextn"],
+                    attention_backend=meta.get("attention_backend"),
+                    moe_kernel_source=meta.get("moe_kernel_source"),
                 )
-            )
-            systems.update(
-                (system, tuple(role_paths))
-                for system in (worker.afd.a_system or engine.hardware, worker.afd.f_system or engine.hardware)
             )
         else:
             # A fitted snapshot can validate its alias without operation
@@ -884,7 +894,9 @@ def _roles_with_afd_deployment(engine, *, workload):
             if snapshot_version is None:
                 paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
                 systems.add((worker.hardware or engine.hardware, paths))
-    version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+    version = resolve_afd_backend_version(
+        engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
+    )
     if snapshot_version is not None and version != snapshot_version:
         raise ValueError(f"AFD pools resolve to {version!r}, but the companion snapshot records {snapshot_version!r}")
     # Literal-version availability is validated by each pool's canonical Rust
@@ -924,7 +936,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role, workload, model_config=model_config)
+            raw, meta, topology = prepared_afd[role]
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -1775,9 +1787,24 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         selected = diagnostics["provenance"]["config"]["backend_version"]
         if selected != UNKNOWN_IDENTITY:
             return selected
-    if not fitted:
-        return requested
-    for role, worker in fitted.items():
+    geometry_roles = dict(fitted)
+    if not fitted and memory_only_peer:
+        # Fixed timing has no release identity. Resolve only workers whose
+        # automatic cache geometry (or transfer payload) actually consumes it.
+        geometry_roles = {
+            role: getattr(engine.workers, role)
+            for role in roles
+            if getattr(engine.workers, role) is not None
+            and (
+                getattr(engine.workers, role).kv_cache.capacity.type != "fixed"
+                or (
+                    role == "prefill"
+                    and engine.kv_transfer is not None
+                    and engine.kv_transfer.bytes_per_token == "auto"
+                )
+            )
+        }
+    for role, worker in geometry_roles.items():
         versions.add(
             resolve_hardware_version_alias(
                 requested,

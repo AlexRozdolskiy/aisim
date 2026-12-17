@@ -695,7 +695,7 @@ def _materialize_one(
         ):
             try:
                 legal = _legal_parallel_configs(
-                    _selected_capacity_space(space, forward_pass_estimators, backend_version),
+                    _selected_capacity_space(space, forward_pass_estimators, backend_version, sample=sample),
                     "disagg",
                     selection["backend"],
                     space.context_length,

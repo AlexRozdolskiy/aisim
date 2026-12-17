@@ -1691,6 +1691,93 @@ def dp1_only_builder(monkeypatch):
     return cause
 
 
+@pytest.mark.parametrize("pins", ["automatic", "explicit", "all_refused"])
+def test_selected_release_capacity_keeps_automatic_shape_group(monkeypatch, tmp_path, dp1_only_builder, pins):
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+
+    # Real enumeration/capacity classification with a synthetic DP1-only builder.
+    # Timing selection is isolated: it always chooses the last requested root.
+    root = tmp_path / "systems"
+    root.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "gb300.yaml", root)
+    (root / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
+
+    def resolve(self, request, role, **kwargs):
+        config = request.to_dict(resolve_systems_paths=False)
+        config.update(backend_version="0.5.23", systems_paths=[str(root)])
+        return ForwardPassEstimatorSpec(config=config, options=None, diagnostics={})
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "_resolve", resolve)
+    parallel = {
+        "preset": False,
+        "tensor": 1,
+        "pipeline": 1,
+        "attention_data": {"choices": [1, 2]},
+        "moe_tensor": 1,
+        "moe_expert": {"choices": [1, 2]},
+        "replicas": 1,
+    }
+    if pins == "explicit":
+        parallel = {
+            "preset": [
+                {
+                    "tensor": 1,
+                    "pipeline": 1,
+                    "attention_data": 2,
+                    "moe_tensor": 1,
+                    "moe_expert": 2,
+                    "replicas": 1,
+                }
+            ]
+        }
+    elif pins == "all_refused":
+        parallel.update(attention_data=2, moe_expert=2)
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "current",
+                "context_length": 4096,
+                "systems_paths": [str(root)],
+                "workers": {
+                    "prefill": {
+                        "parallelism": parallel,
+                        "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
+                    },
+                    "decode": {
+                        "parallelism": {
+                            "preset": False,
+                            "tensor": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                            "replicas": 1,
+                        },
+                        "kv_cache": {
+                            "block_size": 1,
+                            "capacity": {"type": "fixed", "blocks": 8192},
+                        },
+                        "timing": {"systems_paths": [str(root), str(PACKAGED_SYSTEMS_DIR)]},
+                    },
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 3}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if pins != "automatic":
+        with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1"):
+            enumerate_branches(lowered)
+    else:
+        (branch,) = enumerate_branches(lowered)
+        assert branch.parallel_configs
+        assert all(config.prefill.shape.dp == 1 for config in branch.parallel_configs)
+
+
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
 @pytest.mark.parametrize("peer_replicas", [1, {"choices": [1, 3]}, {"range": {"min": 1, "max": 1, "scale": "log"}}])

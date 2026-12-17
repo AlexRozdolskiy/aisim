@@ -112,7 +112,11 @@ def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...
 
 
 def resolve_afd_backend_version(
-    backend: str, requested: str | None, systems: tuple[tuple[str, tuple[str, ...]], ...]
+    backend: str,
+    requested: str | None,
+    systems: tuple[tuple[str, tuple[str, ...]], ...],
+    *,
+    pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
 ) -> str:
     """Pin one version across the actual A/F and ordinary role data roots."""
     if requested is not None and requested not in {"current", "previous", "next"}:
@@ -128,12 +132,73 @@ def resolve_afd_backend_version(
         else resolve_backend_version(system, backend, systems_paths=list(roots))
         for system, roots in systems
     }
+    for request in pool_requests:
+        model = RustForwardPassPerfModel.best_available(request)
+        try:
+            diagnostics = model.diagnostics()
+        finally:
+            model.close()
+        if diagnostics["readiness"] != "ready":
+            raise ForwardPassEstimatorResolutionError(unready_estimator_message(diagnostics))
+        versions.add(diagnostics["provenance"]["config"]["backend_version"])
     if len(versions) != 1:
         raise ForwardPassEstimatorResolutionError(
             "backend version alias or defaults resolve differently across AFD/P/D hardware; "
             "specify one common literal engine.backend_version"
         )
     return versions.pop()
+
+
+def afd_pool_requests(
+    *,
+    model,
+    backend,
+    version,
+    topology,
+    hardware,
+    quant,
+    estimator,
+    nextn=0,
+    attention_backend=None,
+    moe_kernel_source=None,
+):
+    """Describe each physical pool to the canonical constructor, as native AFD does.
+
+    Root admission and alias selection belong to best_available, not a combined
+    catalog: a policy-only root cannot borrow a later root's operation tables.
+    """
+    f_width = topology["n_f_nodes"] * (topology.get("f_gpus_per_node") or topology["gpus_per_node"])
+    f_ep = topology["f_moe_ep_size"]
+    estimator = {key: value for key, value in estimator.items() if value is not None}
+    if isinstance(estimator.get("transfer_policy"), str):
+        estimator["transfer_policy"] = [estimator["transfer_policy"]]
+    requests = []
+    for pool, tp, moe_tp, moe_ep in (
+        ("a", topology["a_tp_size"], topology["a_tp_size"], 1),
+        ("f", f_width, f_width // f_ep, f_ep),
+    ):
+        requests.append(
+            ForwardPassPerfModelConfig(
+                model=model,
+                system=topology.get(f"{pool}_system") or hardware,
+                backend=backend,
+                backend_version=version,
+                worker_type="aggregated",
+                tp=tp,
+                pp=1,
+                attention_dp=1,
+                moe_tp_size=moe_tp,
+                moe_ep_size=moe_ep,
+                afd_pool_role=pool,
+                afd_routing_location=topology["routing_location"],
+                nextn=nextn,
+                attention_backend=attention_backend,
+                moe_kernel_source=moe_kernel_source,
+                **quant,
+                **estimator,
+            )
+        )
+    return tuple(requests)
 
 
 _DEFAULT_BLOCK_SIZE = {"vllm": 64, "sglang": 1, "trtllm": 32}
@@ -167,16 +232,33 @@ class ForwardPassEstimatorResolver:
         backend = sample["backend"]
         requested = space.requested_backend_version(backend)
         systems = set()
+        pools = []
         roles = ("aggregated",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
         for role in roles:
             if role in sample["afd_roles"]:
                 topology = sample["afd_roles"][role]
                 settings = sample.get("afd_worker_settings", {}).get(role, {})
-                roots = resolve_systems_paths(
-                    (settings.get("timing") or {}).get("systems_paths") or space.systems_paths
+                from aisim.afd_config import afd_worker_timing
+
+                timing = afd_worker_timing(
+                    settings,
+                    quant=sample["quant"],
+                    estimator=sample["estimator"],
+                    attention_backend=sample.get("attention_backend"),
                 )
-                systems.update(
-                    (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
+                pools.extend(
+                    afd_pool_requests(
+                        model=sample["model_name"],
+                        backend=backend,
+                        version=requested,
+                        topology=topology,
+                        hardware=sample["hardware_sku"],
+                        quant=timing["quant"],
+                        estimator=timing["estimator"],
+                        nextn=sample.get("mtp_depth", sample.get("aic_nextn")) or 0,
+                        attention_backend=timing.get("attention_backend"),
+                        moe_kernel_source=sample.get("moe_kernel_source"),
+                    )
                 )
             else:
                 legacy = "agg" if role == "aggregated" else role
@@ -192,10 +274,20 @@ class ForwardPassEstimatorResolver:
                     (_role_hardware_sku(sample, legacy), resolve_systems_paths(space.systems_paths_for(legacy)))
                 )
         ordered = tuple(sorted(systems))
-        revisions = tuple(alias_policy_revision(requested, roots) for _, roots in ordered)
-        key = (backend, requested, ordered, revisions)
+        revisions = tuple(alias_policy_revision(requested, roots) for _, roots in ordered) + tuple(
+            alias_policy_revision(requested, resolve_systems_paths(request.systems_paths)) for request in pools
+        )
+        key = (
+            backend,
+            requested,
+            ordered,
+            revisions,
+            tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
+        )
         if key not in self._afd_versions:
-            self._afd_versions[key] = resolve_afd_backend_version(backend, requested, ordered)
+            self._afd_versions[key] = resolve_afd_backend_version(
+                backend, requested, ordered, pool_requests=tuple(pools)
+            )
         version = self._afd_versions[key]
         if any(spec.backend_version != version for spec in resolved.values()):
             raise ForwardPassEstimatorResolutionError(

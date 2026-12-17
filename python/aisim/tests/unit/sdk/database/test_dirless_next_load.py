@@ -183,6 +183,50 @@ def test_dirless_eligibility_does_not_mutate_another_lookup(systems_root, tmp_pa
     assert lookup(False) is ineligible
 
 
+@pytest.mark.parametrize("eligible_first", [False, True])
+def test_get_database_keeps_mutable_templates_when_eligibility_changes(systems_root, eligible_first):
+    from aisim_core.sdk.common import DatabaseMode
+
+    def lookup():
+        return pdb.get_database(
+            _BETA,
+            "vllm",
+            "1.2.0",
+            systems_paths=systems_root,
+            allow_unlisted_version=True,
+            allow_missing_data=True,
+        )
+
+    if eligible_first:
+        _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    first = lookup()
+    assert bool(getattr(first, "dirless_next_load", False)) is eligible_first
+    if eligible_first:
+        shutil.rmtree(Path(systems_root) / "data" / _ALPHA / "gemm" / "vllm" / "1.2.0")
+    else:
+        _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    pdb._derive_fleet_next.cache_clear()
+    second = lookup()
+    assert first is not second
+    assert bool(getattr(first, "dirless_next_load", False)) is eligible_first
+    assert bool(getattr(second, "dirless_next_load", False)) is not eligible_first
+    second.set_default_database_mode(DatabaseMode.HYBRID)
+    second.set_transfer_policy("off")
+    assert lookup() is second
+    assert first.get_default_database_mode() == DatabaseMode.SILICON
+    assert first.transfer_policy != second.transfer_policy
+    view = pdb.get_database_view(
+        _BETA,
+        "vllm",
+        "1.2.0",
+        systems_paths=systems_root,
+        allow_unlisted_version=True,
+        allow_missing_data=True,
+    )
+    with pytest.raises(RuntimeError, match="immutable"):
+        view.set_transfer_policy("off")
+
+
 def test_hybrid_probe_handle_serves_a_dirless_next_database(systems_root):
     """HYBRID's generic missing-data allowance must not hide the more
     specific advertised-next identity required by the Rust load gate."""
