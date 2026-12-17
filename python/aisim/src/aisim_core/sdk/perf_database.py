@@ -467,7 +467,12 @@ def resolve_query_version(
 
     Raises ValueError for versions outside the slots unless allow_unlisted.
     """
-    slots = get_version_slots(system, backend, systems_paths=systems_paths)
+    # Most callers already name an authored release, including fixed timing
+    # companions sizing memory at a peer snapshot's release. Do not discover
+    # (and cache) fleet data until a request actually needs the next slot.
+    slots = get_version_slots(system, backend, systems_paths=systems_paths, include_next=version == "next")
+    if slots is not None and version not in _SLOT_ALIASES and version not in slots.values() and not allow_unlisted:
+        slots = get_version_slots(system, backend, systems_paths=systems_paths)
     if slots is None:
         if version in _SLOT_ALIASES:
             raise ValueError(

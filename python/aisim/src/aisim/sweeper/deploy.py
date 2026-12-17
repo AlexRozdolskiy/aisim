@@ -294,7 +294,7 @@ def _kv_geometry_args(
         result["backend_version"] = backend_version
     for name in ("attention_backend", "kvcache_quant_mode"):
         if result[name] == "unknown":
-            result[name] = None
+            result[name] = sample.get(name)
     profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
     if profile is not None:
         result["fpm_profile"] = profile

@@ -344,7 +344,7 @@ def yaml_sidecar_value(data: bytes, *, preserve_merges: bool = False):
     """Safely read operation metadata; retain shared YAML aliases without expanding them."""
     try:
         value = yaml.load(data.decode("utf-8"), Loader=_SourceSidecarLoader if preserve_merges else _SidecarLoader)
-    except (yaml.YAMLError, RecursionError, KeyError, TypeError, ValueError, OverflowError) as exc:
+    except (yaml.YAMLError, RecursionError, LookupError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid YAML sidecar: {exc}") from exc
     if not isinstance(value, dict):
         raise ValueError("YAML sidecar must contain a mapping")

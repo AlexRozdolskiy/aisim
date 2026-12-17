@@ -7759,7 +7759,17 @@ def test_estimate_kv_cache_propagates_when_fallback_disabled(monkeypatch):
 
 @pytest.mark.parametrize("estimate", [memory.estimate_kv_cache, memory.estimate_num_gpu_blocks])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_invalid_policy_cannot_fall_back_to_unlisted_capacity(tmp_path, monkeypatch, estimate, fallback):
+@pytest.mark.parametrize(
+    "broken, detail",
+    [
+        ("defaults: {vllm: {current: 0.32.0}}\noverides: {}", "unknown version policy"),
+        ("defaults: {vllm: {current: !!int ''}}", "invalid YAML sidecar"),
+        ("defaults: {vllm: {current: !!timestamp 0.32.0}}", "invalid YAML sidecar"),
+    ],
+)
+def test_invalid_policy_cannot_fall_back_to_unlisted_capacity(
+    tmp_path, monkeypatch, estimate, fallback, broken, detail
+):
     from importlib import resources
 
     from aisim_core.sdk import perf_database
@@ -7802,8 +7812,10 @@ def test_invalid_policy_cannot_fall_back_to_unlisted_capacity(tmp_path, monkeypa
 
     policy = tmp_path / "query_versions.yaml"
     valid = "defaults: {vllm: {current: 0.32.0}}\n"
-    policy.write_text(valid + "overides: {}")
-    with pytest.raises(perf_database.InvalidVersionPolicyError, match="query_versions.yaml.*unknown version policy"):
+    policy.write_text(broken)
+    with pytest.raises(
+        perf_database.InvalidVersionPolicyError, match=f"invalid version policy .*query_versions.yaml.*{detail}"
+    ):
         unlisted()
     policy.write_text(valid)
     with pytest.raises(perf_database.UnlistedQueryVersionError, match="9.9.9"):

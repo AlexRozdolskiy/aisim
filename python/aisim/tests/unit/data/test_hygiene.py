@@ -227,8 +227,11 @@ def test_yaml_merge_expansion_is_bounded_before_flattening(monkeypatch):
     assert not flattened
 
 
-@pytest.mark.parametrize("scalar,valid", [("!!bool unknown", False), ("!!bool true", True)])
-def test_explicit_yaml_boolean_constructor_errors_are_findings(scalar, valid):
+@pytest.mark.parametrize(
+    "scalar,valid",
+    [("!!bool unknown", False), ("!!bool true", True), ("!!int ''", False), ("!!timestamp 0.32.0", False)],
+)
+def test_explicit_yaml_constructor_errors_are_findings(scalar, valid):
     data = f"setting: {scalar}\n".encode()
     findings = check_content(CandidatePolicy(), CandidateFile("data/settings.yaml", len(data)), data)
     assert (not findings) is valid

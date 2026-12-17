@@ -111,6 +111,44 @@ def test_a_branch_revision_is_resolved_through_the_dataset(published, monkeypatc
     assert root.name.startswith(f"o__n-{SHA}-")  # named by the commit, not by the branch
 
 
+def test_warm_symbolic_root_survives_revision_outage_in_predict_and_recommend(published, tmp_path, monkeypatch):
+    from aisim.config import CorePredictionConfig
+    from aisim.predict import run_prediction
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.data import fetch
+    from tests.unit.test_recommend_state_snapshot import _gemma_decode_request, _planner_run
+
+    class OutageTransport(DirTransport):
+        calls = 0
+
+        def resolve_revision(self, repo, revision):
+            self.calls += 1
+            if self.calls > 1:
+                raise ConnectionError("revision endpoint unavailable")
+            return super().resolve_revision(repo, revision)
+
+    transport = OutageTransport(published)
+    monkeypatch.setattr(fetch, "HfTransport", lambda: transport)
+    monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
+    root = ds.default_systems_path()
+    assert SHA in root
+    assert ds.default_systems_path() == root
+
+    # Exercise recommendation in the process whose verified root was warmed.
+    monkeypatch.setattr("aisim.supervision.in_supervised_process", lambda: True)
+    raw, _ = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    raw["engine"]["systems_paths"] = ["default"]
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+    [candidate] = result.selected_candidates
+    prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+    predicted = run_prediction(prediction, stack="engine", runner_factory=EngineReplayRunnerFactory())
+    assert predicted.summary["completed_requests"] == 8
+    assert candidate.metrics["completed_requests"] == 8
+    assert transport.calls == 1
+    assert ds.default_systems_path() == root
+
+
 def test_offline_with_cold_cache_fails_instead_of_falling_back(monkeypatch):
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     with pytest.raises(MissingDataError, match="no fallback"):

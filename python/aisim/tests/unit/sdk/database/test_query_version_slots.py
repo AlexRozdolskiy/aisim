@@ -93,7 +93,16 @@ def test_broken_policy_cannot_select_lower_priority_slots(tmp_path, systems_root
 
 @pytest.mark.parametrize(
     "broken",
-    ["defaults: [", "[]", "", "defaults: []", "overrides: {h200_sxm: []}", "defaults: {trtllm: {current: []}}"],
+    [
+        "defaults: [",
+        "[]",
+        "",
+        "defaults: []",
+        "overrides: {h200_sxm: []}",
+        "defaults: {trtllm: {current: []}}",
+        "defaults: {trtllm: {current: !!int ''}}",
+        "defaults: {trtllm: {current: !!timestamp 0.32.0}}",
+    ],
 )
 def test_invalid_policy_reload_cannot_disable_version_admission(systems_root, monkeypatch, broken):
     from pathlib import Path
@@ -157,6 +166,16 @@ def test_policy_reload_rejects_misspelled_section_with_valid_sibling(systems_roo
         pdb.get_version_slots("a100_sxm", "trtllm", systems_root, snapshot_backed=True)
     with pytest.raises(ValueError, match="query_versions.yaml.*unknown version policy fields"):
         pdb.resolve_query_version("h200_sxm", "trtllm", "9.9.9", systems_root)
+
+
+@pytest.mark.parametrize("requested", ["current", "previous", "1.3.0rc20", "1.2.0rc5"])
+def test_authored_release_queries_do_not_cache_fleet_next(systems_root, requested):
+    from pathlib import Path
+
+    expected = "1.2.0rc5" if requested in {"previous", "1.2.0rc5"} else "1.3.0rc20"
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", requested, systems_root) == expected
+    _touch_data(Path(systems_root), "h200_sxm", "gemm", "trtllm", "1.3.0rc24")
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "next", systems_root) == "1.3.0rc24"
 
 
 def test_policy_reload_refreshes_fleet_next(systems_root):

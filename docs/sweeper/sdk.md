@@ -97,7 +97,7 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `hardware_sku` | required | AI Configurator system identifier |
 | `prefill_hardware_sku` | `None` | optional disaggregated-prefill system override; inherits `hardware_sku` |
 | `decode_hardware_sku` | `None` | optional disaggregated-decode system override; inherits `hardware_sku` |
-| `deployment_mode` | `[disagg, agg]` | Deployment branches to search. Use a list in YAML. In Python, `SearchSpace` converts tuples, sets and iterators to a list before selecting snapshot roles. Use an ordered sequence when order matters. |
+| `deployment_mode` | `[disagg, agg]` | Deployment branches to search. Use a list in YAML. In Python, use a list or tuple with `ais_perf_model`. With `role_estimator_controls`, `deployment_mode` also accepts sets and iterators, which `SearchSpace` converts to a list before selecting snapshot roles. Use an ordered sequence when order matters. |
 | `backend` | `[vllm]` | engine backends to search |
 | `backend_version` | `None` | exact version for one backend, or a per-backend version mapping; omitted backends resolve once to latest |
 | `ais_perf_model` | `None` | one perf-model config, or a list with one config per worker type; sets the estimator of each role and replaces the deprecated estimator fields below. See [Perf model](#ais-perf-model) |

@@ -274,7 +274,15 @@ def test_prediction_lowering_reports_cause_instead_of_untrained_regression(tmp_p
 
 
 @pytest.mark.parametrize(
-    "contents", ["defaults: [", "defaults: {sglang: {current: null}}", None], ids=["yaml", "schema", "dangling"]
+    "contents",
+    [
+        "defaults: [",
+        "defaults: {sglang: {current: null}}",
+        "defaults: {sglang: {current: !!int ''}}",
+        "defaults: {sglang: {current: !!timestamp 0.32.0}}",
+        None,
+    ],
+    ids=["yaml", "schema", "integer-constructor", "timestamp-constructor", "dangling"],
 )
 def test_predict_reports_unusable_version_policy(tmp_path, capsys, contents):
     import json

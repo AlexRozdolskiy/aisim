@@ -635,12 +635,18 @@ def _scheduled(prefills: int, prefill_tokens: int, decodes: int, kv: int) -> dic
 
 
 def _planner(
-    worker: str, kinds=("prefill", "decode", "mixed"), *, cross_rank: bool = False, **overrides
+    worker: str,
+    kinds=("prefill", "decode", "mixed"),
+    *,
+    cross_rank: bool = False,
+    synthetic_observations: bool = False,
+    **overrides,
 ) -> RustForwardPassPerfModel:
     """A planner's regression for an unknown deployment: hardware, version and
     shape unknown, its limits recorded. It observes every forward pass
     `_PLANNER_SLOWER` times slower than the op-level estimate; `cross_rank`
-    adds two-rank passes on which one rank prefills while the other decodes."""
+    adds two-rank passes on which one rank prefills while the other decodes.
+    `synthetic_observations` uses a hand-specified positive surface instead."""
     fields = {
         "model": _MODEL,
         "system": "unknown",
@@ -660,7 +666,19 @@ def _planner(
     # decode estimate is flat in batch and KV tokens to within table noise, and
     # on the vLLM 0.32.0 tables the non-negative fit collapses to zero slopes
     # (store never ready), so keep the collection the fixture was tuned on.
-    reference = _native(worker, estimator_config={}, backend_version="0.30.0")
+    reference = None if synthetic_observations else _native(worker, estimator_config={}, backend_version="0.30.0")
+
+    def observed_ms(rank):
+        if reference is not None:
+            return reference.estimate_forward_pass_time_ms([rank]) * _PLANNER_SLOWER
+        scheduled = rank["scheduled_requests"]
+        return (
+            2.0
+            + 4e-4 * scheduled["sum_prefill_tokens"]
+            + 2e-5 * scheduled["sum_decode_kv_tokens"]
+            + 1e-2 * scheduled["num_decode_requests"]
+        )
+
     iterations = []
     for index in range(48):
         prefills, decodes = 1 + index % 4, 1 + index % 8
@@ -671,12 +689,14 @@ def _planner(
         }
         for kind in kinds:
             rank = _scheduled(*shapes[kind])
-            rank["wall_time"] = reference.estimate_forward_pass_time_ms([rank]) * _PLANNER_SLOWER / 1000.0
+            # A positive synthetic surface isolates geometry/selection regressions
+            # from optional operation measurements and private model fixtures.
+            rank["wall_time"] = observed_ms(rank) / 1000.0
             iterations.append([rank])
         if cross_rank:
             ranks = [{**_scheduled(*shapes[kind]), "dp_rank": rank} for rank, kind in enumerate(("prefill", "decode"))]
-            slowest = max(reference.estimate_forward_pass_time_ms([rank]) for rank in ranks)
-            ranks[0]["wall_time"] = slowest * _PLANNER_SLOWER / 1000.0
+            slowest = max(observed_ms(rank) for rank in ranks)
+            ranks[0]["wall_time"] = slowest / 1000.0
             iterations.append(ranks)
     model.tune_with_fpms(iterations)
     return model
@@ -1007,7 +1027,7 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
         _space(raw)
 
 
-def _gemma_decode_request(tmp_path, release):
+def _gemma_decode_request(tmp_path, release, *, synthetic_observations=False):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     # Gemma 4 has release-dependent cache geometry. Fixed prefill contributes
@@ -1034,7 +1054,15 @@ def _gemma_decode_request(tmp_path, release):
     )
     (checkpoint / "config.json").write_text(json.dumps(config))
     model = _planner(
-        "decode", kinds=("decode",), model=name, system=_SYSTEM, backend_version=release, tp=1, pp=1, attention_dp=1
+        "decode",
+        kinds=("decode",),
+        model=name,
+        system=_SYSTEM,
+        backend_version=release,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=synthetic_observations,
     )
     snapshot = _moved(model, tmp_path, "decode", include_perf_db=False)
     raw = _request(snapshot, mode="disaggregated", role="decode")
@@ -1101,11 +1129,39 @@ def test_snapshot_alias_sizes_both_caches_and_transfer_at_the_saved_release(
             assert args["kv_cache_bytes_per_token"] == expected
 
 
-def test_gemma_transfer_uses_role_hardware(tmp_path):
-    raw, hardware = _gemma_decode_request(tmp_path, "0.30.0")
+@pytest.mark.parametrize("slot", ["current", "previous"])
+@pytest.mark.parametrize("kv_dtype, expected", [("bfloat16", 2048), ("fp8", 1024)])
+def test_gemma_transfer_uses_role_hardware(tmp_path, kv_dtype, expected, slot):
+    raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
     engine = raw["engine"]
+    engine["systems_paths"] = [str(hardware)]
+    engine["kvcache_quant_mode"] = kv_dtype
+    # Refit decode with the deployed dtype; the prefill identity deliberately
+    # records no hardware, release or KV dtype.
+    decode = _planner(
+        "decode",
+        kinds=("decode",),
+        model=engine["model"],
+        system=_SYSTEM,
+        backend_version="0.26.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        kvcache_quant_mode=kv_dtype,
+        synthetic_observations=True,
+    )
+    decode_path = _moved(decode, tmp_path, "decode-dtype", include_perf_db=False)
+    engine["workers"]["decode"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(decode_path)
     prefill = _planner(
-        "prefill", kinds=("prefill",), model=engine["model"], system="unknown", tp=1, pp=1, attention_dp=1
+        "prefill",
+        kinds=("prefill",),
+        model=engine["model"],
+        system="unknown",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        kvcache_quant_mode="unknown",
+        synthetic_observations=True,
     )
     path = _moved(prefill, tmp_path, "prefill", include_perf_db=False)
     engine["workers"]["prefill"]["timing"] = {
@@ -1113,16 +1169,39 @@ def test_gemma_transfer_uses_role_hardware(tmp_path):
         "fallback_policy": "deny",
         "estimator_config": {"state_snapshot": {"path": str(path)}},
     }
-    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.32.0, previous: 0.30.0}\n")
-    for version in ("previous", "0.30.0"):
+    policy = {"current": "0.26.0"} if slot == "current" else {"current": "0.32.0", "previous": "0.26.0"}
+    (hardware / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": policy}}))
+    engine["context_length"] = 8192
+    raw["traffic"]["source"]["input_tokens"] = 4096
+    engine["kv_transfer"]["bandwidth_gb_per_second"] = 0.05
+    for version in (slot, "0.26.0"):
         engine["backend_version"] = version
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [r.reason for r in result.candidates]
         [candidate] = result.selected_candidates
-        assert candidate.config["backend_version"] == "0.30.0"
+        assert candidate.config["backend_version"] == "0.26.0"
         assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["backend_version"] == "unknown"
         assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["system"] == "unknown"
-        assert _replay(candidate.prediction_config).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+        assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["kvcache_quant_mode"] == "unknown"
+        prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+        from aisim.sweeper.deploy import build_backend_deployment
+        from aisim.sweeper.replay import ForwardPassEstimatorSpec
+
+        estimators = {
+            role: ForwardPassEstimatorSpec(**value)
+            for role, value in candidate.config["forward_pass_estimators"].items()
+        }
+        recommended = build_backend_deployment(
+            candidate.config,
+            backend_version="0.26.0",
+            forward_pass_estimators=estimators,
+        )
+        assert recommended.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+        replay = _replay(prediction)
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert replay.metrics[metric] == candidate.metrics[metric]
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
@@ -1419,24 +1498,81 @@ def test_snapshot_rejects_duplicate_policy_keys(tmp_path, planner_snapshots, fir
 
 @pytest.mark.parametrize("first", ["current", "previous", "next"])
 def test_refreshing_next_after_snapshot_lookup(tmp_path, first):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.search import Sweeper
     from aisim_core.sdk import perf_database
 
-    fitted = _planner("decode", kinds=("decode",), system=_SYSTEM, backend_version="0.30.0", tp=1, pp=1, attention_dp=1)
+    model = tmp_path / "llama"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 64,
+                "torch_dtype": "bfloat16",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "max_position_embeddings": 4096,
+                "vocab_size": 1024,
+            }
+        )
+    )
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        model=str(model),
+        system=_SYSTEM,
+        backend_version="0.30.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
     raw = _planner_request(_moved(fitted, tmp_path, "decode", include_perf_db=False))
+    raw["engine"]["model"] = str(model)
     root = (
         _hardware_policy(tmp_path, "0.31.0", previous="0.30.0")
         if first == "previous"
         else _hardware_policy(tmp_path, "0.30.0")
     )
     raw["engine"].update(backend_version=first, systems_paths=[root])
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [root]
     fixed = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     raw["engine"]["workers"]["prefill"].update(parallelism=deepcopy(_DECODE_SHAPE), timing=fixed)
     assert _space(raw).backend_version == "0.30.0"
 
+    # Sizing the fixed companion with existing tables used to prime next,
+    # even when the only authored request was current or previous.
+    folder = Path("data") / _SYSTEM / "gemm" / "vllm" / "0.30.0"
+    data = Path(root) / folder
+    data.mkdir(parents=True)
+    table = pa.table(
+        {
+            "m": [128],
+            "n": [256],
+            "k": [256],
+            "latency": [0.01],
+            "gemm_dtype": ["bfloat16"],
+            "kernel_source": ["synthetic"],
+        }
+    )
+    pq.write_table(table, data / "gemm_perf.parquet")
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    result = sweeper.run(config)
+    assert result.counts.feasible == 1, [r.reason for r in result.candidates]
+
     # Populate the same root without changing the policy that the snapshot read.
-    for version in ("0.30.0", "0.32.0"):
-        folder = Path("data") / _SYSTEM / "gemm" / "vllm" / version
-        shutil.copytree(Path(default_systems_path()) / folder, Path(root) / folder)
+    folder = Path("data") / _SYSTEM / "gemm" / "vllm" / "0.32.0"
+    data = Path(root) / folder
+    data.mkdir(parents=True)
+    pq.write_table(table, data / "gemm_perf.parquet")
     previous = perf_database.explicit_systems_paths()
     try:
         # Only an actual next lookup has a cached fleet result to invalidate.
@@ -1447,6 +1583,9 @@ def test_refreshing_next_after_snapshot_lookup(tmp_path, first):
         raw["engine"]["backend_version"] = "next"
         with pytest.raises(ValueError, match="next.*0.32.0.*decode.*0.30.0"):
             _space(raw)
+        with pytest.raises(ValueError, match="next.*0.32.0.*decode.*0.30.0"):
+            config.search_space.backend_version = "next"
+            sweeper.run(config)
     finally:
         perf_database.restore_systems_paths(previous)
 
