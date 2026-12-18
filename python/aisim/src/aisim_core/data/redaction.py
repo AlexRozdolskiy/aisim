@@ -74,6 +74,17 @@ _URL = re.compile(r"\b[a-z][a-z0-9+.\-]*://", re.I)
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{16,}", re.I)
 _REGISTRY = re.compile(r"(?:nvcr\.io|gitlab-master|ghcr\.io|docker\.io|gcr\.io|\.dkr\.ecr\.|urm\.|artifactory)", re.I)
 _INTERNAL_HOST = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.(?:nvidia\.com|nvidia\.net)\b|gitlab-master", re.I)
+# Reviewed HTTPS endpoints only. Keep the host literal and each path narrowly scoped.
+_PUBLIC_ENDPOINT_PATTERNS = (
+    r"www\.nvidia\.com/en-us/support/submit-security-vulnerability/?",
+    r"www\.nvidia\.com/en-us/security/pgp-key/?",
+)
+_PUBLIC_HTTPS_URL = rf"https://(?:{'|'.join(_PUBLIC_ENDPOINT_PATTERNS)})"
+# Pair delimiters so a closing parenthesis or apostrophe inside a longer URL cannot end an exception.
+_PUBLIC_ENDPOINT = re.compile(
+    rf"(?<=\])\({_PUBLIC_HTTPS_URL}\)|<{_PUBLIC_HTTPS_URL}>"
+    rf"""|(?<!\S)(?P<quote>["'`]?){_PUBLIC_HTTPS_URL}(?P=quote)(?!\S)"""
+)
 _PATCH_VALUE = re.compile(r"(?m)^(?:diff --git |--- a/|\+\+\+ b/)|\.(?:patch|diff)\b", re.I)
 _SECRET = re.compile(
     r"(hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,}|bearer\s+[A-Za-z0-9._\-]{16,})", re.I
@@ -283,7 +294,9 @@ def scan_value(value: Any, policy: RedactionPolicy, path: str, where: str, *, _k
             flag("patch-reference", "patch reference or diff text must be removed")
         if _SECRET.search(text) or _URL_PASSWORD.search(text):
             flag("secret", "credential-like text")
-        if _INTERNAL_HOST.search(text) or _CLUSTER_HOST.search(text):
+        # Only the internal-host rule sees the masked text. All other checks see the original scalar.
+        host_text = _PUBLIC_ENDPOINT.sub(" ", text) if "https://" in text else text
+        if _INTERNAL_HOST.search(host_text) or _CLUSTER_HOST.search(text):
             flag("internal-host", "internal host name")
         if _CLUSTER_KEY.search(key):
             flag("cluster-detail", "host names, scheduler job IDs and node load stay internal")

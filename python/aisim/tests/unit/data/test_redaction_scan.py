@@ -13,6 +13,56 @@ from aisim_core.data.redaction import DEFAULT_POLICY, _check_table_text, check_d
 pytestmark = pytest.mark.unit
 
 
+_REPORT_URL = "https://www.nvidia.com/en-us/support/submit-security-vulnerability/"
+_PGP_URL = "https://www.nvidia.com/en-us/security/pgp-key/"
+
+
+@pytest.mark.parametrize("url", [_REPORT_URL, _PGP_URL, _REPORT_URL.rstrip("/"), _PGP_URL.rstrip("/")])
+def test_public_security_endpoints_are_allowed(url):
+    assert not scan_value(url, DEFAULT_POLICY, "README.md", "metadata")
+
+
+@pytest.mark.parametrize("wrapper", ["<{}>", "'{}'", '"{}"', "`{}`"])
+def test_public_security_endpoint_accepts_paired_delimiters(wrapper):
+    assert not scan_value(wrapper.format(_REPORT_URL), DEFAULT_POLICY, "README.md", "metadata")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "www.nvidia.com",
+        "https://www.nvidia.com/",
+        "https://www.nvidia.com/en-us/security/private/",
+        _REPORT_URL.replace("https:", "http:"),
+        _REPORT_URL.replace("www.", "internal."),
+        _REPORT_URL.replace(".com/", ".com.example.org/"),
+        _REPORT_URL.replace(".com/", ".com:8443/"),
+        _REPORT_URL.replace("www.", "user@www."),
+        _REPORT_URL.replace("support", "Support"),
+        _REPORT_URL + "private",
+        _REPORT_URL + "?token=value",
+        _REPORT_URL + "#fragment",
+        "https://example.org/?next=" + _REPORT_URL,
+    ],
+)
+def test_public_security_endpoint_requires_a_complete_url(url):
+    findings = scan_value(f"[Report]({url})", DEFAULT_POLICY, "README.md", "metadata")
+    assert "internal-host" in {f.code for f in findings}
+
+
+@pytest.mark.parametrize("url", [_REPORT_URL, _PGP_URL])
+@pytest.mark.parametrize("suffix", [")private", "'private"])
+def test_public_security_endpoint_rejects_delimiters_inside_a_path(url, suffix):
+    findings = scan_value({"note": url + suffix}, DEFAULT_POLICY, "README.md", "metadata")
+    assert "internal-host" in {f.code for f in findings}
+
+
+def test_public_security_endpoint_does_not_exempt_other_checks():
+    note = f"[Report]({_REPORT_URL}) on node7.corp.nvidia.com with Bearer " + "a" * 24
+    findings = scan_value({"note": note, "run_url": _PGP_URL}, DEFAULT_POLICY, "README.md", "metadata")
+    assert {f.code for f in findings} == {"internal-host", "secret", "run-url"}
+
+
 @pytest.mark.parametrize("version", [6, 7])
 @pytest.mark.parametrize("value", ["synthetic public note", "hf_" + "a" * 24])
 def test_unstamped_native_fpm_is_hash_checked_and_fully_scanned(tmp_path, version, value):

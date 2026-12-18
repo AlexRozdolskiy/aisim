@@ -18,9 +18,9 @@ forbids:
 
 Both profiles separate the installed ``.github/workflows/validate.yml`` from
 dataset payloads. This exact repository infrastructure path is reviewed as code,
-never loaded as data, and still must not be a symlink. Root ``README.md`` (the
-dataset card) and ``.gitattributes`` are also repository metadata, rather than
-manifest artifacts. They must be UTF-8 text of at most 4 MiB, pass content-signature
+never loaded as data, and still must not be a symlink. The exact paths in
+``METADATA_FILES`` cover the dataset card, governance and attribution documents,
+and ``.gitattributes``. Each must be UTF-8 text of at most 4 MiB, pass content
 checks and, in the public profile, pass disclosure scanning. Candidate hygiene
 does not permit contributors to change these repository files.
 
@@ -69,15 +69,29 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "10"
+VALIDATOR_VERSION = "12"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
 NEVER_PROMOTED = frozenset({INFX_CACHE_REPO})
 MIRROR_CONTROL_DIR = "mirror"  # private-only control files; absent from the public layout
 DATA_ROOTS = ("catalog/", "eval/", "data/", "systems/")
-ROOT_METADATA_FILES = frozenset({"README.md", ".gitattributes"})
-REPOSITORY_FILES = ROOT_METADATA_FILES | {".github/workflows/validate.yml"}
+ROOT_METADATA_FILES = frozenset(
+    {
+        ".gitattributes",
+        "AGENTS.md",
+        "CODE_OF_CONDUCT.md",
+        "COMPLIANCE.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
+    }
+)
+# Only the reviewed attribution document is metadata. Other files under docs/ still go through the payload rules.
+METADATA_FILES = ROOT_METADATA_FILES | {"docs/dsv41-pr304.md"}
+REPOSITORY_FILES = METADATA_FILES | {".github/workflows/validate.yml"}
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 OP_YAML_SIDECARS = {
     "collection_meta.yaml": ("collection-meta", "aisim-collection-meta/v"),
@@ -162,9 +176,9 @@ def _card_front_matter(text: str) -> str | None:
     return rest[: closing.start()]
 
 
-def _check_root_metadata(root: Path, tree: list[CandidateFile], profile: Profile, report: TreeReport) -> None:
+def _check_repository_metadata(root: Path, tree: list[CandidateFile], profile: Profile, report: TreeReport) -> None:
     for file in tree:
-        if file.path not in ROOT_METADATA_FILES:
+        if file.path not in METADATA_FILES:
             continue
         if file.size > MAX_METADATA_BYTES:
             report.add("metadata-too-large", f"repository metadata exceeds {MAX_METADATA_BYTES} bytes", file.path)
@@ -466,10 +480,7 @@ def validate_tree(
         report.add("symlink", "dataset root must not be a symbolic link")
     if report.errors:
         return report
-    _check_root_metadata(root, tree, profile, report)
-    for f in tree:
-        if f.path in REPOSITORY_FILES and f.is_symlink:
-            report.add("symlink", "symbolic links are not allowed", f.path)
+    _check_repository_metadata(root, tree, profile, report)
     listing = [
         f
         for f in tree
