@@ -10,77 +10,90 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("name", ["X", "ENABLE_AUTH"])
-def test_short_private_value_preserves_numbers_in_worker_log(name):
+@pytest.mark.parametrize("name", ["VLLM_USE_FASTOKENS", "HF_HUB_OFFLINE"])
+def test_private_control_preserves_numbers_in_worker_log(name):
     from collector.fpm_forward.private_inputs import redact
 
     log = f"2026-12-17 11:11:11 rank=1 batch=111 {name}=1\n"
     assert redact(log, {name: "1"}) == f"2026-12-17 11:11:11 rank=1 batch=111 {name}=<redacted>\n"
 
 
-def test_short_bash_assignment_masks_quoted_export_and_ansi_c_assignment():
+def test_bash_control_assignment_masks_quoted_export_and_ansi_c_assignment():
     from collector.fpm_forward.private_inputs import redact
 
-    trace = r"""+ export 'LABEL=a b'
-+ LABEL='a b'
-+ export $'MODE=x\001'
-+ MODE=$'x\001'
+    trace = """+ export 'VLLM_USE_FASTOKENS=1'
++ VLLM_USE_FASTOKENS='1'
++ export $'HF_HUB_OFFLINE=true'
++ HF_HUB_OFFLINE=$'true'
 """
-    assert redact(trace, {"LABEL": "a b", "MODE": "x\x01"}) == (
-        "+ export 'LABEL=<redacted>'\n+ LABEL='<redacted>'\n+ export $'MODE=<redacted>'\n+ MODE=<redacted>\n"
+    assert redact(trace, {"VLLM_USE_FASTOKENS": "1", "HF_HUB_OFFLINE": "true"}) == (
+        "+ export 'VLLM_USE_FASTOKENS=<redacted>'\n+ VLLM_USE_FASTOKENS='<redacted>'\n"
+        "+ export $'HF_HUB_OFFLINE=<redacted>'\n+ HF_HUB_OFFLINE=<redacted>\n"
     )
 
 
 @pytest.mark.parametrize(
     "text,expected",
     [
-        ("+ bash -c 'export X=1'", "+ bash -c 'export X=<redacted>'"),
-        ('args: ["bash", "-c", "export X=1"]', 'args: ["bash", "-c", "export X=<redacted>"]'),
-        (r'{"stdout":"X=1\nnext"}', r'{"stdout":"X=<redacted>\nnext"}'),
-        (r'{"command":"export X=\"1\" && run"}', r'{"command":"export X=\"<redacted>\" && run"}'),
-        ('export X=1"1"', 'export X=1"1"'),
+        ("+ bash -c 'export VLLM_USE_FASTOKENS=1'", "+ bash -c 'export VLLM_USE_FASTOKENS=<redacted>'"),
+        (
+            'args: ["bash", "-c", "export VLLM_USE_FASTOKENS=1"]',
+            'args: ["bash", "-c", "export VLLM_USE_FASTOKENS=<redacted>"]',
+        ),
+        (r'{"stdout":"VLLM_USE_FASTOKENS=1\nnext"}', r'{"stdout":"VLLM_USE_FASTOKENS=<redacted>\nnext"}'),
+        (
+            r'{"command":"export VLLM_USE_FASTOKENS=\"1\" && run"}',
+            r'{"command":"export VLLM_USE_FASTOKENS=\"<redacted>\" && run"}',
+        ),
+        ('export VLLM_USE_FASTOKENS=1"1"', 'export VLLM_USE_FASTOKENS=1"1"'),
     ],
 )
-def test_short_private_value_in_quoted_command(text, expected):
+def test_private_control_in_quoted_command(text, expected):
     from collector.fpm_forward.private_inputs import redact
 
-    assert redact(text, {"X": "1"}) == expected
+    assert redact(text, {"VLLM_USE_FASTOKENS": "1"}) == expected
 
 
-@pytest.mark.parametrize("value", ["1", "4294967296", "False", "enabled", "fp.8", 'a"b', "x'y", "é\x01"])
-def test_short_private_value_requires_its_environment_name(value):
-    import shlex
-
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("VLLM_USE_FASTOKENS", "1"),
+        ("CUDA_CACHE_MAXSIZE", "4294967296"),
+        ("HF_HUB_OFFLINE", "False"),
+        ("TRANSFORMERS_OFFLINE", "YES"),
+    ],
+)
+def test_private_control_requires_its_environment_name(name, value):
     from collector.fpm_forward.private_inputs import redact
 
-    values = {"PRIVATE_SETTING": value}
+    values = {name: value}
     encoded = json.dumps(value)
-    shell_value = shlex.quote(value)
-    masked = "'<redacted>'" if shell_value == f"'{value}'" else "<redacted>"
-    assert redact(f"export PRIVATE_SETTING={shell_value}", values) == f"export PRIVATE_SETTING={masked}"
-    assert redact(f'{{"PRIVATE_SETTING": {encoded}}}', values) == '{"PRIVATE_SETTING": "<redacted>"}'
-    assert redact(f'{{"name": "PRIVATE_SETTING", "value": {encoded}}}', values) == (
-        '{"name": "PRIVATE_SETTING", "value": "<redacted>"}'
-    )
-    assert redact(f'{{"value": {encoded}, "name": "PRIVATE_SETTING"}}', values) == (
-        '{"value": "<redacted>", "name": "PRIVATE_SETTING"}'
-    )
+    assert redact(f"export {name}={value}", values) == f"export {name}=<redacted>"
+    assert json.loads(redact(f'{{"{name}": {encoded}}}', values)) == {name: "<redacted>"}
+    assert json.loads(redact(f'{{"name": "{name}", "value": {encoded}}}', values)) == {
+        "name": name,
+        "value": "<redacted>",
+    }
+    assert json.loads(redact(f'{{"value": {encoded}, "name": "{name}"}}', values)) == {
+        "value": "<redacted>",
+        "name": name,
+    }
     unrelated = (
-        f"seen {value} OTHER_PRIVATE_SETTING={encoded} PRIVATE_SETTING={value}suffix\n"
-        f'{{"value": {encoded}, "name": "PRIVATE_SETTING_OTHER"}}'
+        f'seen {value} OTHER_{name}={encoded} {name}={value}suffix\n{{"value": {encoded}, "name": "{name}_OTHER"}}'
     )
     assert redact(unrelated, values) == unrelated
 
 
-def test_short_private_value_in_yaml_and_embedded_shell_command():
+def test_private_control_in_yaml_and_embedded_shell_command():
     from collector.fpm_forward.private_inputs import redact
 
-    values = {"X": "1"}
-    assert redact("env:\n- name: X\n  value: 1\n- name: XY\n  value: 1\n", values) == (
-        "env:\n- name: X\n  value: <redacted>\n- name: XY\n  value: 1\n"
+    name = "VLLM_USE_FASTOKENS"
+    values = {name: "1"}
+    assert redact(f"env:\n- name: {name}\n  value: 1\n- name: {name}_OTHER\n  value: 1\n", values) == (
+        f"env:\n- name: {name}\n  value: <redacted>\n- name: {name}_OTHER\n  value: 1\n"
     )
-    assert redact("{value: 1, name: X}", values) == "{value: <redacted>, name: X}"
-    assert json.loads(redact('{"command": "X=1 run"}', values)) == {"command": "X=<redacted> run"}
+    assert redact(f"{{value: 1, name: {name}}}", values) == f"{{value: <redacted>, name: {name}}}"
+    assert json.loads(redact(f'{{"command": "{name}=1 run"}}', values)) == {"command": f"{name}=<redacted> run"}
 
 
 @pytest.mark.parametrize(
@@ -100,23 +113,52 @@ def test_credentials_and_long_values_are_masked_without_environment_names(name, 
     assert redact(f"value {value}", {name: value}) == "value <redacted>"
 
 
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("HTTP_AUTHORIZATION", "12345678901234567890"),
+        ("API_KEY_PRIMARY", "demo42"),
+        ("X", "1"),
+        ("VLLM_USE_FASTOKENS", "demo42"),
+        ("VLLM_USE_FASTOKENS", "true"),
+        ("CUDA_CACHE_MAXSIZE", "4294967297"),
+        ("CUDA_CACHE_MAXSIZE", "\uff14"),
+    ],
+)
+def test_retained_diagnostics_mask_private_inputs_without_names(tmp_path, name, value):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.private_inputs import private_values, redact_diagnostics
+
+    deployment = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": name, "value": value}]}})
+    values = private_values(deployment, verify=True, environment={name: value})
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    path.write_text(f"{name}={value}\nrejected {value}\n")
+
+    redact_diagnostics(tmp_path, values)
+
+    assert path.read_text() == f"{name}=<redacted>\nrejected <redacted>\n"
+
+
 def test_retained_worker_diagnostics_preserve_unrelated_short_values(tmp_path):
     from collector.fpm_forward.private_inputs import redact_diagnostics
 
     path = tmp_path / "logs" / "worker.log"
     path.parent.mkdir()
-    path.write_text("2026-12-17 11:11:11 VLLM_USE_FASTOKENS=1 batch=111\n")
+    path.write_text("2026-12-17 11:11:11 VLLM_USE_FASTOKENS=1 batch=111 cache_bytes=4294967296\n")
     config = path.with_suffix(".json")
     config.write_text(
-        '{"VLLM_USE_FASTOKENS": 1, "env": [{"value": true, "name": "PRIVATE_SWITCH"}], '
-        '"ratio": 0.9, "PRIVATE_RATIO": 0.9, "rank": 1, "ready": true}'
+        '{"VLLM_USE_FASTOKENS": 1, "env": [{"value": true, "name": "HF_HUB_OFFLINE"}], '
+        '"CUDA_CACHE_MAXSIZE": 4294967296, "ratio": 0.9, "rank": 1, "ready": true}'
     )
-    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1", "PRIVATE_SWITCH": "True", "PRIVATE_RATIO": "0.9"})
-    assert path.read_text() == "2026-12-17 11:11:11 VLLM_USE_FASTOKENS=<redacted> batch=111\n"
+    redact_diagnostics(
+        tmp_path, {"VLLM_USE_FASTOKENS": "1", "HF_HUB_OFFLINE": "True", "CUDA_CACHE_MAXSIZE": "4294967296"}
+    )
+    assert path.read_text() == "2026-12-17 11:11:11 VLLM_USE_FASTOKENS=<redacted> batch=111 cache_bytes=4294967296\n"
     assert json.loads(config.read_text()) == {
         "VLLM_USE_FASTOKENS": "<redacted>",
-        "env": [{"value": "<redacted>", "name": "PRIVATE_SWITCH"}],
-        "PRIVATE_RATIO": "<redacted>",
+        "env": [{"value": "<redacted>", "name": "HF_HUB_OFFLINE"}],
+        "CUDA_CACHE_MAXSIZE": "<redacted>",
         "ratio": 0.9,
         "rank": 1,
         "ready": True,
@@ -132,34 +174,34 @@ def test_retained_diagnostics_mask_complete_values_in_truncated_json(tmp_path, s
 
     path = tmp_path / "logs" / "worker.json"
     path.parent.mkdir()
-    path.write_text('{"PRIVATE_SETTING": "sample' + suffix)
+    path.write_text('{"VLLM_USE_FASTOKENS": "1' + suffix)
 
-    redact_diagnostics(tmp_path, {"PRIVATE_SETTING": "sample"})
+    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
 
-    assert path.read_text() == '{"PRIVATE_SETTING": "<redacted>' + expected_suffix
+    assert path.read_text() == '{"VLLM_USE_FASTOKENS": "<redacted>' + expected_suffix
 
 
 @pytest.mark.parametrize(
     "trace,expected",
     [
-        ("+ MODE=$'x\\001", "+ MODE=<redacted>"),
-        ("+ export $'MODE=x\\001\n", "+ export $'MODE=<redacted>\n"),
-        ("+ MODE=$'x\\001 more'", "+ MODE=$'x\\001 more'"),
+        ("+ HF_HUB_OFFLINE=$'true", "+ HF_HUB_OFFLINE=<redacted>"),
+        ("+ export $'HF_HUB_OFFLINE=true\n", "+ export $'HF_HUB_OFFLINE=<redacted>\n"),
+        ("+ HF_HUB_OFFLINE=$'true more'", "+ HF_HUB_OFFLINE=$'true more'"),
     ],
 )
-def test_short_ansi_c_value_in_truncated_assignment(trace, expected):
+def test_private_control_in_truncated_ansi_c_assignment(trace, expected):
     from collector.fpm_forward.private_inputs import redact
 
-    assert redact(trace, {"MODE": "x\x01"}) == expected
+    assert redact(trace, {"HF_HUB_OFFLINE": "true"}) == expected
 
 
 @pytest.mark.parametrize(
     "broad_value,expected",
     [
-        ("PRIVATE_SETTING", "<redacted>=<redacted> kept\n"),
-        ("PRIVATE_SETTING=sample", "<redacted> kept\n"),
-        ("PRIVATE_SETTING=sam", "<redacted> kept\n"),
-        ("sample kept", "PRIVATE_SETTING=<redacted>\n"),
+        ("CUDA_CACHE_MAXSIZE", "<redacted>=<redacted> kept\n"),
+        ("CUDA_CACHE_MAXSIZE=4294967296", "<redacted> kept\n"),
+        ("CUDA_CACHE_MAXSIZE=429", "<redacted> kept\n"),
+        ("4294967296 kept", "CUDA_CACHE_MAXSIZE=<redacted>\n"),
     ],
 )
 def test_retained_diagnostics_mask_overlapping_private_values(tmp_path, broad_value, expected):
@@ -167,9 +209,9 @@ def test_retained_diagnostics_mask_overlapping_private_values(tmp_path, broad_va
 
     path = tmp_path / "logs" / "worker.log"
     path.parent.mkdir()
-    path.write_text("PRIVATE_SETTING=sample kept\n")
+    path.write_text("CUDA_CACHE_MAXSIZE=4294967296 kept\n")
 
-    redact_diagnostics(tmp_path, {"PRIVATE_SETTING": "sample", "OTHER_PRIVATE_INPUT": broad_value})
+    redact_diagnostics(tmp_path, {"CUDA_CACHE_MAXSIZE": "4294967296", "OTHER_PRIVATE_INPUT": broad_value})
 
     assert path.read_text() == expected
 
@@ -178,16 +220,16 @@ def test_retained_diagnostics_mask_overlapping_private_values(tmp_path, broad_va
 def test_private_assignment_quotes_can_also_be_credentials(suffix):
     from collector.fpm_forward.private_inputs import redact
 
-    assert redact(f'PRIVATE_SETTING="sample{suffix}', {"PRIVATE_SETTING": "sample", "HF_TOKEN": '"'}) == (
-        "PRIVATE_SETTING=" + "<redacted>" * (2 + len(suffix))
+    assert redact(f'VLLM_USE_FASTOKENS="1{suffix}', {"VLLM_USE_FASTOKENS": "1", "HF_TOKEN": '"'}) == (
+        "VLLM_USE_FASTOKENS=" + "<redacted>" * (2 + len(suffix))
     )
 
 
 def test_private_json_scalar_does_not_restore_redacted_quotes():
     from collector.fpm_forward.private_inputs import redact
 
-    assert redact('{"PRIVATE_SETTING": 1}', {"PRIVATE_SETTING": "1", "HF_TOKEN": '"'}) == (
-        "{<redacted>PRIVATE_SETTING<redacted>: <redacted>}"
+    assert redact('{"VLLM_USE_FASTOKENS": 1}', {"VLLM_USE_FASTOKENS": "1", "HF_TOKEN": '"'}) == (
+        "{<redacted>VLLM_USE_FASTOKENS<redacted>: <redacted>}"
     )
 
 
@@ -197,13 +239,13 @@ def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale)
     from collector.fpm_forward.private_inputs import redact
 
     trace = subprocess.run(
-        ["bash", "-xc", ': "$SAMPLE_TOKEN"; : "before $SAMPLE_TOKEN after"'],
-        env={"SAMPLE_TOKEN": value, "LC_ALL": locale},
+        ["bash", "-xc", ': "$SAMPLE_LABEL"; : "before $SAMPLE_LABEL after"'],
+        env={"SAMPLE_LABEL": value, "LC_ALL": locale},
         capture_output=True,
         text=True,
         check=True,
     ).stderr
-    sanitized = redact(trace, {"SAMPLE_TOKEN": value})
+    sanitized = redact(trace, {"SAMPLE_LABEL": value})
     assert sanitized.count("<redacted>") == 2
     assert "before <redacted> after" in sanitized
 
@@ -232,10 +274,11 @@ def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
         assert re.fullmatch(r"\$'(?:\\.|[^'\\])*'", whole)
 
     def sanitize(text):
-        return redact(text, {"SAMPLE_TOKEN": value})
+        return redact(text, {"SAMPLE_LABEL": value})
 
     if standalone_ansi:
         assert sanitize(whole) == "<redacted>"
+        assert sanitize(whole[:-1]) == "<redacted>"
     expected_tail = "<redacted>" if value == "\x1b" else r"\E"
     assert sanitize(embedded) == f"$'before<redacted>after{expected_tail}'"
     if value == "\x1b":

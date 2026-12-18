@@ -20,13 +20,10 @@ from .config import archive_generator_overrides, delivery_environment_value, res
 from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
-_KEYED_VALUE_MAX_LENGTH = 7
-_CREDENTIAL_NAME = re.compile(
-    r"^(?:PGPASSWORD|SSHPASS)$|(?:^|_)(?:CREDENTIALS?|PASSPHRASE|PASSWORD|PASSWD|SECRETS?)(?:_|$)"
-    r"|(?:^|_)(?:ACCESS_KEY|API_?KEY|AUTH|AUTH_KEY|PASS|PASSCODE|PAT|PRIVATE_KEY|TOKEN)$|_PWD$",
-    re.I,
-)
-_AUTH_SWITCH_NAME = re.compile(r"(?:^|_)(?:DISABLE|ENABLE|REQUIRE|SKIP|USE|VERIFY)_AUTH$", re.I)
+_OFFLINE_CONTROL_NAMES = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+# The CUDA Programming Guide caps the JIT cache at 4 GiB.
+# https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-cache-maxsize
+_CUDA_CACHE_LIMIT_BYTES = 4 * 1024**3
 
 
 def private_values(overrides, *, verify=False, environment=None):
@@ -43,17 +40,21 @@ def private_values(overrides, *, verify=False, environment=None):
     }
 
 
+def _is_keyed_control(name, value):
+    if name == "VLLM_USE_FASTOKENS":
+        return value in {"0", "1"}
+    if name in _OFFLINE_CONTROL_NAMES:
+        return value.lower() in {"0", "1", "true", "false", "on", "off", "yes", "no"}
+    if name == "CUDA_CACHE_MAXSIZE":
+        return re.fullmatch(r"[0-9]{1,10}", value) is not None and int(value) <= _CUDA_CACHE_LIMIT_BYTES
+    return False
+
+
 def _keyed_private_values(values):
-    """Match short and decimal values by variable name unless the name identifies a credential."""
+    """Use name-scoped masking only for recognized controls with a valid value."""
     if not isinstance(values, dict):
         return {}
-    return {
-        name: value
-        for name, value in values.items()
-        if value
-        and (len(value) <= _KEYED_VALUE_MAX_LENGTH or value.isdecimal())
-        and (not _CREDENTIAL_NAME.search(name) or _AUTH_SWITCH_NAME.search(name))
-    }
+    return {name: value for name, value in values.items() if value and _is_keyed_control(name, value)}
 
 
 def diagnostic_text_values(values):
@@ -150,20 +151,15 @@ def _keyed_redactions(text, name, value, *, quote_json_scalars):
     name_field = rf"""(?<!\w)["']?name["']?\s*:\s*["']?{key}["']?(?!\w)"""
     value_field = r"""(?<!\w)["']?value["']?\s*:\s*"""
     field_separator = r"(?:\s*,\s*|[ \t]*\n[ \t]+)"
-    variants = diagnostic_text_values((value,))
-    forms = {form for variant in variants for form in diagnostic_value_forms(variant)}
-    ansi_c_forms = {form for variant in variants for form in _ansi_c_interiors(variant)}
-    forms.update(f"$'{form}'" for form in ansi_c_forms)
-    if value.lower() in {"true", "false"}:
-        forms.add(value.lower())
+    # Validated controls are ASCII tokens. Retained shell commands may quote them.
+    forms = {value, value.lower()}
     delimiter = r"[\s,;}\])|&<>]"
     end = rf"""(?=$|{delimiter}|\\[nrt]|\\?["'](?=$|{delimiter}|\\[nrt]))"""
     # A truncated record can end after the complete value but before its closing quote.
     line_end = r"(?=[\r\n]|\Z)"
-    literal = _literal_alternatives(forms)
-    if ansi_c_forms:
-        truncated = _literal_alternatives(f"$'{form}" for form in ansi_c_forms)
-        literal = rf"{literal}|(?:{truncated}){line_end}"
+    literal = _literal_alternatives(forms | {f"$'{form}'" for form in forms})
+    truncated = _literal_alternatives(f"$'{form}" for form in forms)
+    literal = rf"{literal}|(?:{truncated}){line_end}"
     token = rf"""(?P<quote>\\?["']|)(?P<token>{literal})(?:(?P=quote){end}|{line_end})"""
     patterns = (
         rf"(?P<prefix>{env_key}|{name_field}{field_separator}{value_field}){token}",
@@ -177,7 +173,7 @@ def _keyed_redactions(text, name, value, *, quote_json_scalars):
                 replacement = '"<redacted>"'
             yield match.start("token"), match.end("token"), replacement
     # Bash xtrace can quote the entire assignment as one argument.
-    assignment = _literal_alternatives(forms | ansi_c_forms)
+    assignment = _literal_alternatives(forms)
     pattern = rf"""(?<!\w)\$?(?P<quote>["']){key}=(?P<token>{assignment})(?:(?P=quote){end}|{line_end})"""
     for match in re.finditer(pattern, text):
         yield match.start("token"), match.end("token"), "<redacted>"
