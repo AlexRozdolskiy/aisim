@@ -438,6 +438,9 @@ class Workload(BaseModel):
             result.pop("agentic_warmup_requests_per_lane", None)
         if not self.ignore_trace_delays:
             result.pop("ignore_trace_delays", None)
+        # Keep existing search fingerprints when lane scaling is disabled.
+        if not self.scale_agentic_lanes_by_attention_dp:
+            result.pop("scale_agentic_lanes_by_attention_dp", None)
         # Saved workloads without a chat template serialize as before it existed.
         if self.weka_chat_template is None:
             result.pop("weka_chat_template", None)

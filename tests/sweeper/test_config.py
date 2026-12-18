@@ -283,6 +283,17 @@ def test_agentic_lane_scaling_requires_a_base_count():
         Workload(**_agentic_workload(agentic_lanes=None, scale_agentic_lanes_by_attention_dp=True))
 
 
+@pytest.mark.parametrize("scale", [False, True])
+def test_agentic_lane_scaling_serializes_only_when_enabled(scale):
+    workload = Workload(**_agentic_workload(scale_agentic_lanes_by_attention_dp=scale))
+    saved = workload.model_dump(mode="json")
+    if scale:
+        assert saved["scale_agentic_lanes_by_attention_dp"] is True
+    else:
+        assert "scale_agentic_lanes_by_attention_dp" not in saved
+    assert Workload.model_validate(saved).scale_agentic_lanes_by_attention_dp is scale
+
+
 @pytest.mark.parametrize(
     "load",
     [
