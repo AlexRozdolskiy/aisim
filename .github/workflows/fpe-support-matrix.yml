@@ -185,6 +185,7 @@ jobs:
     outputs:
       shards: ${{ steps.shards.outputs.shards }}
       required-probes: ${{ steps.shards.outputs.required_probes }}
+      op-latency-artifact: ${{ steps.upload-data.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -218,7 +219,25 @@ jobs:
           python -m pip install --force-reinstall fpe-wheel/*.whl
       - id: shards
         name: Read selected-source inventory with current qualification tooling
-        run: python scripts/fpe/run_release_fpe.py discover --wheel-dir fpe-wheel
+        env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/fpe-data
+        run: |
+          python scripts/fpe/run_release_fpe.py discover --wheel-dir fpe-wheel
+          # Share the selected wheel's cache, never fetch the tooling checkout's pin.
+          project=$(python -c 'from pathlib import Path; from scripts.release.package_identity import project_directory; print(project_directory(Path("release-source")))')
+          if [ -f "${project}/src/aisim_core/data/op_latency_pin.json" ]; then
+            python scripts/ci/op_latency_handoff.py pack --no-download --output "${RUNNER_TEMP}/op-latency-data.tar"
+            echo "has_dataset=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - id: upload-data
+        if: steps.shards.outputs.has_dataset == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fpe-op-latency-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/op-latency-data.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
 
   generate:
     environment:
@@ -325,11 +344,24 @@ jobs:
                   if not destination.exists():
                       shutil.copyfile(config, destination)
           PY
+      - name: Restore the dataset from inventory discovery
+        if: needs.discover-shards.outputs.op-latency-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.discover-shards.outputs.op-latency-artifact }}
+          path: ${{ runner.temp }}/fpe-handoff
+          merge-multiple: true
       - name: Generate strict-native op-level coverage through the FPE SDK
         env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/fpe-data
+          AISIM_DATA_OFFLINE: "1"
+          OP_LATENCY_ARTIFACT: ${{ needs.discover-shards.outputs.op-latency-artifact }}
           FPE_SYSTEM: ${{ matrix.shard.system }}
           FPE_BACKEND: ${{ matrix.shard.backend }}
         run: |
+          if [ -n "${OP_LATENCY_ARTIFACT}" ]; then
+            python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar"
+          fi
           python scripts/fpe/run_release_fpe.py probe --wheel-dir fpe-wheel \
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \
             --output-dir "fpe-support-matrix/${FPE_SYSTEM}/${FPE_BACKEND}" \
