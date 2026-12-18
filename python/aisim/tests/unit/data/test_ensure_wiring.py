@@ -939,17 +939,43 @@ _COMPOSE_OFFLINE = default_systems._compose
 
 
 @pytest.mark.parametrize("version", ["current", "1.0"])
-@pytest.mark.parametrize("paths", ["omitted", "token", "legacy", "legacy_empty", "pinned_token", "pinned_legacy"])
-def test_external_timing_selects_offline_dataset_before_default(replay_dataset, monkeypatch, paths, version):
+@pytest.mark.parametrize(
+    "paths",
+    [
+        "omitted",
+        "token",
+        "legacy",
+        "legacy_empty",
+        "legacy_relative",
+        "pinned_token",
+        "pinned_legacy",
+        "pinned_legacy_empty",
+        "pinned_legacy_relative",
+    ],
+)
+def test_external_timing_selects_offline_dataset_before_default(replay_dataset, tmp_path, monkeypatch, paths, version):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     from aisim.runner import EngineReplayRunnerFactory
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search import Sweeper
 
-    published, _, config = replay_dataset
+    published, systems, config = replay_dataset
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     general_pin = paths == "omitted" or paths.startswith("pinned_")
     monkeypatch.setenv("AISIM_DATA_LOCAL" if general_pin else "AISIM_OP_LATENCY_LOCAL", str(published))
     paths = paths.removeprefix("pinned_")
+
+    # The legacy singular field names a directory even when it is called
+    # "default". Give it a distinct latency from the published 7 ms fixture.
+    local = tmp_path / "default"
+    shutil.copytree(systems, local)
+    table = local / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    rows = pq.read_table(table).to_pydict()
+    rows["latency"] = [70.0] * len(rows["latency"])
+    pq.write_table(pa.table(rows), table)
+    monkeypatch.chdir(tmp_path)
 
     def no_default(*args, **kwargs):
         pytest.fail("external timing must use the selected offline dataset")
@@ -969,8 +995,9 @@ def test_external_timing_selects_offline_dataset_before_default(replay_dataset, 
     }
     if paths == "token":
         timing["systems_paths"] = ["default"]
-    if paths in ("legacy", "legacy_empty"):
-        timing["systems_path"] = "default"
+    legacy = paths.startswith("legacy")
+    if legacy:
+        timing["systems_path"] = "./default" if paths == "legacy_relative" else "default"
     if paths == "legacy_empty":
         timing["systems_paths"] = []
     sweep = SmartSearchConfig(
@@ -997,3 +1024,9 @@ def test_external_timing_selects_offline_dataset_before_default(replay_dataset, 
     [selected] = result.selected_candidates
     assert selected.metrics["completed_requests"] == 1
     assert selected.config["backend_version"] == "1.0"
+    # An explicit AISIM_DATA_LOCAL pin overrides even a named directory.
+    # AISIM_OP_LATENCY_LOCAL only supplies the data behind the default token.
+    if legacy and not general_pin:
+        assert selected.metrics["mean_ttft_ms"] >= 70.0
+    else:
+        assert 7.0 <= selected.metrics["mean_ttft_ms"] < 70.0
