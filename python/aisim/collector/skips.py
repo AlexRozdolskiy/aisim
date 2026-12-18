@@ -7,6 +7,7 @@ An entry in ``SKIPS`` skips a case when every key matches:
 
 - ``backend``, ``op`` and ``sm``: the run;
 - ``sm_except``: any explicitly selected SM outside the listed set;
+- ``system``: the XPU system of the run (``collect.py --gpu``), since XPU has no SM;
 - ``model``: the ``architecture`` of the case file a model row comes from;
 - ``dtype``: the case's dtype or quant mode;
 - ``dispatch``: a kernel the op plan picks for the backend; the entry leaves
@@ -16,7 +17,7 @@ An entry in ``SKIPS`` skips a case when every key matches:
 A list matches any of its values; a callable is a predicate on the value. An
 entry without either SM selector applies on every SM. A ``model`` entry drops that file's
 rows before cases are merged, so a shape another model also needs is still
-collected; besides ``model`` it may name only run selectors.
+collected; besides ``model`` it may name only run selectors other than ``system``.
 
 Add an entry only when the cases would be mismeasured, would hang, would fail
 as a whole block, or come from a model the backend cannot serve. Write the
@@ -24,11 +25,13 @@ reason as a comment above the entry, and edit or delete the entry when the
 reason stops being true. Everything else runs, and its failures are recorded.
 
 SM lists name the SMs the collector targets: 80, 86, 89, 90, 100, 103, 120.
+System names are the XPU systems in ``XPU_SYSTEMS``.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from collections.abc import Callable, Iterable
 
@@ -523,9 +526,39 @@ SKIPS: list[dict] = [
     # SGLang times Qwen3.8-Flash-Next's QSA as its own module table, not as an
     # MSA module row; this collector has no SGLang QSA builder.
     {"backend": "sglang", "op": _MSA_MODULE_OPS, "model": "Qwen4ExpForConditionalGeneration"},
+    # B60: XPU serves attention on FLASH_ATTN (vllm/platforms/xpu.py XPUPlatform.get_attn_backend_cls),
+    # which has no FA4 kernel there, so FlashAttentionBackend.supports_head_size (v1/attention/backends/
+    # flash_attn.py) takes head sizes up to 256 in multiples of 8 only; a larger head fails as a whole block.
+    {
+        "backend": "vllm",
+        "op": _ATTENTION_OPS,
+        "system": "b60",
+        "head_dim": lambda head_dim: head_dim > 256 or head_dim % 8 != 0,
+    },
+    # B60: vllm_xpu_kernels has no compiled kernel for these shapes and falls back to PyTorch attention
+    # (flash_attn_interface.py flash_attn_varlen_func; failing run on B60).
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 192},
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 256, "q_per_kv": 16},
+    # B60: the Xe2 chunk and decode policies in libattn_kernels_xe_2 have a local head-64
+    # kernel only with sinks. Without one, flash_attn_interface.py:flash_attn_varlen_func
+    # falls back to PyTorch. Head sizes 128 and 256 have native no-sink local kernels.
+    {
+        "backend": "vllm",
+        "op": _ATTENTION_OPS,
+        "system": "b60",
+        "head_dim": 64,
+        "window_size": lambda window: window > 0,
+        "has_sink": False,
+    },
+    # B60: vLLM model_executor/layers/fused_moe/config.py:FusedMoEParallelConfig.make
+    # sets tp_size=1 with EP enabled. A combined TP/EP case would label the EP layout incorrectly.
+    {"backend": "vllm", "op": "moe", "system": "b60", "parallel": "tp_ep"},
 ]
 
-_RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except"))
+# The XPU systems a ``system`` entry may name: the ``collect.py --gpu`` names of XPU runs.
+XPU_SYSTEMS = ("b60",)
+
+_RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except", "system"))
 _MISSING = object()
 
 # Case attribute names that carry a dtype or quant mode.
@@ -546,11 +579,19 @@ def _check(skips: list[dict]) -> None:
             extra = sorted(set(entry) - _RUN_KEYS - {"model"})
             if extra:
                 raise ValueError(f"{where}: a model entry may name only run selectors besides model, not {extra}")
+            # Model rows are dropped before cases are merged, where the run's XPU system is not known.
+            if "system" in entry:
+                raise ValueError(f"{where}: a model entry cannot name a system")
             if not all(isinstance(model, str) for model in _values(entry["model"])):
                 raise ValueError(f"{where}.model must name case-file architectures")
         for key in ("sm", "sm_except"):
             if key in entry and not all(type(sm) is int for sm in _values(entry[key])):
                 raise ValueError(f"{where}.{key} must be SM versions")
+        if "system" in entry:
+            if not set(_values(entry["system"])) <= set(XPU_SYSTEMS):
+                raise ValueError(f"{where}.system must name XPU systems in {XPU_SYSTEMS}")
+            if "sm" in entry or "sm_except" in entry:
+                raise ValueError(f"{where}: an XPU system entry has no SM selector")
 
 
 def _values(want) -> list:
@@ -563,11 +604,11 @@ def _matches(want, value) -> bool:
     return value in want if isinstance(want, (list, tuple, set, frozenset)) else value == want
 
 
-def _applies(entry: dict, backend: str | None, op: str | None, sm: int | None) -> bool:
-    """Whether an entry's run keys match this backend, op and SM."""
+def _applies(entry: dict, backend: str | None, op: str | None, sm: int | None, system: str | None = None) -> bool:
+    """Whether an entry's run keys match this backend, op, SM and XPU system."""
     if "sm_except" in entry and (sm is None or _matches(entry["sm_except"], sm)):
         return False
-    for key, value in (("backend", backend), ("op", op), ("sm", sm)):
+    for key, value in (("backend", backend), ("op", op), ("sm", sm), ("system", system)):
         if key in entry and (value is None or not _matches(entry[key], value)):
             return False
     return True
@@ -598,19 +639,21 @@ def split(
     dtypes_of: Callable[[object], Iterable[str]],
     *,
     dispatch_entries: bool | None = None,
+    system: str | None = None,
 ) -> tuple[list, list[tuple[object, dict, str]]]:
     """Split cases into the kept ones and ``(case, entry, region)`` for each skipped one.
 
     ``dtypes_of`` gives a case's dtypes for the ``dtype`` key; ``region`` names
     what the entry matched, such as ``dtype=fp8_block`` or ``op=compute_scale``.
     ``dispatch_entries`` applies only the entries that name a ``dispatch``
-    (True), only the others (False), or all of them (None).
+    (True), only the others (False), or all of them (None). ``system`` is the
+    run's XPU system, which ``system`` entries need.
     """
     entries = [
         entry
         for entry in SKIPS
         if "model" not in entry
-        and _applies(entry, backend, op, sm)
+        and _applies(entry, backend, op, sm, system)
         and (dispatch_entries is None or ("dispatch" in entry) == dispatch_entries)
     ]
     cases = list(cases)
@@ -667,18 +710,26 @@ def case_dtypes(test_case) -> list[str]:
     return dtypes
 
 
-def filter_cases(test_cases, backend: str, op: str, sm_version: int | None):
+def filter_cases(test_cases, backend: str, op: str, sm_version: int | None, system: str | None = None):
     """Drop the cases an entry skips before queueing; return ``(kept, skipped)``.
 
     Cases are matched on their typed attributes, so a positional (list) case is
     skipped only by an entry that names no case field.
     """
-    kept, skipped = split(test_cases, backend, op, sm_version, case_dtypes, dispatch_entries=False)
+    kept, skipped = split(test_cases, backend, op, sm_version, case_dtypes, dispatch_entries=False, system=system)
     if skipped:
         counts = Counter(repr(entry) for _case, entry, _region in skipped)
         summary = "; ".join(f"{count}x {entry}" for entry, count in sorted(counts.items()))
         logger.info(f"{op}: skipped {len(skipped)}/{len(kept) + len(skipped)} cases before queueing ({summary})")
     return kept, skipped
+
+
+def xpu_system() -> str:
+    """The run's XPU system: the ``collect.py --gpu`` name, which collect.py exports as ``COLLECTOR_SYSTEM``."""
+    system = os.environ.get("COLLECTOR_SYSTEM", "").strip()
+    if system not in XPU_SYSTEMS:
+        raise RuntimeError(f"XPU collection needs --gpu naming an XPU system in {XPU_SYSTEMS} (e.g. --gpu b60)")
+    return system
 
 
 def detect_sm_version() -> int | None:

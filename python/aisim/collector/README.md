@@ -181,8 +181,9 @@ skips.py                               — the one list of cases a collection le
 
 The plan is one equation: cases = dedup(base grid ∪ model shapes), minus what
 `skips.py` skips. For an op with an op plan (`OP_PLANS` in `op_plans.py`),
-`--plan-only` with `--sm` or `--gpu` also prints case counts per dtype and what
-was left out under which entry; `--plan-table DIR` writes one CSV row per case.
+`--plan-only` prints case counts per dtype and the exclusions for each entry
+when `--sm` or a CUDA `--gpu` supplies an SM. In that case, `--plan-table DIR`
+writes one CSV row per case.
 
 TRT-LLM MLA precision and GPT-OSS TP profile collection evidence is recorded
 in [the September 17 campaign](trtllm/gym-profiles-20260917.md).
@@ -1963,10 +1964,27 @@ downstream by interpolation and fallback. Escalation rules — when a failure
 deserves a `skips.py` entry or a registry `unverified` marker — live in
 `.claude/rules/collector/failure_handling.md`.
 
-`--gpu <type>` resolves the SM version from
-`src/aisim_core/systems/<gpu>.yaml`; use `--sm <version>` on an
-unregistered GPU. Without either, the local device capability is detected
-automatically.
+On CUDA, `--gpu <type>` resolves the SM version from
+`src/aisim_core/systems/<gpu>.yaml`. Use `--sm <version>` to override it or
+specify an unregistered CUDA GPU. Without either option, the collector
+detects the local device capability.
+
+vLLM XPU collection rejects `--sm` and requires `--gpu b60`. The collector
+exports the name as `COLLECTOR_SYSTEM` to select the matching `system`
+entries in `collector/skips.py`. These exclusions are counted at run time.
+
+`--plan-only --gpu b60` lists the selected ops without per-dtype counts or
+B60 system exclusions (tracked in #676). The preview accepts an explicit
+`--sm` even with `--gpu b60`. For example, adding `--sm 100` shows CUDA
+SM 100 counts. Omit `--sm` when collecting on B60.
+
+On B60, sliding-window attention with head size 64 requires a sink. The skip
+table excludes the no-sink variant to avoid recording a PyTorch fallback as
+FlashAttention. Head sizes 128 and 256 have native no-sink windowed kernels.
+The worker checks estimated memory before allocation, including the temporary
+bf16 and fp8 buffers used to permute cache blocks. It packs K/V directly in
+the backend's stride order. Backend workspaces can still cause an allocation
+failure, which the worker records.
 
 To add a new architecture, create one `cases/models/<architecture>_cases.yaml`
 file. To add a new model in an existing architecture, add the model path to
@@ -2140,6 +2158,11 @@ pytest tests/unit/collector/ -m unit
 ```
 
 Covers: version parsing (PEP 440 with rc/post), `__compat__` constraint evaluation, module routing, and structural validation of all three registries.
+
+XPU worker tests can be collected without PyTorch. The MoE partial-sweep
+failure test runs with a stub and repeats with real CPU tensors when PyTorch
+is installed. Import checks cover a fresh process, an inherited PyTorch mock
+and an unavailable PyTorch package.
 
 # Collect gemm/attention/moe data/etc.
 

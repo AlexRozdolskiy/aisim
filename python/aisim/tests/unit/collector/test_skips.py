@@ -9,7 +9,7 @@ import pytest
 import yaml
 from collector import case_generator, skips
 from collector.model_cases import _backend_registry_ops, build_collection_case_plan
-from collector.op_plans import OP_PLANS, plan
+from collector.op_plans import OP_PLANS, XpuAttentionCase, plan
 from collector.skips import SKIPS, case_dtypes, filter_cases
 
 pytestmark = pytest.mark.unit
@@ -121,6 +121,8 @@ def test_model_entries_name_a_whole_model_or_one_op(monkeypatch):
         ([{"dtype": "fp8", "sm": ["89"]}], "SM versions"),
         ([{"backend": "trtllm", "model": "A", "dtype": "fp8"}], "may name only run selectors"),
         ([{"backend": "trtllm", "model": ["A", 1]}], "case-file architectures"),
+        # Model rows drop before cases merge, where the run's XPU system is unknown.
+        ([{"backend": "vllm", "model": "A", "system": "b60"}], "cannot name a system"),
     ],
 )
 def test_malformed_entries_are_rejected(entries, message):
@@ -143,9 +145,11 @@ def test_entries_name_known_backends_ops_and_case_files():
 
 def test_case_keys_exist_on_the_op_plans_they_name():
     for entry in SKIPS:
-        keys = set(entry) - {"backend", "op", "sm", "sm_except", "model", "dtype", "dispatch"}
+        keys = set(entry) - {"backend", "op", "sm", "sm_except", "system", "model", "dtype", "dispatch"}
         for op in _listed(entry.get("op", [])):
             case_type = OP_PLANS[op].case_type if op in OP_PLANS else None
+            if "system" in entry and op in ("attention_context", "attention_generation"):
+                case_type = XpuAttentionCase
             for key in keys if case_type is not None else ():
                 assert key in case_type._fields or isinstance(getattr(case_type, key, None), property), (entry, key)
             if "dispatch" in entry:

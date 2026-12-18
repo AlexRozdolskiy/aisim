@@ -2404,6 +2404,27 @@ class AttentionCase(NamedTuple):
         return self.num_heads // self.num_kv_heads
 
 
+class XpuAttentionCase(NamedTuple):
+    """Positional XPU worker arguments, including the sink flag used for skip matching."""
+
+    batch_size: int
+    input_len: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    use_fp8_kv_cache: bool
+    is_context_phase: bool
+    window_size: int
+    has_sink: bool
+
+    __str__ = __repr__ = _list_form
+
+    @property
+    def q_per_kv(self) -> int:
+        """Query heads per KV head."""
+        return self.num_heads // self.num_kv_heads
+
+
 def _attention_points(sweep: dict, phase: str, num_heads: int, num_kv_heads: int, head_dim: int) -> list:
     """The (batch, length) points of one shape under the sweep's budgets, in run order."""
     batch_sizes = [int(value) for value in sweep["batch_sizes"]]

@@ -33,6 +33,7 @@ from collector.helper import (
     power_law_logits_v3,
     xpu_graph_measure_enabled,
 )
+from collector.op_plans import MoeCase
 from vllm.version import __version__ as vllm_version
 
 if torch.xpu.is_available():
@@ -75,23 +76,17 @@ def get_moe_test_cases():
     test_cases = []
 
     for common_moe_testcase in get_moe_xpu_test_cases():
-        if common_moe_testcase.token_expert_distribution != "power_law":
-            continue
-
         model_name = common_moe_testcase.model_name
-
-        # vllm does not support TP when EP is enabled.
-        if common_moe_testcase.tp > 1 and common_moe_testcase.ep > 1:
-            continue
 
         for moe_type in enabled_moe_types:
             if not moe_model_allows_quantization("vllm_xpu", model_name, moe_type):
                 continue
 
             test_cases.append(
-                [
+                # MoeCase keeps run_moe_torch's argument order and prints as the list case IDs use.
+                MoeCase(
                     moe_type,
-                    common_moe_testcase.num_tokens_list,
+                    tuple(common_moe_testcase.num_tokens_list),
                     common_moe_testcase.hidden_size,
                     common_moe_testcase.inter_size,
                     common_moe_testcase.topk,
@@ -101,7 +96,7 @@ def get_moe_test_cases():
                     common_moe_testcase.model_name,
                     common_moe_testcase.token_expert_distribution,
                     common_moe_testcase.power_law_alpha,
-                ]
+                )
             )
 
     return test_cases
@@ -216,7 +211,7 @@ def run_moe_torch(
     )
 
     # Performance testing for each token count
-    for num_tokens_idx, num_tokens in enumerate(num_tokens_lists):
+    for num_tokens in num_tokens_lists:
         print("num_tokens", num_tokens)
         print("topk", topk)
 
@@ -309,13 +304,8 @@ def run_moe_torch(
 
             return results["latency_ms"] / num_iter, results["power_stats"], results["used_cuda_graph"]
 
-        try:
-            latency, power_stats, used_graph = run_iterations()
-        except torch.OutOfMemoryError:
-            # If OOM, check if we had at least one successful run.
-            if num_tokens_idx > 0:
-                break
-            raise
+        # An OOM raises, so the worker records the case as failed (earlier token counts keep their rows).
+        latency, power_stats, used_graph = run_iterations()
 
         print(f"moe latency: {latency}")
 

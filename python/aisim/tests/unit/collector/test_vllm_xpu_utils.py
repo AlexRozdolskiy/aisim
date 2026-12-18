@@ -55,7 +55,7 @@ def test_xpu_utility_module_defines_required_exports():
 
 def _load_xpu_attention_function(name: str):
     tree = ast.parse((VLLM_COLLECTOR_ROOT / "collect_attn_xpu.py").read_text())
-    needed = {"_apply_kv_cache_stride_order", "_pack_v1_fa_kv_cache", name}
+    needed = {"_pack_v1_fa_kv_cache", name}
     fn_nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in needed]
     namespace = {"torch": pytest.importorskip("torch")}
     exec(
@@ -128,7 +128,9 @@ def test_xpu_flash_attention_kv_cache_keeps_backend_stride_order():
     pack_cache = _load_xpu_attention_function("_pack_v1_fa_kv_cache")
 
     num_blocks, block_size, num_kv_heads, head_size = 3, 5, 7, 11
-    helper_cache = torch.empty(2, num_blocks, block_size, num_kv_heads, head_size)
+    helper_cache = torch.arange(2 * num_blocks * block_size * num_kv_heads * head_size).reshape(
+        2, num_blocks, block_size, num_kv_heads, head_size
+    )
 
     nhd_cache = pack_cache(helper_cache, (0, 2, 1, 3))
     expected_nhd_stride = torch.empty(num_blocks, block_size, num_kv_heads, 2 * head_size).permute(0, 2, 1, 3).stride()
@@ -142,11 +144,14 @@ def test_xpu_flash_attention_kv_cache_keeps_backend_stride_order():
     assert value_cache.shape == (num_blocks, block_size, num_kv_heads, head_size)
     assert key_cache.stride() == expected_kernel_stride
     assert value_cache.stride() == expected_kernel_stride
+    assert torch.equal(key_cache, helper_cache[0])
+    assert torch.equal(value_cache, helper_cache[1])
 
     hnd_cache = pack_cache(helper_cache, (0, 1, 2, 3))
     expected_hnd_stride = torch.empty(num_blocks, num_kv_heads, block_size, 2 * head_size).stride()
     assert hnd_cache.shape == (num_blocks, num_kv_heads, block_size, 2 * head_size)
     assert hnd_cache.stride() == expected_hnd_stride
+    assert torch.equal(hnd_cache, nhd_cache)
 
 
 def _load_gemm_footprint_fn():

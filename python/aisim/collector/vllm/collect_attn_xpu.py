@@ -48,6 +48,7 @@ from collector.case_generator import (
     get_attention_head_configs,
 )
 from collector.helper import benchmark_with_power, get_device_module, log_perf, xpu_graph_measure_enabled
+from collector.op_plans import XpuAttentionCase
 from collector.vllm.utils_xpu import (
     BatchSpec,
     create_and_prepopulate_kv_cache,
@@ -73,16 +74,14 @@ class MockAttentionLayer:
         self._v_scale_float = 1.0
 
 
-def _apply_kv_cache_stride_order(kv_cache: torch.Tensor, stride_order: tuple[int, ...]) -> torch.Tensor:
-    if stride_order != tuple(range(kv_cache.ndim)):
-        inverse_order = [stride_order.index(i) for i in range(kv_cache.ndim)]
-        return kv_cache.permute(*stride_order).contiguous().permute(*inverse_order)
-    return kv_cache.contiguous()
-
-
 def _pack_v1_fa_kv_cache(kv_cache: torch.Tensor, stride_order: tuple[int, ...]) -> torch.Tensor:
-    logical_cache = torch.cat([kv_cache[0], kv_cache[1]], dim=-1).transpose(1, 2)
-    return _apply_kv_cache_stride_order(logical_cache, stride_order)
+    # FlashAttentionBackend.get_kv_cache_shape and get_kv_cache_stride_order in
+    # vllm/v1/attention/backends/flash_attn.py define the logical and physical layouts.
+    # Pack directly in the backend's physical order. Reordering a concatenated
+    # cache with contiguous() can keep three full pools live at once.
+    key, value = kv_cache.transpose(2, 3).unbind(0)
+    packed = torch.cat([key.permute(stride_order), value.permute(stride_order)], dim=stride_order.index(3))
+    return packed.permute(tuple(stride_order.index(i) for i in range(4)))
 
 
 def _get_backend_kv_cache_stride_order(backend_cls, ndim: int) -> tuple[int, ...]:
@@ -126,8 +125,9 @@ def run_attention_torch(
 ):
     get_device_module().set_device(device)
     # The plan does not depend on the device: refuse a KV pool it cannot hold before allocating it.
-    reason = _kv_pool_does_not_fit(
-        num_kv_heads, head_dim, get_device_module().get_device_properties(device).total_memory
+    total_memory = get_device_module().get_device_properties(device).total_memory
+    reason = _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) or _case_does_not_fit(
+        batch_size, input_len, num_heads, num_kv_heads, head_dim, use_fp8_kv_cache, is_context_phase, total_memory
     )
     if reason is not None:
         raise RuntimeError(reason)
@@ -373,7 +373,7 @@ def run_attention_torch(
     scale = 1.0 / (head_dim**0.5)
     # Serving hands a per-head learned sink bias to Attention: gpt_oss.py:111 (param),
     # :168 (sinks=self.sinks) @ vllm-openai-xpu:v0.28.0. A non-None sinks selects the
-    # with-sink SWA kernel (XPU AOT-compiles only that decode variant). Shape [num_heads]
+    # with-sink SWA kernel (the only local head-64 variant on B60). Shape [num_heads]
     # mirrors serving's num_attention_heads//tp_size; values arbitrary -- the sink is a
     # softmax-denominator bias, so magnitude is latency-invariant and only presence matters.
     sinks = torch.randn(num_heads, dtype=dtype, device=device) if has_sink else None
@@ -509,6 +509,32 @@ def _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) -> str | None:
     )
 
 
+def _case_does_not_fit(
+    batch_size, input_len, num_heads, num_kv_heads, head_dim, use_fp8_kv_cache, is_context_phase, total_memory
+) -> str | None:
+    """Why the case's tensors cannot fit the device, or None when they can (allocations of run_attention_torch)."""
+    kv_token = num_kv_heads * head_dim * 2
+    q_tokens = batch_size * (input_len if is_context_phase else 1)
+    used_blocks = batch_size * -(-input_len // _KV_BLOCK_SIZE)
+    blocks = max(_KV_POOL_BLOCKS, 1 + used_blocks)  # block zero is reserved and never permuted
+    # k_full/v_full and concatenated K/V live throughout; so do the per-sequence
+    # queries and the concatenated query, joined by the output during the kernel.
+    kv_data = 2 * (batch_size * input_len + q_tokens) * kv_token
+    query = q_tokens * num_heads * head_dim * 2
+    # Packing holds the original and packed pools. In utils_xpu.create_and_prepopulate_kv_cache
+    # the fp8 permutation holds both the pool and its non-null slice in bf16 and fp8.
+    block_elements = _KV_BLOCK_SIZE * kv_token
+    pool_live = blocks * block_elements * (1 if use_fp8_kv_cache else 2)
+    pool_peak = 3 * (blocks + used_blocks) * block_elements if use_fp8_kv_cache else 2 * pool_live
+    tensors = max(kv_data + 2 * query + pool_peak, kv_data + 3 * query + pool_live)
+    if tensors <= total_memory:
+        return None
+    return (
+        f"FIXME(kernel-limit): does not fit: the case needs {tensors / 2**30:.1f} GiB, "
+        f"the device has {total_memory / 2**30:.1f} GiB"
+    )
+
+
 def get_context_attention_test_cases(if_unit_test=False):
     test_cases = []
 
@@ -532,14 +558,9 @@ def get_context_attention_test_cases(if_unit_test=False):
     # kv cache dtype fp8 to be supported
     kv_cache_dtype_list = [False, True]
 
-    # XPU paged flash attention kernel supports GQA ratio up to 16
-    max_gqa_ratio = 16
-
     for shape_sweep in shape_sweeps:
         batch_sizes = [int(value) for value in shape_sweep["batch_sizes"]]
         sequence_lengths = [int(value) for value in shape_sweep["sequence_lengths"]]
-        supported_head_dims = {int(value) for value in shape_sweep["head_dims"]}
-        supported_window_sizes = {int(value) for value in shape_sweep["window_sizes"]}
         max_tokens_self_attention = int(shape_sweep["max_tokens_self_attention"])
         max_tokens_grouped_query_attention = int(shape_sweep["max_tokens_grouped_query_attention"])
         max_kv_elements = int(shape_sweep["max_kv_elements"])
@@ -549,14 +570,6 @@ def get_context_attention_test_cases(if_unit_test=False):
             num_kv_heads = head_config.num_kv_heads
             head_dim = head_config.head_dim
             window_size = head_config.window_size
-            if head_dim not in supported_head_dims or window_size not in supported_window_sizes:
-                continue
-            # XPU paged flash attention only supports GQA ratio <= 16.
-            if n // num_kv_heads > max_gqa_ratio:
-                continue
-            # Keep the backend limitation from the previous enumerator.
-            if window_size > 0 and head_dim == 128:
-                continue
             for s in sorted(sequence_lengths, reverse=True):
                 for b in sorted(batch_sizes, reverse=True):
                     if num_kv_heads == n:
@@ -568,7 +581,7 @@ def get_context_attention_test_cases(if_unit_test=False):
                         continue
                     for is_fp8_kv_cache in kv_cache_dtype_list:
                         test_cases.append(
-                            [
+                            XpuAttentionCase(
                                 b,
                                 s,
                                 n,
@@ -578,7 +591,7 @@ def get_context_attention_test_cases(if_unit_test=False):
                                 True,
                                 window_size,
                                 head_config.has_attention_sink,
-                            ]
+                            )
                         )
 
     return test_cases
@@ -611,14 +624,10 @@ def get_generation_attention_test_cases():
 
     # kv cache dtype fp8 to be supported
     kv_cache_dtype_list = [False, True]
-    # XPU paged flash attention kernel supports GQA ratio up to 16
-    max_gqa_ratio = 16
 
     for shape_sweep in get_attention_generation_shape_sweeps("vllm_xpu"):
         batch_sizes = [int(value) for value in shape_sweep["batch_sizes"]]
         sequence_lengths = [int(value) for value in shape_sweep["sequence_lengths"]]
-        supported_head_dims = {int(value) for value in shape_sweep["head_dims"]}
-        supported_window_sizes = {int(value) for value in shape_sweep["window_sizes"]}
         min_drop_batch = int(shape_sweep["drop_largest_sequence_for_batch_at_least"])
 
         for head_config in get_attention_head_configs(shape_sweep, phase="generation"):
@@ -626,14 +635,6 @@ def get_generation_attention_test_cases():
             n_kv = head_config.num_kv_heads
             head_dim = head_config.head_dim
             window_size = head_config.window_size
-            if head_dim not in supported_head_dims or window_size not in supported_window_sizes:
-                continue
-            # XPU paged flash attention only supports GQA ratio <= 16.
-            if n // n_kv > max_gqa_ratio:
-                continue
-            # Keep the backend limitation from the previous enumerator.
-            if window_size > 0 and head_dim == 128:
-                continue
             max_tokens_key = "max_mha_tokens_per_step" if n == n_kv else "max_xqa_tokens_per_step"
             b_s_dict = _generation_target_sequence_lengths(
                 batch_sizes,
@@ -649,7 +650,7 @@ def get_generation_attention_test_cases():
                 for s in target_s_list:
                     for is_fp8_kv_cache in kv_cache_dtype_list:
                         test_cases.append(
-                            [
+                            XpuAttentionCase(
                                 b,
                                 s,
                                 n,
@@ -659,7 +660,7 @@ def get_generation_attention_test_cases():
                                 False,
                                 window_size,
                                 head_config.has_attention_sink,
-                            ]
+                            )
                         )
     return test_cases
 

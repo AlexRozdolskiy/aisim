@@ -191,8 +191,10 @@ into `compute_scale`).
 ## Skipped Cases
 
 `collector/skips.py` is the one place that keeps cases out of a collection.
-Each entry names what it skips (`backend`, `op`, `sm`, `model`, `dtype` or any
-case field), and the comment above it says why:
+Each entry names what it skips (`backend`, `op`, `sm`, `system`, `model`, `dtype`
+or any case field), and the comment above it says why. `system` names an XPU
+run's `--gpu` system (such as `b60`), since XPU has no SM; it never combines with
+`sm` or `sm_except`:
 
 ```python
 # SGLang: the collector times fp8_block GEMMs through DeepGEMM, which has no
