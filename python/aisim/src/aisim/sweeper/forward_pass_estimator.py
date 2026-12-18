@@ -166,11 +166,22 @@ def _dataset_revision(request: ForwardPassPerfModelConfig) -> tuple | None:
     return pin, root, hashlib.sha256(index).digest()
 
 
-def _pool_hardware_revisions(pool_requests):
+def _cacheable_pool_hardware(pool_requests):
     revisions = tuple(
         hardware_revision(request.system, resolve_systems_paths(request.systems_paths)) for request in pool_requests
     )
     return None if None in revisions else revisions
+
+
+def _pool_hardware_snapshot(pool_requests):
+    # An unreadable fallback disables caching, but must not mask changes to
+    # readable YAMLs between the attention and FFN probes. Each root gets
+    # its own stamp (None for unreadable, (None,) for absent).
+    return tuple(
+        (request.system, root, hardware_revision(request.system, (root,)))
+        for request in pool_requests
+        for root in resolve_systems_paths(request.systems_paths)
+    )
 
 
 def _pool_dataset_revisions(pool_requests):
@@ -231,7 +242,7 @@ def resolve_afd_selection(
     # Pool probes read policies independently. Matching releases do not
     # describe a valid deployment if the policy changed between probes.
     revisions = _afd_policy_revisions(requested, systems, pool_requests)
-    hardware = _pool_hardware_revisions(pool_requests)
+    hardware = _pool_hardware_snapshot(pool_requests)
     dataset = _pool_dataset_revisions(pool_requests)
     versions = (
         {requested}
@@ -295,7 +306,7 @@ def resolve_afd_selection(
     # revision must never enter the resolver cache.
     if revisions != _afd_policy_revisions(requested, systems, pool_requests):
         raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD pools; retry the request")
-    if hardware != _pool_hardware_revisions(pool_requests):
+    if hardware != _pool_hardware_snapshot(pool_requests):
         raise ForwardPassEstimatorResolutionError("hardware changed while resolving AFD pools; retry the request")
     if dataset != _pool_dataset_revisions(pool_requests):
         raise ForwardPassEstimatorResolutionError("dataset changed while resolving AFD pools; retry the request")
@@ -538,7 +549,7 @@ class ForwardPassEstimatorResolver:
                 )
         ordered = tuple(sorted(systems))
         revisions = _afd_policy_revisions(requested, ordered, pools)
-        hardware = _pool_hardware_revisions(pools)
+        hardware = _cacheable_pool_hardware(pools)
         dataset = self._pool_source_revisions(pools, hardware)
         key = (
             backend,
@@ -555,7 +566,7 @@ class ForwardPassEstimatorResolver:
             selection = resolve_afd_backend_version(backend, requested, ordered, pool_requests=tuple(pools))
             if (
                 hardware is not None
-                and hardware == _pool_hardware_revisions(pools)
+                and hardware == _cacheable_pool_hardware(pools)
                 and dataset is not None
                 and revisions == _afd_policy_revisions(requested, ordered, pools)
                 and dataset == self._pool_source_revisions(pools, hardware)

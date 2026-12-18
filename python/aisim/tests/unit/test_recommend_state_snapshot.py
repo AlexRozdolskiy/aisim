@@ -2230,6 +2230,59 @@ def test_afd_policy_refresh_during_literal_order_probe(tmp_path, synthetic_alias
         resolve_afd_selection("sglang", "current", (), pool_requests=pools)
 
 
+@pytest.mark.parametrize("edit", [False, True])
+def test_afd_hardware_guard_with_unreadable_fallback(tmp_path, synthetic_alias_data, monkeypatch, edit):
+    from aisim.sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_selection
+
+    raw, other, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    pools = afd_pool_requests(
+        model=raw["engine"]["model"],
+        hardware=_SYSTEM,
+        backend="sglang",
+        version="current",
+        topology={
+            "f_system": _SYSTEM,
+            "n_f_nodes": 1,
+            "gpus_per_node": 1,
+            "f_moe_ep_size": 1,
+            "a_tp_size": 1,
+            "routing_location": "a",
+        },
+        estimator={"estimation_mode": "op_level", "systems_paths": [str(timing), str(other)]},
+        quant={},
+    )
+    original = RustForwardPassPerfModel.best_available
+    read_bytes = Path.read_bytes
+    denied, edits = [], []
+
+    def denied_read(path):
+        if path == other / f"{_SYSTEM}.yaml":
+            denied.append(path)
+            raise PermissionError("unreadable unused fallback")
+        return read_bytes(path)
+
+    def edit_on_first(request):
+        model = original(request)
+        if edit and not edits:
+            path = timing / f"{_SYSTEM}.yaml"
+            spec = yaml.safe_load(path.read_text())
+            spec["node"]["num_gpus_per_node"] = 2
+            path.write_text(yaml.safe_dump(spec))
+            edits.append(path)
+        return model
+
+    monkeypatch.setattr(Path, "read_bytes", denied_read)
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(edit_on_first))
+    if edit:
+        with pytest.raises(ValueError, match="hardware changed while resolving AFD"):
+            resolve_afd_selection("sglang", "current", (), pool_requests=pools)
+        assert edits
+    else:
+        version, _, _ = resolve_afd_selection("sglang", "current", (), pool_requests=pools)
+        assert version == "0.5.23"
+    assert denied
+
+
 def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_data):
     raw, _, _ = _synthetic_afd_request(tmp_path, synthetic_alias_data)
     engine = raw["engine"]
@@ -7757,6 +7810,7 @@ def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_a
 @pytest.mark.parametrize("case", ["log_tp", "unreadable"])
 def test_afd_widths_follow_measured_hardware(tmp_path, synthetic_alias_data, monkeypatch, case):
     from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
     from aisim_core.sdk import perf_database
 
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
@@ -7776,9 +7830,13 @@ def test_afd_widths_follow_measured_hardware(tmp_path, synthetic_alias_data, mon
     if case == "log_tp":
         space = config.search_space
         space.afd_roles["aggregated"]["afd"].pop("tp_a", None)
-        space.parallel_independent_by_mode.get("agg", {}).pop("tp", None)
+        space.parallel_independent_by_mode.setdefault("agg", {})["tp"] = None
         space.parallel_custom_configs_by_mode.get("agg", {}).pop("agg", None)
         space.parallel_independent_log_ranges_by_mode.setdefault("agg", {})["tp"] = (2, 8)
+        config.search_space = SearchSpace.model_validate(space.model_dump())
+
+        [branch] = enumerate_branches(config)
+        assert {topology.a_tp_size for topology in branch.parallel_configs} == {2, 4, 8}
     else:
         read = perf_database._read_system_spec_from_paths
 
@@ -8074,7 +8132,7 @@ def test_afd_layouts_use_effective_roots(tmp_path, synthetic_alias_data, monkeyp
     raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
     raw["engine"]["backend_version"] = "current"
     if source == "sdk_defaults":
-        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", perf_database._SYSTEMS_PATHS)
+        previous = perf_database.explicit_systems_paths()
         perf_database.set_systems_paths([str(hardware), str(timing)])
         worker["timing"].pop("systems_paths")
         raw["engine"].pop("systems_paths")
@@ -8090,22 +8148,26 @@ def test_afd_layouts_use_effective_roots(tmp_path, synthetic_alias_data, monkeyp
         worker["timing"]["systems_paths"] = [str(hardware), str(timing)]
         monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
         monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
-    # Exercise the in-process SDK that owns set_systems_paths. The supervised
-    # public entry point starts a separate interpreter with its own defaults.
-    public = CoreRecommendationConfig.model_validate(raw)
-    config = recommendation_to_sweeper(public)
-    result = Sweeper(
-        runner_factory=EngineReplayRunnerFactory(),
-        show_progress=False,
-        prediction_config_factory=lambda sample, spec: _candidate_prediction(public, sample, spec, adapter_sections={}),
-    ).run(config)
+    try:
+        # Exercise the in-process SDK that owns set_systems_paths. The supervised
+        # public entry point starts a separate interpreter with its own defaults.
+        public = CoreRecommendationConfig.model_validate(raw)
+        config = recommendation_to_sweeper(public)
+        result = Sweeper(
+            runner_factory=EngineReplayRunnerFactory(),
+            show_progress=False,
+            prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                public, sample, spec, adapter_sections={}
+            ),
+        ).run(config)
+    finally:
+        if source == "sdk_defaults":
+            perf_database.restore_systems_paths(previous)
     assert result.selected_candidates, [candidate.reason for candidate in result.candidates]
     [candidate] = result.selected_candidates
     topology = candidate.config["afd_roles"]["aggregated"]
     assert topology["gpus_per_node"] == topology["f_gpus_per_node"] == 8
     assert candidate.metrics["completed_requests"] == 8
-    if source == "sdk_defaults":
-        perf_database.set_systems_paths(None)
     assert _replay(candidate.prediction_config).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
 
 
