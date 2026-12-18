@@ -3945,18 +3945,30 @@ impl NixlIdentity {
             .filter(|_| factors != (1, 1))
             .map(|layouts| (layouts, rule));
         if cross_tp_check.is_some_and(|check| {
+            // Pull checks the intersection of first-backend choices. Use the
+            // roster solver below when either capture supplies a complete roster.
+            let partial_pull_routes = p_size
+                .zip(d_size)
+                .filter(|_| {
+                    checked == Some(TransferMode::Pull)
+                        && self.rosters.is_empty()
+                        && decode.rosters.is_empty()
+                })
+                .map(|(p, d)| p.min(d));
             let workers = [
                 (&self.workers, p_size, factors.0),
                 (&decode.workers, d_size, factors.1),
             ]
             .into_iter()
             .flat_map(|(workers, tp, factor)| {
-                workers.iter().filter_map(move |worker| {
-                    let route = worker.observed_tp_route(tp?, factor)?;
-                    Some((route, worker))
+                workers.iter().map(move |worker| {
+                    (
+                        tp.and_then(|tp| worker.observed_tp_route(tp, factor)),
+                        worker,
+                    )
                 })
             });
-            !roster::routed_backends_fit(workers, check)
+            !roster::partial_routed_backends_fit(workers, check, partial_pull_routes)
         }) {
             return Some((
                 "attention_backend",
@@ -7936,6 +7948,49 @@ mod tests {
         assert_eq!(
             compare(&fixed(narrow), &fixed(mixed)).unwrap().0,
             "attention_backend"
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_needs_a_route_for_each_unranked_backend() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            workers: vec![worker(Some(0), &["A", "B"]), worker(Some(1), &["A", "B"])],
+            ..Default::default()
+        };
+        let decode = |second, unranked: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            workers: vec![
+                worker(Some(0), &["A", "C"]),
+                worker(second, &["A", "C"]),
+                worker(None, unranked),
+            ],
+            ..Default::default()
+        };
+        let compare =
+            |d: &NixlIdentity| prefill.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL);
+        assert!(compare(&decode(Some(2), &["A", "B", "C"])).is_none());
+        assert!(compare(&decode(None, &["B", "C"])).is_none());
+        assert_eq!(
+            compare(&decode(Some(2), &["B", "C"])).unwrap().0,
+            "attention_backend"
+        );
+        let mut prefill = prefill;
+        prefill.workers.pop();
+        assert!(
+            prefill
+                .worker_mismatch(
+                    &decode(None, &["B", "C"]),
+                    Some(TransferMode::Pull),
+                    layout::ALL
+                )
+                .is_none()
         );
     }
 

@@ -2885,18 +2885,51 @@ pub(super) fn handoff_backends_fit(
 
 pub(super) fn routed_backends_fit<'a>(
     workers: impl Iterator<Item = (u64, &'a Worker)>,
+    check: (u8, super::BackendNameRule),
+) -> bool {
+    partial_routed_backends_fit(
+        workers.map(|(route, worker)| (Some(route), worker)),
+        check,
+        None,
+    )
+}
+
+pub(super) fn partial_routed_backends_fit<'a>(
+    workers: impl Iterator<Item = (Option<u64>, &'a Worker)>,
     (layouts, rule): (u8, super::BackendNameRule),
+    route_count: Option<u64>,
 ) -> bool {
     let mut routes = BTreeMap::<_, Vec<_>>::new();
+    let mut unranked = Vec::new();
     for (route, worker) in workers.filter(|(_, worker)| !worker.backends.is_empty()) {
-        routes
-            .entry(route)
-            .or_default()
-            .push(std::slice::from_ref(worker));
+        if let Some(route) = route {
+            routes
+                .entry(route)
+                .or_default()
+                .push(std::slice::from_ref(worker));
+        } else if route_count.is_some() && worker.tp_rank.is_none() {
+            unranked.push(std::slice::from_ref(worker));
+        }
     }
-    routes.values().all(|rosters| {
+    let fits = |rosters: &[&[Worker]]| {
         rosters.len() < 2
             || handoff_backends_fit_by_rank(rosters, 1, Some(layouts), rule, |_| Some(0))
+    };
+    if !routes.values().all(|rosters| fits(rosters)) {
+        return false;
+    }
+    // An unobserved route can admit any backend. Without a complete roster,
+    // an anonymous observation needs a possible route but does not reserve a slot.
+    if route_count != Some(routes.len() as u64) {
+        return true;
+    }
+    unranked.into_iter().all(|worker| {
+        routes.values_mut().any(|rosters| {
+            rosters.push(worker);
+            let fits = fits(rosters);
+            rosters.pop();
+            fits
+        })
     })
 }
 
