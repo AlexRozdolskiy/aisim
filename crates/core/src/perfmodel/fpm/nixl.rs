@@ -609,6 +609,12 @@ impl TransferMetadata {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FirstBackendConstraint {
+    Exact(BTreeSet<String>),
+    Folded(BTreeSet<String>),
+}
+
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(crate) struct Worker {
     #[serde(flatten)]
@@ -650,7 +656,7 @@ pub(crate) struct Worker {
     first_backend_names: Option<BTreeSet<String>>,
     // A supplemental capture can constrain the first name of a placed slot.
     #[serde(skip)]
-    bound_first_backends: Option<BTreeSet<String>>,
+    bound_first_backends: Option<FirstBackendConstraint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime_version: Option<String>,
     // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
@@ -1187,9 +1193,20 @@ impl Worker {
     }
 
     fn first_names(&self) -> Option<&BTreeSet<String>> {
-        self.bound_first_backends
-            .as_ref()
-            .or(self.first_backend_names.as_ref())
+        match &self.bound_first_backends {
+            Some(FirstBackendConstraint::Exact(names) | FirstBackendConstraint::Folded(names)) => {
+                Some(names)
+            }
+            None => self.first_backend_names.as_ref(),
+        }
+    }
+
+    fn exact_first_names(&self) -> Option<&BTreeSet<String>> {
+        match &self.bound_first_backends {
+            Some(FirstBackendConstraint::Exact(names)) => Some(names),
+            Some(FirstBackendConstraint::Folded(_)) => None,
+            None => self.first_backend_names.as_ref(),
+        }
     }
 
     fn has_first_names(&self) -> bool {
@@ -1201,13 +1218,13 @@ impl Worker {
     }
 
     fn could_be_first(&self, name: &str) -> bool {
-        self.first_names().map_or_else(
-            || {
-                self.backends.is_empty()
-                    || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
-            },
-            |first| first.contains(name),
-        )
+        if let Some(first) = self.exact_first_names() {
+            return first.contains(name);
+        }
+        if let Some(FirstBackendConstraint::Folded(names)) = &self.bound_first_backends {
+            return names.iter().any(|s| s.eq_ignore_ascii_case(name));
+        }
+        self.backends.is_empty() || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
     }
 
     fn has_backend_inventory(&self) -> bool {
@@ -1290,11 +1307,15 @@ impl Worker {
             return false;
         }
         if checked {
-            if let Some(first) = self.first_names() {
-                return !first.iter().any(|name| peer.could_be_first(name));
-            }
-            if let Some(first) = peer.first_names() {
-                return !first.iter().any(|name| self.could_be_first(name));
+            // Test exact spellings against folded evidence, regardless of role.
+            let (source, target) =
+                if self.exact_first_names().is_none() && peer.first_names().is_some() {
+                    (peer, self)
+                } else {
+                    (self, peer)
+                };
+            if let Some(first) = source.first_names() {
+                return !first.iter().any(|name| target.could_be_first(name));
             }
         }
         !self.backends.is_empty()
@@ -8839,6 +8860,61 @@ mod tests {
         assert!(prefill.mismatch(&decode).is_none());
         decode.workers[4].gpu_cache_layout = Layouts::named("BLHNC");
         assert!(prefill.mismatch(&decode).is_some());
+
+        prefill.phase_width = Some(4);
+        prefill.rosters.clear();
+        prefill.workers = vec![Worker::default()];
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("kv_cache_layout")
+        );
+        decode.workers[4].gpu_cache_layout = Layouts::named("BLNHC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_preserves_folded_first_names_in_supplemental_slots() {
+        let worker = |rank: Option<u64>, name: &str, exact: bool| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            backends: vec![name.to_ascii_lowercase()],
+            first_backend_names: exact.then(|| BTreeSet::from([name.into()])),
+            ..Default::default()
+        };
+        let complete = |tp, exact| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| worker(Some(rank), "FLASH_ATTN", exact))
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, true);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        for exact_slot in [true, false] {
+            let mut decode = complete(4, exact_slot);
+            decode.workers.push(worker(None, "flash_attn", false));
+            assert!(prefill.mismatch(&decode).is_none());
+            decode.workers[4] = worker(None, "flashinfer", false);
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("attention_backend")
+            );
+            decode.workers[4] = worker(None, "flash_attn", true);
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("attention_backend")
+            );
+        }
+        let mut prefill = complete(2, false);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        prefill.workers.push(worker(None, "flash_attn", false));
+        assert!(prefill.mismatch(&complete(4, true)).is_none());
     }
 
     #[test]

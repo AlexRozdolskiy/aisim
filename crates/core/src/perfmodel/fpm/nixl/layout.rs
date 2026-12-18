@@ -686,17 +686,31 @@ struct SlotObservation<'a> {
 
 /// Constrain the first name without merging the two exact backend inventories.
 fn constrain_first_backend(worker: &mut Worker, observed: &Worker, rule: BackendNameRule) -> bool {
-    let mut names = observed
-        .first_names()
+    use super::FirstBackendConstraint::{Exact, Folded};
+
+    let slot_known = worker.has_first_names() && worker.first_names_known(rule);
+    let exact = observed.exact_first_names().or_else(|| {
+        if slot_known {
+            worker.exact_first_names()
+        } else {
+            None
+        }
+    });
+    let mut names = exact
+        .or_else(|| observed.first_names())
         .cloned()
         .unwrap_or_else(|| observed.backends.iter().cloned().collect());
-    if worker.has_first_names() && worker.first_names_known(rule) {
-        names.retain(|name| worker.could_be_first(name));
-    }
+    names.retain(|name| {
+        observed.could_be_first(name) && (!slot_known || worker.could_be_first(name))
+    });
     if names.is_empty() {
         return false;
     }
-    worker.bound_first_backends = Some(names);
+    worker.bound_first_backends = Some(if exact.is_some() {
+        Exact(names)
+    } else {
+        Folded(names)
+    });
     true
 }
 
@@ -1457,8 +1471,12 @@ pub(super) fn anonymous_layout_mismatch(
             }
         }
     }
+    let supplemental_registrations = supplemental
+        .iter()
+        .any(|(_, w, _)| registration_observed(w));
     if missing_engines
         && unplaced_backends.is_empty()
+        && !supplemental_registrations
         && supplemental.iter().all(|(_, _, first)| first.is_none())
         && !check_partial_routes
     {
@@ -1468,6 +1486,7 @@ pub(super) fn anonymous_layout_mismatch(
         .iter()
         .all(|role| role.workers.iter().any(has_packed_evidence));
     let has_layout = check_partial_routes
+        || factors != [1, 1] && supplemental_registrations
         || roles
             .iter()
             .any(|role| role.workers.iter().any(Worker::has_layout));
