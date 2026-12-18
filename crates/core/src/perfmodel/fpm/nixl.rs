@@ -1592,11 +1592,28 @@ impl NixlIdentity {
             .filter_map(|(index, layers)| Some((index, layers.as_ref()?)))
     }
 
-    pub(crate) fn same_group_layers(&self, decode: &Self) -> bool {
+    pub(crate) fn check_group_layer_membership(&self, decode: &Self) -> Result<(), AicError> {
         let mut by_group = BTreeMap::new();
-        self.observed_group_layers()
+        let mut by_layer = BTreeMap::new();
+        for (index, layers) in self
+            .observed_group_layers()
             .chain(decode.observed_group_layers())
-            .all(|(index, layers)| *by_group.entry(index).or_insert(layers) == layers)
+        {
+            for layer in layers {
+                let previous = *by_layer.entry(layer).or_insert(index);
+                if previous != index {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "grouped cross-TP cache layer {layer:?} is recorded in groups {previous} and {index}"
+                    )));
+                }
+            }
+            if *by_group.entry(index).or_insert(layers) != layers {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP requires matching cache group layer memberships for group {index}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn group_layer_counts_match(&self, groups: &[FpmCacheGroup]) -> bool {
@@ -7869,9 +7886,22 @@ mod tests {
             workers: vec![serde_json::from_value(worker).unwrap()],
             ..Default::default()
         };
-        assert!(restored.same_group_layers(&matching));
-        assert!(!restored.same_group_layers(&conflicting));
-        assert!(!conflicting.same_group_layers(&restored));
+        assert!(restored.check_group_layer_membership(&matching).is_ok());
+        assert!(restored.check_group_layer_membership(&conflicting).is_err());
+        assert!(conflicting.check_group_layer_membership(&restored).is_err());
+        let complementary = observed(json!([{}, {"layer_names":["c"]}]));
+        let moved = observed(json!([{}, {"layer_names":["a"]}]));
+        assert!(
+            restored
+                .check_group_layer_membership(&complementary)
+                .is_ok()
+        );
+        let error = restored.check_group_layer_membership(&moved).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("layer \"a\" is recorded in groups 0 and 1")
+        );
         let invalid = json!({"cache": {"groups": [{}, {"layer_names": ["b", 7]}]}});
         let error = Worker::observed(&invalid, None).err().unwrap().to_string();
         assert!(error.contains("group 1") && error.contains("layer_names"));
@@ -8276,6 +8306,67 @@ mod tests {
         assert_eq!(
             prefill.mismatch(&unranked(&["c"])).unwrap().0,
             "attention_backend"
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_requires_one_gpu_order_per_engine() {
+        let prefill = |orders: &[&str]| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, backend)| Worker {
+                    tp_rank: Some(rank as u64),
+                    dp_rank: Some(0),
+                    backends: vec![backend.into()],
+                    gpu_cache_layout: Layouts::from_names(
+                        orders.iter().map(|s| (*s).into()).collect(),
+                    ),
+                    host_buffer: Some(false),
+                    permit_permute: Some(false),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let decode = |unranked_order| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            workers: [
+                (Some(2), Some(0), "b", "BLNHC"),
+                (None, None, "a", unranked_order),
+            ]
+            .into_iter()
+            .map(|(tp_rank, dp_rank, backend, order)| Worker {
+                tp_rank,
+                dp_rank,
+                backends: vec![backend.into()],
+                gpu_cache_layout: Layouts::named(order),
+                host_buffer: Some(false),
+                permit_permute: Some(false),
+                use_mla: Some(false),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        for order in ["BLHNC", "BLNHC"] {
+            assert!(prefill(&[order]).mismatch(&decode("BLHNC")).is_some());
+        }
+        let flexible = prefill(&["BLHNC", "BLNHC"]);
+        assert!(flexible.mismatch(&decode("BLNHC")).is_none());
+        assert_eq!(
+            flexible
+                .mismatch(&decode("BLHNC"))
+                .map(|(field, _, _)| field),
+            Some("attention_backend and kv_cache_layout")
         );
     }
 

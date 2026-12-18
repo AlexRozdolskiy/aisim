@@ -35,9 +35,9 @@ impl CrossTpTransfer {
         source: &NixlIdentity,
         destination: &NixlIdentity,
     ) -> anyhow::Result<Self> {
+        source.check_group_layer_membership(destination)?;
         ensure!(
-            source.same_group_layers(destination)
-                && source.group_layer_counts_match(prefill.1)
+            source.group_layer_counts_match(prefill.1)
                 && destination.group_layer_counts_match(decode.1),
             "grouped cross-TP requires matching cache group layer memberships and layer counts"
         );

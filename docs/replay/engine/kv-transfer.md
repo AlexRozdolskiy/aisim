@@ -271,6 +271,7 @@ Each group must have the same name, kind, layer count, sliding window, and
 `prefill_checkpoint_blocks`, and `prefill_checkpoint_alignment` must also match.
 Each recorded membership must name exactly `num_layers` layers in its selected
 group. Both profiles must agree when they record membership for the same group.
+A layer can belong to only one group across the two profiles.
 Replay uses the connector payload widths in `transfer_bytes_per_block` and
 leaves allocation padding in each role's pool.
 
