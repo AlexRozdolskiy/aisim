@@ -25,7 +25,7 @@ from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
-from aisim.fpm_contract import FPM_MANIFEST_FILENAME
+from aisim.fpm_contract import FPM_MANIFEST_FILENAME, validate_fpm_k8s_placement
 
 from . import planner
 from .capabilities import ModelCapabilityProfile, ResolvedDTypeProfile
@@ -1546,6 +1546,8 @@ def run_repeatability(
                     "is unqualified for this campaign. Use the matching revision or collect a new source campaign. "
                     "Existing samples remain available for offline assessment."
                 )
+            if plan.options.executor == "slurm":
+                validate_fpm_k8s_placement(generator_overrides.get("K8sConfig", {}), executor="slurm", prefix="fpm_")
             source_layout = _verify_source_placement(plan, selected, source)
             if source_plan.system_spec is None:
                 # Legacy hashes did not freeze hardware. Check the actual sample

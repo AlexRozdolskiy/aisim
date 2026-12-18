@@ -5812,6 +5812,27 @@ def test_pythonhome_is_rejected_before_fpm_startup_artifacts(tmp_path):
     assert not (tmp_path / "run.sh").exists()
 
 
+def test_slurm_collection_rejects_frozen_kubernetes_placement(tmp_path):
+    from collector.fpm_forward.config import semantic_generator_overrides
+    from collector.fpm_forward.planner import _canonical_hash
+
+    overrides = {"K8sConfig": {"fpm_nvlink_clique_label": "example.com/clique"}}
+    plan = SimpleNamespace(
+        options=SimpleNamespace(executor="slurm"),
+        generator_config_sha256=_canonical_hash(semantic_generator_overrides(overrides)),
+    )
+    with pytest.raises(ValueError, match="Slurm FPM rejects Kubernetes placement fields: fpm_nvlink_clique_label"):
+        run_collection(
+            plan,
+            generator_overrides=overrides,
+            checkpoint_dir=str(tmp_path / "checkpoint"),
+            artifact_root=str(tmp_path / "artifacts"),
+            resume=True,
+            retry_failed=False,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("archived", [False, True])
 def test_collection_checks_deployment_identity_before_writing_or_scheduling(tmp_path, monkeypatch, archived):
     from collector.fpm_forward.config import archive_generator_overrides, semantic_generator_overrides

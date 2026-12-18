@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 from aisim.fpm_cache_layout import cache_layout_markers
+from aisim.fpm_contract import validate_fpm_k8s_placement
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY, execution_identity
 from aisim_core.sdk.fpm_profile import FpmDeploymentProfile, FpmModelProfile, load_fpm_profile
 
@@ -1414,6 +1415,8 @@ def build_collection_plan(
     # Freeze resolved warm-up defaults as well as explicit deployment inputs;
     # changing the default must not resume a campaign under its old plan hash.
     generator_config = semantic_generator_overrides(generator_overrides or {})
+    if options.executor == "slurm":
+        validate_fpm_k8s_placement(generator_config["K8sConfig"], executor=options.executor, prefix="fpm_")
     generator_config_sha256 = _canonical_hash(generator_config)
     capability = resolve_model_capability(
         backend=backend,

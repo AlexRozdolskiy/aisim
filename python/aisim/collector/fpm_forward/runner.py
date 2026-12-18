@@ -48,6 +48,7 @@ from aisim.fpm_contract import (
     FPM_RUN_SCRIPT_FILENAME,
     FPM_WORKLOAD_KINDS,
     fpm_workload_node_count,
+    validate_fpm_k8s_placement,
 )
 
 from .config import (
@@ -2934,6 +2935,9 @@ def _run_collection_impl(
         generator_overrides
     ):
         raise ValueError("execution deployment inputs differ from the frozen collection plan")
+    # Repeatability can execute a saved plan without rebuilding it.
+    if getattr(plan.options, "executor", "kubernetes") == "slurm":
+        validate_fpm_k8s_placement(generator_overrides.get("K8sConfig", {}), executor="slurm", prefix="fpm_")
     _require_k31_execution_inputs(plan)
     # A user list has no smoke subset. A generated list has one, under the same plan hash.
     if (

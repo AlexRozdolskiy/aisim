@@ -2049,6 +2049,20 @@ def test_slurm_probe_rejects_kubernetes_placement(tmp_path, field, value):
         normalize_probe_launch(launch)
 
 
+@pytest.mark.parametrize("field", ["compute_domain_claim_template", "nvlink_clique_label"])
+@pytest.mark.parametrize("value", ["", "invalid name", False, 0, [], {}])
+def test_kubernetes_probe_rejects_invalid_placement(tmp_path, field, value):
+    from collector.fpm_forward.runtime_probe import normalize_probe_launch, probe_generator_overrides
+
+    launch, _, _ = _inputs(tmp_path)
+    launch["deployment"] = {"image": "example.invalid/runtime:latest", field: value}
+
+    with pytest.raises(ValueError, match=rf"{field} must be a Kubernetes"):
+        normalize_probe_launch(launch)
+    with pytest.raises(ValueError, match=rf"{field} must be a Kubernetes"):
+        probe_generator_overrides(launch)
+
+
 def test_probe_environment_roundtrip_preserves_supplementary_unicode(tmp_path):
     import subprocess
     import sys

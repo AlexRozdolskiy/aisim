@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from aisim.fpm_advisory import prefill_graph_advisory
+from aisim.fpm_contract import FPM_K8S_PLACEMENT_FIELDS, validate_fpm_k8s_placement
 
 from . import runner
 from .capabilities import bfloat16_kv_cache, checkpoint_fmha_quant_mode, has_checkpoint_fmha
@@ -233,12 +234,13 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
             "namespace",
             "model_cache",
             "image_pull_secret",
-            "compute_domain_claim_template",
-            "nvlink_clique_label",
+            *FPM_K8S_PLACEMENT_FIELDS,
         )
         incompatible = [key for key in kubernetes_fields if deployment.get(key) is not None]
         if incompatible:
             raise ValueError(f"Slurm runtime probes reject Kubernetes fields: {', '.join(incompatible)}")
+    else:
+        validate_fpm_k8s_placement(deployment, executor=deployment["executor"])
     if deployment["executor"] != "slurm" and mounts:
         raise ValueError("container_mount requires the Slurm executor")
     cpus, binding = deployment.get("cpus_per_task"), deployment.get("cpu_bind")
@@ -287,6 +289,8 @@ def probe_generator_overrides(launch: dict[str, Any], *, resolve_environment: bo
     """Translate the existing deployment options through their shared parser."""
 
     deployment = launch["deployment"]
+    # Some callers translate launch facts directly without normalizing them first.
+    validate_fpm_k8s_placement(deployment, executor=deployment.get("executor", "kubernetes"))
     image = deployment["image"]
     args = argparse.Namespace(
         generator_config=None,
@@ -294,8 +298,8 @@ def probe_generator_overrides(launch: dict[str, Any], *, resolve_environment: bo
             f"K8sConfig.k8s_image={json.dumps(image)}",
             *(
                 f"K8sConfig.fpm_{name}={json.dumps(deployment[name])}"
-                for name in ("compute_domain_claim_template", "nvlink_clique_label")
-                if deployment.get(name)
+                for name in FPM_K8S_PLACEMENT_FIELDS
+                if deployment.get(name) is not None
             ),
         ],
         generator_dynamo_version=deployment.get("dynamo_version"),

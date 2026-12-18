@@ -949,6 +949,10 @@ def test_deployment_options_reach_frozen_collector_plan(tmp_path, monkeypatch, t
         "nvlink",
         "--image-pull-secret",
         "registry-secret",
+        "--compute-domain-claim-template",
+        "shared-channel",
+        "--nvlink-clique-label",
+        "example.com/clique",
     ]
 
     assert cli.main(command) == 0
@@ -964,6 +968,8 @@ def test_deployment_options_reach_frozen_collector_plan(tmp_path, monkeypatch, t
             "k8s_model_path_in_pvc": "checkpoint",
             "transport": "nvlink",
             "k8s_image_pull_secret": "registry-secret",
+            "fpm_compute_domain_claim_template": "shared-channel",
+            "fpm_nvlink_clique_label": "example.com/clique",
         },
     }
     assert plan.cells
@@ -1062,6 +1068,14 @@ def test_explicit_kubernetes_executor_preserves_default_collector_preview(tmp_pa
             ["--executor", "slurm", "--image", "runtime.sqsh", "--image-pull-secret", "registry"],
             "--image-pull-secret",
         ),
+        (
+            ["--executor", "slurm", "--image", "runtime.sqsh", "--compute-domain-claim-template", "shared-channel"],
+            "--compute-domain-claim-template",
+        ),
+        (
+            ["--executor", "slurm", "--image", "runtime.sqsh", "--nvlink-clique-label", "example.com/clique"],
+            "--nvlink-clique-label",
+        ),
         (["--container-mount", "/shared:/models"], "--container-mount requires --executor slurm"),
         (["--cpus-per-task", "16"], "require --executor slurm"),
         (["--cpu-bind", "cores"], "require --executor slurm"),
@@ -1101,6 +1115,8 @@ def test_executor_options_fail_before_collection_for_incompatible_inputs(tmp_pat
         ("--image", "bad image"),
         ("--image", ""),
         ("--namespace", "invalid namespace"),
+        ("--compute-domain-claim-template", "invalid template"),
+        ("--nvlink-clique-label", "invalid label"),
         ("--model-cache", ":/models"),
         ("--model-cache", "cache:a:b:c"),
         ("--model-cache", "cache:relative"),

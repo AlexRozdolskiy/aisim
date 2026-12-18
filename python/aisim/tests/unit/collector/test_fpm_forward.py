@@ -3879,6 +3879,23 @@ def test_generator_overrides_accept_kubernetes_placement_fields(tmp_path, from_f
         _load_generator_overrides(args)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("fpm_compute_domain_claim_template", "shared-channel"), ("fpm_nvlink_clique_label", "example.com/clique")],
+)
+def test_slurm_collection_plan_rejects_kubernetes_placement(field, value):
+    options = FPMCollectionOptions.from_args(_args(fpm_executor="slurm", fpm_slurm_container_image="runtime.sqsh"))
+    with pytest.raises(ValueError, match=rf"Slurm FPM rejects Kubernetes placement fields: {field}$"):
+        build_collection_plan(
+            backend="vllm",
+            model_path="example/model",
+            system="gb200",
+            selected_ops={"attention_context", "attention_generation"},
+            options=options,
+            generator_overrides={"K8sConfig": {field: value}},
+        )
+
+
 def test_formal_database_requires_family_measured_version_in_curated_tree(tmp_path, monkeypatch):
     """Default publication targets <system>/<backend>/<version> (the fpm
     forward-model consumer's path), but only for versions the curated tree

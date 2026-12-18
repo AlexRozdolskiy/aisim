@@ -2442,6 +2442,30 @@ def test_legacy_report_stays_historical_and_unqualified_during_offline_inspectio
     assert report == before
 
 
+def test_slurm_repeatability_rejects_frozen_kubernetes_placement_before_an_attempt(tmp_path, monkeypatch):
+    plan = _glm_short_request_plan(tmp_path, "prefill")
+    source, checkpoint, _ = _glm_smoke_source(monkeypatch, tmp_path, plan)
+    _read_the_staged_lists(monkeypatch)
+    frozen = repeatability.freeze_repeatability_plan(plan, source, checkpoint, comparison_mode="bounded")
+    # Reuse validated source evidence to exercise the launch guard on an older Slurm plan.
+    monkeypatch.setattr(repeatability, "freeze_repeatability_plan", lambda *_args, **_kwargs: frozen)
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: plan.aic_revision)
+    overrides = {"K8sConfig": {"fpm_nvlink_clique_label": "example.com/clique"}}
+    plan = replace(
+        plan,
+        options=replace(plan.options, executor="slurm", slurm_container_image="runtime.sqsh"),
+        generator_config_sha256=repeatability._canonical_hash(with_kv_warmup_defaults(overrides)),
+    )
+    calls = _fake_collector(monkeypatch)
+    args = _args((plan, source, checkpoint), tmp_path, generator_overrides=overrides, comparison_mode="bounded")
+
+    with pytest.raises(ValueError, match="Slurm FPM rejects Kubernetes placement fields: fpm_nvlink_clique_label"):
+        repeatability.run_repeatability(**args)
+
+    assert calls == []
+    assert not (args["output_dir"] / "samples").exists()
+
+
 def test_historical_dynamo_deployment_hash_loads_executes_and_resumes(campaign, tmp_path, monkeypatch):
     plan, source, checkpoint = campaign
     overrides = {"generator_dynamo_version": "1.3.0", "K8sConfig": {"k8s_image": "image:source"}}
