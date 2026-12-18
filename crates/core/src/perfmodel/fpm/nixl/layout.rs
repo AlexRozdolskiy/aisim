@@ -349,10 +349,11 @@ impl Deployment {
 
 /// A DP engine advertises one physical GPU layout across TP ranks. Registration and receive-side
 /// conversion remain worker-local. Try a common physical choice per engine and enforce the
-/// all-to-all DP routes separately at each TP rank under that same choice.
+/// all-to-all DP routes separately for each rank of the narrower TP role.
 pub(super) fn engines_routable(
     prefill: &Deployment,
     decode: &Deployment,
+    ranks_per_route: (u64, u64),
     version: Option<&str>,
     no_repack: bool,
     layouts: u8,
@@ -379,42 +380,68 @@ pub(super) fn engines_routable(
     } else {
         engines.extend(&decode.engines);
     }
-    let ranks: BTreeSet<_> = engines
+    let factors = (0..engines.len()).map(|i| {
+        if i < senders_count {
+            ranks_per_route.0
+        } else {
+            ranks_per_route.1
+        }
+    });
+    let routes: BTreeSet<_> = engines
         .iter()
-        .flat_map(|e| e.workers.keys())
-        .copied()
+        .zip(factors.clone())
+        .flat_map(|(e, factor)| e.workers.keys().map(move |rank| rank / factor))
         .collect();
     let unknown_worker = Worker::default();
     let mut domains = engines
         .iter()
         .map(|e| e.layouts & layouts)
         .collect::<Vec<_>>();
-    // Cache the six hardware choices once, including the unknown choice at an unmeasured rank.
-    let options: Vec<Vec<[[u8; 6]; 6]>> = ranks
-        .into_iter()
-        .map(|rank| {
-            engines
-                .iter()
-                .map(|e| {
-                    let worker = e.workers.get(&rank).unwrap_or(&unknown_worker);
-                    std::array::from_fn(|gpu| transfer(worker, gpu, version, no_repack))
-                })
-                .collect()
-        })
-        .collect();
     let mut packed = Vec::new();
-    for (i, sender) in engines[..senders_count].iter().enumerate() {
-        for (j, receiver) in engines[senders_count..].iter().enumerate() {
-            for (rank, p) in &sender.workers {
-                if let Some(d) = receiver.workers.get(rank)
-                    && has_packed_evidence(p)
-                    && has_packed_evidence(d)
-                {
-                    packed.push((i, senders_count + j, p, d));
+    // Cache the six hardware choices for measured ranks. One unknown worker per
+    // engine and route represents any number of unmeasured ranks in that route.
+    let options: Vec<_> = routes
+        .into_iter()
+        .map(|route| {
+            let mut workers = Vec::new();
+            for (index, (engine, factor)) in engines.iter().zip(factors.clone()).enumerate() {
+                let offset = workers.len();
+                if let Some(first) = route.checked_mul(factor) {
+                    let last = first.saturating_add(factor - 1);
+                    workers.extend(
+                        engine
+                            .workers
+                            .range(first..=last)
+                            .map(|(_, worker)| (index, worker)),
+                    );
+                }
+                if ((workers.len() - offset) as u64) < factor {
+                    workers.push((index, &unknown_worker));
                 }
             }
-        }
-    }
+            let split = workers.partition_point(|(i, _)| *i < senders_count);
+            for &(i, p) in workers[..split]
+                .iter()
+                .filter(|(_, w)| has_packed_evidence(w))
+            {
+                for &(j, d) in workers[split..]
+                    .iter()
+                    .filter(|(_, w)| has_packed_evidence(w))
+                {
+                    packed.push((i, j, p, d));
+                }
+            }
+            workers
+                .into_iter()
+                .map(|(index, worker)| {
+                    (
+                        index,
+                        std::array::from_fn(|gpu| transfer(worker, gpu, version, no_repack)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let fits = |domains: &[u8]| {
         if packed
             .iter()
@@ -425,9 +452,9 @@ pub(super) fn engines_routable(
         options.iter().all(|choices| {
             let mut senders = Vec::new();
             let mut receivers = Vec::new();
-            for (index, (gpus, domain)) in choices.iter().zip(domains).enumerate() {
-                let received = receive_options(gpus, *domain);
-                if index < senders_count {
+            for (index, gpus) in choices {
+                let received = receive_options(gpus, domains[*index]);
+                if *index < senders_count {
                     senders.push(announced(&received));
                 } else {
                     receivers.push(received);
@@ -437,7 +464,7 @@ pub(super) fn engines_routable(
         })
     };
     // A single TP row has no second worker to constrain the same engine's physical layout.
-    if options.len() == 1 && packed.is_empty() {
+    if ranks_per_route == (1, 1) && options.len() == 1 && packed.is_empty() {
         return fits(&domains);
     }
     fn choose(domains: &mut [u8], fits: &impl Fn(&[u8]) -> bool) -> bool {
@@ -756,7 +783,7 @@ pub(super) fn anonymous_layout_mismatch(
                 return false;
             }
             let (remote, local) = if push { (d, p) } else { (p, d) };
-            engines_routable(remote, local, version, no_repack, layouts, push)
+            engines_routable(remote, local, (1, 1), version, no_repack, layouts, push)
         })
     };
     let [prefill, decode] = roles;

@@ -1735,7 +1735,9 @@ impl NixlIdentity {
             let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
             let installed = measured.or(executor.filter(|_| !previous_layouts));
             let mut worker = Worker::observed_with_version(row, architecture, installed)?;
-            if source.is_some() && !previous_layouts {
+            if previous_layouts {
+                worker.group_layers.clear();
+            } else if source.is_some() {
                 worker.transfer_widths = transfer_widths::observed(row);
             }
             worker.runtime_version = installed.map(str::to_owned);
@@ -3818,10 +3820,16 @@ impl NixlIdentity {
                 "decode workers".into(),
             ));
         }
-        if tp.is_some()
+        let route_factors = if push {
+            (factors.1, factors.0)
+        } else {
+            factors
+        };
+        if (tp.is_some() || factors != (1, 1))
             && !layout::engines_routable(
                 &remote.engines,
                 &local.engines,
+                route_factors,
                 version,
                 no_repack,
                 layouts,
@@ -7115,6 +7123,56 @@ mod tests {
         assert!(archive("prefill", &[row, &reordered]).is_ok());
         large[0] = b;
         assert!(archive("prefill", &[&large[..24], &reordered]).is_err());
+    }
+
+    #[test]
+    fn historical_worker_projection_omits_group_membership() {
+        let envelope = json!({"artifacts":[{"evidence":{
+            "kind":"worker",
+            "cache":{"groups":[{"kind":"attention","block_size_tokens":64,
+                "layer_names":["a"],"spec_page_size_bytes":128}]}
+        }}]});
+        let projection = |previous| {
+            NixlIdentity::compact_observation(&envelope, None, None, None, previous).unwrap()
+        };
+        assert_eq!(projection(false)[0]["group_layers"], json!([[["a"]]]));
+        assert!(projection(true)[0].get("group_layers").is_none());
+    }
+
+    #[test]
+    fn cross_tp_requires_a_common_layout_per_engine() {
+        let worker = |dp_rank, tp_rank, names: &[&str]| {
+            let layouts =
+                Layouts::from_names(names.iter().map(|name| (*name).to_owned()).collect());
+            Worker {
+                dp_rank: Some(dp_rank),
+                tp_rank: Some(tp_rank),
+                gpu_cache_layout: layouts.clone(),
+                kv_cache_layout: layouts,
+                host_buffer: Some(false),
+                use_mla: Some(false),
+                ..Default::default()
+            }
+        };
+        let identity = |tp, workers: Vec<_>| NixlIdentity {
+            tp_size: Some(tp),
+            engines: layout::Deployment::from_workers(&workers, None, Some(tp)).unwrap(),
+            workers,
+            ..Default::default()
+        };
+        let a = "BLHNC";
+        let b = "BLNHC";
+        let narrow = identity(2, vec![worker(0, 0, &[a])]);
+        let wide = identity(4, vec![worker(0, 2, &[a])]);
+        assert!(narrow.mismatch(&wide).is_none());
+        let wide = identity(4, vec![worker(0, 2, &[b])]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
+        assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
+
+        let narrow = identity(1, vec![worker(0, 0, &[a, b])]);
+        let wide = identity(2, vec![worker(0, 0, &[a]), worker(1, 1, &[b])]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
+        assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
     }
 
     #[test]
