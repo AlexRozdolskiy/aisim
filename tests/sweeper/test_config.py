@@ -4,6 +4,7 @@
 """Dynamo-independent Sweeper configuration contracts."""
 
 import json
+from collections import deque
 
 import pytest
 from pydantic import ValidationError
@@ -246,6 +247,16 @@ def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
 def test_agentic_lane_search_rejects_invalid_domains(domain, error):
     with pytest.raises(ValidationError, match=error):
         Workload(**_agentic_workload(load_search_field="agentic_lanes", load_integer=True, **domain))
+
+
+@pytest.mark.parametrize("field", ["load_choices", "load_range"])
+@pytest.mark.parametrize("container", [deque, iter])
+def test_agentic_lane_search_checks_raw_domain_items(field, container):
+    workload = _agentic_workload(load_search_field="agentic_lanes", load_integer=True)
+    valid = Workload(**workload, **{field: container([1, 2])})
+    assert getattr(valid, field) == [1, 2]
+    with pytest.raises(ValidationError, match="positive integers"):
+        Workload(**workload, **{field: container([True, 2])})
 
 
 @pytest.mark.parametrize(

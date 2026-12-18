@@ -21,10 +21,11 @@ from __future__ import annotations
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -290,6 +291,12 @@ class EncoderSearch(BaseModel):
         return value
 
 
+def _reject_boolean_lane_value(value: object, info: ValidationInfo) -> object:
+    if isinstance(value, bool) and (info.data or {}).get("load_search_field") == "agentic_lanes":
+        raise ValueError("agentic_lanes load search values must be positive integers")
+    return value
+
+
 class Workload(BaseModel):
     """Traffic every candidate is evaluated against (KV load may be searched for Pareto).
 
@@ -343,8 +350,8 @@ class Workload(BaseModel):
     load_type: str | None = None
     # Unified-CLI internal search dimension for a public traffic.load field.
     load_search_field: str | None = None
-    load_choices: list[int | float] | None = None
-    load_range: list[float] | None = None
+    load_choices: list[Annotated[int | float, BeforeValidator(_reject_boolean_lane_value)]] | None = None
+    load_range: list[Annotated[float, BeforeValidator(_reject_boolean_lane_value)]] | None = None
     load_integer: bool = False
     load_log_scale: bool = False
 
@@ -485,17 +492,6 @@ class Workload(BaseModel):
         if self.request_rate is None:
             return None
         return 1000.0 / self.request_rate
-
-    @field_validator("load_choices", "load_range", mode="before")
-    @classmethod
-    def _reject_boolean_lane_values(cls, value: object, info: ValidationInfo) -> object:
-        if (
-            info.data.get("load_search_field") == "agentic_lanes"
-            and isinstance(value, (list, tuple))
-            and any(isinstance(item, bool) for item in value)
-        ):
-            raise ValueError("agentic_lanes load search values must be positive integers")
-        return value
 
     def _validate_load_domain(self) -> None:
         if self.load_choices is not None and not self.load_choices:
