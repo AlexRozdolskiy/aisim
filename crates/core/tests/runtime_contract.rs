@@ -1323,38 +1323,60 @@ fn grouped_transfer_rejects_an_unrepresentable_receiving_duration() {
 }
 
 #[test]
-fn grouped_pd_rejects_unequal_tensor_parallel_sizes() {
+fn grouped_pd_serializes_cross_tp_transfer_provenance() {
     // Each role can inherit the shared TP size or supply its own descriptor.
-    for role in ["prefill", "decode"] {
-        let mut spec = disaggregated_grouped_spec(vec![request("tp-mismatch", 0.0, 1000, 4)]);
-        spec.engine["tensor_parallel_size"] = 4.into();
-        spec.engine[role] = serde_json::json!({
-            "rank": spec.engine["rank"].clone(), "tensor_parallel_size": 8
-        });
-        let error = Replayer::new(spec, ReplayEngineFactory::new())
+    for (shared, prefill, decode) in [
+        (4, Some(8), None),
+        (4, None, Some(8)),
+        (1, Some(4), Some(8)),
+    ] {
+        let mut spec = disaggregated_grouped_spec(vec![request("cross-tp", 0.0, 1000, 4)]);
+        spec.engine["tensor_parallel_size"] = shared.into();
+        for (role, tp) in [("prefill", prefill), ("decode", decode)] {
+            if let Some(tp) = tp {
+                spec.engine[role] = serde_json::json!({
+                    "rank": spec.engine["rank"].clone(), "tensor_parallel_size": tp
+                });
+            }
+        }
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
             .unwrap()
             .run()
-            .unwrap_err();
-        assert!(matches!(error, ReplayError::InvalidSpec(_)));
-        assert_eq!(
-            error.to_string(),
-            "invalid replay spec: grouped prefill and decode roles require equal tensor_parallel_size",
-            "{role} TP override"
-        );
+            .unwrap();
+        assert_eq!(report.request_counts.completed_requests, 1);
+        assert_eq!(report.request_counts.total_output_tokens, 4);
+        let json = serde_json::to_value(report).unwrap();
+        let plan = &json["kv_transfer_provenance"];
+        let (prefill_tp, decode_tp) = (prefill.unwrap_or(shared), decode.unwrap_or(shared));
+        assert_eq!(plan["model"], "grouped_kv_tp_reshard");
+        assert_eq!(plan["prefill_tp"], prefill_tp);
+        assert_eq!(plan["decode_tp"], decode_tp);
+        // Each decode rank reads one attention copy. The five state groups
+        // contribute one copy each because their recorded widths agree.
+        assert_eq!(plan["max_rank_pairs"], decode_tp);
+        assert_eq!(plan["replicated_state_bytes"], 13_045_120 + 4 * 9_768_960);
     }
-    // Equal shared defaults must not hide different explicit role values.
+}
+
+#[test]
+fn grouped_pd_rejects_incompatible_blocks_with_explicit_tp_overrides() {
     let mut spec = disaggregated_grouped_spec(vec![request("tp-overrides", 0.0, 1000, 4)]);
     for (role, tp) in [("prefill", 4), ("decode", 8)] {
         spec.engine[role] = serde_json::json!({
             "rank": spec.engine["rank"].clone(), "tensor_parallel_size": tp
         });
     }
+    spec.engine["decode"]["rank"]["kv_cache_groups"][0]["block_size_tokens"] = 1088.into();
     let error = Replayer::new(spec, ReplayEngineFactory::new())
         .unwrap()
         .run()
         .unwrap_err();
     assert!(matches!(error, ReplayError::InvalidSpec(_)));
-    assert!(error.to_string().contains("equal tensor_parallel_size"));
+    assert!(
+        error
+            .to_string()
+            .contains("group mla has incompatible block sizes: prefill 2176, decode 1088")
+    );
 }
 
 #[test]

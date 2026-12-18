@@ -1681,6 +1681,7 @@ pub fn rebuild_replay_report_literals(
             telemetry: report.telemetry,
             kv_eviction_policy: report.kv_eviction_policy,
             kv_eviction_assumption: report.kv_eviction_assumption,
+            kv_transfer_provenance: report.kv_transfer_provenance,
             committed_prefill_tokens: report.committed_prefill_tokens,
             g3_offload: report.g3_offload,
             kvcr: report.kvcr,

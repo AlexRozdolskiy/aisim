@@ -686,8 +686,9 @@ only from a vLLM 0.33.0 record and records that version, so the plan of a
 profile from the runtime probe with the label `0.33.0` replays with prefix
 caching when it meets the conditions. [Replay KV cache](../replay/engine/kv-cache.md#other-cache-modes)
 gives the case of a profile imported before the version was recorded.
-Grouped P/D supports vLLM 0.31.0, 0.32.0 and 0.33.0. The prefill and decode
-deployments must use the same tensor parallelism and identical groups. Every
+Grouped P/D supports vLLM 0.31.0, 0.32.0 and 0.33.0. Equal attention TP requires
+identical groups. Different attention TP requires a
+[compatible group plan](../replay/engine/kv-transfer.md#grouped-cross-tp). Every
 group must supply `prefix_cacheable` and `transfer_bytes_per_block` for the
 selected vLLM version.
 [Replay KV cache](../replay/engine/kv-cache.md#other-cache-modes) lists the conditions. Host/G3
