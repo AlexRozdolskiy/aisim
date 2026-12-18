@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import aisim.sweeper.search as search_mod
-from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig
+from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig, Workload
 from aisim.sweeper.kv_load import KVLoadResolution
 from aisim.sweeper.parallel_enum import (
     DisaggParallelConfig,
@@ -1396,6 +1396,51 @@ def test_duplicate_full_samples_use_cache_and_are_replaced(monkeypatch):
         768,
     }
     assert len(seen["sampler"].scored) == 5
+
+
+@pytest.mark.parametrize("integer", [True, False])
+def test_traffic_load_cache_uses_materialized_integer_count(monkeypatch, integer):
+    branch = _branch(_pc())
+    _stub(monkeypatch, branch)
+    load_field = "agentic_lanes" if integer else "arrival_speedup_ratio"
+    config = _config(max_rounds=2, max_trials=4, candidates_per_round=2, max_eval_seconds=None)
+    config.workload = Workload(
+        source_type="trace",
+        trace_path=TRACE,
+        trace_format="weka",
+        load_type="trace_timestamps",
+        agentic_lanes=1,
+        load_search_field=load_field,
+        load_range=[1, 2],
+        load_integer=integer,
+        load_log_scale=True,
+    )
+    draws = [1.1, 1.2, 1.3, 1.8]
+
+    class LoadSampler(_FakeSampler):
+        def suggest(self, count):
+            loads = draws[:count]
+            del draws[:count]
+            return [
+                Suggestion(_selection(256) | {"traffic_load": load}, branch.parallel_configs[0], load) for load in loads
+            ]
+
+    factory = _FakeRunnerFactory()
+    monkeypatch.setattr(
+        factory,
+        "capabilities",
+        lambda: RunnerCapabilities(supported_backend_topologies=(("*", "*"),), supports_agentic_lanes=True),
+    )
+    result = Sweeper(
+        runner_factory=factory,
+        sampler_factory=lambda branch, study_id, objectives, **_: LoadSampler(branch, study_id, objectives),
+        show_progress=False,
+    ).run(config)
+
+    expected = [1, 2] if integer else [1.1, 1.2, 1.3, 1.8]
+    assert [spec.workload[load_field] for spec in factory.runner.specs] == expected
+    assert result.counts.cache_hits == (2 if integer else 0)
+    assert not draws
 
 
 def test_cache_identity_preserves_distinct_json_scalar_types():

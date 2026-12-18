@@ -535,9 +535,20 @@ def _freeze(value: Any) -> Any:
     return ("hashable", type(value).__qualname__, value)
 
 
-def _suggestion_cache_key(suggestion: Suggestion, context: Any) -> Any:
+def _integer_traffic_load(value: Any) -> int:
+    return max(1, round(float(value)))
+
+
+def _suggestion_cache_key(suggestion: Suggestion, context: Any, *, load_integer: bool = False) -> Any:
     """A run-local full-sample key; parallel equality alone is not a cache hit."""
-    return (context, _freeze(suggestion.selection), _freeze(suggestion.parallel_config))
+    selection = suggestion.selection
+    if load_integer and "traffic_load" in selection:
+        try:
+            selection = selection | {"traffic_load": _integer_traffic_load(selection["traffic_load"])}
+        except (TypeError, ValueError, OverflowError):
+            # Keep invalid values distinct and let candidate materialization report the error.
+            pass
+    return (context, _freeze(selection), _freeze(suggestion.parallel_config))
 
 
 def _with_encoder_snapshot(sample, selection, encoder_catalog):
@@ -679,7 +690,7 @@ def _materialize_one(
         if "traffic_load" in selection:
             load_value: int | float
             if config.workload.load_integer:
-                load_value = max(1, round(float(selection["traffic_load"])))
+                load_value = _integer_traffic_load(selection["traffic_load"])
             else:
                 load_value = float(selection["traffic_load"])
             field = config.workload.load_search_field
@@ -1901,7 +1912,9 @@ class Sweeper:
                             )
                             continue
 
-                        key = _suggestion_cache_key(suggestion, cache_context)
+                        key = _suggestion_cache_key(
+                            suggestion, cache_context, load_integer=config.workload.load_integer
+                        )
                         cached = replay_cache.get(key)
                         if cached is not None:
                             cached_metrics, cached_reason = cached
@@ -1965,7 +1978,9 @@ class Sweeper:
                         observe_metrics = evaluation.observe_metrics
                         outcome = evaluation.outcome
                         reason = evaluation.reason
-                        key = _suggestion_cache_key(suggestion, cache_context)
+                        key = _suggestion_cache_key(
+                            suggestion, cache_context, load_integer=config.workload.load_integer
+                        )
                         duplicates = duplicates_by_key.get(key, [])
                         if outcome in ("failed", "infeasible", "resource_limited"):
                             if evaluation.reason_category in {
