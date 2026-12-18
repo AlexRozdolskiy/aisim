@@ -218,7 +218,13 @@ versions before the next search. This also applies to explicit roots. To
 keep the current root selection, call
 `perf_database.restore_systems_paths(perf_database.explicit_systems_paths())`
 from `aisim_core.sdk`. Changing `query_versions.yaml` itself triggers a reload.
-The refresh also invalidates cached alias-based estimator and KV-load results.
+The refresh invalidates cached alias-based estimator and KV-load results.
+If you replace measurement files in place without changing the hardware YAML
+or release, a live native model can keep the old tables available to new
+models. Close all models using those tables and release their handles before
+refreshing and rebuilding. If you cannot release every handle, run the
+search in a fresh process.
+
 At startup, roles bound through `role_estimator_controls` validate their
 snapshot aliases. Each candidate rechecks the active roles on its selected
 hardware. Direct external AIC timing configurations are checked during branch

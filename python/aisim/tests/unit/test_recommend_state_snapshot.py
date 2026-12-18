@@ -5688,17 +5688,20 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
         for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
             args["timing_model"]["config"]["backend_version"] = "current"
         aliased = replace(spec, backend_deployment=replace(deployment, backend_version="current"))
-        if frozen_role == "neither":
-            _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+        # A rootless frozen worker and an ordinary worker can agree on
+        # current. Two rootless forests on different systems need not agree.
+        assert runner.run(aliased).metrics["completed_requests"] == 8
+        if frozen_role != "neither":
+            frozen_args = deployment.prefill_engine_args if frozen_role == "prefill" else deployment.decode_engine_args
+            frozen_args["aic_system"] = "a100_sxm"
+            frozen_args["timing_model"]["config"]["system"] = "a100_sxm"
+        else:
             args = deployment.prefill_engine_args["timing_model"]["config"]
             other = _hardware_policy(tmp_path, "0.30.0")
             shutil.copytree(Path(synthetic_alias_data) / "data", Path(other) / "data")
             args["systems_paths"] = [other]
-        if frozen_role == "both":
-            assert runner.run(aliased).metrics["completed_requests"] == 8
-        else:
-            with pytest.raises(ValueError, match="split replay requires one concrete backend_version"):
-                _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+        with pytest.raises(ValueError, match="split replay requires one concrete backend_version"):
+            _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
     finally:
         runner.close()
 
@@ -9635,6 +9638,43 @@ def test_saved_matching_alias_validates_policy_at_startup(tmp_path, synthetic_al
         _space(raw)
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_prefill_automatic_capacity_with_hardware_only_snapshot(tmp_path, synthetic_gemma_alias_data, frozen):
+    release = "0.32.0" if frozen else "0.26.0"
+    raw, hardware = _gemma_decode_request(tmp_path, release if frozen else "unknown", synthetic_observations=True)
+    engine = raw["engine"]
+    workers = engine["workers"]
+    prefill = workers["prefill"]
+    engine.update(backend_version="current", context_length=512)
+    if frozen:
+        engine["systems_paths"] = [str(hardware)]
+        prefill["timing"] = _frozen_role_controls(tmp_path, "prefill")
+    else:
+        # Only prefill knows current. Decode has fixed blocks and no saved release.
+        (hardware / "query_versions.yaml").unlink()
+        engine["systems_paths"] = [_hardware_policy(tmp_path, release)]
+        engine["kv_transfer"]["bytes_per_token"] = "auto"
+    for worker in workers.values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    prefill["kv_cache"]["capacity"] = {"memory_fraction": 0.08 if frozen else 0.03002}
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    for worker in prediction["engine"]["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    assert _replay(prediction).metrics["completed_requests"] == 8
+    if not frozen:
+        engine["mode"] = {"choices": ["aggregated", "disaggregated"]}
+        workers["aggregated"] = deepcopy(prefill)
+        raw["optimizer"]["max_trials"] = 2
+    result = _planner_run(raw)
+    assert result.counts.feasible == (1 if frozen else 2), [c.reason for c in result.candidates]
+    for candidate in result.candidates:
+        assert candidate.config["backend_version"] == release
+        assert candidate.metrics["completed_requests"] == 8
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
 @pytest.mark.parametrize("offload", [False, True])
 def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_alias_data, offload):
     from aisim.sweeper.search import Sweeper
@@ -10086,33 +10126,10 @@ def test_companion_kv_load_follows_newly_measured_root(tmp_path, synthetic_alias
     assert warm == cold
 
 
-@pytest.mark.parametrize("supplied_capacity", [False, True])
-@pytest.mark.parametrize("promote", [False, True])
-def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_alias_data, supplied_capacity, promote):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
+def _repeat_aggregate(config, after_first, supplied_capacity=False):
     from aisim.sweeper.sampler import Suggestion
     from aisim.sweeper.search import Sweeper
 
-    root = synthetic_alias_data
-    # Independently distinguish the two releases through their synthetic GEMM rows.
-    path = root / f"data/{_SYSTEM}/gemm/vllm/0.30.0/gemm_perf.parquet"
-    rows = pq.read_table(path).to_pydict()
-    rows["latency"] = [3 * value for value in rows["latency"]]
-    pq.write_table(pa.table(rows), path)
-    config = _external_sdk_search(
-        _external_op_config([str(root)], worker_type="aggregated"),
-        role="agg",
-        systems_paths=[str(root)],
-        deployment_mode=["agg"],
-        gpu_budget=1,
-        parallel_configs=[{"tp": 1}],
-        agg_num_gpu_blocks=1024,
-        agg_block_size=_BLOCK,
-        agg_max_num_batched_tokens=[8192],
-        agg_max_num_seqs=[256],
-    )
     config.sweep.max_trials = 2
     config.sweep.max_rounds = 2
     config.sweep.candidates_per_round = 1
@@ -10139,11 +10156,11 @@ def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_al
 
         def observe(self, suggestion, metrics):
             observed.append(metrics)
-            if promote and len(observed) == 1:
-                (root / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+            if len(observed) == 1:
+                after_first()
 
         def observe_infeasible(self, suggestion, reason):
-            pytest.fail(reason)
+            observed.append(reason)
 
     result = Sweeper(
         runner_factory=EngineReplayRunnerFactory(),
@@ -10152,14 +10169,119 @@ def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_al
         fixed_capacity_resolver=(lambda *_: 16384) if supplied_capacity else None,
     ).run(config, top_n=None)
     assert len(observed) == 2
-    assert result.counts.feasible == (2 if promote else 1)
-    assert result.counts.cache_hits == (0 if promote else 1)
+    return result, observed
+
+
+def _slow_gemm(path, factor):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rows = pq.read_table(path).to_pydict()
+    rows["latency"] = [factor * value for value in rows["latency"]]
+    pq.write_table(pa.table(rows), path)
+
+
+@pytest.mark.parametrize("supplied_capacity", [False, True])
+@pytest.mark.parametrize("change", ["unchanged", "release", "hardware", "reset"])
+def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_alias_data, supplied_capacity, change):
+    from aisim_core.sdk import perf_database
+
+    root = synthetic_alias_data
+    _slow_gemm(root / f"data/{_SYSTEM}/gemm/vllm/0.30.0/gemm_perf.parquet", 3)
+    config = _external_sdk_search(
+        _external_op_config([str(root)], worker_type="aggregated"),
+        role="agg",
+        systems_paths=[str(root)],
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        parallel_configs=[{"tp": 1}],
+        agg_num_gpu_blocks=1024,
+        agg_block_size=_BLOCK,
+        agg_max_num_batched_tokens=[8192],
+        agg_max_num_seqs=[256],
+    )
+
+    def after_first():
+        if change == "release":
+            (root / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+        elif change == "hardware":
+            path = root / f"{_SYSTEM}.yaml"
+            spec = yaml.safe_load(path.read_text())
+            shutil.copytree(root / spec["data_dir"], root / "slower")
+            _slow_gemm(root / "slower/gemm/vllm/0.32.0/gemm_perf.parquet", 3)
+            spec["data_dir"] = "slower"
+            path.write_text(yaml.safe_dump(spec))
+        elif change == "reset":
+            perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
+
+    result, observed = _repeat_aggregate(config, after_first, supplied_capacity)
+    assert result.counts.feasible == (1 if change == "unchanged" else 2)
+    assert result.counts.cache_hits == (1 if change == "unchanged" else 0)
     versions = [candidate.config["backend_version"] for candidate in result.selected_candidates]
-    assert set(versions) == ({"0.32.0", "0.30.0"} if promote else {"0.32.0"})
-    if promote:
+    assert set(versions) == ({"0.32.0", "0.30.0"} if change == "release" else {"0.32.0"})
+    if change in ("release", "hardware"):
+        before, after = result.candidates
+        assert after.metrics["mean_ttft_ms"] > before.metrics["mean_ttft_ms"]
         assert observed[0] != observed[1]
     else:
         assert observed[0] == observed[1]
+
+
+@pytest.mark.parametrize("change", ["unchanged", "release", "hardware"])
+def test_repeated_suggestion_rechecks_scalar_capacity(tmp_path, synthetic_gemma_alias_data, change):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.result import ReasonCategory
+    from aisim.sweeper.search_space import enumerate_branches
+
+    root = synthetic_gemma_alias_data
+    raw, _ = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    policy = root / "query_versions.yaml"
+    policy.write_text("defaults: {vllm: {current: 0.26.0}}\n")
+    _slow_gemm(root / f"data/{_SYSTEM}/gemm/vllm/0.26.0/gemm_perf.parquet", 5)
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": raw["engine"]["model"],
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "current",
+            "estimation_mode": "op_level",
+            "systems_paths": [str(root)],
+            "context_length": 512,
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "parallel_configs": [{"tp": 1}],
+            "agg_block_size": _BLOCK,
+            "agg_gpu_memory_utilization": 0.03002,
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [256],
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 4},
+        sweep={"max_trials": 2, "seed": 42},
+    )
+
+    def after_first():
+        if change == "release":
+            policy.write_text("defaults: {vllm: {current: 0.32.0}}\n")
+        elif change == "hardware":
+            path = root / f"{_SYSTEM}.yaml"
+            spec = yaml.safe_load(path.read_text())
+            spec["gpu"]["mem_capacity"] //= 2
+            path.write_text(yaml.safe_dump(spec))
+
+    result, observed = _repeat_aggregate(config, after_first)
+    if change != "unchanged":
+        # Either change invalidates the 512-token capacity check. The 0.32
+        # geometry fits this short workload with just 19 full 16-token pages.
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config)
+        assert result.candidates[-1].reason_category == ReasonCategory.KV_CAPACITY
+    else:
+        assert observed[0] == observed[1]
+    assert result.counts.cache_hits == int(change == "unchanged")
+    [winner] = result.selected_candidates
+    assert winner.config["backend_version"] == "0.26.0"
+    assert winner.metrics["completed_requests"] == 8
 
 
 def test_cold_default_dataset_policy_matches_warm_predict_and_recommend(

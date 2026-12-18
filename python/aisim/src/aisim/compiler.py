@@ -240,6 +240,10 @@ def _pin_estimator_version_aliases(
                     roots=worker.timing.systems_paths or engine.systems_paths,
                     role=role,
                 )
+                # Standalone frozen estimators can echo an alias. Replay
+                # needs the concrete release for automatic memory sizing.
+                if not state_snapshot_reference(config):
+                    resolved = {**resolved, "backend_version": version}
             versions.add(version)
         else:
             unversioned.append(role)

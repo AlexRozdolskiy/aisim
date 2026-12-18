@@ -605,6 +605,12 @@ def _prune_snapshot_branch(search_space, roles) -> bool:
     )
 
 
+def _frozen_estimator(space, role):
+    from .state_snapshot import is_frozen_forest
+
+    return is_frozen_forest(space.role_estimator_controls.get(role, {}))
+
+
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
     """Ordinary timing selects the roots/release before either pool is sized."""
     requested = search_space.requested_backend_version(backend)
@@ -701,7 +707,11 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
                 )
                 if peer_saved not in (None, "unknown"):
                     return peer_saved
-        if snapshot is not None or (timing or {}).get("type") in ("fixed", "polynomial"):
+        if (
+            snapshot is not None
+            or (timing or {}).get("type") in ("fixed", "polynomial")
+            or _frozen_estimator(search_space, role)
+        ):
             from .state_snapshot import resolve_hardware_version_alias
 
             # Use the version supplied by an ordinary estimator before
@@ -722,6 +732,20 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
                         **_estimator_root_kwargs(search_space, other, backend),
                     )
 
+            # Match candidate materialization when only transfer needs
+            # decode's release and the versionless snapshot lacks this slot.
+            fallback = None
+            if (
+                role == "prefill"
+                and source_role == "decode"
+                and search_space.kv_transfer_bytes_per_token == "auto"
+                and search_space.decode_num_gpu_blocks is not None
+                and not (
+                    search_space.decode_native_host_offload is not None
+                    and search_space.decode_kv_bytes_per_token == "auto"
+                )
+            ):
+                fallback = (search_space.hardware_sku_for(role), search_space.systems_paths_for(role))
             controls = search_space.role_estimator_controls.get(source_role, {})
             return resolve_hardware_version_alias(
                 requested,
@@ -729,6 +753,7 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
                 backend=backend,
                 roots=controls.get("systems_paths", search_space.systems_paths),
                 role=source_role,
+                prefill_fallback=fallback,
             )
     return requested
 
@@ -1677,6 +1702,7 @@ def _legal_parallel_configs(
         if all(
             getattr(search_space, f"{worker}_timing_model") is not None
             or search_space.state_snapshot_role(worker) is not None
+            or _frozen_estimator(search_space, worker)
             for worker in workers
         ):
             for worker in workers:

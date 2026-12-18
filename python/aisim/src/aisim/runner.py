@@ -41,6 +41,7 @@ from .sweeper.replay import (
     RunnerCapabilities,
     resolve_afd_replay_identity,
 )
+from .sweeper.state_snapshot import is_frozen_forest
 from .traffic import materialize_configured_traffic
 
 logger = logging.getLogger(__name__)
@@ -859,6 +860,31 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
+def _standalone_forest_system(raw, alias):
+    """Only homogeneous, explicitly sized forests can share an unresolved alias."""
+    rank = raw.get("rank") or raw
+    if not isinstance(rank, Mapping) or not isinstance(timing := rank.get("timing_model"), Mapping):
+        return None
+    config = timing.get("config")
+    if (
+        timing.get("type") != "external"
+        or timing.get("provider") != "aic"
+        or not isinstance(config, Mapping)
+        or not is_frozen_forest(config)
+        or config.get("estimator_config", {}).get("state_snapshot")
+        or config.get("backend_version") != alias
+        or config.get("systems_paths")
+        or config.get("systems_path")
+        or any(rank.get(key) for key in _AIC_TIMING_FIELD_ALIASES["systems_path"])
+        or any(rank.get(key) not in (None, alias) for key in _AIC_TIMING_FIELD_ALIASES["backend_version"])
+        or rank.get("num_gpu_blocks") is None
+        or not rank.get("num_gpu_blocks_is_explicit", True)
+    ):
+        return None
+    system = config.get("system")
+    return raw.get("aic_system") if system in (None, UNKNOWN_IDENTITY) else system
+
+
 def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions=None):
     if role in deployment.afd_roles:
         if "rank" in raw:
@@ -915,7 +941,17 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        shared_versions = {} if deployment.backend_version in {"current", "previous", "next"} else None
+        # Only skip joint release resolution when both frozen workers
+        # can preserve the same alias without reading a hardware policy.
+        shared_versions = None
+        if deployment.backend_version in {"current", "previous", "next"}:
+            system = _standalone_forest_system(raw_prefill, deployment.backend_version)
+            if (
+                deployment.afd_roles
+                or not system
+                or system != _standalone_forest_system(raw_decode, deployment.backend_version)
+            ):
+                shared_versions = {}
         prefill = _materialize_deployment_role(
             deployment, spec, raw_prefill, "prefill", memory_diagnostics, shared_versions
         )
@@ -1789,10 +1825,7 @@ def _materialize_engine_role(
                 roots = [aic_timing_overrides["systems_path"]]
             from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
 
-            frozen = (
-                identity.get("estimation_mode") == "fpm_learned"
-                and ((identity.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
-            )
+            frozen = is_frozen_forest(identity)
             saved = saved_snapshot_config(identity.get("estimator_config"))
             if (
                 num_gpu_blocks_is_explicit
@@ -1803,7 +1836,19 @@ def _materialize_engine_role(
                 # snapshot identity unknown and let its peer resolve the alias.
                 versionless_snapshot = True
                 return value
-            if saved or (frozen and roots):
+            if (
+                shared_versions is None
+                and frozen
+                and not saved
+                and num_gpu_blocks_is_explicit
+                and not roots
+                and not identity.get("systems_path")
+                and not aic_timing_overrides.get("systems_path")
+                and identity.get("backend_version") == deployment_backend_version == value
+                and aic_timing_overrides.get("backend_version") in (None, value)
+            ):
+                return value
+            if saved or frozen:
                 return resolve_hardware_version_alias(
                     value,
                     system=system if identity.get("system") in (None, UNKNOWN_IDENTITY) else identity["system"],
@@ -1811,19 +1856,6 @@ def _materialize_engine_role(
                     roots=roots,
                     role=role,
                 )
-            # An explicitly sized standalone forest already agrees with the
-            # deployment. Replaying it does not need an operation catalog.
-            if (
-                num_gpu_blocks_is_explicit
-                and not roots
-                and not identity.get("systems_path")
-                and not aic_timing_overrides.get("systems_path")
-                and identity.get("backend_version") == deployment_backend_version == value
-                and aic_timing_overrides.get("backend_version") in (None, value)
-                and identity.get("estimation_mode") == "fpm_learned"
-                and ((identity.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
-            ):
-                return value
             return resolve_query_version(
                 identity.get("system", system),
                 backend,

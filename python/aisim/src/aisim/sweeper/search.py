@@ -46,10 +46,10 @@ from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
-from .deploy import InfeasibleEngineSetting, build_backend_deployment
+from .deploy import InfeasibleEngineSetting, _role_hardware_sku, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
-from .forward_pass_estimator import ForwardPassEstimatorResolver
+from .forward_pass_estimator import ForwardPassEstimatorResolver, hardware_revision
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .model_hw import FixedCapacityResolver, NoViableParallelConfig
@@ -148,6 +148,33 @@ class _PreparedCandidate:
     prediction_config: dict[str, Any] | None = None
     # With a deferred encoder overlay: the language replay this pool shares.
     language_key: str | None = None
+
+
+def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
+    """Bind replay scores to the selected hardware definitions and SDK cache generation."""
+    from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
+
+    replay = prepared.replay_spec
+    sources = {
+        (estimator.system, estimator.systems_paths)
+        for estimator in replay.backend_deployment.forward_pass_estimators.values()
+        if estimator.systems_paths
+    }
+    sample = prepared.sample
+    for role, topology in sample.get("afd_roles", {}).items():
+        roots = sample.get("afd_selected_systems_paths", {}).get(role)
+        if not roots:
+            return None
+        for pool in ("a_system", "f_system"):
+            sources.add((topology.get(pool) or _role_hardware_sku(sample, role), tuple(roots)))
+
+    revisions = []
+    for system, roots in sorted(sources):
+        revision = hardware_revision(system, roots)
+        if revision is None or not any(revision):
+            return None
+        revisions.append(revision)
+    return hashlib.sha256(canonical_json(replay).encode()).digest(), _SYSTEMS_CACHE_GENERATION, tuple(revisions)
 
 
 @dataclass
@@ -771,6 +798,12 @@ def _materialize_one(
             ("aggregated" if role == "agg" else role) not in space.afd_roles
             and (
                 fixed_capacity_resolver is not None
+                # Even a single root can now select a different release or hardware.
+                or (
+                    role in forward_pass_estimators
+                    and forward_pass_estimators[role].performance_data_root
+                    and sample.get(f"{role}_num_gpu_blocks") is None
+                )
                 or _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
                 or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
                 or any(
@@ -1629,7 +1662,7 @@ class Sweeper:
             }
         )
         replay_cache: dict[Any, tuple[dict[str, float | None] | None, str]] = {}
-        replay_identities: dict[Any, bytes] = {}
+        replay_identities: dict[Any, tuple | None] = {}
         suggest_seconds = 0.0
 
         def _best() -> float | None:
@@ -2116,8 +2149,8 @@ class Sweeper:
                             _cache_hits(len(duplicates))
                             continue
                         assert prepared is not None
-                        identity = hashlib.sha256(canonical_json(prepared.replay_spec).encode()).digest()
-                        if key in replay_cache and replay_identities.get(key) == identity:
+                        identity = _replay_score_identity(prepared)
+                        if identity is not None and key in replay_cache and replay_identities.get(key) == identity:
                             cached_metrics, cached_reason = replay_cache[key]
                             duplicates = duplicates_by_key.get(key, [])
                             for repeated in (suggestion, *duplicates):

@@ -102,6 +102,13 @@ SNAPSHOT_CONTROL_FIELDS = (
 )
 
 
+def is_frozen_forest(config) -> bool:
+    return (
+        config.get("estimation_mode") == "fpm_learned"
+        and ((config.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
+    )
+
+
 def state_snapshot_reference(controls: Any) -> dict[str, Any] | None:
     """Return a role's ``estimator_config.state_snapshot`` entry, if it names one."""
 
@@ -711,7 +718,15 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
-def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roots: list[str] | None, role: str) -> str:
+def resolve_hardware_version_alias(
+    alias: str,
+    *,
+    system: str,
+    backend: str,
+    roots: list[str] | None,
+    role: str,
+    prefill_fallback: tuple[str, list[str] | None] | None = None,
+) -> str:
     """Resolve deployment geometry on hardware whose timing needs no operation tables."""
     from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_version_slots
 
@@ -721,6 +736,9 @@ def resolve_hardware_version_alias(alias: str, *, system: str, backend: str, roo
         system, backend, list(policy_systems_paths(roots, alias)), snapshot_backed=True, include_next=alias == "next"
     )
     if not slots or alias not in slots:
+        if prefill_fallback is not None:
+            hardware, paths = prefill_fallback
+            return resolve_hardware_version_alias(alias, system=hardware, backend=backend, roots=paths, role="prefill")
         message = f"cannot resolve engine.backend_version={alias!r} for the {role} worker on {system}/{backend}"
         if slots:
             raise UnlistedQueryVersionError(
