@@ -1720,6 +1720,7 @@ def _legal_parallel_configs(
 
 def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_capacity_resolver=None):
     """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
+    runtime = _role_runtime(space, backend, role, for_capacity=True)
     capacity_resolver = fixed_capacity_resolver
     deferred = _defer_capacity_to_ordinary_peer(space, role, backend)
     if deferred:
@@ -1728,7 +1729,11 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         # after selecting the estimator's release and directory below.
         def capacity_resolver(backend, worker, shape):
             capacity = fixed_capacity_resolver(backend, worker, shape) if fixed_capacity_resolver else None
-            return capacity if capacity is not None else math.inf
+            if capacity is not None:
+                return capacity
+            # A fitted worker's recorded limit applies even when its timing
+            # source cannot be selected during preflight.
+            return runtime[3] if runtime[3] is not None else math.inf
 
     configs = parallel_configs_for(
         space.model_name,
@@ -1740,7 +1745,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         gpu_budget=space.gpu_budget,
         min_gpu_budget=None,
         max_seq_len=max_seq_len,
-        role_runtime={"agg": _role_runtime(space, backend, role, for_capacity=True)},
+        role_runtime={"agg": runtime},
         role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
         fixed_capacity_resolver=capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},

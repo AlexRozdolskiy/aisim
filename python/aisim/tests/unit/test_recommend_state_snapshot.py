@@ -8795,9 +8795,32 @@ def test_unknown_snapshot_uses_peer_cluster_layout(tmp_path, synthetic_alias_dat
     layouts = [ranks[role]["rank"]["native_host_offload"]["kv_layout_id"] for role in ("prefill", "decode")]
     assert layouts[0] == layouts[1]
     assert json.loads(layouts[0])["backend_version"] == "0.30.0"
+
+    def with_explicit_layout(role, layout):
+        field = f"{role}_engine_args"
+        args = deepcopy(getattr(deployment, field))
+        args["native_host_offload"]["kv_layout_id"] = layout
+        return replace(aliased, backend_deployment=replace(aliased.backend_deployment, **{field: args}))
+
+    peer = "decode" if fitted_role == "prefill" else "prefill"
+    explicit_peer = with_explicit_layout(peer, layouts[0])
+    materialized = _materialize_engine_execution_spec(explicit_peer, trace_block_size=_BLOCK, record_per_request=False)
+    ranks = materialized.get("spec", materialized)["engine"]
+    assert ranks[fitted_role]["rank"]["timing_model"]["config"]["backend_version"] == "unknown"
+    assert ranks[fitted_role]["rank"]["native_host_offload"]["kv_layout_id"] == layouts[0]
+    assert ranks[peer]["rank"]["native_host_offload"]["kv_layout_id"] == layouts[0]
+
+    # A user-supplied ID on either side must never be regenerated.
+    for role in (peer, fitted_role):
+        custom = with_explicit_layout(role, "explicit-pool")
+        materialized = _materialize_engine_execution_spec(custom, trace_block_size=_BLOCK, record_per_request=False)
+        ranks = materialized.get("spec", materialized)["engine"]
+        assert ranks[role]["rank"]["native_host_offload"]["kv_layout_id"] == "explicit-pool"
+
     runner = EngineReplayRunnerFactory().create(0)
     try:
         assert runner.run(aliased).metrics["completed_requests"] == 8
+        assert runner.run(explicit_peer).metrics["completed_requests"] == 8
     finally:
         runner.close()
 
@@ -8959,3 +8982,40 @@ def test_afd_precision_probe_refreshes_hardware(tmp_path, synthetic_alias_data):
     result = run()
     assert not result.selected_candidates
     assert any("fp8_tc_flops" in (c.reason or "") for c in result.candidates)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "supplied", "fits"), [(128, None, False), (1024, None, True), (128, 1024, True), (1024, 128, False)]
+)
+def test_afd_ordinary_keeps_recorded_capacity_before_selection(
+    tmp_path, synthetic_alias_data, monkeypatch, recorded, supplied, fits
+):
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import _ordinary_afd_configs, _role_runtime
+
+    timing = _external_op_config(
+        [str(synthetic_alias_data)],
+        **_frozen_role_controls(tmp_path, "prefill"),
+        deployment_limits={**_LIMITS, "max_kv_tokens": recorded},
+    )
+    space = _external_sdk_search(timing, prefill_num_gpu_blocks=None).search_space
+    assert _role_runtime(space, "vllm", "prefill", for_capacity=True)[3] == recorded
+    probes = []
+
+    def unavailable(*args, **kwargs):
+        probes.append(1)
+        raise ForwardPassEstimatorResolutionError("no timing source")
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "_resolve", unavailable)
+
+    def candidates():
+        return _ordinary_afd_configs(space, "prefill", "vllm", 512, None, lambda *_: supplied)
+
+    if fits:
+        assert candidates()
+        assert probes
+    else:
+        with pytest.raises(NoViableParallelConfig):
+            candidates()
+        assert not probes

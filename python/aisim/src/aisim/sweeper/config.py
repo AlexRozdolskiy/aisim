@@ -992,7 +992,9 @@ class SearchSpace(BaseModel):
                 path = timing["systems_path"]
                 # The singular legacy field always names a directory; only
                 # the plural field reserves "default" for the composed data.
-                return [os.path.join(os.curdir, path) if path.lower() == "default" else path]
+                if isinstance(path, str) and path.lower() == "default":
+                    path = os.path.join(os.curdir, path)
+                return [path]
         return self.role_estimator_controls.get(role, {}).get("systems_paths", self.systems_paths)
 
     def state_snapshot_role(self, role: str) -> Any:
