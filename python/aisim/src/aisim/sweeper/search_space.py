@@ -505,11 +505,17 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
         int(blocks) * min(resolve_block_size(backend, value) for value in block_values) if blocks is not None else None
     )
     timing = getattr(search_space, f"{role}_timing_model") or {}
-    if fixed_tokens is None and timing.get("type") == "external" and timing.get("provider") == "aic":
+    config = timing.get("config")
+    if (
+        fixed_tokens is None
+        and timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+        and isinstance(config, dict)
+    ):
         from ..capacity import _recorded_kv_blocks
 
         sizes = _capacity_block_sizes(search_space, role, backend)
-        recorded = [_recorded_kv_blocks(timing["config"], {"block_size": size}) for size in sizes]
+        recorded = [_recorded_kv_blocks(config, {"block_size": size}) for size in sizes]
         if all(value is not None for value in recorded):
             fixed_tokens = max(blocks * size for blocks, size in zip(recorded, sizes, strict=True))
     return (

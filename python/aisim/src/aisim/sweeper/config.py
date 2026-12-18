@@ -948,8 +948,8 @@ class SearchSpace(BaseModel):
         # Capacity enumeration must distinguish an external AIC estimator's
         # requested roots from its companion's operation catalog.
         model = getattr(self, f"{role}_timing_model") or {}
-        if model.get("type") == "external" and model.get("provider") == "aic":
-            timing = model["config"]
+        timing = model.get("config")
+        if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
             if timing.get("systems_paths"):
                 return timing["systems_paths"]
             if timing.get("systems_path"):

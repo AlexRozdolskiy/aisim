@@ -5318,7 +5318,7 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     assert len(branch.parallel_configs) == 1
     assert set(versions) == {"0.32.0"}
     if not fixed_blocks:
-        # Each automatic pool is sized on the hardware that will serve it.
+        # Only the companion estimates capacity. The snapshot supplies its own recorded pool.
         assert capacity_roots == {tuple(roots)}
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
@@ -5474,6 +5474,41 @@ def test_external_frozen_workers_keep_rootless_alias(tmp_path, synthetic_alias_d
     [candidate] = result.selected_candidates
     assert candidate.config["backend_version"] == "current"
     assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", [{}, {"config": None}, {"config": ["bad"]}, {"config": {}}])
+@pytest.mark.parametrize("blocks", [None, 1024])
+def test_external_aic_invalid_timing_config(synthetic_alias_data, timing, blocks):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "current",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": [str(synthetic_alias_data)],
+            "prefill_timing_model": {"type": "external", "provider": "aic", **timing},
+            "decode_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            "prefill_num_gpu_blocks": blocks,
+            "decode_num_gpu_blocks": blocks,
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    assert len(enumerate_branches(config)) == 1
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 0
+    [candidate] = result.candidates
+    expected = "missing field `model`" if timing == {"config": {}} else "external AIC timing config must be a mapping"
+    assert expected in candidate.reason
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

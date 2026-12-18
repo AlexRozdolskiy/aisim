@@ -414,9 +414,12 @@ class ForwardPassEstimatorResolver:
         """Direct SDK AIC timing participates in release selection too."""
         timing = sample.get(f"{role}_timing_model") or {}
         if timing.get("type") == "external" and timing.get("provider") == "aic":
-            config = dict(timing["config"])
             from .state_snapshot import state_snapshot_reference
 
+            raw = timing.get("config")
+            if not isinstance(raw, dict):
+                raise ForwardPassEstimatorResolutionError(f"{role} external AIC timing config must be a mapping")
+            config = dict(raw)
             if config.get("backend_version") is None:
                 config["backend_version"] = self._search_space.for_deployment_mode(
                     sample["deployment_mode"]
@@ -429,7 +432,10 @@ class ForwardPassEstimatorResolver:
                 roots = self._search_space.systems_paths_for(role)
                 if roots is not None:
                     config["systems_paths"] = roots
-            return ForwardPassPerfModelConfig(**RustForwardPassPerfModel.normalize_config(config))
+            try:
+                return ForwardPassPerfModelConfig(**RustForwardPassPerfModel.normalize_config(config))
+            except (TypeError, ValueError) as exc:
+                raise ForwardPassEstimatorResolutionError(f"invalid {role} external AIC timing config: {exc}") from exc
         return self._request(sample, role)
 
     def _request(self, sample: dict[str, Any], role: str) -> ForwardPassPerfModelConfig:
