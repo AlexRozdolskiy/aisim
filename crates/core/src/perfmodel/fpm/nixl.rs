@@ -615,8 +615,9 @@ pub(crate) struct Worker {
     metadata: TransferMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_widths: Option<transfer_widths::Evidence>,
+    // A missing entry keeps the group index without asserting its membership.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    group_layers: BTreeSet<Vec<BTreeSet<String>>>,
+    group_layers: BTreeSet<Vec<Option<BTreeSet<String>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
     // The earlier PP1 compact projection saved the group count without the full GPU page geometry.
@@ -829,7 +830,7 @@ impl Worker {
             phase: rank["phase"].as_str().map(str::to_owned),
             gpu_cache_layout: layout,
             group_layers: groups
-                .and_then(|groups| {
+                .map(|groups| {
                     groups
                         .iter()
                         .map(|group| {
@@ -839,8 +840,9 @@ impl Worker {
                                 .map(|name| Some(name.as_str()?.to_owned()))
                                 .collect()
                         })
-                        .collect::<Option<Vec<_>>>()
+                        .collect::<Vec<_>>()
                 })
+                .filter(|plan| plan.iter().any(Option::is_some))
                 .into_iter()
                 .collect(),
             host_buffer: host,
@@ -951,6 +953,12 @@ impl Worker {
                 .is_some_and(|layers| layers.values().any(|s| Self::contains_spec(s, wanted))),
             _ => false,
         }
+    }
+
+    fn observed_tp_rank(&self, width: u64) -> Option<u64> {
+        self.tp_rank
+            .or((width == 1).then_some(0))
+            .filter(|&rank| rank < width)
     }
 
     fn coordinate(&self, single_dp: bool) -> Option<(bool, u64, u64)> {
@@ -1532,14 +1540,14 @@ pub(crate) struct NixlIdentity {
 
 impl NixlIdentity {
     pub(crate) fn same_group_layers(&self, decode: &Self) -> bool {
-        let mut plans = self
-            .workers
+        let mut by_group = BTreeMap::new();
+        self.workers
             .iter()
             .chain(&decode.workers)
-            .flat_map(|w| &w.group_layers);
-        plans
-            .next()
-            .is_none_or(|first| plans.all(|plan| plan == first))
+            .flat_map(|w| &w.group_layers)
+            .flat_map(|plan| plan.iter().enumerate())
+            .filter_map(|(index, layers)| Some((index, layers.as_ref()?)))
+            .all(|(index, layers)| *by_group.entry(index).or_insert(layers) == layers)
     }
 
     /// Validate the plan against corresponding ordinary attention layers recorded on both roles.
@@ -3863,6 +3871,29 @@ impl NixlIdentity {
                 layouts
             }
         });
+        let cross_tp_check = hash_layouts
+            .filter(|_| factors != (1, 1))
+            .map(|layouts| (layouts, rule));
+        if cross_tp_check.is_some_and(|check| {
+            let workers = [
+                (&self.workers, p_size, factors.0),
+                (&decode.workers, d_size, factors.1),
+            ]
+            .into_iter()
+            .flat_map(|(workers, tp, factor)| {
+                workers.iter().filter_map(move |worker| {
+                    let rank = worker.observed_tp_rank(tp?)?;
+                    Some((rank / factor, worker))
+                })
+            });
+            !roster::routed_backends_fit(workers, check)
+        }) {
+            return Some((
+                "attention_backend",
+                "prefill workers".into(),
+                "decode workers".into(),
+            ));
+        }
         if let Some(tp) = bound_tp
             && checked.is_some()
         {
@@ -3947,7 +3978,10 @@ impl NixlIdentity {
                 push,
                 version,
                 no_repack,
-                &|a, b| !excludes_backend(a, b),
+                layout::RouteBackendChecks {
+                    pair_fits: |a: &Worker, b: &Worker| !excludes_backend(a, b),
+                    handshake: cross_tp_check,
+                },
             )
         {
             return Some((field, "prefill workers".into(), "decode workers".into()));
@@ -7310,6 +7344,32 @@ mod tests {
             assert!(!fits(&unbalanced, &narrow));
             assert!(fits(&narrow_dp2, &wide_dp1));
         }
+        let fixed = NixlIdentity {
+            tp_size: Some(2),
+            workers: narrow
+                .workers
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(rank, worker)| Worker {
+                    tp_rank: Some(rank as u64),
+                    ..worker
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(
+            fixed
+                .worker_mismatch(&balanced, Some(TransferMode::Push), layout::ALL)
+                .is_none()
+        );
+        assert_eq!(
+            fixed
+                .worker_mismatch(&unbalanced, Some(TransferMode::Push), layout::ALL)
+                .unwrap()
+                .0,
+            "kv_cache_layout"
+        );
 
         let backend_roster = |names: &[&str]| {
             roster(
@@ -7375,11 +7435,136 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_keeps_membership_of_groups_that_record_their_layers() {
+        let observed = |groups| {
+            let worker = Worker::observed(&json!({"cache": {"groups": groups}}), None).unwrap();
+            NixlIdentity {
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        let partial = observed(json!([{"layer_names":["a"]}, {}]));
+        let matching = observed(json!([{"layer_names":["a"]}, {"layer_names":["c"]}]));
+        let conflicting = observed(json!([{"layer_names":["b"]}, {"layer_names":["c"]}]));
+        let worker = serde_json::to_value(&partial.workers[0]).unwrap();
+        assert_eq!(worker["group_layers"], json!([[["a"], null]]));
+        let restored = NixlIdentity {
+            workers: vec![serde_json::from_value(worker).unwrap()],
+            ..Default::default()
+        };
+        assert!(restored.same_group_layers(&matching));
+        assert!(!restored.same_group_layers(&conflicting));
+        assert!(!conflicting.same_group_layers(&restored));
+    }
+
+    #[test]
+    fn cross_tp_places_anonymous_workers_against_observed_ranks() {
+        let worker = |name: &str| Worker {
+            backends: vec![name.to_owned()],
+            ..Default::default()
+        };
+        let mut fixed = NixlIdentity {
+            workers: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, name)| Worker {
+                    tp_rank: Some(rank as u64),
+                    dp_rank: Some(0),
+                    ..worker(name)
+                })
+                .collect(),
+            phase_width: Some(2),
+            tp_size: Some(2),
+            ..Default::default()
+        };
+        fixed.engines = layout::Deployment::from_workers(&fixed.workers, Some(2), Some(2)).unwrap();
+        let anonymous = |names: &[&str]| {
+            let workers: Vec<_> = names.iter().map(|name| worker(name)).collect();
+            NixlIdentity {
+                phase_width: Some(workers.len() as u64),
+                tp_size: Some(4),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let balanced = anonymous(&["a", "a", "b", "b"]);
+        let unbalanced = anonymous(&["a", "a", "a", "b"]);
+        let compare = |p: &NixlIdentity, d: &NixlIdentity| {
+            p.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&fixed, &balanced).is_none());
+        assert_eq!(compare(&fixed, &unbalanced).unwrap().0, "attention_backend");
+        assert_eq!(compare(&unbalanced, &fixed).unwrap().0, "attention_backend");
+        let mut skewed = vec!["a"; 64];
+        skewed[63] = "b";
+        assert_eq!(
+            compare(&fixed, &anonymous(&skewed)).unwrap().0,
+            "attention_backend"
+        );
+        fixed.phase_width = None;
+        for worker in &mut fixed.workers {
+            worker.dp_rank = None;
+        }
+        fixed.engines = layout::Deployment::default();
+        assert_eq!(compare(&fixed, &unbalanced).unwrap().0, "attention_backend");
+        fixed.workers.pop();
+        assert!(compare(&fixed, &anonymous(&["a", "a", "c", "c"])).is_none());
+        assert!(
+            fixed
+                .worker_mismatch(&unbalanced, None, layout::ALL)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_routes_require_one_checked_backend() {
+        let worker = |names: &[&str]| Worker {
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Default::default()
+        };
+        let roster = |workers: Vec<Worker>| NixlIdentity {
+            phase_width: Some(workers.len() as u64),
+            tp_size: Some(workers.len() as u64),
+            rosters: vec![workers.clone()],
+            workers,
+            ..Default::default()
+        };
+        let narrow = roster(vec![worker(&["A", "B"])]);
+        let mixed = roster(vec![worker(&["A"]), worker(&["B"])]);
+        let common = roster(vec![worker(&["A"]), worker(&["A"])]);
+        let compare = |p: &NixlIdentity, d: &NixlIdentity| {
+            p.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&narrow, &common).is_none());
+        assert_eq!(compare(&narrow, &mixed).unwrap().0, "attention_backend");
+        assert_eq!(compare(&mixed, &narrow).unwrap().0, "attention_backend");
+        let mut many_dp = roster([vec![worker(&["A"]); 16], vec![worker(&["B"]); 16]].concat());
+        many_dp.tp_size = Some(2);
+        assert_eq!(compare(&narrow, &many_dp).unwrap().0, "attention_backend");
+        let mut unchecked = roster(mixed.workers.clone());
+        unchecked.metadata.enforce_handshake_compat = Some(false);
+        assert!(compare(&narrow, &unchecked).is_none());
+        let fixed = |mut identity: NixlIdentity| {
+            for (rank, worker) in identity.workers.iter_mut().enumerate() {
+                worker.tp_rank = Some(rank as u64);
+            }
+            identity.rosters.clear();
+            identity
+        };
+        assert_eq!(
+            compare(&fixed(narrow), &fixed(mixed)).unwrap().0,
+            "attention_backend"
+        );
+    }
+
+    #[test]
     fn cross_tp_pair_rejects_conflicting_observed_layer_membership() {
         let worker = |layers: &[&str]| Worker {
-            group_layers: BTreeSet::from([vec![
+            group_layers: BTreeSet::from([vec![Some(
                 layers.iter().map(|name| (*name).to_owned()).collect(),
-            ]]),
+            )]]),
             ..Default::default()
         };
         let mut observed = worker(&["attn.0"]);

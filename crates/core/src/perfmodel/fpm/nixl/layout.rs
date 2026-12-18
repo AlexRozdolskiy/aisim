@@ -4,7 +4,7 @@
 
 //! Modified from vLLM's `v1/kv_cache_layout.py`, pinned in THIRD_PARTY_NOTICES.md.
 
-use super::{HeadGeometry, UNIFORM_SPEC, Worker, conflict, known};
+use super::{BackendNameRule, HeadGeometry, UNIFORM_SPEC, Worker, conflict, known};
 use crate::AicError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,13 +297,13 @@ pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
         .fold(0, |all, class| all | class)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Engine {
     workers: BTreeMap<u64, Worker>,
     layouts: u8,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Deployment {
     engines: Vec<Engine>,
 }
@@ -343,6 +343,16 @@ impl Deployment {
         }
         Ok(Self {
             engines: engines.into_values().collect(),
+        })
+    }
+
+    fn route_workers(&self, route: u64, ranks: u64) -> impl Iterator<Item = (&Worker, u8)> {
+        let start = route * ranks;
+        self.engines.iter().flat_map(move |engine| {
+            engine
+                .workers
+                .range(start..start + ranks)
+                .map(|(_, worker)| (worker, engine.layouts))
         })
     }
 }
@@ -701,6 +711,11 @@ fn roster_counts_fit(
     true
 }
 
+pub(super) struct RouteBackendChecks<F> {
+    pub pair_fits: F,
+    pub handshake: Option<(u8, BackendNameRule)>,
+}
+
 /// Check PP1 handoffs whose complete rosters lost some coordinates. Each rank
 /// must reach every peer in its TP route under one GPU order per engine.
 pub(super) fn anonymous_layout_mismatch(
@@ -710,18 +725,51 @@ pub(super) fn anonymous_layout_mismatch(
     push: bool,
     version: Option<&str>,
     no_repack: bool,
-    backend: &impl Fn(&Worker, &Worker) -> bool,
+    backend: RouteBackendChecks<impl Fn(&Worker, &Worker) -> bool>,
 ) -> Option<&'static str> {
     let narrow = tp[0].min(tp[1]);
+    let fixed = roles.map(|role| role.rosters.is_empty());
     if narrow == 0
         || !tp[0].max(tp[1]).is_multiple_of(narrow)
+        || fixed == [true, true]
+        || (tp[0] == tp[1] && fixed.contains(&true))
         || roles.iter().zip(tp).any(|(role, width)| {
-            role.rosters.is_empty()
-                || role
-                    .rosters
-                    .iter()
-                    .any(|r| r.is_empty() || !r.len().is_multiple_of(width))
+            role.rosters
+                .iter()
+                .any(|r| r.is_empty() || !r.len().is_multiple_of(width))
         })
+    {
+        return None;
+    }
+    let fixed_deployments = std::array::from_fn::<_, 2, _>(|side| {
+        if !fixed[side] {
+            return Deployment::default();
+        }
+        let role = roles[side];
+        let width = tp[side] as u64;
+        let mut deployment = role.engines.clone();
+        // A worker whose DP coordinate was lost still has the same TP route
+        // in every engine. Leave its physical layout independent of the others.
+        if role.phase_width != Some(width) {
+            deployment
+                .engines
+                .extend(role.workers.iter().filter_map(|worker| {
+                    if worker.dp_rank.is_some() {
+                        return None;
+                    }
+                    let rank = worker.observed_tp_rank(width)?;
+                    Some(Engine {
+                        workers: BTreeMap::from([(rank, worker.clone())]),
+                        layouts: possible_gpu(worker),
+                    })
+                }));
+        }
+        deployment
+    });
+    if fixed
+        .iter()
+        .zip(&fixed_deployments)
+        .any(|(&fixed, role)| fixed && role.engines.is_empty())
     {
         return None;
     }
@@ -742,6 +790,9 @@ pub(super) fn anonymous_layout_mismatch(
     }
     let mut supplemental = Vec::new();
     for (side, role) in roles.iter().enumerate() {
+        if fixed[side] {
+            continue;
+        }
         let recorded: BTreeSet<_> = role.rosters.iter().flatten().collect();
         supplemental.extend(
             role.workers
@@ -767,26 +818,104 @@ pub(super) fn anonymous_layout_mismatch(
         p.tp_rank
             .zip(d.tp_rank)
             .is_none_or(|(p, d)| p / ranks_per_route[0] == d / ranks_per_route[1])
-            && backend(p, d)
+            && (backend.pair_fits)(p, d)
             && !packed_members_conflict(p, d, (a, b), push)
             && (receiver.use_mla == Some(true)
                 || worker_pair_routable(sender, receiver, orders, version, no_repack))
     };
-    let assignment_fits = |roles: &[RosterPlacement; 2]| {
-        let Some(p) = roles[0].assigned(tp[0]) else {
+    let fits_fixed_peer = |side: usize, slot: usize, worker: &Worker, orders: u8| {
+        let peer = 1 - side;
+        let route = (slot % tp[side]) as u64 / ranks_per_route[side];
+        fixed_deployments[peer]
+            .route_workers(route, ranks_per_route[peer])
+            .all(|(other, peer_orders)| {
+                if side == 0 {
+                    compatible(worker, other, orders, peer_orders)
+                } else {
+                    compatible(other, worker, peer_orders, orders)
+                }
+            })
+    };
+    let fits_first_backend =
+        |placements: &[RosterPlacement; 2], side: usize, slot: usize, worker: &Worker| {
+            // A first-backend intersection cannot recover as more workers join.
+            // The packed projection can discover new wire candidates at the leaf.
+            let Some(check) = backend
+                .handshake
+                .filter(|&(layouts, _)| layouts == LAYER_FIRST)
+            else {
+                return true;
+            };
+            if worker.backends.is_empty() {
+                return true;
+            }
+            let route = (slot % tp[side]) / factors[side];
+            let fixed = fixed_deployments
+                .iter()
+                .zip(ranks_per_route)
+                .flat_map(|(role, ranks)| {
+                    role.route_workers(route as u64, ranks)
+                        .map(|(worker, _)| worker)
+                });
+            let placed =
+                placements
+                    .iter()
+                    .zip(tp)
+                    .zip(factors)
+                    .flat_map(|((role, width), ranks)| {
+                        let start = route * ranks;
+                        role.slots.chunks_exact(width).flat_map(move |engine| {
+                            engine[start..start + ranks]
+                                .iter()
+                                .flatten()
+                                .map(|&index| &role.workers[index])
+                        })
+                    });
+            let workers = std::iter::once(worker)
+                .chain(fixed)
+                .chain(placed)
+                .map(|worker| (route as u64, worker));
+            super::roster::routed_backends_fit(workers, check)
+        };
+    let assignment_fits = |placements: &[RosterPlacement; 2]| {
+        let deployment = |side: usize| {
+            if fixed[side] {
+                Some(fixed_deployments[side].clone())
+            } else {
+                placements[side].assigned(tp[side])
+            }
+        };
+        let Some(p) = deployment(0) else {
             return false;
         };
-        let Some(d) = roles[1].assigned(tp[1]) else {
+        let Some(d) = deployment(1) else {
             return false;
         };
         place_observations(&mut [p, d], &supplemental, &|[p, d]| {
+            let workers = [p, d]
+                .into_iter()
+                .zip(ranks_per_route)
+                .flat_map(|(role, factor)| {
+                    role.engines.iter().flat_map(move |engine| {
+                        engine
+                            .workers
+                            .iter()
+                            .map(move |(&rank, worker)| (rank / factor, worker))
+                    })
+                });
+            if backend
+                .handshake
+                .is_some_and(|check| !super::roster::routed_backends_fit(workers, check))
+            {
+                return false;
+            }
             if p.engines.iter().any(|source| {
                 d.engines.iter().any(|dest| {
                     source.workers.iter().any(|(&p_rank, w)| {
                         let first = (p_rank / ranks_per_route[0]) * ranks_per_route[1];
                         dest.workers
                             .range(first..first + ranks_per_route[1])
-                            .any(|(_, other)| !backend(w, other))
+                            .any(|(_, other)| !(backend.pair_fits)(w, other))
                     })
                 })
             }) {
@@ -802,8 +931,15 @@ pub(super) fn anonymous_layout_mismatch(
         })
     };
     let [prefill, decode] = roles;
-    let fits = super::roster::handoff_workers_fit(&prefill.rosters, &|p| {
-        super::roster::handoff_workers_fit(&decode.rosters, &|d| {
+    let place = |role: &super::NixlIdentity, callback: &dyn Fn(&[Worker]) -> bool| {
+        if role.rosters.is_empty() {
+            callback(&[])
+        } else {
+            super::roster::handoff_workers_fit(&role.rosters, callback)
+        }
+    };
+    let fits = place(prefill, &|p| {
+        place(decode, &|d| {
             place_rosters(
                 [
                     RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
@@ -812,6 +948,8 @@ pub(super) fn anonymous_layout_mismatch(
                 tp,
                 factors,
                 &compatible,
+                &fits_fixed_peer,
+                &fits_first_backend,
                 &assignment_fits,
             )
         })
@@ -830,6 +968,8 @@ fn place_rosters(
     tp: [usize; 2],
     factors: [usize; 2],
     compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
+    fits_fixed_peer: &impl Fn(usize, usize, &Worker, u8) -> bool,
+    fits_first_backend: &impl Fn(&[RosterPlacement; 2], usize, usize, &Worker) -> bool,
     assignment_fits: &impl Fn(&[RosterPlacement; 2]) -> bool,
 ) -> bool {
     if roles.iter().any(|r| r.orders.contains(&0)) {
@@ -844,8 +984,10 @@ fn place_rosters(
         w
     };
     let uniform = |rows: &[Worker]| {
-        let first = anonymous(&rows[0]);
-        rows.iter().skip(1).all(|w| anonymous(w) == first)
+        rows.split_first().is_none_or(|(first, rest)| {
+            let first = anonymous(first);
+            rest.iter().all(|w| anonymous(w) == first)
+        })
     };
     if roles.iter().all(|role| uniform(role.workers)) {
         for role in &mut roles {
@@ -853,7 +995,30 @@ fn place_rosters(
         }
         return assignment_fits(&roles);
     }
-    if !roster_counts_fit(&roles, compatible) {
+    let fixed_side = roles.iter().position(|role| role.workers.is_empty());
+    let fits_slot = |role: &RosterPlacement, side: usize, index: usize, slot: usize| {
+        let width = tp[side];
+        role.allows(index, slot, width)
+            && (fixed_side != Some(1 - side)
+                || fits_fixed_peer(
+                    side,
+                    slot,
+                    &role.workers[index],
+                    role.orders[slot / width] & possible_gpu(&role.workers[index]),
+                ))
+    };
+    if let Some(fixed_side) = fixed_side {
+        let side = 1 - fixed_side;
+        let role = &roles[side];
+        let indices: Vec<_> = (0..role.workers.len()).collect();
+        // Fixed peers can leave too few eligible slots for a subset of workers.
+        // Disprove such rosters before searching across shared engine layouts.
+        if !super::roster::can_pair(&indices, &indices, |&index, &slot| {
+            fits_slot(role, side, index, slot)
+        }) {
+            return false;
+        }
+    } else if !roster_counts_fit(&roles, compatible) {
         return false;
     }
 
@@ -868,7 +1033,9 @@ fn place_rosters(
         let r = &roles[side];
         let tp = tp[side];
         (
-            (0..r.workers.len()).filter(|&i| r.allows(i, s, tp)).count(),
+            (0..r.workers.len())
+                .filter(|&i| fits_slot(r, side, i, s))
+                .count(),
             (s % tp) / factors[side],
             s / tp,
             side,
@@ -902,7 +1069,7 @@ fn place_rosters(
             let r = &roles[side];
             let w = &r.workers[index];
             if r.used[index]
-                || !r.allows(index, slot, width)
+                || !fits_slot(r, side, index, slot)
                 || last.is_some_and(|j| r.workers[j] == *w)
             {
                 continue;
@@ -944,6 +1111,9 @@ fn place_rosters(
                         })
                 })
             {
+                continue;
+            }
+            if !fits_first_backend(&roles, side, slot, w) {
                 continue;
             }
             *prior_order = old;

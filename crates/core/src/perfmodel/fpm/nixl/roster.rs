@@ -2880,7 +2880,34 @@ pub(super) fn handoff_backends_fit(
     hash_layouts: Option<u8>,
     rule: super::BackendNameRule,
 ) -> bool {
-    let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
+    handoff_backends_fit_by_rank(rosters, slots, hash_layouts, rule, |w| w.tp_rank)
+}
+
+pub(super) fn routed_backends_fit<'a>(
+    workers: impl Iterator<Item = (u64, &'a Worker)>,
+    (layouts, rule): (u8, super::BackendNameRule),
+) -> bool {
+    let mut routes = BTreeMap::<_, Vec<_>>::new();
+    for (route, worker) in workers.filter(|(_, worker)| !worker.backends.is_empty()) {
+        routes
+            .entry(route)
+            .or_default()
+            .push(std::slice::from_ref(worker));
+    }
+    routes.values().all(|rosters| {
+        rosters.len() < 2
+            || handoff_backends_fit_by_rank(rosters, 1, Some(layouts), rule, |_| Some(0))
+    })
+}
+
+fn handoff_backends_fit_by_rank(
+    rosters: &[&[Worker]],
+    slots: usize,
+    hash_layouts: Option<u8>,
+    rule: super::BackendNameRule,
+    rank: impl Fn(&Worker) -> Option<u64>,
+) -> bool {
+    let at_slot = |w: &Worker, i: usize| rank(w).is_none_or(|rank| rank == i as u64);
     let Some(layouts) = hash_layouts else {
         if rosters
             .iter()
@@ -2897,7 +2924,7 @@ pub(super) fn handoff_backends_fit(
                             } else {
                                 Vec::new()
                             },
-                            tp_rank: w.tp_rank,
+                            tp_rank: rank(w),
                             dp_rank: w.dp_rank,
                             ..Default::default()
                         })
@@ -2926,7 +2953,7 @@ pub(super) fn handoff_backends_fit(
         }
         if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
             let keys = w.packed_keys(rule);
-            if let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0)) {
+            if let Some(rank) = rank(w).or_else(|| (slots == 1).then_some(0)) {
                 let (complete, physical) = by_rank.entry(rank).or_default();
                 if let [key] = keys.as_slice()
                     && key.exact
@@ -2999,7 +3026,7 @@ pub(super) fn handoff_backends_fit(
                     );
                 }
                 if layouts & super::layout::BLOCK_FIRST != 0
-                    && w.tp_rank
+                    && rank(w)
                         .or_else(|| (slots == 1).then_some(0))
                         .is_none_or(|rank| !no_packed_wire.contains(&rank))
                 {
@@ -3036,7 +3063,7 @@ pub(super) fn handoff_backends_fit(
             }
             row.push(Worker {
                 backends: names,
-                tp_rank: w.tp_rank,
+                tp_rank: rank(w),
                 dp_rank: w.dp_rank,
                 ..Default::default()
             });
