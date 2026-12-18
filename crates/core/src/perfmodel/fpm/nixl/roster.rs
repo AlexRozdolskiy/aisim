@@ -2901,7 +2901,10 @@ pub(super) fn partial_routed_backends_fit<'a>(
 ) -> bool {
     let mut routes = BTreeMap::<_, Vec<_>>::new();
     let mut unranked = Vec::new();
-    for (route, worker) in workers.filter(|(_, worker)| !worker.backends.is_empty()) {
+    for (route, worker) in workers.filter(|(_, worker)| {
+        !worker.backends.is_empty()
+            || layouts & super::layout::LAYER_FIRST != 0 && worker.has_first_names()
+    }) {
         if let Some(route) = route {
             routes
                 .entry(route)
@@ -2909,7 +2912,7 @@ pub(super) fn partial_routed_backends_fit<'a>(
                 .push(std::slice::from_ref(worker));
         } else if route_count.is_some()
             && worker.tp_rank.is_none()
-            && worker.selected_names_known(rule)
+            && worker.first_names_known(rule)
         {
             unranked.push(worker);
         }
@@ -2930,7 +2933,7 @@ pub(super) fn partial_routed_backends_fit<'a>(
         .flat_map(|rows| rows.iter())
         .chain(unranked.iter().copied())
     {
-        if let Some(first) = &worker.first_backend_names {
+        if let Some(first) = worker.first_names() {
             names.extend(first.iter().map(String::as_str));
         } else {
             names.extend(worker.backends.iter().map(String::as_str));
@@ -2947,7 +2950,7 @@ pub(super) fn partial_routed_backends_fit<'a>(
                         .iter()
                         .flat_map(|rows| rows.iter())
                         .all(|worker| {
-                            !worker.selected_names_known(rule) || worker.could_be_first(name)
+                            !worker.first_names_known(rule) || worker.could_be_first(name)
                         })
                 })
                 .collect()
@@ -3054,7 +3057,7 @@ fn handoff_backends_fit_by_rank(
     let mut by_rank = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
     for w in workers {
         if layouts & super::layout::LAYER_FIRST != 0 {
-            if let Some(observed) = &w.first_backend_names {
+            if let Some(observed) = w.first_names() {
                 first.extend(observed.iter());
             } else {
                 first.extend(&w.backends);
@@ -3121,9 +3124,11 @@ fn handoff_backends_fit_by_rank(
         let mut row = Vec::new();
         for w in *roster {
             let mut names = Vec::new();
-            if !w.backends.is_empty() {
-                if layouts & super::layout::LAYER_FIRST != 0 {
-                    let observed = w.selected_names_known(rule);
+            let first_wire = layouts & super::layout::LAYER_FIRST != 0 && w.has_first_names();
+            let packed_wire = layouts & super::layout::BLOCK_FIRST != 0 && !w.backends.is_empty();
+            if !w.backends.is_empty() || first_wire {
+                if first_wire {
+                    let observed = w.first_names_known(rule);
                     if !observed {
                         names.push("first:unknown".to_owned());
                     }
@@ -3134,7 +3139,7 @@ fn handoff_backends_fit_by_rank(
                             .map(|n| format!("first:{n}")),
                     );
                 }
-                if layouts & super::layout::BLOCK_FIRST != 0
+                if packed_wire
                     && rank(w)
                         .or_else(|| (slots == 1).then_some(0))
                         .is_none_or(|rank| !no_packed_wire.contains(&rank))

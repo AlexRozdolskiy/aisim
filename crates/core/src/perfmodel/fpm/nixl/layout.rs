@@ -678,24 +678,48 @@ fn engine_proves_observation(worker: &Worker, combined: &Worker, orders: u8) -> 
         .all(|gpu| announced(&transfer(worker, gpu, None, false)) & !recorded == 0)
 }
 
+struct SlotObservation<'a> {
+    side: usize,
+    worker: &'a Worker,
+    first_backend: Option<&'a Worker>,
+}
+
+/// Constrain the first name without merging the two exact backend inventories.
+fn constrain_first_backend(worker: &mut Worker, observed: &Worker, rule: BackendNameRule) -> bool {
+    let mut names = observed
+        .first_names()
+        .cloned()
+        .unwrap_or_else(|| observed.backends.iter().cloned().collect());
+    if worker.has_first_names() && worker.first_names_known(rule) {
+        names.retain(|name| worker.could_be_first(name));
+    }
+    if names.is_empty() {
+        return false;
+    }
+    worker.bound_first_backends = Some(names);
+    true
+}
+
 /// Supplemental observations can describe the same worker. Bind each to one permitted
 /// coordinate, keeping the merged facts and the common engine order for all later observations.
 fn place_observations(
     roles: &mut [Deployment; 2],
-    observations: &[(usize, &Worker)],
+    observations: &[SlotObservation<'_>],
     anonymous_engines: Option<[usize; 2]>,
+    first_backend_rule: Option<BackendNameRule>,
     fits: &impl Fn(&[Deployment; 2]) -> bool,
 ) -> bool {
-    let Some((&(side, observation), later)) = observations.split_first() else {
+    let Some((slot, later)) = observations.split_first() else {
         return fits(roles);
     };
+    let (side, observation) = (slot.side, slot.worker);
     // Within one route, identical slots are interchangeable once every ranked
     // observation for that side has been placed.
     let interchangeable = anonymous_engines.is_some()
         && observation.tp_rank.is_none()
         && later
             .iter()
-            .all(|(other, w)| *other != side || w.tp_rank.is_none());
+            .all(|slot| slot.side != side || slot.worker.tp_rank.is_none());
     for dp in 0..roles[side].engines.len() {
         if observation.dp_rank.is_some_and(|d| d != dp as u64) {
             continue;
@@ -741,6 +765,11 @@ fn place_observations(
             } else if combined.combine(observation).is_err() {
                 continue;
             }
+            if let Some((first, rule)) = slot.first_backend.zip(first_backend_rule)
+                && !constrain_first_backend(&mut combined, first, rule)
+            {
+                continue;
+            }
             let order = engine.layouts & possible_gpu(&combined);
             if order == 0 {
                 continue;
@@ -749,11 +778,18 @@ fn place_observations(
                 // This observation constrains only the engine. Every equivalent TP slot
                 // yields the same state, including for observations that will be placed later.
                 if order == engine.layouts {
-                    return place_observations(roles, later, anonymous_engines, fits);
+                    return place_observations(
+                        roles,
+                        later,
+                        anonymous_engines,
+                        first_backend_rule,
+                        fits,
+                    );
                 }
                 if engine_orders_tried.insert(order) {
                     let prior = std::mem::replace(&mut engine.layouts, order);
-                    if place_observations(roles, later, anonymous_engines, fits) {
+                    if place_observations(roles, later, anonymous_engines, first_backend_rule, fits)
+                    {
                         return true;
                     }
                     roles[side].engines[dp].layouts = prior;
@@ -762,7 +798,7 @@ fn place_observations(
             }
             let prior_worker = std::mem::replace(worker, combined);
             let prior_order = std::mem::replace(&mut engine.layouts, order);
-            if place_observations(roles, later, anonymous_engines, fits) {
+            if place_observations(roles, later, anonymous_engines, first_backend_rule, fits) {
                 return true;
             }
             let engine = &mut roles[side].engines[dp];
@@ -889,6 +925,7 @@ fn partial_routes_fit(
         let first_engine = engine_orders.len();
         let mut engines = BTreeMap::new();
         let mut anonymous_workers = 0;
+        let mut anonymous_sender_orders = 0;
         let recorded = if assigned.is_none() {
             role.workers.as_slice()
         } else {
@@ -925,15 +962,19 @@ fn partial_routes_fit(
             if route.is_none() && !incomplete {
                 continue;
             }
+            let gpu_orders = domain & possible_gpu(worker);
             let engine = dp.or((dp_count == Some(1)).then_some(0)).map(|dp| {
                 let index = *engines.entry(dp).or_insert_with(|| {
                     let index = engine_orders.len();
                     engine_orders.push(layouts);
                     index
                 });
-                engine_orders[index] &= domain & possible_gpu(worker);
+                engine_orders[index] &= gpu_orders;
                 index
             });
+            if side == sender_side && engine.is_none() {
+                anonymous_sender_orders |= gpu_orders;
+            }
             if let Some(route) = route {
                 anonymous_workers += usize::from(engine.is_none());
                 routes.entry(route).or_default()[side].push((worker, engine, rank));
@@ -949,10 +990,20 @@ fn partial_routes_fit(
             && engines.keys().all(|&rank| rank < dp)
         {
             let unseen = dp - engines.len() as u64;
-            // With enough unseen engines, every anonymous worker could have
-            // its own engine. Otherwise they share the available TP slots.
-            if unseen < anonymous_workers as u64 {
-                engine_orders.resize(engine_orders.len() + unseen as usize, layouts);
+            // Sender layouts constrain even the routes without a capture from
+            // that engine. One unseen engine per observation is enough.
+            if side == sender_side || unseen < anonymous_workers as u64 {
+                // An unused sender can copy the order of an engine that hosts
+                // an anonymous observation. No other order needs to be tried.
+                let orders = if side == sender_side {
+                    layouts & anonymous_sender_orders
+                } else {
+                    layouts
+                };
+                engine_orders.resize(
+                    engine_orders.len() + unseen.min(anonymous_workers as u64) as usize,
+                    orders,
+                );
                 anonymous_engines[side] = Some(first_engine..engine_orders.len());
             }
         }
@@ -962,7 +1013,7 @@ fn partial_routes_fit(
             .as_ref()
             .unwrap_or(&known_engines[side])
     });
-    let sender_engines = &known_engines[sender_side];
+    let sender_engines = engine_ranges[sender_side];
     let unknown = Worker::default();
     let unknown_choices = std::array::from_fn(|gpu| transfer(&unknown, gpu, version, no_repack));
     let registrations_fit = |route: &Route<'_>, orders: &[u8]| {
@@ -998,7 +1049,7 @@ fn partial_routes_fit(
         let mut observed = vec![0; sender_engines.len()];
         for worker in &route[sender_side] {
             senders.push(announced(&registration(sender_side, worker)));
-            if let Some(engine) = worker.1.filter(|engine| sender_engines.contains(engine)) {
+            if let Some(engine) = worker.1 {
                 observed[engine - sender_engines.start] += 1;
             }
         }
@@ -1171,7 +1222,14 @@ fn partial_routes_fit(
             return true;
         }
         observations.sort_by_key(|(_, w)| (w.tp_rank.is_none(), w.dp_rank.is_none()));
-        let observations: Vec<_> = observations.iter().map(|(side, w)| (*side, w)).collect();
+        let observations: Vec<_> = observations
+            .iter()
+            .map(|(side, worker)| SlotObservation {
+                side: *side,
+                worker,
+                first_backend: None,
+            })
+            .collect();
         let unobserved = std::array::from_fn(|side| {
             known_engines[side]
                 .len()
@@ -1181,6 +1239,7 @@ fn partial_routes_fit(
             &mut deployments,
             &observations,
             Some(unobserved),
+            None,
             &|placed| {
                 let combined: Route<'_> = std::array::from_fn(|side| {
                     outside[side]
@@ -1359,12 +1418,15 @@ pub(super) fn anonymous_layout_mismatch(
                 && (worker.phase.is_some()
                     || (worker.tp_rank.is_some() && worker.dp_rank.is_some()))
             {
-                supplemental.push((side, Cow::Borrowed(worker)));
+                supplemental.push((side, Cow::Borrowed(worker), None));
                 continue;
             }
+            let first_backend = first_backend_rule
+                .filter(|&rule| !worker.backends.is_empty() && worker.selected_names_known(rule))
+                .map(|_| worker);
             if !fixed[side] && factors != [1, 1] && registration_observed(worker) {
-                // Keep the registration without treating a phase-less backend
-                // inventory as an exact declaration for the selected slot.
+                // Place the registration and its first-backend constraint in
+                // one slot, without replacing that slot's backend inventory.
                 supplemental.push((
                     side,
                     Cow::Owned(Worker {
@@ -1381,23 +1443,25 @@ pub(super) fn anonymous_layout_mismatch(
                         gpu_mla_pages: worker.gpu_mla_pages.clone(),
                         ..Default::default()
                     }),
+                    first_backend,
                 ));
-            }
-            if first_backend_rule.is_some_and(|rule| {
-                worker.tp_rank.is_none()
-                    && !worker.backends.is_empty()
-                    && worker.selected_names_known(rule)
-                    && worker
-                        .observed_tp_route(tp[side] as u64, ranks_per_route[side])
-                        .is_none()
-            }) {
+            } else if first_backend.is_some()
+                && worker.tp_rank.is_none()
+                && worker
+                    .observed_tp_route(tp[side] as u64, ranks_per_route[side])
+                    .is_none()
+            {
                 // This observation requires a compatible route but does not
                 // identify a worker slot in the complete roster.
                 unplaced_backends.push(worker);
             }
         }
     }
-    if missing_engines && unplaced_backends.is_empty() && !check_partial_routes {
+    if missing_engines
+        && unplaced_backends.is_empty()
+        && supplemental.iter().all(|(_, _, first)| first.is_none())
+        && !check_partial_routes
+    {
         return None;
     }
     let packed = roles
@@ -1425,10 +1489,15 @@ pub(super) fn anonymous_layout_mismatch(
     {
         return None;
     }
-    supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
+    supplemental
+        .sort_by_key(|(_, w, first)| (first.is_some(), w.dp_rank.is_none(), w.tp_rank.is_none()));
     let supplemental: Vec<_> = supplemental
         .iter()
-        .map(|(side, w)| (*side, w.as_ref()))
+        .map(|(side, worker, first_backend)| SlotObservation {
+            side: *side,
+            worker: worker.as_ref(),
+            first_backend: *first_backend,
+        })
         .collect();
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8, check_backend: bool| {
         let (sender, receiver, orders) = if push { (d, p, (b, a)) } else { (p, d, (a, b)) };
@@ -1535,23 +1604,29 @@ pub(super) fn anonymous_layout_mismatch(
         let Some(d) = deployment(1) else {
             return false;
         };
-        place_observations(&mut [p, d], &supplemental, None, &|[p, d]| {
-            (!check_backend || backends_fit(p, d))
-                && layouts_fit(p, d)
-                && (!check_partial_routes
-                    || partial_routes_fit(
-                        [
-                            (roles[0], (!fixed[0]).then_some(p)),
-                            (roles[1], (!fixed[1]).then_some(d)),
-                        ],
-                        tp,
-                        layouts,
-                        version,
-                        no_repack,
-                        push,
-                        backend.handshake.filter(|_| check_backend),
-                    ))
-        })
+        place_observations(
+            &mut [p, d],
+            &supplemental,
+            None,
+            first_backend_rule.filter(|_| check_backend),
+            &|[p, d]| {
+                (!check_backend || backends_fit(p, d))
+                    && layouts_fit(p, d)
+                    && (!check_partial_routes
+                        || partial_routes_fit(
+                            [
+                                (roles[0], (!fixed[0]).then_some(p)),
+                                (roles[1], (!fixed[1]).then_some(d)),
+                            ],
+                            tp,
+                            layouts,
+                            version,
+                            no_repack,
+                            push,
+                            backend.handshake.filter(|_| check_backend),
+                        ))
+            },
+        )
     };
     let [prefill, decode] = roles;
     let place = |role: &super::NixlIdentity, callback: &dyn Fn(&[Worker]) -> bool| {

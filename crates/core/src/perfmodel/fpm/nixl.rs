@@ -648,6 +648,9 @@ pub(crate) struct Worker {
     backend_name_source: Option<BackendNameSource>,
     #[serde(skip)]
     first_backend_names: Option<BTreeSet<String>>,
+    // A supplemental capture can constrain the first name of a placed slot.
+    #[serde(skip)]
+    bound_first_backends: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime_version: Option<String>,
     // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
@@ -1183,8 +1186,22 @@ impl Worker {
         Ok(())
     }
 
+    fn first_names(&self) -> Option<&BTreeSet<String>> {
+        self.bound_first_backends
+            .as_ref()
+            .or(self.first_backend_names.as_ref())
+    }
+
+    fn has_first_names(&self) -> bool {
+        !self.backends.is_empty() || self.bound_first_backends.is_some()
+    }
+
+    fn first_names_known(&self, rule: BackendNameRule) -> bool {
+        self.bound_first_backends.is_some() || self.selected_names_known(rule)
+    }
+
     fn could_be_first(&self, name: &str) -> bool {
-        self.first_backend_names.as_ref().map_or_else(
+        self.first_names().map_or_else(
             || {
                 self.backends.is_empty()
                     || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
@@ -1262,14 +1279,21 @@ impl Worker {
     }
 
     fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
-        if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
+        let known = |worker: &Self| {
+            if checked {
+                worker.first_names_known(rule)
+            } else {
+                worker.selected_names_known(rule)
+            }
+        };
+        if !known(self) || !known(peer) {
             return false;
         }
         if checked {
-            if let Some(first) = &self.first_backend_names {
+            if let Some(first) = self.first_names() {
                 return !first.iter().any(|name| peer.could_be_first(name));
             }
-            if let Some(first) = &peer.first_backend_names {
+            if let Some(first) = peer.first_names() {
                 return !first.iter().any(|name| self.could_be_first(name));
             }
         }
@@ -8815,6 +8839,102 @@ mod tests {
         assert!(prefill.mismatch(&decode).is_none());
         decode.workers[4].gpu_cache_layout = Layouts::named("BLHNC");
         assert!(prefill.mismatch(&decode).is_some());
+    }
+
+    #[test]
+    fn cross_tp_pull_places_supplemental_layout_and_backend_on_one_route() {
+        let worker = |rank: Option<u64>, host, names: &[&str]| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            backend_name_source: Some(BackendNameSource::Declared),
+            backends: names.iter().map(|name| (*name).to_owned()).collect(),
+            recorded_backend_sets: [names.iter().map(|name| (*name).to_owned()).collect()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let complete = |tp| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| {
+                    let host = rank < tp / 2;
+                    worker(Some(rank), host, &[if host { "a" } else { "b" }])
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                version: Some("0.33.0".into()),
+                workers: workers.clone(),
+                rosters: vec![workers],
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        let mut decode = complete(4);
+        decode.workers.push(worker(None, true, &["b"]));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|result| result.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, true, &["a", "b"]);
+        assert!(prefill.mismatch(&decode).is_none());
+
+        // The sparse prefill capture supplies no engine. The supplemental
+        // decoder still must match a slot on its own roster.
+        prefill.phase_width = Some(4);
+        prefill.rosters.clear();
+        prefill.workers = vec![Worker::default()];
+        decode.workers = (0..4)
+            .map(|rank| worker(Some(rank), true, &["a"]))
+            .collect();
+        decode.rosters = vec![decode.workers.clone()];
+        decode.workers.push(worker(None, true, &["b"]));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|result| result.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, true, &["a"]);
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_uses_unseen_sender_engines_on_every_route() {
+        let worker = |rank: Option<u64>, layout| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named(layout),
+            kv_cache_layout: Layouts::named(layout),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(None, "BLHNC")],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            workers: vec![worker(Some(2), "BLNHC")],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers[0] = worker(Some(2), "BLHNC");
+        assert!(prefill.mismatch(&decode).is_none());
     }
 
     #[test]
