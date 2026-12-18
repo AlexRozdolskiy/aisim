@@ -3954,12 +3954,13 @@ impl NixlIdentity {
             .filter(|_| factors != (1, 1))
             .map(|layouts| (layouts, rule));
         if cross_tp_check.is_some_and(|check| {
-            // Pull checks the intersection of first-backend choices. Use the
-            // roster solver below when either capture supplies a complete roster.
-            let partial_pull_routes = p_size
+            // Pull and layer-outer Push use only the first-backend hash.
+            // Complete captures use the roster solver below.
+            let partial_first_backend_routes = p_size
                 .zip(d_size)
                 .filter(|_| {
-                    checked == Some(TransferMode::Pull)
+                    check.0 != 0
+                        && check.0 & !layout::LAYER_FIRST == 0
                         && self.rosters.is_empty()
                         && decode.rosters.is_empty()
                 })
@@ -3977,7 +3978,7 @@ impl NixlIdentity {
                     )
                 })
             });
-            !roster::partial_routed_backends_fit(workers, check, partial_pull_routes)
+            !roster::partial_routed_backends_fit(workers, check, partial_first_backend_routes)
         }) {
             return Some((
                 "attention_backend",
@@ -7993,15 +7994,22 @@ mod tests {
     }
 
     #[test]
-    fn cross_tp_partial_pull_needs_a_route_for_each_unranked_backend() {
+    fn cross_tp_partial_first_backend_handshake_needs_a_route_for_each_unranked_worker() {
         let worker = |tp_rank, names: &[&str]| Worker {
             tp_rank,
             backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
             first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            gpu_cache_layout: Layouts::named("LBHNC"),
+            host_buffer: Some(false),
+            use_mla: Some(false),
             ..Default::default()
         };
-        let prefill = NixlIdentity {
+        let prefill = |mode| NixlIdentity {
             tp_size: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(mode),
+                ..Default::default()
+            },
             workers: vec![worker(Some(0), &["A", "B"]), worker(Some(1), &["A", "B"])],
             ..Default::default()
         };
@@ -8014,23 +8022,36 @@ mod tests {
             ],
             ..Default::default()
         };
-        let compare =
-            |d: &NixlIdentity| prefill.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL);
-        assert!(compare(&decode(Some(2), &["A", "B", "C"])).is_none());
-        assert!(compare(&decode(None, &["B", "C"])).is_none());
-        assert_eq!(
-            compare(&decode(Some(2), &["B", "C"])).unwrap().0,
-            "attention_backend"
-        );
-        let mut prefill = prefill;
-        prefill.workers.pop();
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let mut prefill = prefill(mode);
+            assert!(
+                prefill
+                    .mismatch(&decode(Some(2), &["A", "B", "C"]))
+                    .is_none()
+            );
+            assert!(prefill.mismatch(&decode(None, &["B", "C"])).is_none());
+            assert_eq!(
+                prefill
+                    .mismatch(&decode(Some(2), &["B", "C"]))
+                    .map(|conflict| conflict.0),
+                Some("attention_backend"),
+                "{mode:?}"
+            );
+            prefill.workers.pop();
+            assert!(prefill.mismatch(&decode(None, &["B", "C"])).is_none());
+        }
+        let packed = |mut role: NixlIdentity| {
+            for worker in &mut role.workers {
+                worker.gpu_cache_layout = Layouts::named("BLHNC");
+                worker.backends = ["a", "b", "c"].map(str::to_owned).to_vec();
+                worker.recorded_backend_sets =
+                    BTreeSet::from([["A", "B", "C"].map(str::to_owned).to_vec()]);
+            }
+            role
+        };
         assert!(
-            prefill
-                .worker_mismatch(
-                    &decode(None, &["B", "C"]),
-                    Some(TransferMode::Pull),
-                    layout::ALL
-                )
+            packed(prefill(TransferMode::Push))
+                .mismatch(&packed(decode(Some(2), &["B", "C"])))
                 .is_none()
         );
     }

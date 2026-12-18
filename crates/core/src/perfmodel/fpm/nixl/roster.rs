@@ -2921,8 +2921,8 @@ pub(super) fn partial_routed_backends_fit<'a>(
     let Some(route_count) = route_count.filter(|_| !unranked.is_empty()) else {
         return routes.values().all(|rosters| fits(rosters));
     };
-    // This path is for checked Pull. Only complete first-backend evidence constrains a route.
-    debug_assert_eq!(layouts, super::layout::LAYER_FIRST);
+    // The handshake uses only the first backend. Only complete name evidence constrains a route.
+    debug_assert!(layouts != 0 && layouts & !super::layout::LAYER_FIRST == 0);
     let mut names = BTreeSet::new();
     for worker in routes
         .values()
