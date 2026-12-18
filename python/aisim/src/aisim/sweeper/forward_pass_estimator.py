@@ -407,6 +407,14 @@ class ForwardPassEstimatorResolver:
         if (request.estimator_config or {}).get("state_snapshot") is not None:
             return dataset
 
+        measurements = self._measurement_revision(
+            request.system, request.backend, request.backend_version, roots, hardware
+        )
+        return None if measurements is None else (dataset, *measurements)
+
+    def _measurement_revision(self, system, backend, requested_version, roots, hardware):
+        if hardware is None:
+            return None
         from aisim_core.sdk.perf_database import (
             _FleetObservation,
             _iter_backend_version_dirs,
@@ -419,22 +427,21 @@ class ForwardPassEstimatorResolver:
             # depend on fleet-wide next eligibility, even with a local version
             # directory. Reuse the SDK's observed fleet cache across shapes.
             return tuple(
-                version
-                == (_version_slots(request.system, request.backend, [root], dirless_version=version) or {}).get("next")
+                version == (_version_slots(system, backend, [root], dirless_version=version) or {}).get("next")
                 for root, version in fleet_dependent
             )
 
         key = (
-            request.system,
-            request.backend,
-            request.backend_version,
+            system,
+            backend,
+            requested_version,
             tuple(roots),
-            alias_policy_revision(request.backend_version, roots),
+            alias_policy_revision(requested_version, roots),
         )
         prior = self._measurements.get(key)
         if prior is not None and prior[0] == hardware and prior[1].unchanged():
             try:
-                return dataset, prior[2], admission_revision(prior[3])
+                return prior[2], admission_revision(prior[3])
             except (OSError, ValueError, TypeError):
                 return None
 
@@ -444,13 +451,16 @@ class ForwardPassEstimatorResolver:
         fleet_dependent = []
         try:
             for root in roots:
-                spec = _read_system_spec_from_paths((root,), request.system)
+                spec = _read_system_spec_from_paths((root,), system)
                 if not spec:
                     continue
+                if not isinstance(spec, dict):
+                    # Leave malformed fallbacks to Core if actually selected.
+                    return None
                 data = os.path.join(root, spec.get("data_dir", ""))
                 observation.observe(data)
                 versions = set()
-                for version, path in _iter_backend_version_dirs(data, request.backend, observe=observation.observe):
+                for version, path in _iter_backend_version_dirs(data, backend, observe=observation.observe):
                     versions.add(version)
                     observation.observe(path)
                     for name in os.listdir(path):
@@ -459,10 +469,10 @@ class ForwardPassEstimatorResolver:
                             observation.observe(entry)
                 # Explicit next queries pin a fleet release until a cache refresh.
                 # Only Core may admit it when the request reaches this root.
-                if request.backend_version == "next":
+                if requested_version == "next":
                     continue
-                slots = _version_slots(request.system, request.backend, [root], include_next=False)
-                requested = request.backend_version or "current"
+                slots = _version_slots(system, backend, [root], include_next=False)
+                requested = requested_version or "current"
                 version = (slots or {}).get(requested, requested)
                 if slots and (version not in versions or version not in slots.values()):
                     fleet_dependent.append((root, version))
@@ -474,7 +484,7 @@ class ForwardPassEstimatorResolver:
             return None
         token = object()
         self._measurements[key] = hardware, observation, token, fleet_dependent
-        return dataset, token, admission
+        return token, admission
 
     def _pool_source_revisions(self, pools, hardware):
         if hardware is None:
@@ -555,6 +565,19 @@ class ForwardPassEstimatorResolver:
         revisions = _afd_policy_revisions(requested, ordered, pools)
         hardware = _cacheable_pool_hardware(pools)
         dataset = self._pool_source_revisions(pools, hardware)
+
+        def direct_catalog_revision():
+            # Direct (single-root) pools have no estimator request. Without
+            # a version, discover changes to their measured releases too.
+            if requested is not None:
+                return ()
+            catalogs = tuple(
+                self._measurement_revision(system, backend, None, roots, hardware_revision(system, roots))
+                for system, roots in ordered
+            )
+            return None if None in catalogs else catalogs
+
+        direct = direct_catalog_revision()
         key = (
             backend,
             requested,
@@ -562,12 +585,11 @@ class ForwardPassEstimatorResolver:
             revisions,
             hardware,
             dataset,
+            direct,
             tuple(resolve_systems_paths(request.systems_paths) for request in pools),
             tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
         )
-        # Direct roots have no pool request tracking the measured directories.
-        # With an omitted release, a new directory alone can change the winner.
-        cacheable = hardware is not None and dataset is not None and (requested is not None or not ordered)
+        cacheable = hardware is not None and dataset is not None and direct is not None
         selection = self._afd_versions.get(key) if cacheable else None
         if selection is None:
             selection = resolve_afd_selection(backend, requested, ordered, pool_requests=tuple(pools))
@@ -576,6 +598,7 @@ class ForwardPassEstimatorResolver:
                 and hardware == _cacheable_pool_hardware(pools)
                 and revisions == _afd_policy_revisions(requested, ordered, pools)
                 and dataset == self._pool_source_revisions(pools, hardware)
+                and direct == direct_catalog_revision()
             ):
                 self._afd_versions[key] = selection
         version, roots_by_role, pool_roots = selection

@@ -8500,19 +8500,32 @@ def test_review_packed_snapshot_export_pins_engine_default(tmp_path, synthetic_a
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-def test_review_afd_ignores_malformed_unused_hardware(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize(
+    "bad_yaml",
+    [
+        "gpu: [broken",
+        "- invalid",
+        "gpu: {}",
+        "node: {num_gpus_per_node: broken}",
+        "node: {num_gpus_per_node: null}",
+        "node: {num_gpus_per_node: 0}",
+    ],
+)
+def test_review_afd_ignores_malformed_unused_hardware(tmp_path, synthetic_alias_data, bad_yaml):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     worker = _aggregate_afd(raw)
     worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
-    (hardware / f"{_SYSTEM}.yaml").write_text("gpu: [broken\n")
+    path = hardware / f"{_SYSTEM}.yaml"
+    path.write_text(bad_yaml + "\n")
     [candidate] = _planner_run(raw).selected_candidates
     assert candidate.metrics["completed_requests"] == 8
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
-    # If the corrupt root becomes required, keep its diagnostic.
-    prediction = deepcopy(candidate.prediction_config)
-    prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(hardware)]
-    with pytest.raises(ValueError, match="invalid hardware YAML"):
-        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    if bad_yaml == "gpu: [broken":
+        # If the corrupt root becomes required, keep its diagnostic.
+        prediction = deepcopy(candidate.prediction_config)
+        prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(hardware)]
+        with pytest.raises(ValueError, match="invalid hardware YAML"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])

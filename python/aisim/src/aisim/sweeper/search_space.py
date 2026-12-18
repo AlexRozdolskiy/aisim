@@ -1779,12 +1779,15 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         for root in roots_by_system[system]:
             try:
                 spec = system_spec(system, (root,))
-            except (OSError, ValueError):
-                # Discovery is speculative. Core still validates the root
-                # selected for a concrete pool, including any read failure.
+                if not spec:
+                    continue
+                width = int(spec["node"]["num_gpus_per_node"])
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                # Discovery is speculative. Core still validates the source
+                # selected for a concrete pool, including its node geometry.
                 continue
-            if spec:
-                sizes.add(int(spec["node"]["num_gpus_per_node"]))
+            if width > 0:
+                sizes.add(width)
         return sizes
 
     layouts = sorted(product(*(widths(system) for system in systems)))
