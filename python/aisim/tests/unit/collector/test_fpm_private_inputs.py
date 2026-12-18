@@ -178,6 +178,26 @@ def test_retained_worker_diagnostics_preserve_unrelated_short_values(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "entry,key",
+    [
+        ({"VLLM_USE_FASTOKENS": "1"}, "VLLM_USE_FASTOKENS"),
+        ({"name": "VLLM_USE_FASTOKENS", "value": 1}, "value"),
+        ({"value": "1", "name": "VLLM_USE_FASTOKENS"}, "value"),
+    ],
+)
+def test_retained_log_masks_controls_in_nested_json(tmp_path, entry, key):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"message": json.dumps(entry), "rank": 1}) + "\n")
+
+    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
+
+    assert json.loads(path.read_text()) == {"message": json.dumps({**entry, key: "<redacted>"}), "rank": 1}
+
+
+@pytest.mark.parametrize(
     "suffix,expected_suffix",
     [('"}', '"}\n'), ("", ""), ("\n", "\n"), ('\n{"rank": 1}\n', '\n{"rank": 1}\n')],
 )
@@ -243,6 +263,28 @@ def test_private_json_scalar_does_not_restore_redacted_quotes():
     assert redact('{"VLLM_USE_FASTOKENS": 1}', {"VLLM_USE_FASTOKENS": "1", "HF_TOKEN": '"'}) == (
         "{<redacted>VLLM_USE_FASTOKENS<redacted>: <redacted>}"
     )
+
+
+def test_nested_json_scalar_does_not_restore_redacted_escaped_quotes():
+    from collector.fpm_forward.private_inputs import redact
+
+    log = json.dumps({"message": json.dumps({"VLLM_USE_FASTOKENS": 1})})
+    assert json.loads(redact(log, {"VLLM_USE_FASTOKENS": "1", "HF_TOKEN": r"\""})) == {
+        "message": "{<redacted>VLLM_USE_FASTOKENS<redacted>: <redacted>}"
+    }
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_json_scalar_redaction_does_not_recreate_private_value_at_boundary(nested):
+    from collector.fpm_forward.private_inputs import diagnostic_value_forms, redact
+
+    private_value = '"}'
+    entry = json.dumps({"VLLM_USE_FASTOKENS": 1})
+    log = json.dumps({"message": entry}) if nested else entry
+    result = redact(log, {"VLLM_USE_FASTOKENS": "1", "HF_TOKEN": private_value})
+
+    assert ": <redacted>}" in result
+    assert all(form not in result for form in diagnostic_value_forms(private_value))
 
 
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])

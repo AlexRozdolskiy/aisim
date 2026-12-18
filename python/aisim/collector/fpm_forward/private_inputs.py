@@ -144,12 +144,14 @@ def _literal_alternatives(forms):
     return "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
 
 
-def _keyed_redactions(text, name, value, *, quote_json_scalars):
+def _keyed_redactions(text, name, value, *, json_value_quotes):
     # Shell assignments, environment maps and flat {name, value} log entries.
     key = re.escape(name)
-    env_key = rf"""(?<!\w)["']?{key}["']?\s*[:=]\s*"""
-    name_field = rf"""(?<!\w)["']?name["']?\s*:\s*["']?{key}["']?(?!\w)"""
-    value_field = r"""(?<!\w)["']?value["']?\s*:\s*"""
+    # A JSON object inside a logged message can escape the field quotes.
+    field_quote = r"""(?:\\?["'])?"""
+    env_key = rf"(?<!\w){field_quote}{key}{field_quote}\s*[:=]\s*"
+    name_field = rf"(?<!\w){field_quote}name{field_quote}\s*:\s*{field_quote}{key}{field_quote}(?!\w)"
+    value_field = rf"(?<!\w){field_quote}value{field_quote}\s*:\s*"
     field_separator = r"(?:\s*,\s*|[ \t]*\n[ \t]+)"
     # Validated controls are ASCII tokens. Retained shell commands may quote them.
     forms = {value, value.lower()}
@@ -169,9 +171,11 @@ def _keyed_redactions(text, name, value, *, quote_json_scalars):
     for pattern in patterns:
         for match in re.finditer(pattern, text):
             replacement = "<redacted>"
-            if quote_json_scalars and not match["quote"] and re.search(r'"\s*:\s*$', match["prefix"]):
-                # Use a JSON string when the original value was an unquoted scalar.
-                replacement = '"<redacted>"'
+            if not match["quote"] and (match_quote := re.search(r'(\\?")\s*:\s*$', match["prefix"])):
+                # Match the key's escaping when replacing an unquoted JSON scalar with a string.
+                quote = match_quote[1]
+                if quote in json_value_quotes:
+                    replacement = f"{quote}<redacted>{quote}"
             yield match.start("token"), match.end("token"), replacement
     # Bash xtrace can quote the entire assignment as one argument.
     assignment = _literal_alternatives(forms)
@@ -186,12 +190,13 @@ def redact(text, values):
         values = [value for name, value in values.items() if name not in keyed_values]
     values = diagnostic_text_values(values)
     forms = {form for value in values for form in diagnostic_value_forms(value)}
-    quote_json_scalars = '"' not in forms
+    # Do not insert a quote that can recreate a private value at a replacement boundary.
+    json_value_quotes = {quote for quote in ('"', r"\"") if not any(char in form for char in quote for form in forms)}
     redactions = [
         edit
         for name, value in keyed_values.items()
         if name in text
-        for edit in _keyed_redactions(text, name, value, quote_json_scalars=quote_json_scalars)
+        for edit in _keyed_redactions(text, name, value, json_value_quotes=json_value_quotes)
     ]
     # Match both classes against the original text so neither can hide the other's match.
     redactions.extend(_ansi_c_redactions(text, values))
