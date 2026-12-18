@@ -1719,7 +1719,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
     )
 
 
-def _afd_pool_domain(space, role, systems, paths, config, requested_tp):
+def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bounds):
     """Price nodes from each pool's timing source before combining role budgets."""
     from itertools import product
 
@@ -1729,8 +1729,20 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp):
     from .forward_pass_estimator import UnreadyAFDPool, afd_pool_requests, resolve_afd_selection, resolve_systems_paths
     from .sample import afd_search_timing
 
+    def bounded_tp(width):
+        lo, hi = tp_bounds
+        return tuple(tp for tp in range(max(1, lo), min(width, hi) + 1) if width % tp == 0)
+
+    def single_layout(layout):
+        choices = requested_tp
+        if tp_bounds is not None:
+            choices = bounded_tp(layout.gpus_per_node)
+            if not choices:
+                raise NoViableParallelConfig(f"{role} AFD pool has no tensor parallel size within the requested bounds")
+        return enumerate_afd_topologies(replace(layout, a_tp_size_candidates=choices))
+
     if not paths or len(paths) < 2:
-        return enumerate_afd_topologies(replace(config, a_tp_size_candidates=requested_tp))
+        return single_layout(config)
     roots = resolve_systems_paths(paths)
 
     @cache
@@ -1739,14 +1751,24 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp):
         return _read_system_spec_from_paths(pool, system)
 
     def widths(system):
-        return {int(spec["node"]["num_gpus_per_node"]) for root in roots if (spec := system_spec(system, (root,)))}
+        sizes = set()
+        for root in roots:
+            try:
+                spec = system_spec(system, (root,))
+            except OSError:
+                # Discovery is speculative. Core still validates the root
+                # selected for a concrete pool, including any read failure.
+                continue
+            if spec:
+                sizes.add(int(spec["node"]["num_gpus_per_node"]))
+        return sizes
 
     layouts = sorted(product(*(widths(system) for system in systems)))
     if len(layouts) == 1:
         a_width, f_width = layouts[0]
         config = replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width)
     if len(layouts) <= 1:
-        return enumerate_afd_topologies(replace(config, a_tp_size_candidates=requested_tp))
+        return single_layout(config)
 
     # Only a multi-root SKU with conflicting hardware descriptions needs
     # probes here. A different TP or EP can select different source tables.
@@ -1789,8 +1811,10 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp):
     candidates = []
     accepted = []
     for a_width, f_width in layouts:
-        tp_choices = tuple(tp for tp in requested_tp if a_width % tp == 0)
-        if requested_tp and not tp_choices:
+        tp_choices = (
+            bounded_tp(a_width) if tp_bounds is not None else tuple(tp for tp in requested_tp if a_width % tp == 0)
+        )
+        if (tp_bounds is not None or requested_tp) and not tp_choices:
             continue
         try:
             domain = enumerate_afd_topologies(
@@ -1853,13 +1877,14 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
             facts = facts_cache[(systems[0], tuple(paths or ()))]
             prefix = "" if mode == "agg" else f"{role}_"
             requested_tp = afd.get("tp_a")
+            tp_bounds = None
             if requested_tp is None:
                 requested_tp = ss.parallel_independent_by_mode.get(mode, {}).get(prefix + "tp")
                 pins_for_role = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
                 if requested_tp is None and pins_for_role:
                     requested_tp = sorted({p["tp"] for p in pins_for_role})
-                if requested_tp is None and prefix + "tp" in ss.parallel_independent_log_ranges_by_mode.get(mode, {}):
-                    requested_tp = [tp for tp in range(1, facts.gpus_per_node + 1) if facts.gpus_per_node % tp == 0]
+                if requested_tp is None:
+                    tp_bounds = ss.parallel_independent_log_ranges_by_mode.get(mode, {}).get(prefix + "tp")
             domain = _afd_pool_domain(
                 ss,
                 role,
@@ -1886,6 +1911,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 requested_tp=tuple(
                     requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
                 ),
+                tp_bounds=tp_bounds,
             )
             choices = {
                 name: frozenset(values) if values is not None else None

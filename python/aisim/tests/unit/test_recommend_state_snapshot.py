@@ -7739,6 +7739,51 @@ def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_a
     assert all(c.config["afd_roles"]["aggregated"]["gpus_per_node"] == 8 for c in result.selected_candidates)
 
 
+@pytest.mark.parametrize("case", ["log_tp", "unreadable"])
+def test_afd_widths_follow_measured_hardware(tmp_path, synthetic_alias_data, monkeypatch, case):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import perf_database
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(spec))
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    worker["afd"].update(tp_a=2, a_batch_size=18, num_microbatches=3)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    if case == "log_tp":
+        worker["timing"]["systems_paths"].reverse()
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    denied = []
+    if case == "log_tp":
+        space = config.search_space
+        space.afd_roles["aggregated"]["afd"].pop("tp_a", None)
+        space.parallel_independent_by_mode.get("agg", {}).pop("tp", None)
+        space.parallel_custom_configs_by_mode.get("agg", {}).pop("agg", None)
+        space.parallel_independent_log_ranges_by_mode.setdefault("agg", {})["tp"] = (2, 8)
+    else:
+        read = perf_database._read_system_spec_from_paths
+
+        def read_spec(roots, name):
+            if roots == (str(hardware),):
+                denied.append(name)
+                raise PermissionError(str(hardware))
+            return read(roots, name)
+
+        monkeypatch.setattr(perf_database, "_read_system_spec_from_paths", read_spec)
+    [candidate] = (
+        Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config).selected_candidates
+    )
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["afd_roles"]["aggregated"]["gpus_per_node"] == 8
+    assert candidate.config["afd_roles"]["aggregated"]["a_tp_size"] in (2, 4, 8)
+    if case == "unreadable":
+        assert denied
+
+
 def test_afd_skips_unready_tp_but_keeps_measured_sibling(tmp_path, synthetic_alias_data, monkeypatch):
     from types import SimpleNamespace
 
