@@ -635,8 +635,10 @@ def _materialize_one(
         else:
             # Standalone frozen forests need no operation dataset. Preserve
             # their agreed alias unless capacity or transfer consumes a release.
+            aliases = {"current", "previous", "next"}
             keep_alias = (
-                estimator_resolver.preserves_standalone_alias(sample, forward_pass_estimators)
+                any(spec.backend_version in aliases for spec in forward_pass_estimators.values())
+                and estimator_resolver.preserves_standalone_alias(sample, forward_pass_estimators)
                 and all(
                     sample.get(f"{role}_num_gpu_blocks") is not None
                     and not (
@@ -650,7 +652,9 @@ def _materialize_one(
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
             known_versions = [
-                spec.backend_version if keep_alias else estimator_resolver.resolved_role_version(sample, role, spec)
+                spec.backend_version
+                if keep_alias or spec.backend_version not in aliases
+                else estimator_resolver.resolved_role_version(sample, role, spec)
                 for role, spec in forward_pass_estimators.items()
                 if spec.backend_version != "unknown"
             ]
@@ -717,6 +721,12 @@ def _materialize_one(
                     systems_paths=config.search_space.systems_paths_for("agg"),
                 )
         space = config.search_space
+        # The resolved perf-model version is part of the evaluated contract. Keep it
+        # on the candidate so downstream artifact generation cannot independently
+        # select a different backend version.
+        sample["backend_version"] = backend_version
+        sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
+        check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
         # Recheck the exact trial with its selected release and roots: policy
         # or runtime settings can differ from the enumeration preflight.
         mode = sample["deployment_mode"]
@@ -766,12 +776,6 @@ def _materialize_one(
                 raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc
             if not legal:
                 raise InfeasibleKVCapacity("no viable capacity at the selected timing release")
-        # The resolved perf-model version is part of the evaluated contract. Keep it
-        # on the candidate so downstream artifact generation cannot independently
-        # select a different backend version.
-        sample["backend_version"] = backend_version
-        sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
-        check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
         concurrency = config.workload.concurrency
         workload_payload = config.workload.model_dump(mode="json")
         if "traffic_load" in selection:
