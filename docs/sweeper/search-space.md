@@ -80,8 +80,8 @@ The following stay concrete:
 
 To search [agentic replay lanes](../replay/workloads.md#agentic-lanes), set
 `traffic.load.agentic_lanes` to `choices` or an integer range. Each candidate
-replays its own lane count. The candidate ledger records the count in
-`config.agentic_lanes`, and each saved prediction YAML contains the same integer.
+replays its own lane count. For candidates that reach replay, the ledger records
+the count in `config.agentic_lanes`. Each saved prediction YAML contains the same integer.
 
 <a id="presets-and-default-ranges"></a>
 

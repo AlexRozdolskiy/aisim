@@ -207,19 +207,44 @@ def test_search_space_preserves_normalized_role_estimator_controls_on_reload(rol
     assert restored.estimation_mode == "auto"
 
 
-@pytest.mark.parametrize("lanes,integer", [(1, False), (None, True)])
-def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
-    with pytest.raises(ValidationError, match="requires positive agentic_lanes and load_integer=True"):
-        Workload(
-            source_type="trace",
-            load_type="trace_timestamps",
-            trace_format="weka",
-            trace_path="trace.jsonl",
-            agentic_lanes=lanes,
-            load_search_field="agentic_lanes",
-            load_choices=[1, 2],
-            load_integer=integer,
-        )
+@pytest.mark.parametrize(
+    "updates,error",
+    [
+        ({"load_integer": False}, "requires positive agentic_lanes and load_integer=True"),
+        ({"agentic_lanes": None}, "requires positive agentic_lanes and load_integer=True"),
+        ({"load_choices": [0, 2]}, "requires positive integer domain values"),
+        ({"load_choices": [1.5, 2]}, "requires positive integer domain values"),
+        ({"load_choices": [True, 2]}, "requires positive integer domain values"),
+        ({"load_choices": None, "load_range": [0.5, 2]}, "requires positive integer domain values"),
+        ({"load_choices": None, "load_range": [1, 2.5]}, "requires positive integer domain values"),
+        ({"load_choices": None, "load_range": [2, 1]}, "load_range requires"),
+        ({"load_range": [1, 2]}, "requires exactly one of load_choices or load_range"),
+        ({"load_choices": None}, "requires exactly one of load_choices or load_range"),
+        (
+            {
+                "agentic_snapshot": {
+                    "seed": 0,
+                    "initial_selections": [{"source_play_id": "a", "t_star_ms": 0.0}],
+                    "corpus_cursor": 1,
+                }
+            },
+            "initial_selections requires a fixed agentic_lanes count",
+        ),
+    ],
+)
+def test_agentic_lane_search_validates_workload(updates, error):
+    workload = {
+        "source_type": "trace",
+        "load_type": "trace_timestamps",
+        "trace_format": "weka",
+        "trace_path": "trace.jsonl",
+        "agentic_lanes": 1,
+        "load_search_field": "agentic_lanes",
+        "load_choices": [1, 2],
+        "load_integer": True,
+    }
+    with pytest.raises(ValidationError, match=error):
+        Workload.model_validate(workload | updates)
 
 
 def test_min_gpus_requires_sla_and_rejects_pareto_use():
