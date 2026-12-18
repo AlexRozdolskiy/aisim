@@ -544,13 +544,24 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
+def _has_external_release(search_space, roles) -> bool:
+    """A worker can request a release even with no search-level version."""
+    return any(
+        (timing := search_space.external_operation_config(role)) is not None
+        and timing.get("backend_version") not in (None, "", "unknown")
+        for role in roles
+        if role not in search_space.afd_roles
+    )
+
+
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
     """Ordinary timing selects the roots/release before either pool is sized."""
-    if search_space.requested_backend_version(backend) not in (
-        "current",
-        "previous",
-        "next",
-    ):
+    requested = search_space.requested_backend_version(backend)
+    if requested is None:
+        roles = ("agg",) if role == "agg" else ("prefill", "decode")
+        if not _has_external_release(search_space, roles):
+            return False
+    elif requested not in ("current", "previous", "next"):
         return False
     if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
         return False
@@ -559,8 +570,9 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
         return False
     custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
     if role == "agg":
-        ordinary = not custom or search_space.external_operation_config(role) is not None
-        return ordinary and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
+        if search_space.external_operation_config(role) is not None:
+            return True
+        return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
     return any(
         other not in search_space.afd_roles
         and (
@@ -984,21 +996,13 @@ def _heterogeneous_disagg_configs(
     # A fixed peer has no release requirement. When ordinary external
     # timing already names the release, two unrelated catalog defaults
     # must not rule it out before the estimator can be resolved.
-    if backend_version is None:
-        literals = {
-            version
-            for role in role_hardware
-            if (timing := search_space.external_operation_config(role)) is not None
-            and isinstance(version := timing.get("backend_version"), str)
-            and version not in {"", "current", "previous", "next", "unknown"}
-        }
-        if len(literals) == 1:
-            backend_version = next(iter(literals))
-    # Shared roots resolve the version lazily in KV sizing, which fixed pools
-    # can bypass entirely. Distinct roots still require a common version.
-    if backend_version is None and (
-        role_hardware["prefill"] != role_hardware["decode"]
-        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+    if (
+        backend_version is None
+        and not _has_external_release(search_space, role_hardware)
+        and (
+            role_hardware["prefill"] != role_hardware["decode"]
+            or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        )
     ):
         role_versions = {
             role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))

@@ -933,3 +933,65 @@ def test_an_explicit_default_root_does_not_compose_the_default_before_pinned_sel
     compiled = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["timing_model"]["config"]
     materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
     assert compiled["systems_paths"] and all(Path(r).is_relative_to(materialized) for r in compiled["systems_paths"])
+
+
+_COMPOSE_OFFLINE = default_systems._compose
+
+
+@pytest.mark.parametrize("version", ["current", "1.0"])
+@pytest.mark.parametrize("paths", ["omitted", "token", "legacy", "legacy_empty"])
+def test_external_timing_selects_offline_dataset_before_default(replay_dataset, monkeypatch, paths, version):
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+
+    published, _, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_LOCAL" if paths == "omitted" else "AISIM_OP_LATENCY_LOCAL", str(published))
+
+    def no_default(*args, **kwargs):
+        pytest.fail("external timing must use the selected offline dataset")
+
+    if paths == "omitted":
+        monkeypatch.setattr(default_systems, "_compose", no_default)
+    else:
+        monkeypatch.setattr(default_systems, "_compose", _COMPOSE_OFFLINE)
+    timing = {
+        "model": config.model,
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "estimation_mode": "op_level",
+        "worker_type": "aggregated",
+        "kv_block_size": 64,
+        "estimator_config": {"correction": {"enabled": False}},
+    }
+    if paths == "token":
+        timing["systems_paths"] = ["default"]
+    if paths in ("legacy", "legacy_empty"):
+        timing["systems_path"] = "default"
+    if paths == "legacy_empty":
+        timing["systems_paths"] = []
+    sweep = SmartSearchConfig(
+        search_space={
+            "model_name": config.model,
+            "hardware_sku": "h200_sxm",
+            "backend": ["vllm"],
+            "backend_version": version,
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "context_length": 128,
+            "parallel_configs": [{"tp": 1, "replicas": 1}],
+            "agg_max_num_batched_tokens": [4],
+            "agg_max_num_seqs": [1],
+            "agg_num_gpu_blocks": 16,
+            "agg_block_size": 64,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": timing},
+        },
+        workload={"isl": 4, "osl": 1, "request_count": 1, "concurrency": 1},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(sweep)
+    assert result.counts.feasible == 1, [candidate.reason for candidate in result.candidates]
+    [selected] = result.selected_candidates
+    assert selected.metrics["completed_requests"] == 1
+    assert selected.config["backend_version"] == "1.0"

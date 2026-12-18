@@ -953,9 +953,12 @@ class SearchSpace(BaseModel):
             and model.get("provider") == "aic"
             and isinstance(config, dict)
             and state_snapshot_reference(config) is None
-            and config.get("estimation_mode") in (None, "op_level", "best_available")
         ):
-            return config
+            # Mirror Core's candidate_modes: auto starts with operations,
+            # and an explicit mode may still fall back to them.
+            mode = config.get("estimation_mode", config.get("forward_model"))
+            if mode in (None, "auto", "op_level") or config.get("fallback_policy") == "allow":
+                return config
         return None
 
     def systems_paths_for(self, role: str) -> list[str] | None:

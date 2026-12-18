@@ -8879,9 +8879,10 @@ def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
         assert deployment.prefill_engine_args["max_num_batched_tokens"] == 64
 
 
-@pytest.mark.parametrize("domain", ["fixed", "choices", "range"])
+@pytest.mark.parametrize("domain", ["fixed", "choices", "range", "outside_choices", "outside_range"])
 def test_measured_grouped_memory_domain(grouped_case, domain):
     from aisim.recommend import recommendation_to_sweeper
+    from aisim.sweeper.model_hw import NoViableParallelConfig
     from aisim.sweeper.search_space import enumerate_branches
 
     profile, root = grouped_case
@@ -8901,10 +8902,23 @@ def test_measured_grouped_memory_domain(grouped_case, domain):
     raw = _prediction(profile, root)
     worker = raw["engine"]["workers"]["aggregated"]
     worker["parallelism"] = {"preset": "default"}
-    fraction = {"fixed": 0.9, "choices": {"choices": [0.7, 0.9, 0.95]}, "range": {"range": {"min": 0.7, "max": 0.95}}}[
-        domain
-    ]
+    fraction = {
+        "fixed": 0.9,
+        "choices": {"choices": [0.7, 0.9, 0.95]},
+        "range": {"range": {"min": 0.7, "max": 0.95}},
+        "outside_choices": {"choices": [0.7, 0.95]},
+        "outside_range": {"range": {"min": 0.7, "max": 0.85}},
+    }[domain]
     worker["kv_cache"]["capacity"] = {"memory_fraction": fraction}
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 2}}
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
-    assert enumerate_branches(config)
+    if domain.startswith("outside"):
+        with pytest.raises(NoViableParallelConfig, match="runtime memory requires the exact recorded"):
+            enumerate_branches(config)
+        return
+    [branch] = enumerate_branches(config)
+    if domain == "fixed":
+        assert config.search_space.agg_gpu_memory_utilization == 0.9
+    else:
+        assert branch.knob_choices["agg_gpu_memory_utilization"] == [0.9]
+    assert "agg_gpu_memory_utilization" not in branch.float_ranges

@@ -400,18 +400,19 @@ class ForwardPassEstimatorResolver:
         for role in roles:
             system = _role_hardware_sku(sample, role)
             space = self._search_space
-            # Read the requested policy, rather than a snapshot's packed roots.
-            controls = space.role_estimator_controls.get(role, {})
-            roots = resolve_systems_paths(
-                space.systems_paths_for(role)
-                if sample.get(f"{role}_timing_model") is not None
-                else controls.get("systems_paths", space.systems_paths)
-            )
             spec = (resolved or {}).get(role)
             # Ordinary timing must agree on the root Core actually selected.
             # Fitted/snapshot timing can instead rely on hardware-only policy.
             if spec is not None and state_snapshot_reference(spec.config) is None and spec.performance_data_root:
                 roots = (spec.performance_data_root,)
+            else:
+                # Read the requested policy, rather than a snapshot's packed roots.
+                controls = space.role_estimator_controls.get(role, {})
+                roots = resolve_systems_paths(
+                    space.systems_paths_for(role)
+                    if sample.get(f"{role}_timing_model") is not None
+                    else controls.get("systems_paths", space.systems_paths)
+                )
             slots = get_version_slots(
                 system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"
             )
@@ -462,9 +463,28 @@ class ForwardPassEstimatorResolver:
                 if roots is not None:
                     config["systems_paths"] = roots
             try:
-                return ForwardPassPerfModelConfig(
-                    **RustForwardPassPerfModel.normalize_replay_config(config, "aggregated" if role == "agg" else role)
+                # Keep the SDK's default token until dataset selection. The
+                # native replay adapter expects only filesystem paths.
+                entries = config.get("systems_paths", ())
+                legacy = config.get("systems_path")
+                if isinstance(entries, (list, tuple)) and not entries and isinstance(legacy, str):
+                    entries = [legacy]
+                named_roots = None
+                if isinstance(entries, (list, tuple)) and any(
+                    isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries
+                ):
+                    named_roots = request_systems_paths(
+                        entries, require_directories=state_snapshot_reference(config) is None
+                    )
+                    config.pop("systems_paths", None)
+                    if isinstance(legacy, str):
+                        config.pop("systems_path")
+                normalized = RustForwardPassPerfModel.normalize_replay_config(
+                    config, "aggregated" if role == "agg" else role
                 )
+                if named_roots is not None:
+                    normalized["systems_paths"] = named_roots
+                return ForwardPassPerfModelConfig(**normalized)
             except (TypeError, ValueError) as exc:
                 raise ForwardPassEstimatorResolutionError(f"invalid {role} external AIC timing config: {exc}") from exc
         return self._request(sample, role)

@@ -6557,9 +6557,16 @@ def _replay_roots(tmp_path, synthetic_alias_data):
     return [str(first), str(synthetic_alias_data)]
 
 
+def _operation_controls(mode):
+    if mode == "fpm_interpolation":
+        return {"estimation_mode": mode, "fallback_policy": "allow"}
+    return {"estimation_mode": mode}
+
+
+@pytest.mark.parametrize("mode", ["op_level", "auto", "fpm_interpolation"])
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 @pytest.mark.parametrize("snapshot_peer", [False, True])
-def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data, role, snapshot_peer):
+def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data, role, snapshot_peer, mode):
     from aisim.sweeper.search import Sweeper
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
@@ -6581,31 +6588,38 @@ def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data
         timing["systems_paths"] = [roots[1]]
         overrides[f"{peer}_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
 
-    def run(inherit):
-        model = _external_op_config(roots, worker_type=role, backend_version="previous")
+    def run(inherit, *, first_only=False):
+        version = "0.32.0" if first_only else "previous"
+        model = _external_op_config(
+            roots[:1] if first_only else roots, worker_type=role, backend_version=version, **_operation_controls(mode)
+        )
         if inherit:
             model.pop("backend_version")
-        config = _external_sdk_search(model, role=role, systems_paths=roots, backend_version="previous", **overrides)
+        config = _external_sdk_search(model, role=role, systems_paths=roots, backend_version=version, **overrides)
         result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
         assert result.counts.feasible == 1, [c.reason for c in result.candidates]
         [candidate] = result.selected_candidates
         assert candidate.metrics["completed_requests"] == 8
-        spec = candidate.config.get("forward_pass_estimators", {}).get(role)
-        if spec:
-            assert spec["config"]["systems_paths"] == [roots[1]]
+        spec = candidate.config["forward_pass_estimators"][role]
+        assert spec["config"]["systems_paths"] == [roots[0] if first_only else roots[1]]
         return candidate.metrics["mean_ttft_ms" if role == "prefill" else "mean_tpot_ms"]
 
     control = run(False)
     assert run(True) == pytest.approx(control)
+    assert run(False, first_only=True) > control
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 @pytest.mark.parametrize("blocks", [None, 1024])
-def test_external_worker_explicit_release_precedes_defaults(tmp_path, synthetic_alias_data, role, blocks):
+@pytest.mark.parametrize(
+    ("mode", "pin"),
+    [("op_level", "0.32.0"), ("op_level", "previous"), ("auto", "0.32.0"), ("fpm_interpolation", "0.32.0")],
+)
+def test_external_worker_explicit_release_precedes_defaults(tmp_path, synthetic_alias_data, role, blocks, mode, pin):
     from aisim.sweeper.search import Sweeper
 
     first, second = _replay_roots(tmp_path, synthetic_alias_data)
-    timing = _external_op_config([second], worker_type=role, backend_version="0.32.0")
+    timing = _external_op_config([second], worker_type=role, backend_version=pin, **_operation_controls(mode))
     for requested in ("0.32.0", None):
         config = _external_sdk_search(
             timing, role=role, systems_paths=[first], backend_version=requested, **{f"{role}_num_gpu_blocks": blocks}
@@ -6617,7 +6631,8 @@ def test_external_worker_explicit_release_precedes_defaults(tmp_path, synthetic_
 
 @pytest.mark.parametrize("release", ["0.26.0", "0.32.0"])
 @pytest.mark.parametrize("leading", [True, False])
-def test_aggregate_external_current_uses_measured_root(tmp_path, synthetic_gemma_alias_data, release, leading):
+@pytest.mark.parametrize("mode", ["op_level", "auto", "fpm_interpolation"])
+def test_aggregate_external_current_uses_measured_root(tmp_path, synthetic_gemma_alias_data, release, leading, mode):
     from aisim.sweeper.model_hw import NoViableParallelConfig
     from aisim.sweeper.search import Sweeper
 
@@ -6635,7 +6650,9 @@ def test_aggregate_external_current_uses_measured_root(tmp_path, synthetic_gemma
     raw["optimizer"].update(max_trials=1, seed=42)
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
     roots = [str(hardware), ordinary] if leading else [ordinary]
-    timing = _external_op_config(roots, model=config.search_space.model_name, worker_type="aggregated")
+    timing = _external_op_config(
+        roots, model=config.search_space.model_name, worker_type="aggregated", **_operation_controls(mode)
+    )
     fields = config.search_space.model_dump()
     fields["agg_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
     config.search_space = SearchSpace.model_validate(fields)
@@ -6649,3 +6666,37 @@ def test_aggregate_external_current_uses_measured_root(tmp_path, synthetic_gemma
     else:
         assert result.counts.feasible == 1, [c.reason for c in result.candidates]
         assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("pin", ["next", "0.32.0"])
+@pytest.mark.parametrize("requested", [None, "0.32.0"])
+def test_single_root_external_aggregate_honors_timing_release(tmp_path, synthetic_gemma_alias_data, pin, requested):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search import Sweeper
+
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    external = tmp_path / "external"
+    external.mkdir()
+    root = _ordinary_policy(external, "0.26.0")
+    engine = raw["engine"]
+    worker = engine["workers"]["decode"]
+    worker["timing"] = {}
+    worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.03002}}
+    engine.update(mode="aggregated", systems_paths=[ordinary], workers={"aggregated": worker})
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    timing = _external_op_config(
+        [root], model=config.search_space.model_name, worker_type="aggregated", backend_version=pin
+    )
+    fields = config.search_space.model_dump()
+    fields["backend_version"] = requested
+    fields["agg_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+    config.search_space = SearchSpace.model_validate(fields)
+    try:
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    except NoViableParallelConfig:
+        return
+    assert result.counts.infeasible == 1, [
+        (c.config.get("backend_version"), c.config.get("agg_kv_capacity_tokens"), c.metrics["completed_requests"])
+        for c in result.selected_candidates
+    ]
