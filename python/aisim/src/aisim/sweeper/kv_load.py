@@ -145,6 +145,13 @@ def _role_capacity_tokens(
                     raise ValueError(f"{role} external AIC timing config must be a mapping")
             else:
                 resolved = {}
+        from ..capacity import _recorded_kv_blocks
+
+        # Replay prefers a fitted identity's recorded per-rank capacity over
+        # GPU-memory estimates. Price the same whole blocks before scaling.
+        recorded = _recorded_kv_blocks(resolved, {"block_size": block_size})
+        if recorded is not None:
+            return recorded * block_size * config.shape.dp * config.replicas
         paths = _load_roots(sample, role, resolved)
         version = resolved.get("backend_version") or backend_version
         if version in ("current", "previous", "next") and state_snapshot_reference(resolved) is not None:

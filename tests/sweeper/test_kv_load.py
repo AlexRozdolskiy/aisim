@@ -145,6 +145,35 @@ def _sample(mode: str) -> dict:
     return sample
 
 
+@pytest.mark.parametrize("source", ["resolved", "external"])
+@pytest.mark.parametrize("mode", ["fpm_regression", "fpm_learned"])
+def test_recorded_capacity_matches_explicit_blocks_across_ranks_and_replicas(source, mode):
+    sample = _sample("agg")
+    config = {"estimation_mode": mode, "backend": "vllm", "deployment_limits": {"max_kv_tokens": 16391}}
+    if source == "resolved":
+        sample["forward_pass_estimators"] = {"agg": {"config": config}}
+    else:
+        sample["agg_timing_model"] = {"type": "external", "provider": "aic", "config": config}
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), replicas=3)
+
+    def resolve():
+        return resolve_kv_load(
+            sample,
+            workload=Workload(isl=128, osl=16, kv_load_ratio=0.5, request_count=8),
+            parallel_config=parallel,
+            ratio=0.5,
+            backend_version="0.32.0",
+        )
+
+    automatic = resolve()
+    sample["agg_num_gpu_blocks"] = 16391 // 64
+    explicit = resolve()
+    assert automatic == explicit
+    assert automatic.role_capacity_tokens == {"agg": 16384 * 2 * 3}
+    assert automatic.concurrency_capacity == (16384 * 2 * 3) // 136
+    assert automatic.concurrency == automatic.concurrency_capacity // 2
+
+
 def test_agg_capacity_scales_by_attention_dp_and_replicas(monkeypatch):
     shape = ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2)
     config = ReplicaParallelConfig(shape=shape, replicas=3)

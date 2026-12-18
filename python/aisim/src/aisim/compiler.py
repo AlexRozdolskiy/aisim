@@ -1953,6 +1953,16 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         selected = diagnostics["provenance"]["config"]["backend_version"]
+        if selected in {"current", "previous", "next"}:
+            # A frozen forest can retain the request's alias. Resolve it on
+            # that worker before a memory-only peer consumes the release.
+            selected = resolve_hardware_version_alias(
+                selected,
+                system=ordinary.hardware or engine.hardware,
+                backend=engine.backend,
+                roots=ordinary.timing.systems_paths or engine.systems_paths,
+                role=ordinary_role,
+            )
         if selected != UNKNOWN_IDENTITY:
             return selected
     geometry_roles = dict(fitted)

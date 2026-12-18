@@ -173,6 +173,13 @@ def _engine_args_payload(
         payload.pop(memory_fraction_field, None)
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
+        timing = payload["timing_model"]
+        if timing.get("type") == "external" and timing.get("provider") == "aic":
+            config = timing["config"]
+            if not config.get("systems_paths") and not config.get("systems_path") and payload.get("systems_path"):
+                # Empty snapshot roots inherit the deployment's explicit roots.
+                # Keep them for alias validation after the flat args are stripped.
+                payload["timing_model"] = {**timing, "config": {**config, "systems_paths": payload["systems_path"]}}
         if sample.get(f"{role}_num_gpu_blocks") is None:
             # Use the estimator selected for this deployment, even when the
             # serialized sample carries a different or absent estimator map.
@@ -209,6 +216,9 @@ def _engine_args_payload(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+    timing = payload.get("timing_model") or {}
+    if timing.get("type") == "external" and timing.get("provider") == "aic":
+        config = timing["config"]
         if config.get("system") == "unknown" and config.get("backend_version") in {"current", "previous", "next"}:
             # Preserve deployed hardware separately from snapshot identity.
             payload["aic_system"] = _role_hardware_sku(sample, role)

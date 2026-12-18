@@ -951,7 +951,7 @@ class SearchSpace(BaseModel):
             model = getattr(self, f"{role}_timing_model") or {}
             if model.get("type") == "external" and model.get("provider") == "aic":
                 timing = model["config"]
-                if timing.get("systems_paths") is not None:
+                if timing.get("systems_paths"):
                     return timing["systems_paths"]
                 if timing.get("systems_path"):
                     return [timing["systems_path"]]

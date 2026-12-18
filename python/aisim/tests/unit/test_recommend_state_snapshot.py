@@ -4434,6 +4434,35 @@ def test_frozen_peer_resolves_alias_before_capacity_filter(tmp_path, synthetic_g
 
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("frozen_role", ["prefill", "decode"])
+def test_predict_frozen_alias_sizes_companion_at_frozen_release(
+    tmp_path, synthetic_gemma_alias_data, timing, frozen_role
+):
+    raw, _, frozen_root = _ordinary_companion_request(tmp_path, timing)
+    workers = raw["engine"]["workers"]
+    for worker in workers.values():
+        worker["parallelism"].pop("preset", None)
+    workers["decode"]["timing"].update(_frozen_role_controls(tmp_path, "decode"))
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    if frozen_role == "prefill":
+        workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
+        workers["prefill"]["timing"] = {
+            **_frozen_role_controls(tmp_path, "prefill"),
+            "systems_paths": [frozen_root],
+        }
+    companion = "decode" if frozen_role == "prefill" else "prefill"
+    for version in ("0.32.0", "current"):
+        raw["engine"]["backend_version"] = version
+        prediction = CorePredictionConfig.model_validate({"engine": raw["engine"], "traffic": raw["traffic"]})
+        deployment = prediction_to_replay_spec(prediction).backend_deployment
+        assert deployment.backend_version == "0.32.0"
+        # At 0.32.0, 19 whole blocks hold 304 tokens: the 384-token prompt
+        # cannot fit. Resolving current on the companion's 0.26 policy admits it.
+        assert getattr(deployment, f"{companion}_engine_args")["num_gpu_blocks"] == 19
+        assert _replay(prediction).metrics["completed_requests"] == 0
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 def test_mixed_fixed_aggregate_exports_capacity_directory(tmp_path, monkeypatch, synthetic_alias_data, timing):
     raw, _ = _mixed_fixed_aggregate_request(tmp_path, timing)
     engine = raw["engine"]
@@ -5200,6 +5229,7 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
         ("0.32.0", {"backend_version": "current"}, {"backend_version": "0.32.0"}, True, True, False),
         ("0.32.0", {"backend_version": "current"}, {"backend_version": "0.32.0"}, False, True, False),
         ("current", {"backend_version": "0.32.0"}, {"backend_version": "current"}, False, True, True),
+        ("current", {"backend_version": "0.32.0"}, {"backend_version": "current"}, True, True, True),
         ("current", {}, {"backend_version": "current"}, False, False, True),
     ],
 )
@@ -5297,6 +5327,12 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     assert candidate.metrics["completed_requests"] == 8
     assert getattr(config.search_space, f"{role}_timing_model")["config"]["backend_version"] == saved
     assert set(versions) == {"0.32.0"}
+    if kv_load:
+        assert candidate.config[f"{role}_kv_capacity_tokens"] == 1024 * _BLOCK
+        if role == "decode":
+            assert candidate.config["kv_load_capacity_tokens"] == 16384
+            assert candidate.config["kv_load_concurrency_capacity"] == 16384 // (128 + 16 // 2)
+            assert candidate.config["concurrency"] == 1
     if unlisted_release:
         from aisim_core.sdk.perf_database import UnlistedQueryVersionError
 
@@ -5325,6 +5361,71 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
         (Path(policy) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0}}\n")
         with pytest.raises(ValueError, match=f"current.*0.30.0.*{role}.*0.32.0"):
             enumerate_branches(config)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    ("saved", "snapshot_system", "roots_mode"),
+    [
+        ("0.32.0", _SYSTEM, "empty"),
+        ("current", _SYSTEM, "empty"),
+        ("current", "unknown", "explicit"),
+    ],
+)
+def test_external_snapshot_replays_with_deployed_roots_and_hardware(
+    tmp_path, synthetic_alias_data, monkeypatch, role, saved, snapshot_system, roots_mode
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    fitted = _planner(
+        role,
+        kinds=(role,),
+        system=snapshot_system,
+        backend_version=saved,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        # Exercise whole-block rounding in both replay and load resolution.
+        deployment_limits={**_LIMITS, "max_kv_tokens": 16391},
+        synthetic_observations=True,
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, role, include_perf_db=False))
+    timing["systems_paths"] = [] if roots_mode == "empty" else [str(synthetic_alias_data)]
+    companion = "decode" if role == "prefill" else "prefill"
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "0.32.0",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": [str(synthetic_alias_data)],
+            f"{role}_timing_model": {"type": "external", "provider": "aic", "config": timing},
+            f"{companion}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            **({f"{role}_num_gpu_blocks": 1024} if snapshot_system == "unknown" else {}),
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "kv_load_ratio": 0.001},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    assert len(enumerate_branches(config)) == 1
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config[f"{role}_kv_capacity_tokens"] == 16384
+    if role == "decode":
+        assert candidate.config["concurrency"] == 1
+    # Physical deployment context must not rewrite the snapshot identity.
+    assert getattr(config.search_space, f"{role}_timing_model")["config"]["system"] == snapshot_system
+    assert getattr(config.search_space, f"{role}_timing_model")["config"]["backend_version"] == saved
 
 
 def test_saved_alias_and_literal_share_host_cache_layout(tmp_path, synthetic_alias_data):
