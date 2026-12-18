@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import json
+import os
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +16,7 @@ from aisim import resources
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
 from aisim.config.common import ResourceConfig
+from aisim.resource_scheduler import evaluate_waves
 from aisim.resources import (
     GB,
     MIB,
@@ -433,7 +437,7 @@ def test_profile_wave_admission_partitions_headroom(tmp_path, monkeypatch, input
         )
 
 
-def test_weka_budget_limited_scans_are_not_cached(tmp_path, weka_parses):
+def test_weka_caches_complete_scans_even_if_replay_exceeds_budget(tmp_path, weka_parses):
     workload = _workload(_write_trace(tmp_path, _play([_request(output_length=10**8)])))
     early = estimate_workload(workload, stack="engine", inspection_budget_bytes=1)
     assert early.lower_bound_bytes == 0
@@ -442,7 +446,7 @@ def test_weka_budget_limited_scans_are_not_cached(tmp_path, weka_parses):
     assert limited.estimated_peak_bytes > GB
     assert len(weka_parses) == 1
     assert estimate_workload(workload, stack="engine") == limited
-    assert len(weka_parses) == 2
+    assert len(weka_parses) == 1
 
 
 def test_weka_cache_invalidates_changed_files_and_rejects_malformed_tails(tmp_path, weka_parses):
@@ -482,16 +486,95 @@ def test_weka_source_changed_during_inspection_is_not_cached(tmp_path, monkeypat
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize(
-    "options", [{"agentic_lanes": 2}, {"agentic_snapshot": {}}, {"agentic_warmup": True}, {"trace_block_size": 128}]
-)
-def test_weka_cache_keys_cover_allocation_configuration(tmp_path, weka_parses, options):
+def test_worker_scans_weka_once_across_candidate_lane_counts(tmp_path, monkeypatch, weka_parses):
+    path = _write_trace(tmp_path, _play())
+    host = HostResources(8 * GB, 4 * GB, 4)
+    monkeypatch.setattr(resources, "discover_host", lambda: host)
+    completed = []
+    policy = ResourceConfig(available_memory_fraction=1, reserve_memory_gb=0, reserve_memory_fraction=0)
+    runner = resources.GuardedRunner(SimpleNamespace(run=completed.append), "engine", policy, None)
+    # Exceed the cache size with distinct estimates in the same worker.
+    candidates = [
+        SimpleNamespace(
+            workload=_workload(path, agentic_lanes=lanes, agentic_snapshot={}, agentic_warmup=True), concurrency=None
+        )
+        for lanes in range(1, resources._TRACE_SCAN_CACHE_SIZE + 3)
+    ]
+    for spec in candidates:
+        runner.run(spec)
+    assert completed == candidates
+    # With one play, each additional lane adds a copy of its data and warmup allowance.
+    one = _peak(candidates[0].workload)
+    two = _peak(candidates[1].workload)
+    assert two - one == 32 * (1 + 1) + 32768 + 16 * 64 + 32768 * (1 + 10)
+    host = HostResources(8 * GB, resources.COORDINATOR_RESERVE_BYTES + two, 4)
+    runner.run(candidates[1])
+    with pytest.raises(ResourceLimitError):
+        runner.run(candidates[-1])
+    assert completed == [*candidates, candidates[1]]
+    assert len(weka_parses) == 1
+
+
+def _new_weka_test_runner(_worker_id):
+    return SimpleNamespace(run=lambda spec: None)
+
+
+def _init_weka_test_worker(factory):
+    global _weka_test_runner
+    _weka_test_runner = factory.create(0)
+
+
+def _evaluate_weka_test_candidate(spec):
+    if spec.change_trace:
+        with Path(spec.workload["trace_path"]).open("a") as stream:
+            stream.write(json.dumps(_play(play_id="added-after-admission")) + "\n")
+    with patch.object(resources.ijson, "parse", wraps=resources.ijson.parse) as parse:
+        _weka_test_runner.run(spec)
+    return os.getpid(), parse.call_count
+
+
+def test_new_wave_workers_reuse_coordinator_scan_until_trace_changes(tmp_path, weka_parses):
+    path = _write_trace(tmp_path, _play())
+    specs = [
+        SimpleNamespace(workload=_workload(path, agentic_lanes=lanes), concurrency=None, change_trace=lanes == 3)
+        for lanes in (1, 2, 3)
+    ]
+    policy = ResourceConfig(available_memory_fraction=1, reserve_memory_gb=0, reserve_memory_fraction=0, cpu_limit=1)
+    factory = resources.GuardedRunnerFactory(SimpleNamespace(create=_new_weka_test_runner), "engine", policy)
+    results = dict(
+        evaluate_waves(
+            specs,
+            factory=factory,
+            initializer=_init_weka_test_worker,
+            evaluate=_evaluate_weka_test_candidate,
+            workers=1,
+            timeout=20,
+        )
+    )
+    assert all(isinstance(result, tuple) for result in results.values()), results
+    assert len({pid for pid, _ in results.values()}) == len(specs)
+    assert [results[i][1] for i in range(len(specs))] == [0, 0, 1]
+    assert len(weka_parses) == 1
+
+
+@pytest.mark.parametrize("options", [{"agentic_lanes": 2}, {"agentic_snapshot": {}}, {"agentic_warmup": True}])
+def test_weka_cached_counters_match_cold_estimates(tmp_path, weka_parses, options):
     path = _write_trace(tmp_path, _play())
     estimate_workload(_workload(path), stack="engine")
     workload = _workload(path, **options)
-    actual = estimate_workload(workload, stack="engine")
-    expected = resources._inspect_weka_trace(workload, inspection_budget_bytes=None)
-    assert actual == expected
+    cached = estimate_workload(workload, stack="engine")
+    assert len(weka_parses) == 1
+    resources._clear_trace_scan_cache()
+    assert estimate_workload(workload, stack="engine") == cached
+
+
+def test_weka_cache_checks_configured_block_size(tmp_path, weka_parses):
+    path = _write_trace(tmp_path, _play())
+    expected = estimate_workload(_workload(path, trace_block_size=64), stack="engine")
+    mismatch = _workload(path, trace_block_size=128)
+    for _ in range(2):
+        assert "does not match configured block size" in estimate_workload(mismatch, stack="engine").reason
+    assert estimate_workload(_workload(path, trace_block_size=64), stack="engine") == expected
     assert len(weka_parses) == 3
 
 

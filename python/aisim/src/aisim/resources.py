@@ -362,15 +362,23 @@ def _weka_active_inputs(intervals: list[tuple[float, float, int, int | None]]) -
     return min(total, peak)
 
 
-def _inspect_weka_trace(workload: Mapping[str, Any], *, inspection_budget_bytes: int | None) -> ResourceEstimate:
-    """Account for the native Weka import and replay phases, without token arrays.
+@dataclass(frozen=True)
+class _WekaCorpus:
+    plays: int
+    records: int
+    hashes: int
+    outputs: int
+    active_inputs: int
+    import_peak: int
 
-    These are planning allowances, not a hard RSS guarantee. Import materializes
-    one play at a time before building the cached corpus graph. Replay retains
-    compact hashes and planned outputs; full prompts exist for active requests.
-    See docs/reference/local-resources.md for the consumer contracts and calibration.
-    """
-    baseline = 256 * MIB
+
+_WEKA_BASELINE_BYTES = 256 * MIB
+
+
+def _scan_weka_corpus(
+    workload: Mapping[str, Any], *, inspection_budget_bytes: int | None
+) -> _WekaCorpus | ResourceEstimate:
+    """Inspect Weka metadata without retaining token arrays or candidate settings."""
     buffer_size = 64 * 1024
     unqualified = lambda reason: ResourceEstimate("weka-unqualified-v1", None, 0, 0, None, reason)
     expected_block_size = workload.get("trace_block_size")
@@ -389,7 +397,7 @@ def _inspect_weka_trace(workload: Mapping[str, Any], *, inspection_budget_bytes:
                 # ijson streams arrays, but a single string scalar can still
                 # expand while decoding. Bound that inspection before parsing;
                 # the native per-play storage estimate is computed separately.
-                inspection_peak = baseline + 4 * path.stat().st_size
+                inspection_peak = _WEKA_BASELINE_BYTES + 4 * path.stat().st_size
                 if inspection_budget_bytes is not None and inspection_peak > inspection_budget_bytes:
                     return ResourceEstimate(
                         "weka-materialized-v1",
@@ -503,30 +511,37 @@ def _inspect_weka_trace(workload: Mapping[str, Any], *, inspection_budget_bytes:
         return unqualified(f"cannot inspect Weka metadata: {exc}")
     if not plays:
         return unqualified("Weka metadata contains no recognized plays")
+    return _WekaCorpus(plays, records, hashes, outputs, active_inputs, import_peak)
 
+
+def _weka_replay_estimate(corpus: _WekaCorpus, workload: Mapping[str, Any]) -> ResourceEstimate:
+    """Account for candidate replay allocations and the per-play import peak.
+
+    See docs/reference/local-resources.md for the consumer contracts and calibration.
+    """
     lanes = int(workload.get("agentic_lanes") or 1)
     snapshot = workload.get("agentic_snapshot") is not None
     # Finite ordinary lanes partition plays. Initial snapshots cycle through
     # source plays, so each corpus play is copied at most ceil(lanes / plays).
-    copies = (lanes + plays - 1) // plays if snapshot else 1
-    replay = copies * (32 * hashes + 32 * outputs + 32768 * records + 16 * active_inputs)
+    copies = (lanes + corpus.plays - 1) // corpus.plays if snapshot else 1
+    replay = copies * (32 * corpus.hashes + 32 * corpus.outputs + 32768 * corpus.records + 16 * corpus.active_inputs)
     if snapshot:
         # Immutable snapshot context owns the graph, whose hash IDs are play-local
         # u32 ranks, and the output plans.
-        replay += 4 * hashes + 4 * outputs + 2048 * records
+        replay += 4 * corpus.hashes + 4 * corpus.outputs + 2048 * corpus.records
     if workload.get("agentic_warmup"):
         # Preparation and profile token payloads do not overlap across the
         # quiescent barrier; retain their extra evidence/identity allowance.
-        replay += 32768 * (copies * records + 10 * lanes)
+        replay += 32768 * (copies * corpus.records + 10 * lanes)
     # The complete graph and output plans are materialized even when a snapshot
     # skips history. Recorded overlap is only an upper allowance for active
     # inputs, not an unavoidable allocation or an admission lower bound.
-    lower = max(8 * hashes, 4 * outputs)
-    peak = max(lower, baseline + max(import_peak, replay))
+    lower = max(8 * corpus.hashes, 4 * corpus.outputs)
+    peak = max(lower, _WEKA_BASELINE_BYTES + max(corpus.import_peak, replay))
     return ResourceEstimate(
         "weka-materialized-v1",
         None,
-        4 * active_inputs,
+        4 * corpus.active_inputs,
         lower,
         peak,
         "Weka per-play import and native replay estimate; normalized hashes, planned outputs and active prompts; "
@@ -538,13 +553,7 @@ def _weka_scan_key(workload: Mapping[str, Any]) -> tuple[Any, ...] | None:
     files = _trace_files(workload, "weka")
     if files is None:
         return None
-    return (
-        workload.get("trace_block_size"),
-        int(workload.get("agentic_lanes") or 1),
-        workload.get("agentic_snapshot") is not None,
-        bool(workload.get("agentic_warmup")),
-        _trace_scan_identity(files),
-    )
+    return workload.get("trace_block_size"), _trace_scan_identity(files)
 
 
 def _profile_estimate(lower_bound_bytes: int) -> ResourceEstimate:
@@ -560,31 +569,28 @@ def _profile_estimate(lower_bound_bytes: int) -> ResourceEstimate:
 
 
 def _estimate_weka_trace(workload: Mapping[str, Any], *, inspection_budget_bytes: int | None) -> ResourceEstimate:
-    """Reuse completed inspection while applying profile admission to current headroom."""
+    """Reuse corpus counters and estimate each candidate against current headroom."""
     unqualified = lambda reason: ResourceEstimate("weka-unqualified-v1", None, 0, 0, None, reason)
     try:
         key = _weka_scan_key(workload)
         if key is None:
             return unqualified("trace symlinks have no stable resource identity")
         with _TRACE_SCAN_CACHE_LOCK:
-            estimate = _WEKA_SCAN_CACHE.get(key)
-            if estimate is not None:
+            corpus = _WEKA_SCAN_CACHE.get(key)
+            if corpus is not None:
                 _WEKA_SCAN_CACHE.move_to_end(key)
-        if estimate is None:
-            estimate = _inspect_weka_trace(workload, inspection_budget_bytes=inspection_budget_bytes)
-        if _weka_scan_key(workload) != key:
-            return unqualified("Weka source changed during metadata inspection")
-        # Empty, invalid and inspection-limited scans have no complete allocation bound.
-        if estimate.allocation_model != "weka-materialized-v1" or not estimate.lower_bound_bytes:
-            return estimate
-        peak, lower = estimate.estimated_peak_bytes, estimate.lower_bound_bytes
-        if inspection_budget_bytes is None or peak <= inspection_budget_bytes:
-            with _TRACE_SCAN_CACHE_LOCK:
-                _WEKA_SCAN_CACHE[key] = estimate
-                while len(_WEKA_SCAN_CACHE) > _TRACE_SCAN_CACHE_SIZE:
-                    _WEKA_SCAN_CACHE.popitem(last=False)
+        if corpus is None:
+            corpus = _scan_weka_corpus(workload, inspection_budget_bytes=inspection_budget_bytes)
+            if _weka_scan_key(workload) != key:
+                return unqualified("Weka source changed during metadata inspection")
+            if isinstance(corpus, ResourceEstimate):
+                return corpus
+            # Only complete scans enter the cache, even if the candidate exceeds its budget.
+            _cache_weka_corpora({key: corpus})
+        estimate = _weka_replay_estimate(corpus, workload)
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         return unqualified(f"cannot inspect Weka metadata: {exc}")
+    peak, lower = estimate.estimated_peak_bytes, estimate.lower_bound_bytes
     if workload.get("agentic_profile") is not None:
         if inspection_budget_bytes is not None and peak > inspection_budget_bytes:
             return ResourceEstimate(
@@ -901,7 +907,7 @@ def _trace_scan_identity(files: list[Path]) -> tuple[Any, ...]:
 
 _TRACE_SCAN_CACHE_SIZE = 16
 _TRACE_SCAN_CACHE: OrderedDict[tuple[Any, ...], _TraceCounters] = OrderedDict()
-_WEKA_SCAN_CACHE: OrderedDict[tuple[Any, ...], ResourceEstimate] = OrderedDict()
+_WEKA_SCAN_CACHE: OrderedDict[tuple[Any, ...], _WekaCorpus] = OrderedDict()
 _TRACE_SCAN_CACHE_LOCK = threading.Lock()
 
 
@@ -909,6 +915,13 @@ def _clear_trace_scan_cache() -> None:
     with _TRACE_SCAN_CACHE_LOCK:
         _TRACE_SCAN_CACHE.clear()
         _WEKA_SCAN_CACHE.clear()
+
+
+def _cache_weka_corpora(corpora: Mapping[tuple[Any, ...], _WekaCorpus]) -> None:
+    with _TRACE_SCAN_CACHE_LOCK:
+        _WEKA_SCAN_CACHE.update(corpora)
+        while len(_WEKA_SCAN_CACHE) > _TRACE_SCAN_CACHE_SIZE:
+            _WEKA_SCAN_CACHE.popitem(last=False)
 
 
 def _estimate_finite_trace(
@@ -1286,6 +1299,31 @@ class GuardedRunnerFactory:
 
     def create(self, worker_id):
         return GuardedRunner(self.factory.create(worker_id), self.stack, self.policy, self.factory)
+
+    def _worker_weka_corpora(self, specs):
+        """Return cached corpus counters for the trace sources in this admitted wave."""
+        if self.stack != "engine" or callable(getattr(self.factory, "estimate_host_resources", None)):
+            return {}
+        keys = set()
+        sources = set()
+        for spec in specs:
+            workload = spec.workload
+            if workload.get("trace_format") != "weka":
+                continue
+            paths = workload.get("trace_paths") or ([workload["trace_path"]] if workload.get("trace_path") else [])
+            if not paths:
+                continue
+            try:
+                source = workload.get("trace_block_size"), tuple(paths)
+                if source not in sources:
+                    sources.add(source)
+                    if (key := _weka_scan_key(workload)) is not None:
+                        keys.add(key)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                # If the source changed after admission, the worker guards it normally.
+                continue
+        with _TRACE_SCAN_CACHE_LOCK:
+            return {key: _WEKA_SCAN_CACHE[key] for key in keys if key in _WEKA_SCAN_CACHE}
 
     def wave_reuse_key(self, specs):
         """Return a key for compatible waves, or None to release workers after each wave."""

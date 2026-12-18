@@ -370,12 +370,14 @@ Play summaries such as `totals`, `tool_tokens`, and `system_tokens` do not
 represent additional replayed requests. Its qualified peak can admit parallel
 simulations when their combined estimates fit the live memory budget.
 
-Native Weka admission reuses completed corpus estimates through a process-local
-cache of at most 16 entries. Keys include file identities and fields that affect
-allocation. The estimator compares source identities before and after inspection,
-and excludes changed, invalid, empty, and budget-limited scans. Each admission
-still applies current memory headroom and profile limits. This cache does not
-retain native graphs.
+Native Weka admission keeps corpus counters in a process-local cache of at most
+16 entries. The key uses the trace file identities and the configured block size.
+The estimator checks the file identities before and after a scan. It caches only
+complete scans of valid, unchanged traces. Each admission computes the replay
+estimate for its lane count, snapshot, and warmup, then applies live headroom and
+profile limits. New wave workers receive the coordinator's completed counters
+for their traces and check the file identities before reuse. The native graph
+cache is separate.
 
 The planning peak is the 256 MiB process allowance plus the larger of these phases:
 

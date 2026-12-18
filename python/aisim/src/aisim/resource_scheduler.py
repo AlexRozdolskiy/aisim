@@ -17,7 +17,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .resources import ResourceLimitError, _SerialAdmissionRequired, profile_worker_pressure
+from .resources import (
+    GuardedRunnerFactory,
+    ResourceLimitError,
+    _cache_weka_corpora,
+    _SerialAdmissionRequired,
+    profile_worker_pressure,
+)
 from .supervision import checkpoint, close_pool, mark_execution_ready, terminate_pool
 
 try:
@@ -33,7 +39,9 @@ class InterruptedEvaluation:
     metadata: dict[str, Any]
 
 
-def _initialize(factory, initializer, ready_directory):
+def _initialize(factory, initializer, ready_directory, weka_corpora):
+    if weka_corpora:
+        _cache_weka_corpora(weka_corpora)
     initializer(factory)
     Path(ready_directory, str(os.getpid())).touch()
 
@@ -66,17 +74,18 @@ class WavePool:
         self.key = None
         self.width = 0
 
-    def start(self, key, size, factory, initializer):
+    def start(self, key, candidates, factory, initializer):
         if self.executor is None:
+            weka_corpora = factory._worker_weka_corpora(candidates) if isinstance(factory, GuardedRunnerFactory) else {}
             self.ready = tempfile.TemporaryDirectory(prefix="aisim-wave-")
             self.executor = ProcessPoolExecutor(
-                max_workers=size,
+                max_workers=len(candidates),
                 mp_context=mp.get_context("spawn"),
                 initializer=_initialize,
-                initargs=(factory, initializer, self.ready.name),
+                initargs=(factory, initializer, self.ready.name, weka_corpora),
             )
             self.key = key
-            self.width = size
+            self.width = len(candidates)
         return self.executor
 
     def close(self, *, interrupted=False):
@@ -147,7 +156,7 @@ def evaluate_waves(specs, *, factory, initializer, evaluate, workers: int, timeo
         retained = state.executor is not None
         retry_cold = []
         try:
-            pool = state.start(key, len(wave), factory, initializer)
+            pool = state.start(key, candidates, factory, initializer)
             measured = partial(_measured, evaluate)
             for offset, index in enumerate(wave):
                 try:
