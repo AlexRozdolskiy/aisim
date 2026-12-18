@@ -814,6 +814,17 @@ def _afd_timing(engine, settings):
     )
 
 
+def _afd_node_width(system, paths):
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths
+
+    from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+    # A plan can narrow to a root used by an earlier plan. Its hardware YAML
+    # may have changed since that root entered load_system_spec's cache.
+    spec = _read_system_spec_from_paths(resolve_systems_paths(paths), system)
+    return int(spec["node"]["num_gpus_per_node"])
+
+
 def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
     from .afd_config import afd_worker_runtime
 
@@ -824,12 +835,8 @@ def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
     a_system, f_system = afd.a_system or engine.hardware, afd.f_system or engine.hardware
     a_paths, f_paths = map(list, pool_roots) if pool_roots else (systems_paths, systems_paths)
     facts = resolve_model_hardware(engine.model, a_system, backend=engine.backend, systems_paths=a_paths)
-    pool_facts = [
-        facts,
-        facts
-        if a_system == f_system and a_paths == f_paths
-        else resolve_model_hardware(engine.model, f_system, backend=engine.backend, systems_paths=f_paths),
-    ]
+    a_width = _afd_node_width(a_system, a_paths)
+    f_width = a_width if a_system == f_system and a_paths == f_paths else _afd_node_width(f_system, f_paths)
     topology = AFDTopology.from_mapping(
         {
             **afd.model_dump(
@@ -837,8 +844,8 @@ def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
             ),
             "a_tp_size": afd.tp_a,
             "batch_size_per_a_replica": afd.a_batch_size,
-            "gpus_per_node": pool_facts[0].gpus_per_node,
-            "f_gpus_per_node": pool_facts[1].gpus_per_node,
+            "gpus_per_node": a_width,
+            "f_gpus_per_node": f_width,
             "is_moe": facts.is_moe,
             "num_experts": facts.num_experts,
             "a_system": a_system,
@@ -964,15 +971,7 @@ def _roles_with_afd_deployment(engine, *, workload):
             afd = worker.afd
             width = afd.f_moe_ep_size
             if width is None:
-                width = (
-                    afd.n_f_nodes
-                    * resolve_model_hardware(
-                        engine.model,
-                        afd.f_system or engine.hardware,
-                        backend=engine.backend,
-                        systems_paths=list(roots),
-                    ).gpus_per_node
-                )
+                width = afd.n_f_nodes * _afd_node_width(afd.f_system or engine.hardware, list(roots))
             meta = _afd_timing(engine, worker.model_dump(mode="python", exclude_none=True))
             prepared_afd[role] = None
             pool_requests.extend(

@@ -768,7 +768,7 @@ def _materialize_one(
                 selected_space = _selected_capacity_space(
                     space, forward_pass_estimators, backend_version, sample=sample
                 )
-                if mode == "disagg" and space.afd_roles:
+                if mode == "disagg" and sample.get("afd_roles"):
                     # AFD pools retain their native capacity validation. Recheck
                     # only the ordinary companion through ordinary shape sizing.
                     legal = all(

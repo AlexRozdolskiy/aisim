@@ -8312,3 +8312,200 @@ def test_next_ignores_unused_fallback_until_selected(tmp_path, synthetic_alias_d
     # Only a selected root should keep its explicit next admission.
     assert resolve_query_version(_SYSTEM, "vllm", "next", systems_paths=[str(synthetic_alias_data)]) == "0.32.0"
     assert resolve_query_version(_SYSTEM, "vllm", "next", systems_paths=[str(fallback)]) == "0.34.0"
+
+
+@pytest.mark.parametrize("fixed_blocks", [False, True])
+def test_review_afd_companion_previous_selects_before_sizing(tmp_path, synthetic_alias_data, fixed_blocks):
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21}}\n")
+    (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.25, previous: 0.5.23}}\n")
+    engine = raw["engine"]
+    engine.update(backend_version="previous", systems_paths=[str(timing)])
+    prefill = engine["workers"]["prefill"]
+    prefill["timing"] = {"estimation_mode": "op_level", "systems_paths": [str(hardware), str(timing)]}
+    if not fixed_blocks:
+        prefill["kv_cache"]["capacity"] = {"memory_fraction": 0.88}
+    decode = engine["workers"]["decode"]
+    decode["timing"]["systems_paths"] = [str(timing)]
+    for name in ("n_a_nodes", "n_f_nodes"):
+        decode["afd"].pop(name)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    sdk = config.search_space.model_dump()
+    sdk["prefill_timing_model"] = {
+        "type": "external",
+        "provider": "aic",
+        "config": {
+            "model": engine["model"],
+            "system": _SYSTEM,
+            "backend": "sglang",
+            "backend_version": "previous",
+            "worker_type": "prefill",
+            "kv_block_size": 1,
+            "estimation_mode": "op_level",
+            "systems_paths": [str(hardware), str(timing)],
+        },
+    }
+    sdk["role_estimator_controls"].pop("prefill")
+    config.search_space = SearchSpace.model_validate(sdk)
+    [candidate] = (
+        Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config).selected_candidates
+    )
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["systems_paths"] == [str(timing)]
+    assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("publish", [False, True])
+def test_review_literal_local_directory_tracks_fleet(tmp_path, synthetic_alias_data, monkeypatch, publish):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.sdk import perf_database
+
+    first = tmp_path / "fleet-literal"
+    shutil.copytree(synthetic_alias_data, first)
+    (first / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0}}\n")
+    gemm = first / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet"
+    rows = pq.read_table(gemm).to_pydict()
+    rows["latency"] = [10 * n for n in rows["latency"]]
+    pq.write_table(pa.table(rows), gemm)
+    other = yaml.safe_load((first / f"{_SYSTEM}.yaml").read_text())
+    other["data_dir"] = "data/other-sku"
+    (first / "other-sku.yaml").write_text(yaml.safe_dump(other))
+    folder = first / f"data/other-sku/gemm/vllm/{'0.32.0' if publish else '0.34.0'}"
+
+    def add():
+        folder.mkdir(parents=True)
+        shutil.copy(gemm, folder)
+
+    if not publish:
+        add()
+    else:
+        # A reuse marker counts as a directory, but does not advertise a
+        # measured next. Adding a different SKU's data must invalidate it.
+        for family in ("gemm", "attention"):
+            folder32 = first / f"data/{_SYSTEM}/{family}/vllm/0.32.0"
+            shutil.rmtree(folder32)
+            folder32.mkdir()
+            (folder32 / "SHARED_LAYER_REUSE.txt").write_text("Synthetic backward-fill fixture\n")
+    space, sample = _ordinary_aggregate_sample([first, synthetic_alias_data])
+    resolver = ForwardPassEstimatorResolver(space)
+    before = resolver.resolve_candidate(sample)["agg"]
+    assert before.config["systems_paths"] == [str(synthetic_alias_data)]
+    scan = perf_database._scan_fleet_next
+    scans = []
+
+    def counted(*args, **kwargs):
+        scans.append(args)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(perf_database, "_scan_fleet_next", counted)
+    for _ in range(10):
+        assert resolver.resolve_candidate(sample)["agg"].config == before.config
+    assert not scans  # A rejected higher-priority root must not rescan per shape.
+    initial = _resolved_aggregate_replay(before)
+    if publish:
+        # Use genuine measurements from the other root beside the marker.
+        folder.mkdir(parents=True)
+        shutil.copy(synthetic_alias_data / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet", folder)
+    else:
+        shutil.rmtree(folder)
+    # Ask the reused resolver first so a fresh resolver cannot repair its cache.
+    warm = resolver.resolve_candidate(sample)["agg"]
+    fresh = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    assert warm.config == fresh.config
+    assert warm.config["systems_paths"] == [str(first)]
+    changed = _resolved_aggregate_replay(warm)
+    assert initial.metrics["completed_requests"] == changed.metrics["completed_requests"] == 8
+    if not publish:
+        assert changed.metrics["mean_tpot_ms"] > initial.metrics["mean_tpot_ms"]
+    count = len(scans)
+    for _ in range(10):
+        assert resolver.resolve_candidate(sample)["agg"].config == warm.config
+    assert len(scans) == count
+
+
+@pytest.mark.parametrize("requested", [None, "current"])
+def test_review_ordinary_pd_with_afd_alternative_rechecks_own_capacity(tmp_path, synthetic_alias_data, requested):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
+    engine = raw["engine"]
+    engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[str(timing)])
+    if requested is None:
+        engine.pop("backend_version")
+    else:
+        engine["backend_version"] = requested
+    workers = engine["workers"]
+    workers["aggregated"] = workers["decode"]
+    for name in ("n_a_nodes", "n_f_nodes"):
+        workers["aggregated"]["afd"].pop(name)
+    workers["aggregated"]["timing"]["systems_paths"] = [str(timing)]
+    workers["decode"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        "kv_cache": {"block_size": 1, "capacity": {"memory_fraction": {"choices": [0.88, 0.90]}}},
+    }
+    workers["prefill"]["timing"]["systems_paths"] = [str(hardware)]
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 2
+    raw["optimizer"].update(max_trials=3, seed=42)
+    result = _planner_run(raw)
+    assert {c.config["deployment_mode"] for c in result.candidates if c.metrics} == {"agg", "disagg"}
+    assert result.counts.feasible == 3, [c.reason for c in result.candidates]
+    for candidate in result.selected_candidates:
+        assert candidate.metrics["completed_requests"] == 8
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_review_predict_refreshes_selected_afd_hardware(tmp_path, synthetic_alias_data):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    worker["afd"].update(n_a_nodes=1, n_f_nodes=1)
+    worker["afd"].pop("f_moe_ep_size")
+    worker["timing"]["systems_paths"] = [str(timing)]
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 2
+    path.write_text(yaml.safe_dump(spec))
+    prediction = {"engine": raw["engine"], "traffic": raw["traffic"]}
+    prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    spec["node"]["num_gpus_per_node"] = 1
+    path.write_text(yaml.safe_dump(spec))
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    topology = deployment.performance_model_metadata["aggregated"]["config"]
+    assert topology["a_gpu_count"] == topology["f_gpu_count"] == 1
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("role", ["aggregated", "decode"])
+def test_review_packed_snapshot_export_pins_engine_default(tmp_path, synthetic_alias_data, monkeypatch, role):
+    model = _calibrate(_native(role, backend_version="0.32.0"), role)
+    snapshot = _moved(model, tmp_path, "packed-default", include_perf_db=True)
+    raw = _request(snapshot, mode="aggregated" if role == "aggregated" else "disaggregated", role=role)
+    engine = raw["engine"]
+    engine.update(backend="vllm", backend_version="current", systems_paths=["default"])
+    for worker in engine["workers"].values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    [candidate] = _planner_run(raw).selected_candidates
+    assert "default" not in candidate.prediction_config["engine"]["systems_paths"]
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_review_afd_ignores_malformed_unused_hardware(tmp_path, synthetic_alias_data):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    (hardware / f"{_SYSTEM}.yaml").write_text("gpu: [broken\n")
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+    # If the corrupt root becomes required, keep its diagnostic.
+    prediction = deepcopy(candidate.prediction_config)
+    prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(hardware)]
+    with pytest.raises(ValueError, match="invalid hardware YAML"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))

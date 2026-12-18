@@ -409,14 +409,14 @@ class ForwardPassEstimatorResolver:
             _version_slots,
         )
 
-        def admission_revision(dirless):
-            # A directory-less current can cease to be advertised next after
-            # a different SKU receives newer measurements. Reuse the SDK's
-            # observed fleet cache instead of scanning the fleet per shape.
+        def admission_revision(fleet_dependent):
+            # Both backward fill and a literal outside the authored slots
+            # depend on fleet-wide next eligibility, even with a local version
+            # directory. Reuse the SDK's observed fleet cache across shapes.
             return tuple(
                 version
                 == (_version_slots(request.system, request.backend, [root], dirless_version=version) or {}).get("next")
-                for root, version in dirless
+                for root, version in fleet_dependent
             )
 
         key = (
@@ -436,7 +436,7 @@ class ForwardPassEstimatorResolver:
         # Observe the directories Core searches, including absent data roots.
         # Reuse the fleet probe's same-tick and symlink checks across shapes.
         observation = _FleetObservation()
-        dirless = []
+        fleet_dependent = []
         try:
             for root in roots:
                 spec = _read_system_spec_from_paths((root,), request.system)
@@ -459,16 +459,16 @@ class ForwardPassEstimatorResolver:
                 slots = _version_slots(request.system, request.backend, [root], include_next=False)
                 requested = request.backend_version or "current"
                 version = (slots or {}).get(requested, requested)
-                if slots and version not in versions:
-                    dirless.append((root, version))
-            admission = admission_revision(dirless)
+                if slots and (version not in versions or version not in slots.values()):
+                    fleet_dependent.append((root, version))
+            admission = admission_revision(fleet_dependent)
         except (OSError, ValueError, TypeError):
             # Only Core can decide whether an unreadable fallback is required.
             return None
         if not observation.complete:
             return None
         token = object()
-        self._measurements[key] = hardware, observation, token, dirless
+        self._measurements[key] = hardware, observation, token, fleet_dependent
         return dataset, token, admission
 
     def _pool_source_revisions(self, pools, hardware):

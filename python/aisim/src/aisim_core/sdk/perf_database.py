@@ -665,7 +665,7 @@ class _FleetNextCache:
         self._lock = Lock()
         self._entries: OrderedDict[tuple, str] = OrderedDict()
         self._drops: OrderedDict[tuple, _MeasuredDrop] = OrderedDict()
-        self._negative: OrderedDict[tuple, _FleetObservation] = OrderedDict()
+        self._negative: OrderedDict[tuple, tuple[str, _FleetObservation]] = OrderedDict()
         # Concrete admissions live until an explicit systems-cache refresh,
         # independently of discovery's bounded working set. Retention scales
         # with explicitly admitted releases, like the loaded database cache.
@@ -699,12 +699,12 @@ class _FleetNextCache:
                 entries.move_to_end(key)
                 return entries[key]
             drop = self._drops.get(key) if dirless_version == current else None
-            negative = self._negative.get(key) if dirless_version == current else None
+            negative = self._negative.get(key) if dirless_version is not None else None
 
-        if negative is not None and negative.unchanged():
+        if negative is not None and negative[1].unchanged():
             with self._lock:
-                if entries is self._entries:
-                    return entries.get(key, current)
+                if entries is self._entries and not (admit_next and dirless_version == negative[0]):
+                    return entries.get(key, negative[0])
 
         # One live newer measurement proves current cannot be next. Its precise
         # rank can change as more drops arrive, so never use it to select next.
@@ -723,8 +723,11 @@ class _FleetNextCache:
             if entries is not self._entries:
                 return value
             if dirless_version is not None and not (admit_next and dirless_version == value):
-                if drop is None and dirless_version == current:
-                    self._negative[key] = observation
+                # A non-admitting literal probe also needs a fresh cached
+                # answer when it differs from current. Its local directory
+                # does not establish eligibility; another SKU can change next.
+                if drop is None or dirless_version != current:
+                    self._negative[key] = (value, observation)
                     self._negative.move_to_end(key)
                     if len(self._negative) > 256:
                         self._negative.popitem(last=False)

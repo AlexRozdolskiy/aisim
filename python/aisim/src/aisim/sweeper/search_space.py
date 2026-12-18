@@ -1699,6 +1699,15 @@ def _legal_parallel_configs(
 
 def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_capacity_resolver=None):
     """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
+    capacity_resolver = fixed_capacity_resolver
+    if _defer_capacity_to_ordinary_peer(space, role, backend):
+        # Enumeration has not selected this worker's timing root yet. Keep
+        # topology and explicit capacity bounds, then size automatic memory
+        # in the trial against the estimator's selected release and directory.
+        def capacity_resolver(backend, worker, shape):
+            capacity = fixed_capacity_resolver(backend, worker, shape) if fixed_capacity_resolver else None
+            return capacity if capacity is not None else math.inf
+
     return parallel_configs_for(
         space.model_name,
         space.hardware_sku_for(role),
@@ -1711,7 +1720,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         max_seq_len=max_seq_len,
         role_runtime={"agg": _role_runtime(space, backend, role, for_capacity=True)},
         role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
-        fixed_capacity_resolver=fixed_capacity_resolver,
+        fixed_capacity_resolver=capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
         **_engine_memory_kwargs(space, role),
         **_estimator_root_kwargs(space, role, backend),
@@ -1770,7 +1779,7 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         for root in roots_by_system[system]:
             try:
                 spec = system_spec(system, (root,))
-            except OSError:
+            except (OSError, ValueError):
                 # Discovery is speculative. Core still validates the root
                 # selected for a concrete pool, including any read failure.
                 continue

@@ -1185,7 +1185,11 @@ def _candidate_prediction(
                 uses_engine_roots = not configured
                 if configured:
                     timing["systems_paths"] = _export_systems_paths(configured)
-            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
+            elif packed_systems_root(resolved["estimator_config"]) is not None:
+                # Replay still expands an explicitly configured engine default
+                # for packed snapshots. Preserve the directory used by this run.
+                uses_engine_roots = True
+            elif resolved["systems_paths"]:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
