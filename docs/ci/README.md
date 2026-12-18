@@ -789,11 +789,6 @@ prediction from the top-ranked recommendation. The job summary lists the install
 `ai-dynamo`, and `ai-dynamo-runtime` versions. The `readme-dynamo` Actions
 artifact retains the environment log and per-command results, including failed checks.
 
-The first Dynamo prediction has a 30-minute deadline, matching the recommendation
-step. The installed wheel downloads its own op-latency dataset into an empty
-cache and may need to wait for Hugging Face rate limits to reset. The roundtrip
-uses the warm cache and keeps its three-minute deadline.
-
 The local harness remains available:
 
 ```bash
