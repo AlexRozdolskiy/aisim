@@ -681,7 +681,12 @@ fn engine_proves_observation(worker: &Worker, combined: &Worker, orders: u8) -> 
 struct SlotObservation<'a> {
     side: usize,
     worker: &'a Worker,
-    first_backend: Option<&'a Worker>,
+    backend: Option<&'a SlotBackend<'a>>,
+}
+
+enum SlotBackend<'a> {
+    First(&'a Worker, BackendNameRule),
+    Packed(std::sync::Arc<Worker>),
 }
 
 /// Constrain the first name without merging the two exact backend inventories.
@@ -720,7 +725,7 @@ fn place_observations(
     roles: &mut [Deployment; 2],
     observations: &[SlotObservation<'_>],
     anonymous_engines: Option<[usize; 2]>,
-    first_backend_rule: Option<BackendNameRule>,
+    check_backend: bool,
     fits: &impl Fn(&[Deployment; 2]) -> bool,
 ) -> bool {
     let Some((slot, later)) = observations.split_first() else {
@@ -779,10 +784,17 @@ fn place_observations(
             } else if combined.combine(observation).is_err() {
                 continue;
             }
-            if let Some((first, rule)) = slot.first_backend.zip(first_backend_rule)
-                && !constrain_first_backend(&mut combined, first, rule)
-            {
-                continue;
+            if check_backend && let Some(backend) = slot.backend {
+                match backend {
+                    SlotBackend::First(first, rule) => {
+                        if !constrain_first_backend(&mut combined, first, *rule) {
+                            continue;
+                        }
+                    }
+                    SlotBackend::Packed(evidence) => {
+                        combined.bound_packed_backends.push(evidence.clone())
+                    }
+                }
             }
             let order = engine.layouts & possible_gpu(&combined);
             if order == 0 {
@@ -796,14 +808,13 @@ fn place_observations(
                         roles,
                         later,
                         anonymous_engines,
-                        first_backend_rule,
+                        check_backend,
                         fits,
                     );
                 }
                 if engine_orders_tried.insert(order) {
                     let prior = std::mem::replace(&mut engine.layouts, order);
-                    if place_observations(roles, later, anonymous_engines, first_backend_rule, fits)
-                    {
+                    if place_observations(roles, later, anonymous_engines, check_backend, fits) {
                         return true;
                     }
                     roles[side].engines[dp].layouts = prior;
@@ -812,7 +823,7 @@ fn place_observations(
             }
             let prior_worker = std::mem::replace(worker, combined);
             let prior_order = std::mem::replace(&mut engine.layouts, order);
-            if place_observations(roles, later, anonymous_engines, first_backend_rule, fits) {
+            if place_observations(roles, later, anonymous_engines, check_backend, fits) {
                 return true;
             }
             let engine = &mut roles[side].engines[dp];
@@ -1241,7 +1252,7 @@ fn partial_routes_fit(
             .map(|(side, worker)| SlotObservation {
                 side: *side,
                 worker,
-                first_backend: None,
+                backend: None,
             })
             .collect();
         let unobserved = std::array::from_fn(|side| {
@@ -1253,7 +1264,7 @@ fn partial_routes_fit(
             &mut deployments,
             &observations,
             Some(unobserved),
-            None,
+            false,
             &|placed| {
                 let combined: Route<'_> = std::array::from_fn(|side| {
                     outside[side]
@@ -1374,15 +1385,17 @@ pub(super) fn anonymous_layout_mismatch(
         .flat_map(|role| &role.engines)
         .any(|e| e.route_observation.is_some() || !e.unranked_workers.is_empty());
     let packed_rule = packed_backend_rule(backend.handshake);
+    let has_packed_backend = |worker: &Worker| {
+        packed_rule.is_some_and(|rule| {
+            !worker.backends.is_empty()
+                && (worker.selected_names_known(rule) || worker.physical_selection().is_some())
+        })
+    };
     let needs_route_placement = |side: usize, worker: &Worker| {
         let width = tp[side] as u64;
         let multiple_dp =
             observed_dp_count(roles[side].phase_width, width).is_some_and(|dp| dp > 1);
-        let has_wire_evidence = packed_rule.is_some_and(|rule| {
-            !worker.backends.is_empty()
-                && (worker.selected_names_known(rule) || worker.physical_selection().is_some())
-        });
-        (registration_observed(worker) || has_wire_evidence)
+        (registration_observed(worker) || has_packed_backend(worker))
             && (worker.tp_rank.is_none() && width > 1 || worker.dp_rank.is_none() && multiple_dp)
     };
     // The Push caller checks layer-first and block-first hash candidates separately.
@@ -1436,11 +1449,16 @@ pub(super) fn anonymous_layout_mismatch(
                 continue;
             }
             let first_backend = first_backend_rule
-                .filter(|&rule| !worker.backends.is_empty() && worker.selected_names_known(rule))
-                .map(|_| worker);
+                .filter(|&rule| !worker.backends.is_empty() && worker.selected_names_known(rule));
             if !fixed[side] && factors != [1, 1] && registration_observed(worker) {
-                // Place the registration and its first-backend constraint in
+                // Place the registration and its backend constraint in
                 // one slot, without replacing that slot's backend inventory.
+                let slot_backend = first_backend
+                    .map(|rule| SlotBackend::First(worker, rule))
+                    .or_else(|| {
+                        has_packed_backend(worker)
+                            .then(|| SlotBackend::Packed(std::sync::Arc::new(worker.clone())))
+                    });
                 supplemental.push((
                     side,
                     Cow::Owned(Worker {
@@ -1457,7 +1475,7 @@ pub(super) fn anonymous_layout_mismatch(
                         gpu_mla_pages: worker.gpu_mla_pages.clone(),
                         ..Default::default()
                     }),
-                    first_backend,
+                    slot_backend,
                 ));
             } else if first_backend.is_some()
                 && worker.tp_rank.is_none()
@@ -1508,14 +1526,15 @@ pub(super) fn anonymous_layout_mismatch(
     {
         return None;
     }
-    supplemental
-        .sort_by_key(|(_, w, first)| (first.is_some(), w.dp_rank.is_none(), w.tp_rank.is_none()));
+    supplemental.sort_by_key(|(_, w, backend)| {
+        (backend.is_some(), w.dp_rank.is_none(), w.tp_rank.is_none())
+    });
     let supplemental: Vec<_> = supplemental
         .iter()
-        .map(|(side, worker, first_backend)| SlotObservation {
+        .map(|(side, worker, backend)| SlotObservation {
             side: *side,
             worker: worker.as_ref(),
-            first_backend: *first_backend,
+            backend: backend.as_ref(),
         })
         .collect();
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8, check_backend: bool| {
@@ -1627,7 +1646,7 @@ pub(super) fn anonymous_layout_mismatch(
             &mut [p, d],
             &supplemental,
             None,
-            first_backend_rule.filter(|_| check_backend),
+            check_backend,
             &|[p, d]| {
                 (!check_backend || backends_fit(p, d))
                     && layouts_fit(p, d)

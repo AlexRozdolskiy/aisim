@@ -657,6 +657,9 @@ pub(crate) struct Worker {
     // A supplemental capture can constrain the first name of a placed slot.
     #[serde(skip)]
     bound_first_backends: Option<FirstBackendConstraint>,
+    // Supplemental packed-wire evidence stays separate from the slot's inventory.
+    #[serde(skip)]
+    bound_packed_backends: Vec<std::sync::Arc<Worker>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime_version: Option<String>,
     // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
@@ -8440,6 +8443,52 @@ mod tests {
         assert!(prefill.mismatch(&decode(None, "a", 0)).is_none());
         assert!(prefill.mismatch(&decode(None, "b", 64)).is_none());
         assert!(prefill.mismatch(&decode(None, "a", 64)).is_some());
+    }
+
+    #[test]
+    fn cross_tp_packed_push_places_supplemental_wire_and_member_map_on_one_route() {
+        let worker = |rank: Option<u64>, backend: &str, offset| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            backends: vec![backend.to_ascii_lowercase()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            recorded_backend_sets: BTreeSet::from([vec![backend.into()]]),
+            gpu_cache_layout: Layouts::named("BLHNC"),
+            packed_mla_members: Some(BTreeMap::from([("layer".into(), (offset, 64))])),
+            use_mla: Some(true),
+            ..Default::default()
+        };
+        let complete = |tp| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| {
+                    if rank < tp / 2 {
+                        worker(Some(rank), "A", 0)
+                    } else {
+                        worker(Some(rank), "B", 64)
+                    }
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                version: Some("0.33.0".into()),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2);
+        prefill.metadata.transfer_mode = Some(TransferMode::Push);
+        let mut decode = complete(4);
+        decode.workers.push(worker(None, "A", 64));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, "A", 0);
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[4] = worker(None, "B", 64);
+        assert!(prefill.mismatch(&decode).is_none());
     }
 
     #[test]

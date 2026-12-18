@@ -2901,6 +2901,15 @@ pub(super) fn partial_routed_backends_fit<'a>(
 ) -> bool {
     let mut routes = BTreeMap::<_, Vec<_>>::new();
     let mut unranked = Vec::new();
+    let check_packed = layouts & super::layout::BLOCK_FIRST != 0;
+    let workers = workers.flat_map(move |(route, worker)| {
+        let supplemental = worker
+            .bound_packed_backends
+            .iter()
+            .filter(move |_| check_packed)
+            .map(move |evidence| (route, evidence.as_ref()));
+        std::iter::once((route, worker)).chain(supplemental)
+    });
     for (route, worker) in workers.filter(|(_, worker)| {
         !worker.backends.is_empty()
             || layouts & super::layout::LAYER_FIRST != 0 && worker.has_first_names()
