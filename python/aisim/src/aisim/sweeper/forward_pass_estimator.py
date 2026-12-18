@@ -30,6 +30,10 @@ class ForwardPassEstimatorResolutionError(ValueError):
     """A configured forward-pass estimator identity cannot be resolved exactly."""
 
 
+class UnreadyAFDPool(ForwardPassEstimatorResolutionError):
+    """A particular AFD topology has no usable estimator for one of its pools."""
+
+
 def resolve_systems_paths(
     configured: list[str] | None,
     *,
@@ -249,7 +253,7 @@ def resolve_afd_selection(
         finally:
             model.close()
         if diagnostics["readiness"] != "ready":
-            raise ForwardPassEstimatorResolutionError(unready_estimator_message(diagnostics))
+            raise UnreadyAFDPool(unready_estimator_message(diagnostics))
         versions.add(diagnostics["provenance"]["config"]["backend_version"])
         selected_roots.append(tuple(diagnostics["provenance"]["config"]["systems_paths"]))
     if revisions != _afd_policy_revisions(requested, systems, pool_requests):
@@ -379,6 +383,60 @@ class ForwardPassEstimatorResolver:
         self._resolved: dict[tuple, ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
         self._afd_candidate_policy: tuple | None = None
+        self._measurements: dict[tuple, tuple] = {}
+
+    def _source_revision(self, request, roots, hardware):
+        """Track admission of newly published tables in higher-priority roots."""
+        dataset = _dataset_revision(request)
+        if hardware is None or dataset is None:
+            return None
+        if len(roots) < 2 or (request.estimator_config or {}).get("state_snapshot") is not None:
+            return dataset
+
+        from aisim_core.sdk.perf_database import (
+            _FleetObservation,
+            _iter_backend_version_dirs,
+            _read_system_spec_from_paths,
+        )
+
+        key = request.system, request.backend, tuple(roots)
+        prior = self._measurements.get(key)
+        if prior is not None and prior[0] == hardware and prior[1].unchanged():
+            return dataset, prior[2]
+
+        # Observe the directories Core searches, including absent data roots.
+        # Reuse the fleet probe's same-tick and symlink checks across shapes.
+        observation = _FleetObservation()
+        try:
+            for root in roots:
+                spec = _read_system_spec_from_paths((root,), request.system)
+                if not spec:
+                    continue
+                data = os.path.join(root, spec.get("data_dir", ""))
+                observation.observe(data)
+                for _, path in _iter_backend_version_dirs(data, request.backend, observe=observation.observe):
+                    observation.observe(path)
+                    for name in os.listdir(path):
+                        entry = os.path.join(path, name)
+                        if os.path.islink(entry):
+                            observation.observe(entry)
+        except (OSError, ValueError, TypeError):
+            # Only Core can decide whether an unreadable fallback is required.
+            return None
+        if not observation.complete:
+            return None
+        token = object()
+        self._measurements[key] = hardware, observation, token
+        return dataset, token
+
+    def _pool_source_revisions(self, pools, hardware):
+        if hardware is None:
+            return None
+        revisions = tuple(
+            self._source_revision(request, resolve_systems_paths(request.systems_paths), revision)
+            for request, revision in zip(pools, hardware, strict=True)
+        )
+        return None if None in revisions else revisions
 
     def resolve_afd_version(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> str:
         """Resolve pool aliases once per hardware/root identity, before replay."""
@@ -439,7 +497,7 @@ class ForwardPassEstimatorResolver:
         ordered = tuple(sorted(systems))
         revisions = _afd_policy_revisions(requested, ordered, pools)
         hardware = _pool_hardware_revisions(pools)
-        dataset = _pool_dataset_revisions(pools)
+        dataset = self._pool_source_revisions(pools, hardware)
         key = (
             backend,
             requested,
@@ -457,7 +515,8 @@ class ForwardPassEstimatorResolver:
                 hardware is not None
                 and hardware == _pool_hardware_revisions(pools)
                 and dataset is not None
-                and dataset == _pool_dataset_revisions(pools)
+                and revisions == _afd_policy_revisions(requested, ordered, pools)
+                and dataset == self._pool_source_revisions(pools, hardware)
             ):
                 self._afd_versions[key] = selection
         version, roots_by_role = selection
@@ -708,7 +767,7 @@ class ForwardPassEstimatorResolver:
             roots = request_payload.get("systems_paths") or []
             revision = alias_policy_revision(request.backend_version, roots)
             hardware = hardware_revision(request.system, roots)
-            dataset = _dataset_revision(request)
+            dataset = self._source_revision(request, roots, hardware)
             cache_key = (
                 json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True),
                 hardware,
@@ -798,7 +857,11 @@ class ForwardPassEstimatorResolver:
         )
         if hardware != hardware_revision(request.system, roots):
             raise ForwardPassEstimatorResolutionError("hardware changed during estimator selection; retry the request")
-        if hardware is not None and dataset is not None and dataset == _dataset_revision(request):
+        if (
+            dataset is not None
+            and revision == alias_policy_revision(request.backend_version, roots)
+            and dataset == self._source_revision(request, roots, hardware)
+        ):
             self._resolved[cache_key] = deepcopy(spec)
         return spec
 

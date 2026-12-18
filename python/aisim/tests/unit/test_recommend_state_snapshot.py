@@ -7454,7 +7454,8 @@ def test_external_fp8_capacity_matches_deployment(tmp_path, synthetic_gemma_alia
     assert blocks == (230 if reservation_mib else 5670)
 
 
-def test_afd_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize("publish", [False, True])
+def test_afd_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic_alias_data, publish):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     engine = raw["engine"]
     worker = engine["workers"]["decode"]
@@ -7474,11 +7475,14 @@ def test_afd_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic_alia
         return sample["afd_selected_systems_paths"]["aggregated"]
 
     assert selected(resolver) == [str(timing)]
-    # Only the hardware file changes. Both releases and policies are constant.
     path = hardware / f"{_SYSTEM}.yaml"
     spec = yaml.safe_load(path.read_text())
-    spec["data_dir"] = "waiting"
-    path.write_text(yaml.safe_dump(spec))
+    if publish:
+        # New tables become available without a hardware or policy edit.
+        shutil.copytree(hardware / "waiting", hardware / spec["data_dir"], dirs_exist_ok=True)
+    else:
+        spec["data_dir"] = "waiting"
+        path.write_text(yaml.safe_dump(spec))
     assert selected(ForwardPassEstimatorResolver(space)) == [str(hardware)]
     assert selected(resolver) == [str(hardware)]
 
@@ -7511,7 +7515,8 @@ def test_known_snapshot_conflict_pruned_before_branch_budget(
     assert all(c.metrics["completed_requests"] == 8 for c in result.candidates)
 
 
-def test_ordinary_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic_gemma_alias_data):
+@pytest.mark.parametrize("publish", [False, True])
+def test_ordinary_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic_gemma_alias_data, publish):
     raw = _ordinary_prefill_snapshot_decode(tmp_path, "0.26.0")
     worker = raw["engine"]["workers"]["prefill"]
     earlier = tmp_path / "earlier"
@@ -7527,8 +7532,12 @@ def test_ordinary_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic
     resolver = ForwardPassEstimatorResolver(space)
     assert resolver.resolve_candidate(sample)["prefill"].backend_version == "0.26.0"
     spec = yaml.safe_load(path.read_text())
-    spec["data_dir"] = "waiting"
-    path.write_text(yaml.safe_dump(spec))
+    if publish:
+        # New tables become available without a hardware or policy edit.
+        shutil.copytree(earlier / "waiting", earlier / spec["data_dir"], dirs_exist_ok=True)
+    else:
+        spec["data_dir"] = "waiting"
+        path.write_text(yaml.safe_dump(spec))
     for check in (ForwardPassEstimatorResolver(space), resolver):
         with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
             check.resolve_candidate(sample)
@@ -7705,8 +7714,11 @@ def test_afd_dataset_selection_survives_export_and_pin_changes(tmp_path, synthet
     assert updated.metrics["mean_tpot_ms"] > candidate.metrics["mean_tpot_ms"]
 
 
-@pytest.mark.parametrize(("tp", "limit"), [(2, 10000), (1, 1), ([1, 8], 10000)])
-def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_alias_data, tp, limit):
+@pytest.mark.parametrize(
+    ("tp", "limit", "reverse"),
+    [(2, 10000, False), (1, 1, False), ([1, 8], 10000, False), (2, 10000, True), ([1, 8], 10000, True)],
+)
+def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_alias_data, tp, limit, reverse):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     worker = _aggregate_afd(raw)
     path = timing / f"{_SYSTEM}.yaml"
@@ -7714,6 +7726,8 @@ def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_a
     spec["node"]["num_gpus_per_node"] = 8
     path.write_text(yaml.safe_dump(spec))
     worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    if reverse:
+        worker["timing"]["systems_paths"].reverse()
     _widen_afd_fixture(raw, timing)
     worker["afd"].update(tp_a={"choices": tp} if isinstance(tp, list) else tp, a_batch_size=18, num_microbatches=3)
     raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
@@ -7723,6 +7737,72 @@ def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_a
     assert result.selected_candidates, [c.reason for c in result.candidates]
     assert all(c.metrics["completed_requests"] == 8 for c in result.selected_candidates)
     assert all(c.config["afd_roles"]["aggregated"]["gpus_per_node"] == 8 for c in result.selected_candidates)
+
+
+def test_afd_skips_unready_tp_but_keeps_measured_sibling(tmp_path, synthetic_alias_data, monkeypatch):
+    from types import SimpleNamespace
+
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    for root, width in ((hardware, 4), (timing, 8)):
+        path = root / f"{_SYSTEM}.yaml"
+        spec = yaml.safe_load(path.read_text())
+        spec["node"]["num_gpus_per_node"] = width
+        path.write_text(yaml.safe_dump(spec))
+    worker["timing"]["systems_paths"] = [str(hardware), str(timing)]
+    worker["afd"].update(tp_a={"choices": [1, 8]}, a_batch_size=18, num_microbatches=3)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    native = RustForwardPassPerfModel.best_available
+    refused = []
+
+    def without_eight(request, *args, **kwargs):
+        if request.afd_pool_role == "a" and request.tp == 8:
+            refused.append(request.tp)
+            return SimpleNamespace(diagnostics=lambda: {"readiness": "unready", "provenance": {}}, close=lambda: None)
+        return native(request, *args, **kwargs)
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(without_eight))
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    [candidate] = (
+        Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config).selected_candidates
+    )
+    assert refused
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["afd_roles"]["aggregated"]["gpus_per_node"] == 8
+    assert candidate.config["afd_roles"]["aggregated"]["a_tp_size"] == 1
+
+
+def test_afd_resolver_does_not_store_mismatched_revision(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim.sweeper import forward_pass_estimator as fpe
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    _aggregate_afd(raw)
+    shutil.copytree(timing / "data" / _SYSTEM, hardware / "waiting")
+    [candidate] = _planner_run(raw).selected_candidates
+    resolver = ForwardPassEstimatorResolver(_space(raw))
+    path = hardware / f"{_SYSTEM}.yaml"
+    original = path.read_bytes()
+    spec = yaml.safe_load(original)
+    spec["data_dir"] = "waiting"
+    native = fpe.resolve_afd_backend_version
+
+    def change_before_resolution(*args, **kwargs):
+        path.write_text(yaml.safe_dump(spec))
+        return native(*args, **kwargs)
+
+    def selected():
+        sample = deepcopy(candidate.config)
+        assert resolver.resolve_afd_version(sample, resolver.resolve_candidate(sample)) == "0.5.23"
+        return sample["afd_selected_systems_paths"]["aggregated"]
+
+    with monkeypatch.context() as m:
+        m.setattr(fpe, "resolve_afd_backend_version", change_before_resolution)
+        assert selected() == [str(hardware)]
+    path.write_bytes(original)
+    assert selected() == [str(timing)]
 
 
 def test_afd_width_discovery_refreshes_between_plans(tmp_path, synthetic_alias_data):

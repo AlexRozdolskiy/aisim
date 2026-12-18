@@ -1791,6 +1791,9 @@ def test_legacy_grouped_profile_charges_nested_graph_reservation(grouped_case):
     args["cuda_graph_reserved_bytes"] = config.pop("cuda_graph_reserved_bytes")
     flat = materialize_aic_num_gpu_blocks(args)
     assert nested["kv_cache_capacity_bytes"] == flat["kv_cache_capacity_bytes"] == 2486
+    config["cuda_graph_reserved_bytes"] = 999
+    with pytest.raises(ValueError, match="cuda_graph_reserved_bytes conflicts"):
+        materialize_aic_num_gpu_blocks(args)
 
 
 def test_grouped_topology_admission_uses_each_rank_byte_budget_before_collection(grouped_case, monkeypatch):

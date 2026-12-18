@@ -234,7 +234,7 @@ def _engine_args_payload(
                     if is_active_engine_model_control(name, resolved.get(name)):
                         payload[f"aic_{target}"] = resolved[name]
             payload = materialize_aic_num_gpu_blocks(payload)
-            if external_aic and not snapshot:
+            if external_aic and not snapshot and isinstance(config, dict):
                 # These rank fields were only inputs to sizing. Timing keeps
                 # the controls nested; duplicating them at replay is invalid.
                 for name in ENGINE_MODEL_CONTROL_FIELDS:

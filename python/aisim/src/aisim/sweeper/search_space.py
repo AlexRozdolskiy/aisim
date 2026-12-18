@@ -464,12 +464,16 @@ def _engine_memory_kwargs(search_space, role="agg"):
     timing = (
         external.get("config") if external.get("type") == "external" and external.get("provider") == "aic" else None
     )
-    if timing:
+    if isinstance(timing, dict) and timing:
         from .forward_pass_estimator import replay_memory_controls
+        from .state_snapshot import saved_snapshot_config, state_snapshot_reference
 
-        # Normalize both SDK and legacy names through replay's own adapter.
-        # Keep the replay-only memory fields on the original timing object.
-        normalized = replay_memory_controls(timing, "aggregated" if role == "agg" else role)
+        # Read the saved memory controls before choosing a deployment release.
+        # Restoring a snapshot here would compare a still-unresolved alias.
+        if state_snapshot_reference(timing) is not None:
+            normalized = saved_snapshot_config(timing.get("estimator_config"))
+        else:
+            normalized = replay_memory_controls(timing, "aggregated" if role == "agg" else role)
         for name in ENGINE_MODEL_CONTROL_FIELDS:
             if normalized.get(name) not in (None, False):
                 model_controls[name] = normalized[name]
@@ -579,7 +583,11 @@ def _has_external_data_timing(search_space, roles) -> bool:
     )
 
 
-def _has_snapshot_timing(search_space, roles) -> bool:
+def _prune_snapshot_branch(search_space, roles) -> bool:
+    # A forced split has no competing branch. Keep the candidate so the
+    # resolver can report both disagreeing versions instead of a GPU error.
+    if len(search_space.deployment_mode) == len(search_space.backend) == 1:
+        return False
     return any(
         search_space.state_snapshot_role(role) is not None or role in search_space._external_snapshot_versions
         for role in roles
@@ -1371,7 +1379,7 @@ def _heterogeneous_disagg_configs(
     if configs and (
         deferred_peer
         or _has_external_data_timing(search_space, role_hardware)
-        or _has_snapshot_timing(search_space, role_hardware)
+        or _prune_snapshot_branch(search_space, role_hardware)
     ):
         configs = _filter_ordinary_peer_capacity(
             search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=deferred_peer
@@ -1678,7 +1686,7 @@ def _legal_parallel_configs(
             raise NoViableParallelConfig("ordinary aggregate has no legal shape at its selected release")
     elif deployment_mode == "disagg" and (
         _has_external_data_timing(search_space, ("prefill", "decode"))
-        or _has_snapshot_timing(search_space, ("prefill", "decode"))
+        or _prune_snapshot_branch(search_space, ("prefill", "decode"))
     ):
         # A shared hardware root does not imply shared literal timing pins.
         configs = _filter_ordinary_peer_capacity(
@@ -1711,18 +1719,18 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
     )
 
 
-def _afd_pool_domain(space, role, systems, paths, config):
+def _afd_pool_domain(space, role, systems, paths, config, requested_tp):
     """Price nodes from each pool's timing source before combining role budgets."""
     from itertools import product
 
     from aisim_core.sdk.perf_database import _read_system_spec_from_paths
 
     from ..afd_config import afd_worker_timing
-    from .forward_pass_estimator import afd_pool_requests, resolve_afd_selection, resolve_systems_paths
+    from .forward_pass_estimator import UnreadyAFDPool, afd_pool_requests, resolve_afd_selection, resolve_systems_paths
     from .sample import afd_search_timing
 
     if not paths or len(paths) < 2:
-        return enumerate_afd_topologies(config)
+        return enumerate_afd_topologies(replace(config, a_tp_size_candidates=requested_tp))
     roots = resolve_systems_paths(paths)
 
     @cache
@@ -1734,8 +1742,11 @@ def _afd_pool_domain(space, role, systems, paths, config):
         return {int(spec["node"]["num_gpus_per_node"]) for root in roots if (spec := system_spec(system, (root,)))}
 
     layouts = sorted(product(*(widths(system) for system in systems)))
+    if len(layouts) == 1:
+        a_width, f_width = layouts[0]
+        config = replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width)
     if len(layouts) <= 1:
-        return enumerate_afd_topologies(config)
+        return enumerate_afd_topologies(replace(config, a_tp_size_candidates=requested_tp))
 
     # Only a multi-root SKU with conflicting hardware descriptions needs
     # probes here. A different TP or EP can select different source tables.
@@ -1765,7 +1776,11 @@ def _afd_pool_domain(space, role, systems, paths, config):
             moe_kernel_source=space.moe_kernel_source,
             **timing,
         )
-        _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
+        try:
+            _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
+        except UnreadyAFDPool:
+            # Reject only this topology. Alias and policy errors remain fatal.
+            return None
         return tuple(
             int(system_spec(system, pool)["node"]["num_gpus_per_node"])
             for system, pool in zip(systems, selected, strict=True)
@@ -1774,8 +1789,8 @@ def _afd_pool_domain(space, role, systems, paths, config):
     candidates = []
     accepted = []
     for a_width, f_width in layouts:
-        tp_choices = tuple(tp for tp in config.a_tp_size_candidates if a_width % tp == 0)
-        if config.a_tp_size_candidates and not tp_choices:
+        tp_choices = tuple(tp for tp in requested_tp if a_width % tp == 0)
+        if requested_tp and not tp_choices:
             continue
         try:
             domain = enumerate_afd_topologies(
@@ -1856,9 +1871,6 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     f_gpus_per_node=facts_cache[(systems[1], tuple(paths or ()))].gpus_per_node,
                     is_moe=facts.is_moe,
                     num_experts=facts.num_experts,
-                    a_tp_size_candidates=tuple(
-                        requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
-                    ),
                     batch_size_per_a_replica_candidates=tuple(_choices(afd["a_batch_size"], default=[])),
                     f_moe_ep_size_candidates=tuple(_choices(afd.get("f_moe_ep_size"), default=[])),
                     microbatch_candidates=tuple(_choices(afd["num_microbatches"], default=[2, 3, 4])),
@@ -1868,6 +1880,11 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     max_af_ratio=afd["max_af_ratio"],
                     max_candidates=ss.max_topology_candidates,
                     min_gpu_budget=ss.min_gpu_budget if mode == "agg" else None,
+                ),
+                # AFDSearchConfig checks divisibility on construction. A
+                # hardware-only first root need not match the measured node.
+                requested_tp=tuple(
+                    requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
                 ),
             )
             choices = {

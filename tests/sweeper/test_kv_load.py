@@ -521,6 +521,26 @@ def test_disagg_prefill_vision_sizes_only_the_prefill_capacity_against_the_tower
     assert "colocated_encoder" not in controls[1]
 
 
+def test_capacity_bypasses_cache_when_hardware_is_unreadable(monkeypatch):
+    from aisim.sweeper import kv_load
+
+    sample = _sample("agg")
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    estimates = iter([6400, 12800])
+    monkeypatch.setattr(kv_load, "_hardware_revision", lambda *args: None)
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", lambda *args, **kwargs: next(estimates))
+
+    def capacity():
+        return kv_load._role_capacity_tokens(sample, role="agg", config=parallel, backend_version="0.26.0")
+
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    try:
+        assert capacity() == 6400
+        assert capacity() == 12800
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()
+
+
 def test_capacity_cache_rejects_policy_change_during_sizing(tmp_path, monkeypatch):
     from aisim.sweeper import kv_load
 
