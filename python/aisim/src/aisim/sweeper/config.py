@@ -534,8 +534,8 @@ class Workload(BaseModel):
                 raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
             self._validate_load_domain()
             for domain in (self.load_choices, self.load_range):
-                if domain is not None and any(not 1 <= value < math.inf for value in domain):
-                    raise ValueError("agentic_lanes load search values must be finite and at least 1")
+                if domain is not None and any(not 1 <= value < math.inf or value != int(value) for value in domain):
+                    raise ValueError("agentic_lanes load search values must be positive integers")
             if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
                 raise ValueError("agentic_lanes must be one of load_choices")
             if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
