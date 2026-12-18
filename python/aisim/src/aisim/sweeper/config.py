@@ -548,6 +548,10 @@ class Workload(BaseModel):
                 raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
             if (self.load_choices is None) == (self.load_range is None):
                 raise ValueError("agentic_lanes load search requires exactly one of load_choices or load_range")
+            if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
+                raise ValueError("agentic_lanes must be one of load_choices")
+            if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
+                raise ValueError("agentic_lanes must be within load_range")
         if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
             if self.load_search_field == "agentic_lanes":
                 raise ValueError("initial_selections requires a fixed agentic_lanes count")

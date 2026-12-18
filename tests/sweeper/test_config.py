@@ -220,6 +220,9 @@ def test_search_space_preserves_normalized_role_estimator_controls_on_reload(rol
         ({"load_choices": None, "load_range": [2, 1]}, "load_range requires"),
         ({"load_range": [1, 2]}, "requires exactly one of load_choices or load_range"),
         ({"load_choices": None}, "requires exactly one of load_choices or load_range"),
+        ({"agentic_lanes": 3}, "must be one of load_choices"),
+        ({"load_choices": None, "load_range": [2, 4]}, "must be within load_range"),
+        ({"load_choices": None, "load_range": [2, 4], "agentic_lanes": 5}, "must be within load_range"),
         (
             {
                 "agentic_snapshot": {
