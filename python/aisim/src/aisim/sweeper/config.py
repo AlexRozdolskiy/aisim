@@ -945,8 +945,9 @@ class SearchSpace(BaseModel):
     def cuda_graph_reserved_bytes_for(self, role: str) -> int:
         """Rank-local reservation carried by external AIC replay timing."""
         timing = getattr(self, f"{role}_timing_model") or {}
-        if timing.get("type") == "external" and timing.get("provider") == "aic":
-            return timing["config"].get("cuda_graph_reserved_bytes", 0)
+        config = timing.get("config")
+        if timing.get("type") == "external" and timing.get("provider") == "aic" and isinstance(config, dict):
+            return config.get("cuda_graph_reserved_bytes", 0)
         return 0
 
     def external_data_config(self, role: str) -> dict[str, Any] | None:
