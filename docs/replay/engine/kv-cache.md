@@ -1799,12 +1799,14 @@ full-state scratch count.
   stop the prefill one token short for it, and vLLM 0.31.0 computes its window
   again after the load. A ring must be a `state` group with
   `prefix_cacheable: false`. Every P/D state group has `blocks_per_request: 1`.
-  A prefix-cacheable state group can also reserve a prefill checkpoint under its release's rules. For a native pair,
-  replay checks that the prefill and decode
-  roles have identical `kv_cache_groups` and the same `vllm_version`, and
-  it runs the gate of each rank. Native replay checks equal `tensor_parallel_size`
-  and `prefill_context_parallel_size=1` on both roles. It compares the model
-  ID, KV cache dtype and attention backend when both timing models identify them. Each rank's `vllm_version` must match its known
+  A prefix-cacheable state group can also reserve a prefill checkpoint under
+  its release's rules. If prefill and decode have the same `tensor_parallel_size`,
+  native replay requires identical `kv_cache_groups`. If their TP sizes differ,
+  replay requires a [compatible group plan](kv-transfer.md#grouped-cross-tp).
+  Both roles must use the same `vllm_version` and each must set
+  `prefill_context_parallel_size=1`. Replay runs each rank's gate and compares the
+  model ID, KV cache dtype and attention backend when both timing models identify
+  them. Each rank's `vllm_version` must match its known
   timing `backend_version`. The same cold and warm checks apply when the selected
   FPM deployment records an observed runtime version. P/D
   moves whole blocks of full-attention groups, the last blocks of window groups
