@@ -207,6 +207,21 @@ def test_search_space_preserves_normalized_role_estimator_controls_on_reload(rol
     assert restored.estimation_mode == "auto"
 
 
+@pytest.mark.parametrize("lanes,integer", [(1, False), (None, True)])
+def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
+    with pytest.raises(ValidationError, match="requires positive agentic_lanes and load_integer=True"):
+        Workload(
+            source_type="trace",
+            load_type="trace_timestamps",
+            trace_format="weka",
+            trace_path="trace.jsonl",
+            agentic_lanes=lanes,
+            load_search_field="agentic_lanes",
+            load_choices=[1, 2],
+            load_integer=integer,
+        )
+
+
 def test_min_gpus_requires_sla_and_rejects_pareto_use():
     with pytest.raises(ValidationError, match="SLA bound"):
         OptimizationGoal(target="min_gpus")

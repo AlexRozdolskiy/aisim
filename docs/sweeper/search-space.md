@@ -76,6 +76,13 @@ The following stay concrete:
 - Evaluation thresholds.
 - Optimization target, hardware selection, constraints, and optimizer controls.
 
+### Agentic lane load
+
+To search [agentic replay lanes](../replay/workloads.md#agentic-lanes), set
+`traffic.load.agentic_lanes` to `choices` or an integer range. Each candidate
+replays its own lane count. The candidate ledger records the count in
+`config.agentic_lanes`, and each saved prediction YAML contains the same integer.
+
 <a id="presets-and-default-ranges"></a>
 
 ## Presets and Default Ranges

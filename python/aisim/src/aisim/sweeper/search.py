@@ -690,6 +690,8 @@ def _materialize_one(
             sample[field] = load_value
             if field in {"concurrency", "replay_concurrency"}:
                 concurrency = int(load_value)
+        if workload_payload["agentic_lanes"] is not None:
+            sample["agentic_lanes"] = workload_payload["agentic_lanes"]
         ratio_value = selection.get("kv_load_ratio")
         if ratio_value is None and config.workload.load_search_field == "kv_load_ratio":
             ratio_value = sample.get("kv_load_ratio")
