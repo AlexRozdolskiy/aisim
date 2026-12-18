@@ -822,6 +822,8 @@ def _afd_node_width(system, paths):
     # A plan can narrow to a root used by an earlier plan. Its hardware YAML
     # may have changed since that root entered load_system_spec's cache.
     spec = _read_system_spec_from_paths(resolve_systems_paths(paths), system)
+    if not spec:
+        raise ValueError(f"unknown hardware_sku {system!r}: no system config found on the selected AFD paths")
     return int(spec["node"]["num_gpus_per_node"])
 
 
@@ -926,6 +928,22 @@ def _roles_with_afd_deployment(engine, *, workload):
         resolve_systems_paths,
     )
 
+    def needs_policy(worker):
+        if is_afd_worker(worker) or worker.timing.type != "default":
+            return True
+        timing = worker.timing
+        if timing.systems_paths or engine.systems_paths:
+            return True
+        # A rootless, unversioned fitted companion cannot constrain the A/F
+        # release. Do not compose the default dataset just to watch its policy.
+        from .sweeper.state_snapshot import saved_snapshot_config
+
+        controls = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
+        saved = saved_snapshot_config(controls)
+        if not saved and engine.backend_version is None:
+            return (timing.estimation_mode or engine.estimation_mode) not in {"fpm_regression", "fpm_learned"}
+        return saved.get("backend_version") != UNKNOWN_IDENTITY
+
     # Bind the entire selection, including the ordinary companion chosen
     # before the A/F probes. The pool resolver alone cannot detect that race.
     policy_roots = tuple(
@@ -935,6 +953,7 @@ def _roles_with_afd_deployment(engine, *, workload):
         for role in roles
         if engine.backend_version in (None, "current", "previous", "next")
         for worker in (getattr(engine.workers, role),)
+        if needs_policy(worker)
     )
     revisions = tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots)
 
@@ -956,6 +975,11 @@ def _roles_with_afd_deployment(engine, *, workload):
                     "system": worker.afd.a_system or engine.hardware,
                     "backend": engine.backend,
                     "backend_version": engine.backend_version,
+                    **(
+                        {"enable_shared_layer": engine.enable_shared_layer}
+                        if engine.enable_shared_layer is not None
+                        else {}
+                    ),
                 },
             )
             # Only an unpinned single root can bypass canonical pool selection.
@@ -1042,7 +1066,12 @@ def _roles_with_afd_deployment(engine, *, workload):
     version, roots_by_role, pool_roots = resolve_afd_selection(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
+    prefill_attention_roots = None
     for index, (role, roots) in enumerate(zip(prepared_afd, roots_by_role, strict=True)):
+        if role == "prefill":
+            # Transfer geometry belongs to the selected A pool. An F-only
+            # source can precede it even in the exported literal root order.
+            prefill_attention_roots = pool_roots[2 * index]
         # A literal export can reorder roots. Resolve geometry from the same
         # source as each pool's operation tables, even for a repeated SKU.
         prepared_afd[role] = _afd_role(
@@ -1101,7 +1130,8 @@ def _roles_with_afd_deployment(engine, *, workload):
                     backend_version=version,
                     system=worker.afd.a_system or engine.hardware,
                     systems_paths=list(
-                        resolve_systems_paths(
+                        prefill_attention_roots
+                        or resolve_systems_paths(
                             (worker.timing.systems_paths if worker.timing else None) or engine.systems_paths
                         )
                     ),
@@ -1423,7 +1453,14 @@ def _worker_timing_config(
     dataset_pinned = pin_from_environment() is not None
     roots = timing.systems_paths or engine.systems_paths
     explicit_default = any(path.strip().lower() == "default" for path in roots or ())
-    roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
+    fitted_companion = (
+        has_afd(engine.workers)
+        and not roots
+        and (timing.estimation_mode or engine.estimation_mode) in {"fpm_regression", "fpm_learned"}
+    )
+    roots_for = (
+        request_systems_paths if dataset_pinned or explicit_default or fitted_companion else resolve_systems_paths
+    )
     canonical = ForwardPassPerfModelConfig(
         model=engine.model,
         fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,

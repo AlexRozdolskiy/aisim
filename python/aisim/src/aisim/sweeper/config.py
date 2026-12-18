@@ -613,6 +613,10 @@ FORWARD_MODEL_CHOICES: tuple[str, ...] = ("op_level", "fpm")
 _BlockSizeSearch = PositiveInt | Annotated[list[PositiveInt], Field(min_length=1)]
 
 
+class ExternalSnapshotVersionConflict(ValueError):
+    """A single deployment mode requires incompatible saved releases."""
+
+
 class SearchSpace(BaseModel):
     """Dynamo-independent backend inputs to one search run.
 
@@ -1271,7 +1275,10 @@ class SearchSpace(BaseModel):
                 elif requested is not None:
                     continue
                 if versions.setdefault(backend, saved) != saved:
-                    raise ValueError("external snapshots require different backend versions")
+                    raise ExternalSnapshotVersionConflict(
+                        f"external snapshots require different backend versions for {backend}: "
+                        f"{versions[backend]} and {saved}"
+                    )
             if versions:
                 pins = self.backend_version if isinstance(self.backend_version, dict) else {}
                 return self.model_copy(update={"backend_version": {**pins, **versions}})

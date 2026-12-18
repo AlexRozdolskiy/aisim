@@ -39,7 +39,7 @@ from .afd_parallel import (
     enumerate_afd_topologies,
     validate_afd_model,
 )
-from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
+from .config import ENGINE_MODEL_CONTROL_FIELDS, ExternalSnapshotVersionConflict, SmartSearchConfig
 from .kv_estimate import NoPerfDatabase, ShapeTokenEstimates, resolve_backend_version
 from .model_hw import (
     FixedCapacityResolver,
@@ -1825,7 +1825,7 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         try:
             _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
         except UnreadyAFDPool:
-            # Reject only this topology. Alias and policy errors remain fatal.
+            # Reject only this topology. Malformed policies and source edits remain fatal.
             return None
         return tuple(
             int(system_spec(system, pool)["node"]["num_gpus_per_node"])
@@ -2129,7 +2129,20 @@ def enumerate_branches(
         if backends
     )
     for deployment_mode in deployment_modes:
-        ss = config.search_space.for_deployment_mode(deployment_mode)
+        try:
+            ss = config.search_space.for_deployment_mode(deployment_mode)
+        except ExternalSnapshotVersionConflict as exc:
+            space = config.search_space
+            if (
+                len(deployment_modes) == 1
+                or space.backend_version
+                or space.parallel_configs_by_mode.get(deployment_mode, space.parallel_configs)
+                or any(space.parallel_custom_configs_by_mode.get(deployment_mode, {}).values())
+            ):
+                raise
+            skipped.append(deployment_mode)
+            skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {exc}")
+            continue
         active = ("aggregated",) if deployment_mode == "agg" else ("prefill", "decode")
         if any(role in ss.afd_roles for role in active):
             try:

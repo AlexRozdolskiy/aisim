@@ -31,7 +31,7 @@ class ForwardPassEstimatorResolutionError(ValueError):
 
 
 class UnreadyAFDPool(ForwardPassEstimatorResolutionError):
-    """A particular AFD topology has no usable estimator for one of its pools."""
+    """The selected AFD topology has no usable, release-compatible pair of estimators."""
 
 
 def resolve_systems_paths(
@@ -213,15 +213,14 @@ def _afd_policy_revisions(requested, systems, pool_requests):
 
 
 def resolve_afd_backend_version(
-    backend: str,
-    requested: str | None,
-    systems: tuple[tuple[str, tuple[str, ...]], ...],
-    *,
-    pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
-) -> tuple[str, tuple[tuple[str, ...], ...]]:
-    """Return the common version and the root order for each exported role."""
-    version, roots, _ = resolve_afd_selection(backend, requested, systems, pool_requests=pool_requests)
-    return version, roots
+    backend: str, requested: str | None, systems: tuple[tuple[str, tuple[str, ...]], ...]
+) -> str:
+    """Return the common release for callers that only need the version."""
+    version, _, _ = resolve_afd_selection(backend, requested, systems)
+    return version
+
+
+_AFDSelection = tuple[str, tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]
 
 
 def resolve_afd_selection(
@@ -230,7 +229,7 @@ def resolve_afd_selection(
     systems: tuple[tuple[str, tuple[str, ...]], ...],
     *,
     pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
-) -> tuple[str, tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
+) -> _AFDSelection:
     """Pin one release and retain both the role order and each pool's actual source."""
     literal = requested not in (None, "current", "previous", "next")
     if literal and not pool_requests:
@@ -268,6 +267,12 @@ def resolve_afd_selection(
     if revisions != _afd_policy_revisions(requested, systems, pool_requests):
         raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD pools; retry the request")
     if len(versions) != 1:
+        # A stable but incompatible A/F pair rules out just this topology.
+        # A simultaneous source edit must still invalidate the entire plan.
+        if len(versions) > 1 and len(pool_requests) == 2 and not systems:
+            if hardware != _pool_hardware_snapshot(pool_requests) or dataset != _pool_dataset_revisions(pool_requests):
+                raise ForwardPassEstimatorResolutionError("AFD pool sources changed; retry the request")
+            raise UnreadyAFDPool(f"AFD pools resolve to different releases: {sorted(versions)}")
         raise ForwardPassEstimatorResolutionError(
             "backend version alias or defaults resolve differently across AFD/P/D hardware; "
             "specify one common literal engine.backend_version"
@@ -390,7 +395,7 @@ class ForwardPassEstimatorResolver:
         validate_snapshot_aliases(search_space)
         self._search_space = search_space
         self._resolved: dict[tuple, ForwardPassEstimatorSpec] = {}
-        self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
+        self._afd_versions: dict[tuple, _AFDSelection] = {}
         self._afd_candidate_policy: tuple | None = None
         self._measurements: dict[tuple, tuple] = {}
 
@@ -560,18 +565,25 @@ class ForwardPassEstimatorResolver:
             tuple(resolve_systems_paths(request.systems_paths) for request in pools),
             tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
         )
-        selection = self._afd_versions.get(key) if hardware is not None and dataset is not None else None
+        # Direct roots have no pool request tracking the measured directories.
+        # With an omitted release, a new directory alone can change the winner.
+        cacheable = hardware is not None and dataset is not None and (requested is not None or not ordered)
+        selection = self._afd_versions.get(key) if cacheable else None
         if selection is None:
-            selection = resolve_afd_backend_version(backend, requested, ordered, pool_requests=tuple(pools))
+            selection = resolve_afd_selection(backend, requested, ordered, pool_requests=tuple(pools))
             if (
-                hardware is not None
+                cacheable
                 and hardware == _cacheable_pool_hardware(pools)
-                and dataset is not None
                 and revisions == _afd_policy_revisions(requested, ordered, pools)
                 and dataset == self._pool_source_revisions(pools, hardware)
             ):
                 self._afd_versions[key] = selection
-        version, roots_by_role = selection
+        version, roots_by_role, pool_roots = selection
+        # The literal replay order may put a feed-forward-only root first.
+        # Keep the selected attention source on both fresh and cached trials.
+        sample.pop("afd_prefill_attention_systems_paths", None)
+        if "prefill" in pool_roles and sample.get("kv_transfer_bytes_per_token") == "auto":
+            sample["afd_prefill_attention_systems_paths"] = list(pool_roots[2 * pool_roles.index("prefill")])
         sample["afd_selected_systems_paths"] = {
             role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
         }

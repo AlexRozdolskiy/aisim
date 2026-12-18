@@ -601,7 +601,7 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
             backend=sample["backend"],
             backend_version=backend_version,
             system=topology.get("a_system") or _role_hardware_sku(sample, "prefill"),
-            systems_paths=sample_systems_paths(sample, "prefill"),
+            systems_paths=sample.get("afd_prefill_attention_systems_paths") or sample_systems_paths(sample, "prefill"),
             pp_size=1,
             moe_tp_size=1,
             moe_ep_size=1,  # Per-request A-replica geometry, not the F-pool width.

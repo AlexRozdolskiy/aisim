@@ -915,17 +915,29 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        shared_versions = set() if deployment.backend_version in {"current", "previous", "next"} else None
+        shared_versions = {} if deployment.backend_version in {"current", "previous", "next"} else None
         prefill = _materialize_deployment_role(
             deployment, spec, raw_prefill, "prefill", memory_diagnostics, shared_versions
         )
         decode = _materialize_deployment_role(
             deployment, spec, raw_decode, "decode", memory_diagnostics, shared_versions
         )
-        # Frozen peers can share one alias offline. A shared pool cannot
-        # combine that alias with a release or two distinct releases.
-        if shared_versions and len(shared_versions) > 1:
-            raise ValueError("cluster_shared host_offload requires one concrete backend_version for all resolved roles")
+        if shared_versions:
+            versions = set(shared_versions.values()) - {None}
+            if len(versions) > 1:
+                raise ValueError(
+                    "cluster_shared host_offload requires one concrete backend_version for all resolved roles"
+                )
+            # Only generated layouts on fixed, versionless snapshots borrow
+            # their peer's release. The timing config must still restore unknown.
+            if versions and None in shared_versions.values():
+                version = versions.pop()
+                for role, worker, raw in (("prefill", prefill, raw_prefill), ("decode", decode, raw_decode)):
+                    if role in shared_versions and shared_versions[role] is None:
+                        rank = worker["rank"]
+                        rank["native_host_offload"]["kv_layout_id"] = _kv_layout_id(
+                            rank, raw.get("aic_model_path"), worker["tensor_parallel_size"], backend_version=version
+                        )
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1450,7 +1462,7 @@ def _materialize_engine_role(
     role: str,
     *,
     memory_diagnostics: dict[str, Any] | None = None,
-    shared_versions: set[str] | None = None,
+    shared_versions: dict[str, str | None] | None = None,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -1757,9 +1769,12 @@ def _materialize_engine_role(
             "timing model when nested rank capacity is inferred; set "
             "rank.num_gpu_blocks explicitly or use AIC timing"
         )
+    versionless_snapshot = False
     if deployment_backend_version:
 
         def resolved_version(value):
+            nonlocal versionless_snapshot
+
             if value not in {"current", "previous", "next"}:
                 return value
             from aisim_core.sdk.perf_database import resolve_query_version
@@ -1786,6 +1801,7 @@ def _materialize_engine_role(
             ):
                 # No version-dependent sizing on this worker. Keep the
                 # snapshot identity unknown and let its peer resolve the alias.
+                versionless_snapshot = True
                 return value
             if saved or (frozen and roots):
                 return resolve_hardware_version_alias(
@@ -2097,7 +2113,7 @@ def _materialize_engine_role(
         and host_offload.get("kv_layout_id") is None
     ):
         if shared_versions is not None and uses_aic_timing and deployment_backend_version:
-            shared_versions.add(deployment_backend_version)
+            shared_versions[role] = None if versionless_snapshot else deployment_backend_version
         rank["native_host_offload"] = {
             **host_offload,
             "kv_layout_id": _kv_layout_id(
