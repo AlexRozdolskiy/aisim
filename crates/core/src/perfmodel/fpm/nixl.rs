@@ -1626,6 +1626,17 @@ impl NixlIdentity {
 
     /// Compare recorded layers and any uniform rank geometry from the role configurations.
     pub(crate) fn check_cross_tp_heads(&self, wide: &Self, shards: u32) -> Result<(), AicError> {
+        if shards > 1
+            && self
+                .workers
+                .iter()
+                .chain(&wide.workers)
+                .any(|worker| worker.single_head_mla)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "grouped cross-TP single-head MLA requires replicated token-cache widths".into(),
+            ));
+        }
         let check = |layer: &str, heads: &HeadGeometry, peer: &HeadGeometry| {
             if let Some(field) = heads.shard_mismatch(peer, shards) {
                 return Err(AicError::InvalidEngineConfig(format!(
@@ -8350,6 +8361,148 @@ mod tests {
             prefill.mismatch(&decode("b")).unwrap().0,
             "attention_backend and kv_cache_layout"
         );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_places_packed_member_maps_on_the_backend_route() {
+        let worker = |tp_rank, backend: &str, offset| Worker {
+            tp_rank,
+            backends: vec![backend.into()],
+            gpu_cache_layout: Layouts::named("BLHNC"),
+            packed_mla_members: Some(BTreeMap::from([("layer".into(), (offset, 64))])),
+            use_mla: Some(true),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(Some(0), "a", 0), worker(Some(1), "b", 64)],
+            ..Default::default()
+        };
+        let decode = |rank, backend, offset| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(rank, backend, offset)],
+            ..Default::default()
+        };
+        for rank in [0, 2] {
+            assert!(prefill.mismatch(&decode(Some(rank), "a", 64)).is_some());
+        }
+        assert!(prefill.mismatch(&decode(None, "a", 0)).is_none());
+        assert!(prefill.mismatch(&decode(None, "b", 64)).is_none());
+        assert!(prefill.mismatch(&decode(None, "a", 64)).is_some());
+    }
+
+    #[test]
+    fn cross_tp_packed_push_checks_unranked_declared_wires() {
+        let worker = |rank, layout: Option<&str>, names: &[&str]| Worker {
+            tp_rank: rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            backend_name_source: Some(BackendNameSource::Declared),
+            recorded_backend_sets: BTreeSet::from([names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect()]),
+            first_backend_names: Some(BTreeSet::from(["A".into()])),
+            gpu_cache_layout: layout.and_then(Layouts::named),
+            ..Default::default()
+        };
+        let prefill = |complete: bool| {
+            let workers = vec![worker(Some(0), None, &["A"]), worker(Some(1), None, &["A"])];
+            NixlIdentity {
+                version: Some("0.33.0".into()),
+                tp_size: Some(2),
+                phase_width: Some(2),
+                metadata: TransferMetadata {
+                    transfer_mode: Some(TransferMode::Push),
+                    ..Default::default()
+                },
+                rosters: complete.then(|| workers.clone()).into_iter().collect(),
+                workers,
+                ..Default::default()
+            }
+        };
+        let decode = |wire: &[&str], packed: bool| {
+            let ranked = |rank| worker(Some(rank), packed.then_some("BLHNC"), &["A"]);
+            NixlIdentity {
+                tp_size: Some(4),
+                phase_width: Some(4),
+                workers: vec![ranked(0), ranked(2), worker(None, None, wire)],
+                ..Default::default()
+            }
+        };
+        for prefill in [prefill(false), prefill(true)] {
+            assert!(prefill.mismatch(&decode(&["A"], true)).is_none());
+            assert!(prefill.mismatch(&decode(&["A", "B"], true)).is_some());
+            assert!(prefill.mismatch(&decode(&["A", "B"], false)).is_none());
+        }
+        let mut wide = prefill(true);
+        wide.tp_size = Some(8);
+        wide.phase_width = Some(32);
+        wide.workers = (0..32)
+            .map(|index| {
+                worker(
+                    None,
+                    Some("BLHNC"),
+                    if index < 15 { &["A"] } else { &["B"] },
+                )
+            })
+            .collect();
+        wide.rosters = vec![wide.workers.clone()];
+        let narrow = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            workers: vec![worker(None, None, &["A"])],
+            ..Default::default()
+        };
+        assert_eq!(
+            wide.mismatch(&narrow).map(|result| result.0),
+            Some("attention_backend")
+        );
+    }
+
+    #[test]
+    fn cross_tp_single_head_mla_requires_replicated_token_widths() {
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full",
+                "kind": "attention",
+                "num_layers": 1,
+                "block_size_tokens": 64,
+                "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes
+            }))
+            .unwrap()
+        };
+        let unknown = NixlIdentity::default();
+        let mla = NixlIdentity {
+            workers: vec![Worker {
+                single_head_mla: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (source, destination) in [(&mla, &unknown), (&unknown, &mla)] {
+            let plan = |width| {
+                crate::replay::CrossTpTransfer::for_observed(
+                    (2, &[group(65536)]),
+                    (4, &[group(width)]),
+                    source,
+                    destination,
+                )
+            };
+            assert!(plan(65536).is_ok());
+            assert!(
+                plan(32768)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("single-head MLA")
+            );
+        }
     }
 
     #[test]

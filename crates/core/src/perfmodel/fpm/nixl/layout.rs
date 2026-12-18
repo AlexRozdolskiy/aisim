@@ -801,6 +801,7 @@ pub(super) struct RouteBackendChecks<F> {
 
 fn registration_observed(worker: &Worker) -> bool {
     worker.has_layout()
+        || has_packed_evidence(worker)
         || worker.host_buffer.is_some()
         || worker.use_mla.is_some()
         || worker.permit_permute.is_some()
@@ -811,6 +812,12 @@ fn observed_dp_count(phase_width: Option<u64>, tp: u64) -> Option<u64> {
     phase_width
         .filter(|&width| width > 0 && width.is_multiple_of(tp))
         .map(|width| width / tp)
+}
+
+fn packed_backend_rule(check: Option<(u8, BackendNameRule)>) -> Option<BackendNameRule> {
+    check
+        .filter(|&(orders, _)| orders != 0 && orders & !BLOCK_FIRST == 0)
+        .map(|(_, rule)| rule)
 }
 
 /// A partial capture can constrain a route without proving which physical slot an
@@ -827,6 +834,7 @@ fn partial_routes_fit(
     type Observation<'a> = (&'a Worker, Option<usize>);
     type Route<'a> = [Vec<Observation<'a>>; 2];
     let narrow = tp[0].min(tp[1]);
+    let packed_rule = packed_backend_rule(check);
     let mut routes = BTreeMap::<_, Route<'_>>::new();
     let mut unranked = BTreeMap::new();
     let mut engine_orders = Vec::new();
@@ -899,8 +907,13 @@ fn partial_routes_fit(
                     worker.use_mla,
                     worker.permit_permute,
                     worker.requires_hma,
+                    &worker.packed_mla_members,
+                    worker.packed_mla_group_count,
+                    selected_gpu_pages(worker),
                 );
-                unranked.insert((side, engine, backend, registration), worker);
+                // Packed hashes can depend on alternative backend spellings and class evidence.
+                let wire = packed_rule.map(|_| worker);
+                unranked.insert((side, engine, backend, registration, wire), worker);
             }
         }
         if let Some(dp) = dp_count
@@ -928,14 +941,25 @@ fn partial_routes_fit(
                     .fold(0, |domain, order| domain | order)
             })
         });
-        let registration = |side: usize, &(worker, engine): &Observation<'_>| {
-            registration_options(
-                worker,
-                engine.map_or(anonymous_orders[side], |i| orders[i]),
-                version,
-                no_repack,
-            )
+        let worker_orders = |side: usize, engine: Option<usize>| {
+            engine.map_or(anonymous_orders[side], |i| orders[i])
         };
+        let registration = |side: usize, &(worker, engine): &Observation<'_>| {
+            registration_options(worker, worker_orders(side, engine), version, no_repack)
+        };
+        if route[0].iter().any(|&(p, p_engine)| {
+            has_packed_evidence(p)
+                && route[1].iter().any(|&(d, d_engine)| {
+                    packed_members_conflict(
+                        p,
+                        d,
+                        (worker_orders(0, p_engine), worker_orders(1, d_engine)),
+                        push,
+                    )
+                })
+        }) {
+            return false;
+        }
         let sender_side = usize::from(push);
         let receiver_side = 1 - sender_side;
         let senders: Vec<_> = route[sender_side]
@@ -948,14 +972,27 @@ fn partial_routes_fit(
             .collect();
         routes_fit(&senders, &receivers)
     };
+    let backends_fit = |route: &Route<'_>| {
+        check.is_none_or(|check| {
+            super::roster::routed_backends_fit(route.iter().flatten().map(|&(w, _)| (0, w)), check)
+        })
+    };
     let fits = |route: &Route<'_>| {
         registrations_fit(route, &engine_orders)
-            && check.is_none_or(|check| {
-                super::roster::routed_backends_fit(
-                    route.iter().flatten().map(|&(w, _)| (0, w)),
-                    check,
-                )
-            })
+            && packed_rule.map_or_else(
+                || backends_fit(route),
+                |rule| {
+                    // Newly placed workers can contribute more concrete wire
+                    // candidates. Test only pairwise exclusions before the leaf.
+                    let workers = route.iter().flatten().map(|&(w, _)| w);
+                    workers.clone().enumerate().all(|(i, worker)| {
+                        workers
+                            .clone()
+                            .skip(i + 1)
+                            .all(|peer| !worker.excludes_packed(peer, rule))
+                    })
+                },
+            )
     };
     let mut routes: Vec<_> = routes.into_values().collect();
     if !routes.iter().all(&fits) {
@@ -970,7 +1007,7 @@ fn partial_routes_fit(
     type Placement<'a> = (usize, Observation<'a>, Vec<usize>);
     let mut placements = Vec::with_capacity(unranked.len());
     // A route that fails with one added observation cannot fit it later.
-    for ((side, engine, _, _), worker) in unranked {
+    for ((side, engine, _, _, _), worker) in unranked {
         let candidates: Vec<_> = routes
             .iter_mut()
             .enumerate()
@@ -1010,9 +1047,10 @@ fn partial_routes_fit(
         false
     }
     place(&mut routes, &placements, &fits, &|routes| {
-        shared_gpu_orders_fit(&mut engine_orders.clone(), &|orders| {
-            routes.iter().all(|route| registrations_fit(route, orders))
-        })
+        (packed_rule.is_none() || routes.iter().all(&backends_fit))
+            && shared_gpu_orders_fit(&mut engine_orders.clone(), &|orders| {
+                routes.iter().all(|route| registrations_fit(route, orders))
+            })
     })
 }
 
@@ -1090,20 +1128,22 @@ pub(super) fn anonymous_layout_mismatch(
         .iter()
         .flat_map(|role| &role.engines)
         .any(|e| e.route_observation.is_some() || !e.unranked_workers.is_empty());
+    let packed_rule = packed_backend_rule(backend.handshake);
     let needs_route_placement = |side: usize, worker: &Worker| {
         let width = tp[side] as u64;
         let multiple_dp =
             observed_dp_count(roles[side].phase_width, width).is_some_and(|dp| dp > 1);
-        registration_observed(worker)
+        let has_wire = packed_rule
+            .is_some_and(|rule| !worker.backends.is_empty() && worker.selected_names_known(rule));
+        (registration_observed(worker) || has_wire)
             && (worker.tp_rank.is_none()
                 && worker
                     .observed_tp_route(width, ranks_per_route[side])
                     .is_none()
                 || worker.dp_rank.is_none() && multiple_dp)
     };
-    // Packed Push needs a separate wire layout check. The joint search here
-    // handles Pull and Push on layer-outer registrations.
-    let check_partial_routes = (!push || layouts & !LAYER_FIRST == 0)
+    // The Push caller checks layer-first and block-first hash candidates separately.
+    let check_partial_routes = (!push || layouts & LAYER_FIRST == 0 || layouts & BLOCK_FIRST == 0)
         && roles.iter().enumerate().any(|(side, role)| {
             fixed[side]
                 && role
@@ -1332,7 +1372,7 @@ pub(super) fn anonymous_layout_mismatch(
             super::roster::handoff_workers_fit(&role.rosters, callback)
         }
     };
-    let enough_compatible_peers = |side: usize, peers: &[Worker]| {
+    let enough_compatible_peers = |side: usize, peers: &[Worker], check_backend: bool| {
         // Each route includes the same fraction of each complete peer roster.
         // Test this lower bound before enumerating positions for that roster.
         !fixed[side]
@@ -1347,22 +1387,10 @@ pub(super) fn anonymous_layout_mismatch(
                         .iter()
                         .filter(|peer| {
                             let peer_orders = possible_gpu(peer) & layouts;
-                            if side == usize::from(push) {
-                                worker_pair_routable(
-                                    worker,
-                                    peer,
-                                    (orders, peer_orders),
-                                    version,
-                                    no_repack,
-                                )
+                            if side == 0 {
+                                compatible(worker, peer, orders, peer_orders, check_backend)
                             } else {
-                                worker_pair_routable(
-                                    peer,
-                                    worker,
-                                    (peer_orders, orders),
-                                    version,
-                                    no_repack,
-                                )
+                                compatible(peer, worker, peer_orders, orders, check_backend)
                             }
                         })
                         .take(required)
@@ -1373,8 +1401,10 @@ pub(super) fn anonymous_layout_mismatch(
     let fits = |check_backend| {
         place(prefill, &|p| {
             place(decode, &|d| {
+                let check_wire = check_backend && packed_rule.is_some();
                 if check_partial_routes
-                    && (!enough_compatible_peers(0, d) || !enough_compatible_peers(1, p))
+                    && (!enough_compatible_peers(0, d, check_wire)
+                        || !enough_compatible_peers(1, p, check_wire))
                 {
                     return false;
                 }
