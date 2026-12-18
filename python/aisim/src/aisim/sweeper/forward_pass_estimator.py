@@ -391,7 +391,11 @@ class ForwardPassEstimatorResolver:
             space = self._search_space
             # Read the requested policy, rather than a snapshot's packed roots.
             controls = space.role_estimator_controls.get(role, {})
-            roots = resolve_systems_paths(controls.get("systems_paths", space.systems_paths))
+            roots = resolve_systems_paths(
+                space.systems_paths_for(role)
+                if sample.get(f"{role}_timing_model") is not None
+                else controls.get("systems_paths", space.systems_paths)
+            )
             slots = get_version_slots(
                 system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"
             )
@@ -405,6 +409,28 @@ class ForwardPassEstimatorResolver:
                 f"backend version alias resolves differently across candidate hardware: {sorted(versions)}"
             )
         return versions.pop()
+
+    def _candidate_request(self, sample: dict[str, Any], role: str) -> ForwardPassPerfModelConfig:
+        """Direct SDK AIC timing participates in release selection too."""
+        timing = sample.get(f"{role}_timing_model") or {}
+        if timing.get("type") == "external" and timing.get("provider") == "aic":
+            config = dict(timing["config"])
+            from .state_snapshot import state_snapshot_reference
+
+            if config.get("backend_version") is None:
+                config["backend_version"] = self._search_space.for_deployment_mode(
+                    sample["deployment_mode"]
+                ).requested_backend_version(sample["backend"])
+            if (
+                state_snapshot_reference(config) is not None
+                and not config.get("systems_paths")
+                and not config.get("systems_path")
+            ):
+                roots = self._search_space.systems_paths_for(role)
+                if roots is not None:
+                    config["systems_paths"] = roots
+            return ForwardPassPerfModelConfig(**RustForwardPassPerfModel.normalize_config(config))
+        return self._request(sample, role)
 
     def _request(self, sample: dict[str, Any], role: str) -> ForwardPassPerfModelConfig:
         backend = str(sample["backend"])
@@ -632,7 +658,7 @@ class ForwardPassEstimatorResolver:
         validate_snapshot_aliases(self._search_space, sample)
         resolved = {
             role: self._resolve(
-                self._request(sample, role),
+                self._candidate_request(sample, role),
                 role,
                 warm_decode=role == "decode" and bool(sample.get("decode_enable_prefix_caching")),
                 max_model_len=sample.get("decode_context_length") or sample.get("context_length")
@@ -641,11 +667,30 @@ class ForwardPassEstimatorResolver:
             )
             for role in roles
             if sample.get(f"{role}_timing_model") is None
+            or (
+                sample[f"{role}_timing_model"].get("type") == "external"
+                and sample[f"{role}_timing_model"].get("provider") == "aic"
+            )
         }
         # An agreed alias on standalone frozen forests is part of the learned
         # identity. Comparing those configs needs no default operation dataset.
         if self.preserves_standalone_alias(sample, resolved):
             return resolved
+        for role, spec in resolved.items():
+            if sample.get(f"{role}_timing_model") is None or requested is None:
+                continue
+            version = self.resolved_role_version(sample, role, spec)
+            if version == UNKNOWN_IDENTITY:
+                continue
+            expected = (
+                self.resolve_deployment_alias(sample, requested, roles=(role,))
+                if requested in {"current", "previous", "next"}
+                else requested
+            )
+            if version != expected:
+                raise ForwardPassEstimatorResolutionError(
+                    f"external {role} backend version {version!r} conflicts with requested {requested!r} ({expected!r})"
+                )
         # A regression or learned role may not know its version; the others agree.
         versions = {self.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
             UNKNOWN_IDENTITY

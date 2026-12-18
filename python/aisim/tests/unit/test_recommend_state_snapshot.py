@@ -5319,7 +5319,7 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     assert set(versions) == {"0.32.0"}
     if not fixed_blocks:
         # Each automatic pool is sized on the hardware that will serve it.
-        assert capacity_roots == {(policy,), tuple(roots)}
+        assert capacity_roots == {tuple(roots)}
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
@@ -5474,6 +5474,171 @@ def test_external_frozen_workers_keep_rootless_alias(tmp_path, synthetic_alias_d
     [candidate] = result.selected_candidates
     assert candidate.config["backend_version"] == "current"
     assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("kind", ["snapshot", "op_level", "frozen"])
+@pytest.mark.parametrize("requested", ["current", "0.32.0"])
+def test_external_aic_selects_release_before_fixed_peer(tmp_path, synthetic_alias_data, role, kind, requested):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    peer = "decode" if role == "prefill" else "prefill"
+    roots = [str(synthetic_alias_data)]
+    policy = _hardware_policy(tmp_path, "0.32.0")
+    (synthetic_alias_data / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+    if kind == "snapshot":
+        fitted = _planner(
+            role,
+            kinds=(role,),
+            system=_SYSTEM,
+            backend_version="0.32.0",
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+            deployment_limits={**_LIMITS, "max_kv_tokens": 16391},
+        )
+        timing = _snapshot_config(_moved(fitted, tmp_path, role, include_perf_db=False))
+        # No operation tables at the fitted release in this worker's root.
+        _add_fleet_version(policy, "0.35.0")
+        slots = "current: 0.32.0, previous: 0.35.0" if requested == "current" else "current: 0.35.0"
+        (Path(policy) / "query_versions.yaml").write_text(f"defaults: {{vllm: {{{slots}}}}}\n")
+    else:
+        for family in ("gemm", "attention"):
+            shutil.copytree(
+                synthetic_alias_data / f"data/{_SYSTEM}/{family}", Path(policy) / f"data/{_SYSTEM}/{family}"
+            )
+        timing = ForwardPassPerfModelConfig(
+            model=_MODEL,
+            system=_SYSTEM,
+            backend="vllm",
+            backend_version="current",
+            worker_type=role,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            kv_block_size=_BLOCK,
+            **(_frozen_role_controls(tmp_path, role) if kind == "frozen" else {"estimation_mode": "op_level"}),
+        ).to_dict(resolve_systems_paths=False)
+    timing["systems_paths"] = [policy]
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": requested,
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": roots,
+            f"{role}_timing_model": {"type": "external", "provider": "aic", "config": timing},
+            f"{peer}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            **({f"{role}_num_gpu_blocks": 1024} if kind != "snapshot" else {}),
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "kv_load_ratio": 0.001},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    assert len(enumerate_branches(config)) == 1
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.metrics["completed_requests"] == 8
+    if kind == "snapshot":
+        # The 7 trailing tokens cannot form another 16-token scheduler block.
+        assert candidate.config[f"{role}_kv_capacity_tokens"] == 16384
+    if requested == "current":
+        conflict = config.model_copy(deep=True)
+        conflict.search_space.backend_version = "0.30.0"
+        rejected = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(conflict)
+        assert rejected.counts.feasible == 0
+        assert any("conflicts with requested" in (record.reason or "") for record in rejected.candidates)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("peer_kind", ["frozen", "ordinary"])
+def test_snapshot_inherited_alias_reaches_peer_and_replay(tmp_path, synthetic_alias_data, role, peer_kind):
+    saved = "current" if peer_kind == "ordinary" else "0.32.0"
+    version = "0.30.0" if peer_kind == "ordinary" else "0.32.0"
+    fitted = _planner(
+        role,
+        kinds=(role,),
+        system=_SYSTEM,
+        backend_version=saved,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    snapshot = _moved(fitted, tmp_path, role, include_perf_db=False)
+    raw = _planner_request(None)
+    engine = raw["engine"]
+    engine["systems_paths"] = [str(synthetic_alias_data)]
+    engine.pop("backend_version", None)
+    if peer_kind == "frozen":
+        engine["backend_version"] = "current"
+    for worker_role, worker in engine["workers"].items():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+        if worker_role == role:
+            worker["timing"] = {
+                "estimation_mode": "fpm_regression",
+                "fallback_policy": "deny",
+                "systems_paths": [_hardware_policy(tmp_path, version)],
+                "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+            }
+        elif peer_kind == "frozen":
+            worker["timing"] = _frozen_role_controls(tmp_path, worker_role)
+        else:
+            worker["timing"] = {"estimation_mode": "op_level", "systems_paths": [str(synthetic_alias_data)]}
+    if peer_kind == "frozen":
+        peer = "decode" if role == "prefill" else "prefill"
+        engine["workers"][peer]["timing"]["systems_paths"] = engine["workers"][role]["timing"]["systems_paths"]
+    prediction_engine = deepcopy(engine)
+    for worker in prediction_engine["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    prediction = CorePredictionConfig.model_validate({"engine": prediction_engine, "traffic": raw["traffic"]})
+    assert _replay(prediction).metrics["completed_requests"] == 8
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == version
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["forward_pass_estimators"][role]["config"]["backend_version"] == saved
+    if peer_kind == "ordinary":
+        engine["backend_version"] = "current"
+        explicit = _planner_run(raw)
+        assert explicit.counts.feasible == 0
+        assert any("inconsistent backend versions" in (record.reason or "") for record in explicit.candidates)
+
+
+@pytest.mark.parametrize("block_size", [True, [True], [0, 1], [1, -23], [], "1", ["1"]])
+def test_snapshot_block_size_validates_original_domain(tmp_path, block_size):
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        backend="sglang",
+        kv_block_size=1,
+        synthetic_observations=True,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+    )
+    snapshot = _moved(fitted, tmp_path, "decode-blocks", include_perf_db=False)
+    fields = {
+        "model_name": _MODEL,
+        "hardware_sku": _SYSTEM,
+        "backend": ["sglang"],
+        "deployment_mode": ["disagg"],
+        "gpu_budget": 2,
+        "role_estimator_controls": {"decode": {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}},
+    }
+    assert SearchSpace(**fields, decode_block_size=[1, 16]).decode_block_size == 1
+    with pytest.raises(ValidationError):
+        SearchSpace(**fields, decode_block_size=block_size)
 
 
 def test_saved_alias_and_literal_share_host_cache_layout(tmp_path, synthetic_alias_data):

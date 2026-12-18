@@ -504,6 +504,14 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     fixed_tokens = (
         int(blocks) * min(resolve_block_size(backend, value) for value in block_values) if blocks is not None else None
     )
+    timing = getattr(search_space, f"{role}_timing_model") or {}
+    if fixed_tokens is None and timing.get("type") == "external" and timing.get("provider") == "aic":
+        from ..capacity import _recorded_kv_blocks
+
+        sizes = _capacity_block_sizes(search_space, role, backend)
+        recorded = [_recorded_kv_blocks(timing["config"], {"block_size": size}) for size in sizes]
+        if all(value is not None for value in recorded):
+            fixed_tokens = max(blocks * size for blocks, size in zip(recorded, sizes, strict=True))
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -548,7 +556,13 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
         return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
     return any(
         other not in search_space.afd_roles
-        and getattr(search_space, f"{other}_timing_model") is None
+        and (
+            getattr(search_space, f"{other}_timing_model") is None
+            or (
+                (getattr(search_space, f"{other}_timing_model") or {}).get("type") == "external"
+                and (getattr(search_space, f"{other}_timing_model") or {}).get("provider") == "aic"
+            )
+        )
         and search_space.state_snapshot_role(other) is None
         and (custom or len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1)
         for other in ("prefill", "decode")
@@ -684,10 +698,16 @@ def _capacity_block_sizes(space, role, backend):
 def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
     """Pin each estimator's own roots without replacing its companion's hardware."""
     controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
+    updates = {"backend_version": version, "role_estimator_controls": controls}
     for role, spec in resolved.items():
         if roots := spec.config.get("systems_paths"):
             controls.setdefault(role, {})["systems_paths"] = list(roots)
-    updates = {"backend_version": version, "role_estimator_controls": controls}
+            timing = getattr(space, f"{role}_timing_model")
+            if timing is not None:
+                updates[f"{role}_timing_model"] = {
+                    **timing,
+                    "config": {**timing["config"], "systems_paths": list(roots)},
+                }
     ranges = dict(space.engine_integer_log_ranges)
     backend = sample["backend"] if sample is not None else backend or space.backend[0]
     for role in ("agg", "prefill", "decode"):
@@ -847,7 +867,13 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
         role
         for role in roles
         if role not in space.afd_roles
-        and getattr(space, f"{role}_timing_model") is None
+        and (
+            getattr(space, f"{role}_timing_model") is None
+            or (
+                (getattr(space, f"{role}_timing_model") or {}).get("type") == "external"
+                and (getattr(space, f"{role}_timing_model") or {}).get("provider") == "aic"
+            )
+        )
         and space.state_snapshot_role(role) is None
     )
 
@@ -867,7 +893,9 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
         try:
             if shapes not in selected_by_shapes:
                 sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
-                resolved = {role: resolver._resolve(resolver._request(sample, role), role) for role in ordinary}
+                resolved = {
+                    role: resolver._resolve(resolver._candidate_request(sample, role), role) for role in ordinary
+                }
                 versions = {resolver.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
                     "unknown"
                 }
@@ -1123,6 +1151,8 @@ def _heterogeneous_disagg_configs(
         blocks = getattr(search_space, f"{role}_num_gpu_blocks")
         block_size = _largest_block_size(search_space, role, backend)
         fixed_tokens = blocks * block_size if blocks is not None and block_size is not None else None
+        if fixed_tokens is None:
+            fixed_tokens = _role_runtime(search_space, backend, role)[3]
 
         def deferred_capacity(backend, worker, shape):
             if fixed_capacity_resolver is not None:

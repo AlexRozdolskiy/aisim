@@ -1776,7 +1776,11 @@ def _materialize_engine_role(
                 roots = [aic_timing_overrides["systems_path"]]
             from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
 
-            if saved_snapshot_config(identity.get("estimator_config")):
+            frozen = (
+                identity.get("estimation_mode") == "fpm_learned"
+                and ((identity.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
+            )
+            if saved_snapshot_config(identity.get("estimator_config")) or (frozen and roots):
                 return resolve_hardware_version_alias(
                     value,
                     system=system if identity.get("system") in (None, UNKNOWN_IDENTITY) else identity["system"],

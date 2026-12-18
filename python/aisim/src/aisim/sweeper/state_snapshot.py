@@ -503,9 +503,14 @@ def _check_role_identity(value: dict[str, Any], snapshot: SnapshotRole) -> None:
 
 
 def _pin_block_size(value: dict[str, Any], snapshot: SnapshotRole) -> None:
+    from .config import _BlockSizeSearch
+
     name = f"{snapshot.role}_block_size"
     saved = int(snapshot.identity["kv_block_size"])
     current = value.get(name)
+    if current is not None:
+        # Narrowing must not erase invalid members (or coerce bool to int).
+        TypeAdapter(_BlockSizeSearch).validate_python(current)
     ranges = value.get("engine_integer_log_ranges") or {}
     if name in ranges:
         low, high = ranges[name]
@@ -782,7 +787,11 @@ def _agreed_snapshot_version(
 ) -> tuple[Any, SnapshotRole]:
     versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in snapshots}
     known = set(versions.values()) - {UNKNOWN}
-    if len(known) > 1 or (current is not None and known - {current}):
+    if (
+        len(known) > 1
+        or (current is not None and known - {current})
+        or (current is None and known & set(_VERSION_ALIASES))
+    ):
         # This runs before field validation. The singular SDK path always
         # names a directory, whereas a plural "default" selects the dataset.
         roots = value.get("systems_paths")

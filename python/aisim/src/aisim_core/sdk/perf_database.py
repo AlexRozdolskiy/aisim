@@ -1453,12 +1453,14 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
         return
     for entry in entries:
         entry_path = os.path.join(data_dir, entry)
+        if observe is not None and not entry.startswith(".") and os.path.islink(entry_path):
+            observe(entry_path)
         if entry.startswith(".") or not os.path.isdir(entry_path):
             continue
         if entry == backend:  # canonical FPM or legacy OP layout
             if observe is not None:
                 observe(entry_path)
-            for version, version_path in _iter_version_subdirs(entry_path):
+            for version, version_path in _iter_version_subdirs(entry_path, observe=observe):
                 if data_dir not in _LEGACY_LAYOUT_WARNED and _has_legacy_op_layout(version_path):
                     _LEGACY_LAYOUT_WARNED.add(data_dir)
                     logger.warning(
@@ -1472,16 +1474,18 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
             if observe is not None:
                 observe(backend_path)
             if os.path.isdir(backend_path):
-                yield from _iter_version_subdirs(backend_path)
+                yield from _iter_version_subdirs(backend_path, observe=observe)
 
 
-def _iter_version_subdirs(backend_path: str):
+def _iter_version_subdirs(backend_path: str, *, observe=None):
     try:
         versions = os.listdir(backend_path)
     except Exception:
         return
     for version in versions:
         version_path = os.path.join(backend_path, version)
+        if observe is not None and not version.startswith((".", "_")) and os.path.islink(version_path):
+            observe(version_path)
         if not version.startswith((".", "_")) and os.path.isdir(version_path):
             yield version, version_path
 
