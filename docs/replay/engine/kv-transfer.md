@@ -265,10 +265,13 @@ transferred blocks.
 ### Grouped cross-TP
 
 Prefill and decode can use different attention TP sizes when one size divides
-the other. Both roles need the same cache groups in order, with the same kinds,
-layer counts, windows, and state policies. Recorded layer memberships must match
-when both profiles record them. Replay uses the connector payload widths in
-`transfer_bytes_per_block` and leaves allocation padding in each role's pool.
+the other. Both roles must list the same cache groups in the same order.
+Each group must have the same name, kind, layer count, sliding window, and
+`prefix_cacheable` value. The state policy fields `blocks_per_request`,
+`prefill_checkpoint_blocks`, and `prefill_checkpoint_alignment` must also match.
+Recorded layer memberships must match when both profiles record them.
+Replay uses the connector payload widths in `transfer_bytes_per_block` and
+leaves allocation padding in each role's pool.
 
 Sharded state conserves total bytes across the participating ranks. A state with
 the same transfer width on both roles contributes one copy per handoff. Token
