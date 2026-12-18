@@ -227,10 +227,9 @@ fn transfer(worker: &Worker, gpu: usize, version: Option<&str>, no_repack: bool)
     if mask(worker.gpu_cache_layout.as_ref()) & (1 << gpu) == 0 {
         return allowed;
     }
-    for host in [false, true]
-        .into_iter()
-        .filter(|v| worker.host_buffer.is_none_or(|x| x == *v))
-    {
+    for host in [false, true].into_iter().filter(|&host| {
+        (!host || !worker.requires_gpu_buffer) && worker.host_buffer.is_none_or(|x| x == host)
+    }) {
         for mla in [false, true]
             .into_iter()
             .filter(|v| worker.use_mla.is_none_or(|x| x == *v))
@@ -907,6 +906,7 @@ fn registration_observed(worker: &Worker) -> bool {
         || worker.use_mla.is_some()
         || worker.permit_permute.is_some()
         || worker.requires_hma
+        || worker.requires_gpu_buffer
 }
 
 fn observed_dp_count(phase_width: Option<u64>, tp: u64) -> Option<u64> {
@@ -1470,6 +1470,7 @@ pub(super) fn anonymous_layout_mismatch(
                         use_mla: worker.use_mla,
                         permit_permute: worker.permit_permute,
                         requires_hma: worker.requires_hma,
+                        requires_gpu_buffer: worker.requires_gpu_buffer,
                         packed_mla_members: worker.packed_mla_members.clone(),
                         packed_mla_group_count: worker.packed_mla_group_count,
                         gpu_mla_pages: worker.gpu_mla_pages.clone(),

@@ -904,7 +904,15 @@ impl Worker {
         layout.host(permute)
     }
 
+    fn check_registration_buffer(&self) -> Result<(), AicError> {
+        if self.requires_gpu_buffer && self.host_buffer == Some(true) {
+            return Err(conflict("CSA-linear NIXL host buffer"));
+        }
+        Ok(())
+    }
+
     fn constrain_registration_layout(&mut self) -> Result<(), AicError> {
+        self.check_registration_buffer()?;
         if let Some(derived) = self.registration_layout() {
             self.kv_cache_layout = Some(match &self.kv_cache_layout {
                 Some(recorded) => recorded.intersect(&derived)?,
@@ -1188,9 +1196,9 @@ impl Worker {
                 *old = Some(value);
             }
         }
+        self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.constrain_registration_layout()?;
         self.requires_hma |= other.requires_hma;
-        self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.single_head_mla |= other.single_head_mla;
         Ok(())
     }
@@ -3485,13 +3493,9 @@ impl NixlIdentity {
                 "disable_hybrid_kv_cache_manager",
             )?;
         }
-        if self
-            .workers
+        self.workers
             .iter()
-            .any(|w| w.requires_gpu_buffer && w.host_buffer == Some(true))
-        {
-            return Err(conflict("CSA-linear NIXL host buffer"));
-        }
+            .try_for_each(Worker::check_registration_buffer)?;
         self.engines =
             layout::Deployment::from_workers(&self.workers, self.phase_width, self.tp_size)?;
         self.workers.sort_unstable();
@@ -8964,6 +8968,49 @@ mod tests {
         prefill.metadata.transfer_mode = Some(TransferMode::Pull);
         prefill.workers.push(worker(None, "flash_attn", false));
         assert!(prefill.mismatch(&complete(4, true)).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_places_gpu_only_supplemental_registrations_on_gpu_slots() {
+        let complete = |tp, host| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| Worker {
+                    tp_rank: Some(rank),
+                    dp_rank: Some(0),
+                    gpu_cache_layout: Layouts::named("BLHNC"),
+                    host_buffer: Some(host),
+                    permit_permute: Some(false),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, false);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        for order in [None, Layouts::named("BLHNC")] {
+            let supplemental = Worker {
+                gpu_cache_layout: order,
+                requires_gpu_buffer: true,
+                ..Default::default()
+            };
+            let mut decode = complete(4, true);
+            decode.workers.push(supplemental.clone());
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("kv_cache_layout")
+            );
+
+            let mut decode = complete(4, false);
+            decode.workers.push(supplemental);
+            assert!(prefill.mismatch(&decode).is_none());
+        }
     }
 
     #[test]
