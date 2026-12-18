@@ -489,6 +489,17 @@ def _engine_memory_kwargs(search_space, role="agg"):
 def _estimator_root_kwargs(search_space, role, backend):
     paths = search_space.hardware_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
+    from .state_snapshot import state_snapshot_reference
+
+    timing = getattr(search_space, f"{role}_timing_model") or {}
+    if (
+        timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+        and state_snapshot_reference(timing.get("config")) is not None
+    ):
+        # Direct SDK snapshots carry their reference in timing, not role
+        # estimator controls. A dataset pin must not replace their hardware.
+        return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {

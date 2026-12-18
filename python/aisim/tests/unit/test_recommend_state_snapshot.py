@@ -7866,8 +7866,9 @@ def test_external_fp8_weights_use_the_same_capacity_for_load_and_deployment(
 
 
 @pytest.mark.parametrize("packed,policy_memory", [(False, None), (True, None), (True, 136), (True, 144)])
+@pytest.mark.parametrize("explicit_pin", [False, True])
 def test_external_fp8_snapshot_memory_controls_survive_preflight(
-    tmp_path, synthetic_gemma_alias_data, packed, policy_memory
+    tmp_path, synthetic_gemma_alias_data, monkeypatch, packed, policy_memory, explicit_pin
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -7910,6 +7911,11 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(
         "systems_paths": [policy_root],
         "cuda_graph_reserved_bytes": 340 << 20,
     }
+    if explicit_pin:
+        # This verified publication has only vLLM 1.0. Snapshot capacity and
+        # replay must keep their saved hardware and 0.32.0 operation data.
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "native-published"))
+        monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency")
     config = _external_sdk_search(
         timing,
         role="agg",
