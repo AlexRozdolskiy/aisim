@@ -5590,6 +5590,42 @@ def test_verified_v2_probe_keeps_measured_widths_and_reads_the_previous_projecti
             runtime.verify_runtime_profile(request)
 
 
+def test_v2_glm_receipts_before_group_layers_preserve_measured_widths(tmp_path, capsys, monkeypatch):
+    from aisim.support import runtime
+    from aisim.support.finalization import _finalized_resources
+
+    project = runtime._worker_observations
+
+    def prior_writer(*args, **kwargs):
+        workers = project(*args, **kwargs)
+        for worker in workers:
+            worker.pop("group_layers", None)
+        return workers
+
+    with monkeypatch.context() as writer:
+        writer.setattr(runtime, "_worker_observations", prior_writer)
+        checkpoint, _, draft, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+        observations = [runtime.verify_runtime_profile(draft)["resources"]]
+        manifest = {"observation_provenance": "source_references_v2"}
+        archived, _ = _finalized_resources(draft, observations, manifest, source_references=True)
+
+    snapshots = [runtime.runtime_probe_manifest(draft)["nixl_observation"]]
+    snapshots.extend(json.loads(cell["runtime_memory"]["provenance"]) for cell in manifest["cell_observations"])
+    for snapshot in snapshots:
+        workers = snapshot["worker_observations"]
+        assert any("transfer_widths" in worker for worker in workers)
+        assert all("group_layers" not in worker for worker in workers)
+
+    assert runtime.verify_runtime_profile(draft)["status"] == "complete"
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 0
+    final = draft.model_copy(deep=True)
+    deployment = final.profile_deployment()
+    deployment.resources = type(deployment.resources).model_validate(archived)
+    assert runtime._matches_finalized_resources(final, draft, observations, {}, manifest)
+
+
 @pytest.mark.parametrize("omit", [None, "include_mla_region_sizes", "include_page_or_query_geometry"])
 def test_draft_preserves_prior_mla_gpu_page_projection(tmp_path, capsys, monkeypatch, omit):
     from aisim.support import runtime
