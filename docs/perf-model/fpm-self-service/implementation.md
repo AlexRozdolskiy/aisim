@@ -1638,12 +1638,12 @@ run before budgeting a campaign; the power window adds about 2 seconds per point
 one-request context that the published rows of the replayed cell measure (`context_extent`). That cell has the
 system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
-also uses `unavailable` for an unreadable table or an invalid schema. The `reaches_context` threshold allows one token
-for Dynamo's reserve. For prefill, if the profile records a hash block smaller than the reviewed context, the threshold
-allows one hash block for the reserve and alignment. If the hash block size is unknown and prefill falls short of the
-one-token threshold, the report records `reaches_context: null`. A phase with no one-request measurement also gets
-`reaches_context: null`. A measured shortfall with a known threshold gets `reaches_context: false`. The
-replay coverage report checks the queries in the trace and remains the pass criterion.
+also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
+threshold allows one token for Dynamo's reserve. For prefill, if the profile records a hash block smaller than the
+reviewed context, the threshold allows one hash block for the reserve and alignment. If the hash block size is unknown
+and prefill falls short of the one-token threshold, the report records `reaches_context: null`. A phase with no
+one-request measurement also gets `reaches_context: null`. A measured shortfall with a known threshold gets
+`reaches_context: false`. The replay coverage report checks the queries in the trace and remains the pass criterion.
 
 ## Resolve cache geometry with a runtime probe
 

@@ -89,6 +89,7 @@ def _extent_rows(tmp_path, request):
             "input_modality": "text",
             "dcp": None,
             "kv_seed_regime": None,
+            "latency_ms": 1.0,
             **identity,
             "model_path": _IDENTITY["model"],
             "workload_kind": phase,
@@ -256,6 +257,7 @@ def test_validate_fpm_context_extent_is_unavailable_without_a_profile_deployment
     [
         ("missing", "the published FPM timing table is missing"),
         ("missing_column", "the published FPM timing table has an invalid model_path column"),
+        ("missing_latency", "the published FPM timing table has an invalid latency_ms column"),
         ("invalid_type", "the published FPM timing table has an invalid total_kv_read_tokens column"),
         ("null_coordinate", "the published FPM timing table has an invalid batch_size column"),
         ("invalid_phase", "the published FPM timing table has an invalid workload_kind column"),
@@ -275,6 +277,8 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
         table = pq.read_table(path)
         if problem == "missing_column":
             table = table.drop(["model_path"])
+        elif problem == "missing_latency":
+            table = table.drop(["latency_ms"])
         elif problem == "invalid_type":
             index = table.schema.get_field_index("total_kv_read_tokens")
             table = table.set_column(index, "total_kv_read_tokens", pa.array(["262144"]))
@@ -290,6 +294,27 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
 
     assert extent["decode"]["max_request_context_tokens"] is None
     assert _mark_extent(request, extent) == [f"the context extent is unavailable: {reason}"]
+
+
+@pytest.mark.parametrize(
+    ("latency_ms", "usable"),
+    [(1.0, True), (0.0, False), (-1.0, False), (float("nan"), False), (float("inf"), False)],
+)
+def test_validate_fpm_requires_positive_finite_latency_for_context_extent(tmp_path, latency_ms, usable):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request(context_length=4096)
+    _extent_rows(tmp_path, request)("decode", 1, 0, 4095, latency_ms=latency_ms)
+
+    extent = _context_extent(request, tmp_path)
+    notes = _mark_extent(request, extent)
+
+    if usable:
+        assert extent["decode"]["max_request_context_tokens"] == 4095
+        assert extent["decode"]["reaches_context"] is True
+    else:
+        assert extent["decode"]["max_request_context_tokens"] is None
+        assert notes == ["the context extent is unavailable: latency_ms must contain finite values greater than 0"]
 
 
 @pytest.mark.parametrize(

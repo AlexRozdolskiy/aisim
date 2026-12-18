@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import warnings
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         "batch_size": pa.types.is_integer,
         "total_kv_read_tokens": pa.types.is_integer,
         "total_prefill_tokens": pa.types.is_integer,
+        "latency_ms": pa.types.is_float64,
     }
     try:
         table = pq.read_table(path)
@@ -125,6 +127,9 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     except (OSError, ValueError) as error:
         # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
         extent["unavailable"] = f"the published FPM rows could not be read: {error}"
+        return extent
+    if any(not math.isfinite(row["latency_ms"]) or row["latency_ms"] <= 0 for row in rows):
+        extent["unavailable"] = "latency_ms must contain finite values greater than 0"
         return extent
     # Match the coordinate domains enforced by the native timing-table loader.
     if any(
