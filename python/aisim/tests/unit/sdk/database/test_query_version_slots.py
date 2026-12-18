@@ -69,6 +69,15 @@ def test_slots_resolution_and_fleet_dev(systems_root):
     assert slots == {"current": "1.3.0rc20", "previous": "1.2.0rc5", "next": "1.3.0rc23"}
 
 
+def test_schema_only_policy_keeps_literal_lookup(systems_root):
+    from pathlib import Path
+
+    (Path(systems_root) / "query_versions.yaml").write_text("schema_version: 1\n")
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "1.3.0rc20", systems_root) == "1.3.0rc20"
+    with pytest.raises(ValueError, match="no queryable versions"):
+        pdb.resolve_query_version("h200_sxm", "trtllm", "current", systems_root)
+
+
 def test_authored_slots_skip_fleet_discovery(systems_root, monkeypatch):
     def unexpected_scan(*args, **kwargs):
         pytest.fail("authored slot lookup scanned the fleet")

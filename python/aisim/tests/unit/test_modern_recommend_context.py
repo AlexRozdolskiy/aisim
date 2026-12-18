@@ -177,9 +177,12 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(
     monkeypatch, tmp_path, roots, pinned, environment_root, request
 ):
     import aisim_core.data.ensure as ensure
-    from aisim_core.data.default_systems import default_systems_path
+    from aisim_core.data import default_systems
     from aisim_core.sdk import perf_database
 
+    local_default = tmp_path / "default"
+    local_default.mkdir()
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(local_default))
     pinned_root = tmp_path / "pinned"
     pinned_root.mkdir()
     selected = []
@@ -217,7 +220,7 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(
     elif roots or environment_root:
         # An explicit default outranks both the saved source and the environment, then compiles to a directory.
         assert selected == []
-        assert compiled == ([default_systems_path()] if roots else [str(tmp_path)])
+        assert compiled == ([str(local_default)] if roots else [str(tmp_path)])
     else:
         # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)

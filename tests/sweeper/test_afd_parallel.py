@@ -493,3 +493,20 @@ def test_all_invalid_microbatches_report_geometry_rejections():
 def test_pinned_microbatch_geometry_rejects_at_construction():
     with pytest.raises(AFDInfeasible, match="num_microbatches cannot exceed"):
         _topology(batch_size_per_a_replica=1, num_microbatches=3)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_candidate_filter_reports_rejected_layouts(pinned):
+    config = AFDSearchConfig(
+        total_gpus=16,
+        gpus_per_node=8,
+        is_moe=True,
+        num_experts=384,
+        pinned_topologies=(_topology(),) if pinned else (),
+    )
+    expected = len(enumerate_afd_topologies(config).candidates)
+    assert expected
+    with pytest.raises(AFDInfeasible, match="candidate_filter") as err:
+        enumerate_afd_topologies(config, candidate_filter=lambda _: False)
+    assert err.value.category is AFDReasonCategory.NO_FEASIBLE_TOPOLOGY
+    assert err.value.provenance["rejection_counts"]["candidate_filter"] == expected

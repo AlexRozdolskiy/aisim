@@ -755,7 +755,8 @@ class SearchSpace(BaseModel):
     engine_integer_log_ranges: dict[str, list[int]] = Field(default_factory=dict)
     # Validated snapshots of roles whose estimator controls name one.
     _state_snapshots: dict[str, Any] = PrivateAttr(default_factory=dict)
-    _external_snapshot_versions: dict[str, tuple[str, str, dict[str, Any]]] = PrivateAttr(default_factory=dict)
+    _external_snapshot_versions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
+    _external_snapshot_references: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -1131,6 +1132,7 @@ class SearchSpace(BaseModel):
         # Direct SDK external AIC timing bypasses role_estimator_controls.
         # Read the saved release once, even when the timing field is null.
         self._external_snapshot_versions = {}
+        self._external_snapshot_references = {}
         for role in roles:
             timing = getattr(self, f"{role}_timing_model") or {}
             if timing.get("type") != "external" or timing.get("provider") != "aic":
@@ -1139,12 +1141,10 @@ class SearchSpace(BaseModel):
             if isinstance(config, dict):
                 saved = saved_snapshot_config(config.get("estimator_config"))
                 version = saved.get("backend_version")
+                if (reference := state_snapshot_reference(config)) is not None:
+                    self._external_snapshot_references[role] = deepcopy(reference)
                 if saved.get("backend") in self.backend and version not in (None, "unknown"):
-                    self._external_snapshot_versions[role] = (
-                        saved["backend"],
-                        version,
-                        deepcopy(state_snapshot_reference(config)),
-                    )
+                    self._external_snapshot_versions[role] = (saved["backend"], version)
                     if config.get("backend_version") is None:
                         # Restoration requires the original spelling, independently
                         # of the concrete release chosen for capacity.
@@ -1235,26 +1235,30 @@ class SearchSpace(BaseModel):
 
     def for_deployment_mode(self, mode: str) -> SearchSpace:
         """Select snapshot releases for capacity on branches without active AFD pools."""
+        from .state_snapshot import state_snapshot_reference
+
         active = ("aggregated",) if mode == "agg" else ("prefill", "decode")
+        # AFD resolves the live timing alongside the selected pools and
+        # does not use the cached snapshot release fallback below.
         if any(role in self.afd_roles for role in active):
             return self
+        roles = ("agg",) if mode == "agg" else active
+        for role in roles:
+            model = getattr(self, f"{role}_timing_model") or {}
+            current = None
+            if model.get("type") == "external" and model.get("provider") == "aic":
+                current = state_snapshot_reference(model.get("config"))
+            if current != self._external_snapshot_references.get(role):
+                raise ValueError(f"external {role} snapshot reference changed; revalidate SearchSpace")
         if self._external_snapshot_versions:
             from .state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version
 
             versions = {}
-            roles = ("agg",) if mode == "agg" else active
             for role in roles:
                 if role not in self._external_snapshot_versions:
                     continue
-                backend, saved, reference = self._external_snapshot_versions[role]
+                backend, saved = self._external_snapshot_versions[role]
                 requested = self.requested_backend_version(backend)
-                model = getattr(self, f"{role}_timing_model") or {}
-                if model.get("type") != "external" or model.get("provider") != "aic":
-                    continue
-                from .state_snapshot import state_snapshot_reference
-
-                if state_snapshot_reference(model.get("config")) != reference:
-                    raise ValueError(f"external {role} snapshot reference changed; revalidate SearchSpace")
                 roots = self.systems_paths_for(role)
                 recorded = saved
                 if saved in ("current", "previous", "next"):
@@ -1295,7 +1299,7 @@ class SearchSpace(BaseModel):
             from .state_snapshot import resolve_hardware_version_alias
 
             for role, snapshot in self._state_snapshots.items():
-                if role not in (("agg",) if mode == "agg" else active):
+                if role not in roles:
                     continue
                 version = snapshot.identity["backend_version"]
                 if version in ("current", "previous", "next"):

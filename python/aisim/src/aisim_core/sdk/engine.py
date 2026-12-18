@@ -782,6 +782,7 @@ def compile_engine(
         apply_nextn(model_config, nextn)
     except (ValueError, TypeError, KeyError) as exc:
         raise InvalidEngineConfigurationError(str(exc)) from exc
+    afd_hardware = None
     if afd_pool_role is not None:
         from aisim_core.sdk.models.afd import _resolve_afd_execution_quantization
         from aisim_core.sdk.perf_database import (
@@ -791,17 +792,12 @@ def compile_engine(
         )
 
         try:
-            _resolve_afd_execution_quantization(
-                model_config,
-                model_path,
-                # A new pool probe follows the current hardware revision,
-                # including edits under an unchanged selected directory.
-                _read_system_spec_from_paths(
-                    tuple(_normalize_systems_paths(systems_path)) if systems_path else tuple(get_systems_paths()),
-                    system,
-                ),
-                backend_name=backend,
+            # Read the current revision once for both quantization and MLA.
+            afd_hardware = _read_system_spec_from_paths(
+                tuple(_normalize_systems_paths(systems_path)) if systems_path else tuple(get_systems_paths()),
+                system,
             )
+            _resolve_afd_execution_quantization(model_config, model_path, afd_hardware, backend_name=backend)
         except (ValueError, RuntimeError) as exc:
             raise InvalidEngineConfigurationError(
                 f"AFD {afd_pool_role.upper()} pool on {system!r}, requested "
@@ -822,14 +818,23 @@ def compile_engine(
     literal_version = _literal_backend_version(system, backend, backend_version, systems_path, None)
     if backend == "sglang" and literal_version == "0.5.14":
         resolve_sglang_mla_compute(
-            model_config, model_path, backend, literal_version, load_system_spec(system, systems_path)
+            model_config,
+            model_path,
+            backend,
+            literal_version,
+            afd_hardware if afd_hardware is not None else load_system_spec(system, systems_path),
         )
     if (
         backend == "trtllm"
         and model_config.forward_model != "fpm"
         and model_config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
     ):
-        resolve_trtllm_mla_compute(model_config, model_path, backend, load_system_spec(system, systems_path))
+        resolve_trtllm_mla_compute(
+            model_config,
+            model_path,
+            backend,
+            afd_hardware if afd_hardware is not None else load_system_spec(system, systems_path),
+        )
     database = _maybe_load_database(
         system,
         backend,

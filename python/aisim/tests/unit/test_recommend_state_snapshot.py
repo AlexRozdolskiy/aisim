@@ -7019,7 +7019,15 @@ def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data
         # A saved sample must reproduce the scored replay without a live
         # estimator argument. Literal admission on the original list would
         # instead choose the synthetic 10x-slower first root.
-        deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+        if snapshot_peer and inherit:
+            # Rebuilding a saved score must not require an unused fallback.
+            unused = Path(roots[0])
+            unused.rename(tmp_path / "retired")
+        try:
+            deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+        finally:
+            if snapshot_peer and inherit:
+                (tmp_path / "retired").rename(unused)
         timing = getattr(deployment, f"{role}_engine_args")["timing_model"]["config"]
         assert timing["systems_paths"] == spec["config"]["systems_paths"]
         assert timing["backend_version"] == spec["config"]["backend_version"]
@@ -8829,6 +8837,16 @@ def test_unknown_snapshot_uses_peer_cluster_layout(tmp_path, synthetic_alias_dat
     assert ranks[fitted_role]["rank"]["native_host_offload"]["kv_layout_id"] == layouts[0]
     assert ranks[peer]["rank"]["native_host_offload"]["kv_layout_id"] == layouts[0]
 
+    # Already materialized nested ranks keep their IDs and contribute a release.
+    field = f"{peer}_engine_args"
+    nested = replace(
+        aliased, backend_deployment=replace(aliased.backend_deployment, **{field: {"rank": ranks[peer]["rank"]}})
+    )
+    nested_spec = _materialize_engine_execution_spec(nested, trace_block_size=_BLOCK, record_per_request=False)
+    nested_ranks = nested_spec.get("spec", nested_spec)["engine"]
+    for role in (peer, fitted_role):
+        assert nested_ranks[role]["rank"]["native_host_offload"]["kv_layout_id"] == layouts[0]
+
     # A user-supplied ID on either side must never be regenerated.
     for role in (peer, fitted_role):
         custom = with_explicit_layout(role, "explicit-pool")
@@ -8840,6 +8858,7 @@ def test_unknown_snapshot_uses_peer_cluster_layout(tmp_path, synthetic_alias_dat
     try:
         assert runner.run(aliased).metrics["completed_requests"] == 8
         assert runner.run(explicit_peer).metrics["completed_requests"] == 8
+        assert runner.run(nested).metrics["completed_requests"] == 8
     finally:
         runner.close()
 
@@ -9184,3 +9203,173 @@ def test_afd_pool_default_token_uses_normalized_hardware(tmp_path, synthetic_ali
         gemm_quant_mode="fp8",
     )
     assert result
+
+
+@pytest.mark.parametrize("version", ["0.32.0", "0.30.0"])
+def test_split_replay_resolves_both_roles_without_offload(tmp_path, synthetic_alias_data, version):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw = _planner_request(None)
+    engine = raw["engine"]
+    engine.update(backend="vllm", backend_version="0.32.0", systems_paths=[str(synthetic_alias_data)])
+    for role in ("prefill", "decode"):
+        engine["workers"][role].update(
+            parallelism={key: value for key, value in _DECODE_SHAPE.items() if key != "preset"},
+            timing={"estimation_mode": "op_level"},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    deployment = spec.backend_deployment
+    aliased = replace(spec, backend_deployment=replace(deployment, backend_version="current"))
+    for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+        args["timing_model"]["config"]["backend_version"] = "current"
+    other = _hardware_policy(tmp_path, version)
+    shutil.copytree(synthetic_alias_data / "data", Path(other) / "data")
+    deployment.prefill_engine_args["timing_model"]["config"]["systems_paths"] = [other]
+    if version != "0.32.0":
+        with pytest.raises(ValueError, match="concrete backend_version"):
+            _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+    else:
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            assert runner.run(aliased).metrics["completed_requests"] == 8
+        finally:
+            runner.close()
+
+
+def test_direct_afd_alias_rechecks_hardware_and_data(tmp_path, synthetic_alias_data):
+    raw, _, root = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    raw["engine"].update(backend_version="current", systems_paths=[str(root)])
+    worker["timing"]["systems_paths"] = [str(root)]
+    [candidate] = _planner_run(raw).selected_candidates
+    space = _space(raw)
+
+    def release(resolver):
+        sample = deepcopy(candidate.config)
+        return resolver.resolve_afd_version(sample, resolver.resolve_candidate(sample))
+
+    warm = ForwardPassEstimatorResolver(space)
+    assert release(warm) == release(warm) == "0.5.23"
+    path = root / f"{_SYSTEM}.yaml"
+    original = path.read_text()
+    hardware = yaml.safe_load(original)
+    hardware["data_dir"] = "empty"
+    path.write_text(yaml.safe_dump(hardware))
+    for resolver in (ForwardPassEstimatorResolver(space), warm):
+        with pytest.raises(ValueError, match="no queryable versions.*current"):
+            release(resolver)
+    path.write_text(original)
+    assert release(warm) == "0.5.23"
+
+
+def test_reassigned_unknown_snapshot_requires_new_binding(tmp_path, synthetic_alias_data):
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    def timing(version):
+        fitted = _planner(
+            "decode",
+            kinds=("decode",),
+            system=_SYSTEM,
+            backend_version=version,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+        )
+        return _snapshot_config(_moved(fitted, tmp_path, version, include_perf_db=False))
+
+    space = _external_sdk_search(timing("unknown"), role="decode", backend_version=None).search_space
+    assert space.for_deployment_mode("disagg").requested_backend_version("vllm") is None
+    space.decode_timing_model = {"type": "external", "provider": "aic", "config": timing("0.32.0")}
+    with pytest.raises(ValueError, match="snapshot reference changed; revalidate"):
+        space.for_deployment_mode("disagg")
+    refreshed = SearchSpace.model_validate(space.model_dump())
+    assert refreshed.for_deployment_mode("disagg").requested_backend_version("vllm") == "0.32.0"
+
+
+def test_sglang_mla_reuses_afd_hardware(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim_core.sdk import engine
+    from aisim_core.sdk.models import afd
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    monkeypatch.setattr(engine, "_literal_backend_version", lambda *_: "0.5.14")
+    observed = []
+    quantization = afd._resolve_afd_execution_quantization
+
+    def capture(model, path, hardware, **kwargs):
+        observed.append(hardware)
+        return quantization(model, path, hardware, **kwargs)
+
+    class Resolved(Exception):
+        pass
+
+    def mla(*args):
+        assert args[-1] is observed[0]
+        raise Resolved
+
+    monkeypatch.setattr(afd, "_resolve_afd_execution_quantization", capture)
+    monkeypatch.setattr(engine, "resolve_sglang_mla_compute", mla)
+    with pytest.raises(Resolved):
+        engine.compile_engine(
+            raw["engine"]["model"],
+            _SYSTEM,
+            "sglang",
+            "0.5.23",
+            systems_path=str(timing),
+            afd_pool_role="a",
+            gemm_quant_mode="fp8",
+        )
+
+
+def test_saved_matching_alias_validates_policy_at_startup(tmp_path, synthetic_alias_data):
+    raw = _planner_request(None)
+    hardware = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
+    engine = raw["engine"]
+    engine.update(backend="vllm", backend_version="previous", systems_paths=[hardware])
+    fitted = _planner(
+        "decode", kinds=("decode",), system=_SYSTEM, backend_version="previous", synthetic_observations=True
+    )
+    snapshot = _moved(fitted, tmp_path, "saved", include_perf_db=False)
+    engine["workers"]["decode"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"systems_paths": [hardware], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    )
+    space = _space(raw)
+    ForwardPassEstimatorResolver(space)
+    (Path(hardware) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    with pytest.raises(ValueError, match="previous"):
+        ForwardPassEstimatorResolver(space)
+    with pytest.raises(ValueError, match="previous"):
+        _space(raw)
+
+
+def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    hardware = _hardware_policy(tmp_path, "0.32.0", previous="0.30.0")
+    folder = tmp_path / "decode"
+    folder.mkdir()
+    other = _hardware_policy(folder, "0.32.0")
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        system=_SYSTEM,
+        backend_version="unknown",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, "saved", include_perf_db=False))
+    timing["systems_paths"] = [other]
+    cfg = _external_sdk_search(
+        timing, role="decode", backend_version="previous", systems_paths=[hardware], kv_transfer_bytes_per_token="auto"
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(cfg)
+    assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.30.0"

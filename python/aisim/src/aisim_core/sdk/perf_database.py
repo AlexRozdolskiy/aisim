@@ -401,8 +401,6 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
             raise _VersionPolicyChanged
         doc = yaml_sidecar_value(contents)
         _validate_version_policy(doc)
-        if "defaults" not in doc and "overrides" not in doc:
-            raise ValueError("expected defaults or overrides")
         for backends in (doc.get("defaults", {}), *doc.get("overrides", {}).values()):
             for backend, slots in backends.items():
                 for name, version in slots.items():
@@ -619,13 +617,17 @@ def _scan_fleet_next(
     current_key = _version_sort_tuple(current)
     candidates: dict[str, _MeasuredDrop] = {}
     observe = observation.observe if observation is not None else lambda path: None
+
+    def incomplete():
+        if observation is not None:
+            observation.complete = False
+
     for systems_root in systems_paths:
         try:
             observe(systems_root)
             entries = os.listdir(systems_root)
         except Exception:
-            if observation is not None:
-                observation.complete = False
+            incomplete()
             continue
         for entry in entries:
             if not entry.endswith(".yaml"):
@@ -645,15 +647,16 @@ def _scan_fleet_next(
                 observe(data_dir)
                 if not os.path.isdir(data_dir):
                     continue
-                for version, version_path in _iter_backend_version_dirs(data_dir, backend, observe=observe):
+                for version, version_path in _iter_backend_version_dirs(
+                    data_dir, backend, observe=observe, on_error=incomplete
+                ):
                     if _version_sort_tuple(version) <= current_key:
                         continue
                     observe(version_path)
-                    if _database_version_dir_has_perf_files(version_path, observe=observe):
+                    if _database_version_dir_has_perf_files(version_path, observe=observe, on_error=incomplete):
                         candidates[version] = _MeasuredDrop(version, system_path, revision, version_path, digest)
             except Exception as e:
-                if observation is not None:
-                    observation.complete = False
+                incomplete()
                 logger.warning("could not derive next slot from %s: %s", entry, e)
     return candidates[max(set(candidates), key=_version_sort_tuple)] if candidates else None
 
@@ -722,6 +725,10 @@ class _FleetNextCache:
         with self._lock:
             if entries is not self._entries:
                 return value
+            if not observation.complete:
+                # A transient read failure can hide a newer drop. Return what was
+                # visible without pinning this provisional answer or admitting a literal.
+                return entries.get(key, value)
             if dirless_version is not None and not (admit_next and dirless_version == value):
                 # A non-admitting literal probe also needs a fresh cached
                 # answer when it differs from current. Its local directory
@@ -1122,12 +1129,18 @@ def _iter_database_version_paths(
                 yield version_path, data_dir
 
 
-def _database_version_dir_has_perf_files(version_path: str, *, observe=None) -> bool:
+def _directory_entries(path, on_error):
+    """A failed read need not hide readable siblings, but its scan cannot pin next."""
     try:
-        entries = os.listdir(version_path)
+        return os.listdir(path)
     except Exception:
-        return False
-    for entry in entries:
+        if on_error is not None:
+            on_error()
+        return ()
+
+
+def _database_version_dir_has_perf_files(version_path: str, *, observe=None, on_error=None) -> bool:
+    for entry in _directory_entries(version_path, on_error):
         if entry.startswith(".") or entry in _DATABASE_VERSION_METADATA_FILES:
             continue
         path = os.path.join(version_path, entry)
@@ -1461,7 +1474,7 @@ def _has_legacy_op_layout(version_path: str) -> bool:
     )
 
 
-def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
+def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None, on_error=None):
     """Yield (version, version_path) for a backend across BOTH tree layouts.
 
     Family layout: <data_dir>/<family>/<backend>/<version> — any first-level
@@ -1471,11 +1484,7 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
     A (backend, version) may yield several paths — one per family dir holding
     it — and callers aggregate.
     """
-    try:
-        entries = os.listdir(data_dir)
-    except Exception:
-        return
-    for entry in entries:
+    for entry in _directory_entries(data_dir, on_error):
         entry_path = os.path.join(data_dir, entry)
         if observe is not None and not entry.startswith(".") and os.path.islink(entry_path):
             observe(entry_path)
@@ -1484,7 +1493,7 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
         if entry == backend:  # canonical FPM or legacy OP layout
             if observe is not None:
                 observe(entry_path)
-            for version, version_path in _iter_version_subdirs(entry_path, observe=observe):
+            for version, version_path in _iter_version_subdirs(entry_path, observe=observe, on_error=on_error):
                 if data_dir not in _LEGACY_LAYOUT_WARNED and _has_legacy_op_layout(version_path):
                     _LEGACY_LAYOUT_WARNED.add(data_dir)
                     logger.warning(
@@ -1498,15 +1507,11 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None):
             if observe is not None:
                 observe(backend_path)
             if os.path.isdir(backend_path):
-                yield from _iter_version_subdirs(backend_path, observe=observe)
+                yield from _iter_version_subdirs(backend_path, observe=observe, on_error=on_error)
 
 
-def _iter_version_subdirs(backend_path: str, *, observe=None):
-    try:
-        versions = os.listdir(backend_path)
-    except Exception:
-        return
-    for version in versions:
+def _iter_version_subdirs(backend_path: str, *, observe=None, on_error=None):
+    for version in _directory_entries(backend_path, on_error):
         version_path = os.path.join(backend_path, version)
         if observe is not None and not version.startswith((".", "_")) and os.path.islink(version_path):
             observe(version_path)
@@ -1970,25 +1975,27 @@ def get_database(
             logger.warning(f"failed to read system spec at {system_yaml_path}, continuing searching")
             continue
 
-        # A template owns its hardware definition, including when it was
-        # loaded before any exact measurements existed. Reuse the YAML this
-        # lookup already read so refreshes rebuild changed hardware without
-        # discarding unchanged templates or adding another filesystem scan.
+        data_dir_abs = os.path.join(systems_root, data_dir)
+        paths = [p for v, p in _iter_backend_version_dirs(data_dir_abs, backend) if v == version]
+        is_incomplete = bool(paths) and all(
+            _version_dir_unusable_for_request(p, data_dir_abs, strict=effective_strict) for p in paths
+        )
+
+        # A template owns its hardware definition and the presence of an
+        # exact source. Publication can replace estimate-only data without
+        # changing eligibility for directory-less next.
+        has_exact = bool(paths) and not is_incomplete
         with _DATABASE_CACHE_LOCK:
             backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
             cached = backend_cache.get(version)
             if cached is not None and (
                 getattr(cached, "system_spec", system_spec) != system_spec
                 or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
+                or (has_exact and getattr(cached, "_missing_exact_data", False))
             ):
-                backend_cache.pop(version)
+                _retire_database_views(backend_cache.pop(version))
 
-        data_dir_abs = os.path.join(systems_root, data_dir)
-        paths = [p for v, p in _iter_backend_version_dirs(data_dir_abs, backend) if v == version]
-        is_incomplete = bool(paths) and all(
-            _version_dir_unusable_for_request(p, data_dir_abs, strict=effective_strict) for p in paths
-        )
-        if paths and not is_incomplete:
+        if has_exact:
             request_key = (tuple(sorted(paths)), backend)
             try:
                 database = databases_cache[cache_key][backend][version]
@@ -2077,6 +2084,7 @@ def get_database(
             # gate; the spec builders read this marker to carry the
             # dir-less-next tolerance on the wire.
             database.dirless_next_load = True
+            database._missing_exact_data = True
             with _DATABASE_CACHE_LOCK:
                 databases_cache[cache_key][backend][version] = database
             return database
@@ -2100,6 +2108,7 @@ def get_database(
                 database = PerfDatabase(
                     system, backend, version, systems_root, database_mode=database_mode, **extra_database_kwargs
                 )
+                database._missing_exact_data = True
                 with _DATABASE_CACHE_LOCK:
                     databases_cache[cache_key][backend][version] = database
                 return database
@@ -2144,7 +2153,39 @@ def _reject_retired_database_mode(mode: common.DatabaseMode) -> None:
         )
 
 
-@functools.cache
+class _DatabaseViewCache:
+    """Group views by template so replacing one revision leaves unrelated views warm."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._views = {}
+
+    def __call__(self, template, *key):
+        with _DATABASE_CACHE_LOCK:
+            # A reader might still hold a retired template after get_database returned.
+            if getattr(template, "_retired_template", False):
+                return self._factory(template, *key)
+            views = self._views.setdefault(template, {})
+            if key not in views:
+                views[key] = self._factory(template, *key)
+            return views[key]
+
+    def cache_clear(self):
+        with _DATABASE_CACHE_LOCK:
+            self._views.clear()
+
+    def discard(self, template):
+        # Caller holds _DATABASE_CACHE_LOCK during retirement.
+        return self._views.pop(template, {}).values()
+
+
+def _retire_database_views(template):
+    for database in (template, *_mutable_database_with_dirless_eligibility.discard(template)):
+        database._retired_template = True
+        _cached_configured_database_view.discard(database)
+
+
+@_DatabaseViewCache
 def _cached_configured_database_view(
     root_template: PerfDatabase,
     mode: common.DatabaseMode,
@@ -2161,7 +2202,7 @@ def _cached_configured_database_view(
     return view
 
 
-@functools.cache
+@_DatabaseViewCache
 def _mutable_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
     """A separate mutable template for a different lookup eligibility."""
     return _copy_database_with_dirless_eligibility(database, eligible)

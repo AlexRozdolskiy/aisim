@@ -264,6 +264,7 @@ class OpShellKit:
             database.enable_shared_layer,
             getattr(database, "_hardware_identity", None),
             bool(getattr(database, "dirless_next_load", False)),
+            bool(getattr(database, "_missing_exact_data", False)),
         )
 
     @classmethod

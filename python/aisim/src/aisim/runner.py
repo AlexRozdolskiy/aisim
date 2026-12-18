@@ -926,7 +926,8 @@ def _materialize_engine_execution_spec(
             versions = set(shared_versions.values()) - {None}
             if len(versions) > 1:
                 raise ValueError(
-                    "cluster_shared host_offload requires one concrete backend_version for all resolved roles"
+                    "replay including cluster_shared host_offload requires one concrete backend_version "
+                    f"for both roles, got {sorted(versions)}"
                 )
             # Only generated layouts on fixed, versionless snapshots borrow
             # their peer's release. The timing config must still restore unknown.
@@ -2106,22 +2107,26 @@ def _materialize_engine_role(
             raise ValueError(f"{speculation.kind} speculation requires external AIC timing")
 
     host_offload = rank.get("native_host_offload")
-    if nested_rank is None and isinstance(host_offload, dict) and host_offload.get("scope") == "cluster_shared":
-        generated = host_offload.get("kv_layout_id") is None
-        if shared_versions is not None and uses_aic_timing and deployment_backend_version:
-            # A known peer supplies its release even with an explicit ID. Only
-            # generated IDs on versionless snapshots may be rewritten.
-            if not versionless_snapshot:
-                shared_versions[role] = deployment_backend_version
-            elif generated:
-                shared_versions[role] = None
-        if generated:
-            rank["native_host_offload"] = {
-                **host_offload,
-                "kv_layout_id": _kv_layout_id(
-                    rank, model, tensor_parallel_size, backend_version=deployment_backend_version
-                ),
-            }
+    generated = (
+        nested_rank is None
+        and isinstance(host_offload, dict)
+        and host_offload.get("scope") == "cluster_shared"
+        and host_offload.get("kv_layout_id") is None
+    )
+    # Check both releases even without a shared cache. Nested and explicit-ID
+    # peers contribute their release but never have their layout rewritten.
+    if shared_versions is not None and uses_aic_timing and deployment_backend_version:
+        if not versionless_snapshot:
+            shared_versions[role] = deployment_backend_version
+        elif generated:
+            shared_versions[role] = None
+    if generated:
+        rank["native_host_offload"] = {
+            **host_offload,
+            "kv_layout_id": _kv_layout_id(
+                rank, model, tensor_parallel_size, backend_version=deployment_backend_version
+            ),
+        }
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}

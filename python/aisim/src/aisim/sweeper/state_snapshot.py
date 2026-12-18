@@ -734,7 +734,7 @@ def resolve_snapshot_version(
     alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
 ) -> str:
     """Compare releases on the requested policy, returning the snapshot's saved spelling."""
-    if saved in (None, UNKNOWN, alias):
+    if saved in (None, UNKNOWN):
         return alias
     # Use the requested policy. A packed snapshot only contains one system
     # and cannot establish the fleet-wide next version.
@@ -743,6 +743,8 @@ def resolve_snapshot_version(
         if alias in _VERSION_ALIASES
         else alias
     )
+    if alias == saved:
+        return saved
     recorded = (
         resolve_hardware_version_alias(saved, system=system, backend=backend, roots=roots, role=role)
         if saved in _VERSION_ALIASES
@@ -790,11 +792,8 @@ def _agreed_snapshot_version(
     if (
         len(known) > 1
         or (current is not None and known - {current})
-        # Identical aliases can name different releases under per-role policies.
-        or (
-            known.intersection(_VERSION_ALIASES)
-            and (current is None or sum(v != UNKNOWN for v in versions.values()) > 1)
-        )
+        # Even an identically spelled alias needs an applicable role policy.
+        or known.intersection(_VERSION_ALIASES)
     ):
         # This runs before field validation. The singular SDK path always
         # names a directory, whereas a plural "default" selects the dataset.

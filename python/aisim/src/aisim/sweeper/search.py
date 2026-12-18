@@ -101,6 +101,7 @@ from .search_space import (
     _selected_capacity_space,
     enumerate_branches,
 )
+from .state_snapshot import state_snapshot_reference
 
 logger = logging.getLogger(__name__)
 
@@ -688,7 +689,18 @@ def _materialize_one(
                     if sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto":
                         roles = tuple(dict.fromkeys((*roles, "prefill")))
                 if roles:
-                    backend_version = estimator_resolver.resolve_deployment_alias(sample, backend_version, roles=roles)
+                    # Preserve the estimator policy when it has the slot. If
+                    # only transfer needs a release, prefill can supply a slot
+                    # absent from the fixed-capacity, versionless decode role.
+                    transfer_fallback = (
+                        roles == ("decode",)
+                        and sample.get("kv_transfer_bytes_per_token") == "auto"
+                        and sample.get("decode_num_gpu_blocks") is not None
+                        and not sample.get("decode_native_host_offload")
+                    )
+                    backend_version = estimator_resolver.resolve_deployment_alias(
+                        sample, backend_version, roles=roles, prefill_fallback=transfer_fallback
+                    )
         if backend_version is None:
             if sample["deployment_mode"] == "disagg":
                 role_hardware = {role: sample[f"{role}_hardware_sku"] for role in ("prefill", "decode")}
@@ -848,10 +860,21 @@ def _materialize_one(
         # its selected measurement root. Rebuilding with a literal release and
         # the original root list could select a different table than the alias.
         for role in ("agg", "prefill", "decode"):
-            args = getattr(backend_deployment, f"{role}_engine_args")
-            timing = sample.get(f"{role}_timing_model") or {}
-            if args is not None and timing.get("type") == "external" and timing.get("provider") == "aic":
-                sample[f"{role}_timing_model"] = deepcopy(args["timing_model"])
+            authored = sample.get(f"{role}_timing_model") or {}
+            if authored.get("type") != "external" or authored.get("provider") != "aic":
+                continue
+            args = getattr(backend_deployment, f"{role}_engine_args") or {}
+            timing = args.get("timing_model")
+            if timing:
+                sample[f"{role}_timing_model"] = deepcopy(timing)
+                # Capacity is rebuilt before the timing payload is inspected.
+                spec = forward_pass_estimators.get(role)
+                if (
+                    spec is not None
+                    and spec.performance_data_root
+                    and state_snapshot_reference(timing.get("config")) is None
+                ):
+                    sample[f"{role}_systems_paths"] = [str(spec.performance_data_root)]
         # No compile-time measurement freeze — the native afd
         # provider measures at replay time (infeasible candidates fail there,
         # e.g. via the per-pool memory gate).

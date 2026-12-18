@@ -32,8 +32,8 @@ _BETA = "b200_sxm"
 _REAL_SYSTEMS = PACKAGED_SYSTEMS_DIR
 
 
-def _write_gemm(root: Path, system: str, version: str) -> None:
-    d = root / "data" / system / "gemm" / "vllm" / version
+def _write_gemm(root: Path, system: str, version: str, *, family: str = "gemm") -> None:
+    d = root / "data" / system / family / "vllm" / version
     d.mkdir(parents=True, exist_ok=True)
     rows = {
         "framework": ["vllm"] * 2,
@@ -107,6 +107,46 @@ def test_unreadable_observation_does_not_hide_readable_next(systems_root, monkey
     for requested in ("next", "1.1.0"):
         database = pdb.get_database(_BETA, "vllm", requested, systems_paths=systems_root)
         assert database is not None and database.version == "1.1.0"
+
+
+@pytest.mark.parametrize(("literal", "deny_after_observation"), [(False, False), (True, False), (False, True)])
+def test_incomplete_fleet_scan_does_not_pin_next(systems_root, monkeypatch, literal, deny_after_observation):
+    root = Path(systems_root)
+    if literal:
+        _write_gemm(root, _ALPHA, "1.2.0")
+    else:
+        # A hardware-only snapshot can ask for next without any local data.
+        shutil.rmtree(root / "data" / _BETA)
+    latest = "1.2.0" if literal else "1.1.0"
+    hidden = root / f"data/{_ALPHA}/gemm/vllm/{latest}"
+    listdir = pdb.os.listdir
+
+    def unavailable(path):
+        nonlocal deny_after_observation
+        if Path(path) == hidden:
+            # Even when observation succeeded, the measurement scan can fail.
+            if not deny_after_observation:
+                raise PermissionError(str(path))
+            deny_after_observation = False
+        return listdir(path)
+
+    def next_slot():
+        return pdb.get_version_slots(_BETA, "vllm", systems_root, snapshot_backed=True)["next"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdb.os, "listdir", unavailable)
+        if literal:
+            assert pdb.resolve_query_version(_BETA, "vllm", "1.1.0", systems_root) == "1.1.0"
+        else:
+            assert next_slot() == "1.0.0"
+
+    # Recovery under the same policy revision requires neither a cache reset
+    # nor a write to the fleet. A provisional literal was never admitted.
+    assert next_slot() == latest
+    if literal:
+        monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+        with pytest.raises(pdb.UnlistedQueryVersionError):
+            pdb.resolve_query_version(_BETA, "vllm", "1.1.0", systems_root)
 
 
 def test_hardware_refresh_keeps_warm_compiled_timing_consistent(native_dataset):  # noqa: F811
@@ -671,9 +711,8 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
         (root / "new-system.yaml").write_text(yaml.safe_dump(spec))
         _write_gemm(root, "new-system", "1.1.0")
     else:
-        _write_gemm(root, _ALPHA, "1.1.0")
-        if addition == "family":
-            (root / f"data/{_ALPHA}/gemm").rename(root / f"data/{_ALPHA}/new-family")
+        # A new sibling does not modify the existing family's directories.
+        _write_gemm(root, _ALPHA, "1.1.0", family="new-family" if addition == "family" else "gemm")
     # The newly added measurement invalidates the negative probe immediately.
     estimate = pdb.get_database(_BETA, "vllm", "current", systems_paths=systems_root, allow_missing_data=True)
     assert not estimate.dirless_next_load
@@ -841,16 +880,20 @@ def _settle_directory_timestamps(monkeypatch):
 
 
 @pytest.mark.parametrize("configured", [False, True])
-@pytest.mark.parametrize("warm_operation", [False, True])
-def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_operation):
+@pytest.mark.parametrize(("eligible", "warm_operation"), [(True, False), (True, True), (False, True)])
+def test_exact_publication_rebuilds_lookup_state(systems_root, configured, eligible, warm_operation):
     from aisim_core.sdk.common import GEMMQuantMode
     from aisim_core.sdk.engine_table_view import fetch_attention_lane_density, fetch_table_view
     from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
     from aisim_core.sdk.operations.gemm import GEMM
 
     lookup = pdb.get_database_view if configured else pdb.get_database
-    old = lookup(_BETA, "vllm", "1.1.0", systems_paths=systems_root)
-    assert old.dirless_next_load
+    if not eligible:
+        # The requested release is neither measured locally nor the fleet's next.
+        _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
+    kwargs = dict(systems_paths=systems_root, allow_missing_data=not eligible, allow_unlisted_version=not eligible)
+    old = lookup(_BETA, "vllm", "1.1.0", **kwargs)
+    assert getattr(old, "dirless_next_load", False) is eligible
     if warm_operation:
         assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
     before = fetch_table_view(old, "_gemm_data")
@@ -887,8 +930,9 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_
     (exact / "collection_meta.yaml").write_text(
         yaml.safe_dump({"schema_version": 1, "tables": {"context_attention_perf": {"status": "complete"}}})
     )
-    new = lookup(_BETA, "vllm", "1.1.0", systems_paths=systems_root)
-    assert not new.dirless_next_load
+    new = lookup(_BETA, "vllm", "1.1.0", **kwargs)
+    assert not getattr(new, "dirless_next_load", False)
+    assert lookup(_BETA, "vllm", "1.1.0", **kwargs) is new
     after = fetch_table_view(new, "_gemm_data")
     assert after[GEMMQuantMode.bfloat16][16][16][16]["latency"] == pytest.approx(0.3)
     assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
@@ -899,6 +943,34 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_
     assert fetch_table_view(old, "_gemm_data") == before
     if warm_operation:
         assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
+
+
+def test_hardware_refresh_releases_retired_views(systems_root):
+    import gc
+    import weakref
+
+    root = Path(systems_root)
+    other = pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root)
+    initial = pdb.get_database_view(
+        _BETA, "vllm", "1.2.0", systems_paths=systems_root, allow_missing_data=True, allow_unlisted_version=True
+    )
+    # Promotion creates a second mutable template and a configured view.
+    _write_gemm(root, _ALPHA, "1.2.0")
+    promoted = pdb.get_database_view(_BETA, "vllm", "next", systems_paths=systems_root)
+    assert promoted.dirless_next_load
+    retired = [
+        weakref.ref(view)
+        for view in (initial, promoted, initial._root_database_template, promoted._root_database_template)
+    ]
+    path = root / f"{_BETA}.yaml"
+    path.write_text(path.read_text() + "\n# revised hardware\n")
+    replacement = pdb.get_database_view(_BETA, "vllm", "next", systems_paths=systems_root)
+    assert replacement is not promoted
+    assert replacement.dirless_next_load
+    assert pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root) is other
+    del initial, promoted
+    gc.collect()
+    assert all(ref() is None for ref in retired)
 
 
 def test_concurrent_hardware_refresh_keeps_replacement(systems_root):

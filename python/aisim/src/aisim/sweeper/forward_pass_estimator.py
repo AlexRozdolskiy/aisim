@@ -567,12 +567,10 @@ class ForwardPassEstimatorResolver:
         dataset = self._pool_source_revisions(pools, hardware)
 
         def direct_catalog_revision():
-            # Direct (single-root) pools have no estimator request. Without
-            # a version, discover changes to their measured releases too.
-            if requested is not None:
-                return ()
+            # Direct pools have no estimator request. Even a declared alias
+            # needs current hardware and loadable measurements on each SKU.
             catalogs = tuple(
-                self._measurement_revision(system, backend, None, roots, hardware_revision(system, roots))
+                self._measurement_revision(system, backend, requested, roots, hardware_revision(system, roots))
                 for system, roots in ordered
             )
             return None if None in catalogs else catalogs
@@ -639,6 +637,7 @@ class ForwardPassEstimatorResolver:
         *,
         roles: tuple[str, ...],
         resolved: dict[str, ForwardPassEstimatorSpec] | None = None,
+        prefill_fallback: bool = False,
     ) -> str:
         """Resolve an alias on the specified timing or automatic-capacity roles."""
         from aisim_core.sdk.perf_database import get_version_slots
@@ -666,6 +665,8 @@ class ForwardPassEstimatorResolver:
                 system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"
             )
             if not slots or alias not in slots:
+                if prefill_fallback and roles == ("decode",):
+                    return self.resolve_deployment_alias(sample, alias, roles=("prefill",))
                 raise ForwardPassEstimatorResolutionError(
                     f"cannot resolve backend version alias {alias!r} for {role} on {system}/{sample['backend']}"
                 )

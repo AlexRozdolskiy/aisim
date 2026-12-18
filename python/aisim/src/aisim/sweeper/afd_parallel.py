@@ -553,11 +553,16 @@ def enumerate_afd_topologies(
     if config.pinned_topologies:
         pinned = _validate_pinned(config)
         if candidate_filter is not None:
+            count = len(pinned)
             pinned = tuple(t for t in pinned if candidate_filter(t))
+            rejections["candidate_filter"] = count - len(pinned)
         if not pinned:
             raise AFDInfeasible(
                 AFDReasonCategory.NO_FEASIBLE_TOPOLOGY,
-                "pinned_topologies did not contain a usable AFD topology",
+                "candidate_filter rejected all pinned AFD topologies"
+                if rejections.get("candidate_filter")
+                else "pinned_topologies did not contain a usable AFD topology",
+                provenance={"rejection_counts": dict(rejections)},
             )
         return AFDEnumeration(
             candidates=pinned,
@@ -636,6 +641,7 @@ def enumerate_afd_topologies(
                                 num_experts=config.num_experts,
                             )
                             if candidate_filter is not None and not candidate_filter(topology):
+                                rejections["candidate_filter"] = rejections.get("candidate_filter", 0) + 1
                                 continue
                             candidates.append(topology)
                             if len(candidates) > config.max_candidates:
@@ -656,7 +662,9 @@ def enumerate_afd_topologies(
     if not candidates:
         raise AFDInfeasible(
             AFDReasonCategory.NO_FEASIBLE_TOPOLOGY,
-            "AFD search produced no valid topology; check GPU budget, TP/EP divisibility, "
+            "candidate_filter rejected all geometrically valid AFD topologies"
+            if rejections.get("candidate_filter")
+            else "AFD search produced no valid topology; check GPU budget, TP/EP divisibility, "
             "A:F ratio, and microbatch filters",
             provenance={"rejection_counts": dict(rejections)},
         )
