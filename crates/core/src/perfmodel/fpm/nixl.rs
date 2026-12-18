@@ -8214,6 +8214,105 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_partial_push_couples_backends_and_registration_layouts() {
+        let worker = |phase: &str, rank, backend: &str, host| Worker {
+            phase: Some(phase.into()),
+            tp_rank: rank,
+            backends: vec![backend.into()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = |rank| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Push),
+                ..Default::default()
+            },
+            workers: vec![worker("prefill", rank, "a", true)],
+            ..Default::default()
+        };
+        let decode = |first_backend| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker("decode", Some(0), first_backend, true),
+                worker("decode", Some(2), "a", false),
+            ],
+            ..Default::default()
+        };
+        let conflicting = decode("b");
+        for rank in [0, 1] {
+            assert!(prefill(Some(rank)).mismatch(&conflicting).is_some());
+        }
+        assert!(prefill(None).mismatch(&decode("a")).is_none());
+        assert_eq!(
+            prefill(None).mismatch(&conflicting).map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_registrations_must_fit_a_complete_peer_route() {
+        let worker = |phase: &str, host, permute| Worker {
+            phase: Some(phase.into()),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let pull = mode == TransferMode::Pull;
+            let prefill = NixlIdentity {
+                tp_size: Some(2),
+                phase_width: Some(4),
+                version: Some("0.33.0".into()),
+                metadata: TransferMetadata {
+                    transfer_mode: Some(mode),
+                    ..Default::default()
+                },
+                workers: vec![worker("prefill", pull, pull)],
+                ..Default::default()
+            };
+            let decode = |tp, dp, compatible| {
+                let width = tp * dp;
+                let workers: Vec<_> = (0..width)
+                    .map(|index| {
+                        let fits = index < compatible;
+                        let host = !pull && !fits;
+                        worker("decode", host, if pull { fits } else { host })
+                    })
+                    .collect();
+                NixlIdentity {
+                    tp_size: Some(tp),
+                    phase_width: Some(width),
+                    rosters: vec![workers.clone()],
+                    workers,
+                    ..Default::default()
+                }
+            };
+            assert!(prefill.mismatch(&decode(4, 1, 2)).is_none(), "{mode:?}");
+            for (tp, dp, compatible) in [(4, 1, 1), (8, 4, 15)] {
+                assert_eq!(
+                    prefill
+                        .mismatch(&decode(tp, dp, compatible))
+                        .map(|result| result.0),
+                    Some("kv_cache_layout"),
+                    "{mode:?}, TP {tp}, DP {dp}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cross_tp_partial_pull_binds_unranked_receivers_to_a_compatible_route() {
         let worker = |tp_rank, backend: &str, host| Worker {
             tp_rank,
