@@ -921,7 +921,15 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
 
 
 def _filter_ordinary_peer_capacity(
-    space, backend, max_seq_len, configs, fixed_capacity_resolver, *, mode="disagg", check_capacity=True
+    space,
+    backend,
+    max_seq_len,
+    configs,
+    fixed_capacity_resolver,
+    *,
+    mode="disagg",
+    check_capacity=True,
+    ordinary_role=None,
 ):
     """Resolve the ordinary peer before these pairs consume a branch or trial."""
     from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError
@@ -945,6 +953,7 @@ def _filter_ordinary_peer_capacity(
     ordinary = tuple(
         role
         for role in roles
+        if ordinary_role is None or role == ordinary_role
         if role not in space.afd_roles
         and (
             getattr(space, f"{role}_timing_model") is None
@@ -964,7 +973,7 @@ def _filter_ordinary_peer_capacity(
     illegal_shapes = set()
     conflicts = set()
     for config in configs:
-        shapes = (config.shape,) if mode == "agg" else (config.prefill.shape, config.decode.shape)
+        shapes = (config.shape,) if mode == "agg" or ordinary_role else (config.prefill.shape, config.decode.shape)
         if shapes in illegal_shapes:
             continue
         if shapes in unavailable_shapes:
@@ -972,7 +981,10 @@ def _filter_ordinary_peer_capacity(
             continue
         try:
             if shapes not in selected_by_shapes:
-                sample = unroll_sample(search_space=space, selection=selection, parallel_config=config)
+                # An AFD branch has not paired its pools yet. Only the ordinary
+                # role is queried; its other sample shape is unused.
+                sample_config = DisaggParallelConfig(config, config) if ordinary_role else config
+                sample = unroll_sample(search_space=space, selection=selection, parallel_config=sample_config)
                 resolved = {
                     role: resolver._resolve(resolver._candidate_request(sample, role), role) for role in ordinary
                 }
@@ -1031,7 +1043,9 @@ def _filter_ordinary_peer_capacity(
                 continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
-            if not check_capacity:
+            if not check_capacity or ordinary_role:
+                if ordinary_role:
+                    unavailable_shapes.add(shapes)
                 kept.add(config)
                 continue
             if companion_fits is None:
@@ -1045,7 +1059,14 @@ def _filter_ordinary_peer_capacity(
                 illegal_shapes.add(shapes)
     for selected, group in groups.values():
         try:
-            kept.update(_legal_parallel_configs(selected, mode, backend, max_seq_len, group, fixed_capacity_resolver))
+            if ordinary_role:
+                kept.update(
+                    _ordinary_afd_configs(selected, ordinary_role, backend, max_seq_len, group, fixed_capacity_resolver)
+                )
+            else:
+                kept.update(
+                    _legal_parallel_configs(selected, mode, backend, max_seq_len, group, fixed_capacity_resolver)
+                )
         except NoViableParallelConfig:
             pass
         except UnlistedQueryVersionError:
@@ -1700,15 +1721,16 @@ def _legal_parallel_configs(
 def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_capacity_resolver=None):
     """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
     capacity_resolver = fixed_capacity_resolver
-    if _defer_capacity_to_ordinary_peer(space, role, backend):
+    deferred = _defer_capacity_to_ordinary_peer(space, role, backend)
+    if deferred:
         # Enumeration has not selected this worker's timing root yet. Keep
         # topology and explicit capacity bounds, then size automatic memory
-        # in the trial against the estimator's selected release and directory.
+        # after selecting the estimator's release and directory below.
         def capacity_resolver(backend, worker, shape):
             capacity = fixed_capacity_resolver(backend, worker, shape) if fixed_capacity_resolver else None
             return capacity if capacity is not None else math.inf
 
-    return parallel_configs_for(
+    configs = parallel_configs_for(
         space.model_name,
         space.hardware_sku_for(role),
         backend=backend,
@@ -1726,6 +1748,13 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         **_estimator_root_kwargs(space, role, backend),
         **({"candidate_configs": candidates} if candidates else {}),
     )
+    if deferred:
+        configs = _filter_ordinary_peer_capacity(
+            space, backend, max_seq_len, configs, fixed_capacity_resolver, ordinary_role=role
+        )
+        if not configs:
+            raise NoViableParallelConfig(f"ordinary AFD {role} companion has no legal shape at its selected release")
+    return configs
 
 
 def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bounds, attention_heads):

@@ -721,8 +721,10 @@ class ForwardPassEstimatorResolver:
                 # native replay adapter expects only filesystem paths.
                 entries = config.get("systems_paths", ())
                 legacy = config.get("systems_path")
-                if isinstance(entries, (list, tuple)) and not entries and isinstance(legacy, str):
-                    entries = [legacy]
+                if isinstance(legacy, str) and legacy.lower() == "default":
+                    # Normalization writes the singular path into the plural
+                    # field. Keep it distinct from that field's reserved token.
+                    config["systems_path"] = os.path.join(os.curdir, legacy)
                 named_roots = None
                 if isinstance(entries, (list, tuple)) and any(
                     isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries

@@ -8803,7 +8803,8 @@ def test_unknown_snapshot_uses_peer_cluster_layout(tmp_path, synthetic_alias_dat
 
 
 @pytest.mark.parametrize(
-    ("mode", "version"), [("fpm_regression", None), ("fpm_regression", "current"), ("fpm_learned", None)]
+    ("mode", "version"),
+    [("fpm_regression", None), ("fpm_regression", "current"), ("fpm_regression", "0.5.23"), ("fpm_learned", None)],
 )
 def test_afd_unversioned_companion_is_offline(tmp_path, synthetic_alias_data, monkeypatch, version, mode):
     from aisim_core.sdk import perf_database
@@ -8826,7 +8827,135 @@ def test_afd_unversioned_companion_is_offline(tmp_path, synthetic_alias_data, mo
     previous = perf_database.explicit_systems_paths()
     try:
         perf_database.restore_systems_paths(None)
+        if mode == "fpm_regression":
+            recommendation = deepcopy(raw)
+            recommendation["engine"]["workers"]["prefill"]["parallelism"]["preset"] = False
+            for name in ("n_a_nodes", "n_f_nodes"):
+                recommendation["engine"]["workers"]["decode"]["afd"].pop(name)
+            [candidate] = _planner_run(recommendation).selected_candidates
+            assert candidate.metrics["completed_requests"] == 8
         _switch_to_empty_cache(tmp_path, monkeypatch)
         assert _replay(prediction).metrics["completed_requests"] == 8
+        if mode == "fpm_regression":
+            assert candidate.prediction_config["engine"]["backend_version"] == "0.5.23"
+            replay = _replay(candidate.prediction_config)
+            assert replay.metrics["completed_requests"] == 8
+            assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
     finally:
         perf_database.restore_systems_paths(previous)
+
+
+@pytest.mark.parametrize("consumer", ["capacity", "timing"])
+def test_external_legacy_default_directory_preserves_timing(tmp_path, synthetic_alias_data, monkeypatch, consumer):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.forward_pass_estimator import resolve_systems_paths
+    from aisim.sweeper.search import Sweeper
+
+    local = tmp_path / "default"
+    shutil.copytree(synthetic_alias_data, local)
+    for path in local.glob("data/*/gemm/*/*/gemm_perf.parquet"):
+        rows = pq.read_table(path).to_pydict()
+        rows["latency"] = [10 * value for value in rows["latency"]]
+        pq.write_table(pa.table(rows), path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(synthetic_alias_data))
+    results = []
+    for paths in ({"systems_path": "default"}, {"systems_path": "./default"}, {"systems_paths": ["default"]}):
+        timing = _legacy_external_config(_external_op_config([str(local)], backend_version="0.32.0"))
+        timing.pop("systems_path")
+        timing.update(paths)
+        config = _external_sdk_search(timing, systems_paths=[str(synthetic_alias_data)])
+        expected = synthetic_alias_data if "systems_paths" in paths else local
+        if consumer == "capacity":
+            assert resolve_systems_paths(config.search_space.systems_paths_for("prefill")) == (str(expected),)
+            continue
+        [candidate] = (
+            Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config).selected_candidates
+        )
+        assert candidate.metrics["completed_requests"] == 8
+        results.append(candidate.metrics["mean_ttft_ms"])
+    # Both legacy spellings select the authored slow tables. Only the plural
+    # token selects the composed fixture; these are synthetic selection checks.
+    if consumer == "timing":
+        assert results[0] == results[1]
+        assert results[0] > results[2]
+
+
+@pytest.mark.parametrize("requested", ["current", "0.5.23"])
+@pytest.mark.parametrize("fits", [False, True])
+def test_afd_ordinary_capacity_precedes_trial_budget(tmp_path, synthetic_alias_data, requested, fits):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    engine.update(
+        mode={"choices": ["aggregated", "disaggregated"]},
+        backend_version=requested,
+        systems_paths=[str(timing)],
+    )
+    workers = engine["workers"]
+    workers["aggregated"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        "kv_cache": {"block_size": 1, "capacity": {"type": "fixed", "blocks": 16384}},
+    }
+    prefill = workers["prefill"]
+    ordinary = tmp_path / "ordinary"
+    shutil.copytree(timing, ordinary)
+    prefill["timing"] = {"systems_paths": [str(ordinary), str(hardware)], "estimation_mode": "op_level"}
+    prefill["kv_cache"] = {
+        "block_size": 1,
+        "capacity": {"memory_fraction": 0.88 if fits else 0.2},
+    }
+    # A synthetic small memory budget cannot hold the context at 20%,
+    # while 88% fits this tiny model and the workload.
+    for root in (ordinary, hardware):
+        path = root / f"{_SYSTEM}.yaml"
+        spec = yaml.safe_load(path.read_text())
+        spec["gpu"]["mem_capacity"] = 48_000
+        spec["misc"]["other_mem"] = 0
+        path.write_text(yaml.safe_dump(spec))
+    for name in ("n_a_nodes", "n_f_nodes"):
+        workers["decode"]["afd"].pop(name)
+    workers["decode"]["timing"]["systems_paths"] = [str(timing)]
+    raw["optimizer"].update(max_trials=2 if fits else 1, seed=42)
+    result = _planner_run(raw)
+    assert result.counts.feasible == (2 if fits else 1), [c.reason for c in result.candidates]
+    assert {c.config["deployment_mode"] for c in result.candidates} == ({"agg", "disagg"} if fits else {"agg"})
+    for candidate in result.selected_candidates:
+        assert candidate.metrics["completed_requests"] == 8
+        assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_afd_precision_probe_refreshes_hardware(tmp_path, synthetic_alias_data):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.search import Sweeper
+
+    def run():
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        return Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    gemm = timing / f"data/{_SYSTEM}/gemm/sglang/0.5.23/gemm_perf.parquet"
+    rows = pq.read_table(gemm).to_pylist()
+    pq.write_table(pa.Table.from_pylist(rows + [{**row, "gemm_dtype": "fp8"} for row in rows]), gemm)
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    fp8 = spec["gpu"].pop("fp8_tc_flops")
+    path.write_text(yaml.safe_dump(spec))
+    assert run().selected_candidates[0].metrics["completed_requests"] == 8
+    spec["gpu"]["fp8_tc_flops"] = fp8
+    path.write_text(yaml.safe_dump(spec))
+    raw["engine"]["gemm_quant_mode"] = "fp8"
+    [candidate] = run().selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    # The opposite edit must also reject a newly unsupported precision.
+    spec["gpu"].pop("fp8_tc_flops")
+    path.write_text(yaml.safe_dump(spec))
+    result = run()
+    assert not result.selected_candidates
+    assert any("fp8_tc_flops" in (c.reason or "") for c in result.candidates)

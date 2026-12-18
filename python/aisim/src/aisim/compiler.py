@@ -1024,7 +1024,10 @@ def _roles_with_afd_deployment(engine, *, workload):
             if (
                 snapshot_version is None
                 and worker.timing.type == "default"
-                and engine.backend_version in (None, "current", "previous", "next")
+                and (
+                    engine.backend_version in (None, "current", "previous", "next")
+                    or (worker.timing.estimation_mode or engine.estimation_mode) in {"fpm_regression", "fpm_learned"}
+                )
             ):
                 from aisim_core.sdk import RustForwardPassPerfModel
 

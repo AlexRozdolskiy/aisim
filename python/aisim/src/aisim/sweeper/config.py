@@ -19,6 +19,7 @@ Field names are snake_case.
 from __future__ import annotations
 
 import math
+import os
 from copy import deepcopy
 from enum import Enum
 from pathlib import Path
@@ -988,7 +989,10 @@ class SearchSpace(BaseModel):
             if timing.get("systems_paths"):
                 return timing["systems_paths"]
             if timing.get("systems_path"):
-                return [timing["systems_path"]]
+                path = timing["systems_path"]
+                # The singular legacy field always names a directory; only
+                # the plural field reserves "default" for the composed data.
+                return [os.path.join(os.curdir, path) if path.lower() == "default" else path]
         return self.role_estimator_controls.get(role, {}).get("systems_paths", self.systems_paths)
 
     def state_snapshot_role(self, role: str) -> Any:

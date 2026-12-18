@@ -784,12 +784,15 @@ def compile_engine(
         raise InvalidEngineConfigurationError(str(exc)) from exc
     if afd_pool_role is not None:
         from aisim_core.sdk.models.afd import _resolve_afd_execution_quantization
+        from aisim_core.sdk.perf_database import _read_system_spec_from_paths, get_systems_paths
 
         try:
             _resolve_afd_execution_quantization(
                 model_config,
                 model_path,
-                load_system_spec(system, systems_path),
+                # A new pool probe follows the current hardware revision,
+                # including edits under an unchanged selected directory.
+                _read_system_spec_from_paths((systems_path,) if systems_path else tuple(get_systems_paths()), system),
                 backend_name=backend,
             )
         except (ValueError, RuntimeError) as exc:
