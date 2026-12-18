@@ -300,6 +300,7 @@ pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
 #[derive(Clone, Default)]
 struct Engine {
     workers: BTreeMap<u64, Worker>,
+    unranked_workers: Vec<Worker>,
     layouts: u8,
     route_observation: Option<(u64, Box<Worker>)>,
 }
@@ -346,28 +347,44 @@ impl Deployment {
         width: Option<u64>,
         tp: Option<u64>,
     ) -> Result<Self, AicError> {
+        Self::collect_engines(workers, width, tp, false)
+    }
+
+    fn collect_engines(
+        workers: &[Worker],
+        width: Option<u64>,
+        tp: Option<u64>,
+        retain_unranked: bool,
+    ) -> Result<Self, AicError> {
         let mut engines = BTreeMap::<u64, Engine>::new();
         for worker in workers {
-            let (Some(dp), Some(rank)) = (
-                worker
-                    .dp_rank
-                    .or((tp.is_some() && tp == width).then_some(0)),
-                worker.tp_rank.or((tp == Some(1)).then_some(0)),
-            ) else {
+            let Some(dp) = worker
+                .dp_rank
+                .or((tp.is_some() && tp == width).then_some(0))
+            else {
                 continue;
             };
-            let entry = engines
-                .entry(dp)
-                .or_default()
-                .workers
-                .entry(rank)
-                .or_default();
-            entry.combine(worker)?;
+            if let Some(rank) = worker.tp_rank.or((tp == Some(1)).then_some(0)) {
+                engines
+                    .entry(dp)
+                    .or_default()
+                    .workers
+                    .entry(rank)
+                    .or_default()
+                    .combine(worker)?;
+            } else if retain_unranked {
+                engines
+                    .entry(dp)
+                    .or_default()
+                    .unranked_workers
+                    .push(worker.clone());
+            }
         }
         for engine in engines.values_mut() {
             engine.layouts = engine
                 .workers
                 .values()
+                .chain(&engine.unranked_workers)
                 .fold(ALL, |layouts, w| layouts & possible_gpu(w));
             if engine.layouts == 0 {
                 return Err(conflict("kv_cache_layout"));
@@ -403,6 +420,7 @@ pub(super) fn engines_routable(
         r.engines.iter().any(|e| {
             e.layouts != ALL
                 || e.workers.values().any(Worker::has_layout)
+                || e.unranked_workers.iter().any(Worker::has_layout)
                 || e.route_observation
                     .as_ref()
                     .is_some_and(|(_, worker)| worker.has_layout())
@@ -437,6 +455,21 @@ pub(super) fn engines_routable(
         .flat_map(|(engine, factor)| engine.routed_workers(factor).map(|(route, _)| route))
         .collect();
     let unknown_worker = Worker::default();
+    let unknown_choices =
+        std::array::from_fn(|gpu| transfer(&unknown_worker, gpu, version, no_repack));
+    let unranked_receivers: Vec<_> = engines
+        .iter()
+        .enumerate()
+        .skip(senders_count)
+        .flat_map(|(index, engine)| {
+            engine.unranked_workers.iter().map(move |worker| {
+                (
+                    index,
+                    std::array::from_fn(|gpu| transfer(worker, gpu, version, no_repack)),
+                )
+            })
+        })
+        .collect();
     let mut domains = engines
         .iter()
         .map(|e| e.layouts & layouts)
@@ -489,6 +522,21 @@ pub(super) fn engines_routable(
             .any(|&(i, j, p, d)| packed_members_conflict(p, d, (domains[i], domains[j]), push))
         {
             return false;
+        }
+        if !unranked_receivers.is_empty() {
+            // Known DP engines broadcast their physical layout on every route.
+            // Relax the worker-local registration and the receiver's route.
+            let senders: Vec<_> = engines[..senders_count]
+                .iter()
+                .zip(domains)
+                .filter(|(engine, _)| engine.route_observation.is_none())
+                .map(|(_, &domain)| announced(&receive_options(&unknown_choices, domain)))
+                .collect();
+            if !unranked_receivers.iter().all(|(index, choices)| {
+                routes_fit(&senders, &[receive_options(choices, domains[*index])])
+            }) {
+                return false;
+            }
         }
         options.iter().all(|choices| {
             let mut senders = Vec::new();
@@ -775,11 +823,12 @@ pub(super) fn anonymous_layout_mismatch(
     let ranks_per_route = factors.map(|n| n as u64);
     let fixed_deployments = std::array::from_fn::<_, 2, _>(|side| {
         if !fixed[side] {
-            return Deployment::default();
+            return Ok(Deployment::default());
         }
         let role = roles[side];
         let width = tp[side] as u64;
-        let mut deployment = role.engines.clone();
+        let mut deployment =
+            Deployment::collect_engines(&role.workers, role.phase_width, role.tp_size, true)?;
         // A worker with missing coordinates can still constrain a known route.
         deployment
             .engines
@@ -797,8 +846,12 @@ pub(super) fn anonymous_layout_mismatch(
                     ..Default::default()
                 })
             }));
-        deployment
+        Ok::<_, AicError>(deployment)
     });
+    let [Ok(prefill), Ok(decode)] = fixed_deployments else {
+        return Some("kv_cache_layout");
+    };
+    let fixed_deployments = [prefill, decode];
     if fixed
         .iter()
         .zip(&fixed_deployments)
@@ -815,14 +868,13 @@ pub(super) fn anonymous_layout_mismatch(
         };
         engines_routable(remote, local, widths, version, no_repack, layouts, push)
     };
+    let added_observations = fixed_deployments
+        .iter()
+        .flat_map(|role| &role.engines)
+        .any(|e| e.route_observation.is_some() || !e.unranked_workers.is_empty());
     if fixed == [true, true] {
         // The caller already checks registered engines and backends for known routes.
         let [p, d] = &fixed_deployments;
-        let added_observations = p
-            .engines
-            .iter()
-            .chain(&d.engines)
-            .any(|e| e.route_observation.is_some());
         return (added_observations && !layouts_fit(p, d)).then_some("kv_cache_layout");
     }
     let packed = roles
@@ -854,7 +906,8 @@ pub(super) fn anonymous_layout_mismatch(
                 .map(|w| (side, w)),
         );
     }
-    if supplemental.is_empty()
+    if !added_observations
+        && supplemental.is_empty()
         && roles
             .iter()
             .flat_map(|role| role.rosters.iter().flatten())

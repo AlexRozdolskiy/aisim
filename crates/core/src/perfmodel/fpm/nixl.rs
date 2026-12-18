@@ -7586,6 +7586,44 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_keeps_engine_layouts_without_tp_coordinates() {
+        let worker = |dp_rank, tp_rank, name, mla| Worker {
+            dp_rank: Some(dp_rank),
+            tp_rank,
+            gpu_cache_layout: Layouts::named(name),
+            host_buffer: Some(false),
+            use_mla: Some(mla),
+            ..Default::default()
+        };
+        let identity = |tp, workers: Vec<_>| NixlIdentity {
+            tp_size: Some(tp),
+            phase_width: Some(4),
+            engines: layout::Deployment::from_workers(&workers, Some(4), Some(tp)).unwrap(),
+            workers,
+            ..Default::default()
+        };
+        let prefill = |second| {
+            identity(
+                2,
+                vec![
+                    worker(0, None, "BLHNC", false),
+                    worker(1, None, second, false),
+                ],
+            )
+        };
+        for rank in [Some(0), None] {
+            let ordinary = identity(4, vec![worker(0, rank, "", false)]);
+            let mla = identity(4, vec![worker(0, rank, "", true)]);
+            assert!(prefill("BLHNC").mismatch(&ordinary).is_none());
+            assert!(prefill("BLNHC").mismatch(&mla).is_none());
+            assert_eq!(
+                prefill("BLNHC").mismatch(&ordinary).unwrap().0,
+                "kv_cache_layout"
+            );
+        }
+    }
+
+    #[test]
     fn cross_tp_places_complete_anonymous_rosters_on_compatible_routes() {
         let roster = |tp, workers: Vec<Worker>| NixlIdentity {
             phase_width: Some(workers.len() as u64),
