@@ -2186,12 +2186,10 @@ def grouped_pd_pair_requirement(
     # A candidate can be incompatible with its peer while its own capture is malformed.
     sender = observe("prefill", prefill_deployment) if prefill.cache_layout == "grouped" else None
     receiver = observe("decode", decode_deployment) if decode.cache_layout == "grouped" else None
-    if (
-        prefill.cache_layout != decode.cache_layout
-        or prefill_deployment.tp != decode_deployment.tp
-        or prefill.cache_groups != decode.cache_groups
+    if prefill.cache_layout != decode.cache_layout or (
+        prefill_deployment.tp == decode_deployment.tp and prefill.cache_groups != decode.cache_groups
     ):
-        return "equal tensor parallelism and identical cache groups"
+        return "the same cache layout and identical cache groups at equal tensor parallelism"
     if requirement := sender.requirement(receiver):
         return requirement
     try:
@@ -2237,7 +2235,12 @@ def grouped_pd_transfer_requirements(
     """Check the transfer evidence for a pair with compatible grouped cache layouts."""
     require_grouped_transfer_auto(kv_transfer)
     grouped_pd_transfer_geometry(prefill_deployment, backend_version=backend_version)
-    require_runtime_version(decode_deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
+    if prefill_deployment.tp != decode_deployment.tp:
+        grouped_pd_transfer_geometry(decode_deployment, backend_version=backend_version)
+    else:
+        require_runtime_version(
+            decode_deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D"
+        )
 
 
 def require_grouped_transfer_auto(kv_transfer) -> None:

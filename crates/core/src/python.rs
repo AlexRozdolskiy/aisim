@@ -5326,6 +5326,7 @@ type ObservationRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, u64);
 struct GroupedPdObservation {
     identity: crate::perfmodel::fpm::NixlIdentity,
     recorded_version: Option<String>,
+    groups: Option<Result<Vec<crate::perfmodel::FpmCacheGroup>, String>>,
 }
 
 #[pymethods]
@@ -5361,11 +5362,12 @@ impl GroupedPdObservation {
                     scheduler_limits.map(|(tokens, batch)| (Some(tokens), Some(batch))),
                 )?;
             }
-            if let Some(groups) = groups {
-                identity.selected_groups(
-                    &crate::perfmodel::fpm::parse_observation_json(groups)
-                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
-                )?;
+            let groups = groups
+                .map(crate::perfmodel::fpm::parse_observation_json)
+                .transpose()
+                .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?;
+            if let Some(groups) = &groups {
+                identity.selected_groups(groups)?;
             }
             identity.select(
                 role,
@@ -5378,6 +5380,8 @@ impl GroupedPdObservation {
             Ok::<_, crate::AicError>(Self {
                 identity,
                 recorded_version: row.and_then(|r| r.2).map(str::to_owned),
+                groups: groups
+                    .map(|value| serde_json::from_value(value).map_err(|error| error.to_string())),
             })
         };
         select().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
@@ -5392,15 +5396,42 @@ impl GroupedPdObservation {
         {
             return Some("matching attention_backend when both backends are known".to_owned());
         }
-        self.identity
-            .mismatch(&decode.identity)
-            .map(|(field, _, _)| format!("matching {field} when both runtimes recorded it"))
+        if let Some((field, _, _)) = self.identity.mismatch(&decode.identity) {
+            return Some(format!("matching {field} when both runtimes recorded it"));
+        }
+        let p_tp = self.identity.tp_size?;
+        let d_tp = decode.identity.tp_size?;
+        if p_tp == d_tp {
+            return None;
+        }
+        let geometry = || -> anyhow::Result<()> {
+            crate::replay::CrossTpTransfer::for_observed(
+                (u32::try_from(p_tp)?, self.cache_groups()?),
+                (u32::try_from(d_tp)?, decode.cache_groups()?),
+                &self.identity,
+                &decode.identity,
+            )?;
+            Ok(())
+        };
+        geometry()
+            .err()
+            .map(|error| format!("a compatible cross-TP group plan ({error})"))
     }
 
     fn require_warm_version(&self) -> PyResult<()> {
         self.identity
             .check_version(self.recorded_version.as_deref(), true)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+}
+
+impl GroupedPdObservation {
+    fn cache_groups(&self) -> anyhow::Result<&[crate::perfmodel::FpmCacheGroup]> {
+        match &self.groups {
+            Some(Ok(groups)) => Ok(groups),
+            Some(Err(error)) => anyhow::bail!("{error}"),
+            None => anyhow::bail!("missing KV cache groups"),
+        }
     }
 }
 

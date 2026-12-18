@@ -667,7 +667,7 @@ impl<C: ReplayComposition> Replayer<C> {
     ) -> ReplayResult<ReplayReport> {
         let wall_start = Instant::now();
         let engine_config = ReplayEngineConfig::parse(&self.spec.engine)?;
-        engine_config.validate_topology(&self.spec.topology)?;
+        let cross_tp_transfer = engine_config.validate_topology(&self.spec.topology)?;
         if should_warn_forced_attention_dp(
             &self.spec.topology,
             &engine_config,
@@ -878,6 +878,7 @@ impl<C: ReplayComposition> Replayer<C> {
                     num_prefill_workers: prefill.initial_workers,
                     num_decode_workers: decode.initial_workers,
                     handoff_latency_ms: *handoff_latency_ms,
+                    cross_tp_transfer: cross_tp_transfer.clone(),
                 };
                 let mut runtime = DisaggRuntimeImpl::<
                     PlacementPolicyBoundary<C::DisaggregatedPlacement>,
@@ -938,6 +939,7 @@ impl<C: ReplayComposition> Replayer<C> {
             report.telemetry = Some(capture.finish(&mut report, retain_per_request));
         }
         report.kv_eviction_policy = engine_config.kv_eviction_policy;
+        report.kv_transfer_provenance = cross_tp_transfer;
         report.kv_eviction_assumption = (engine_config.kv_eviction_policy
             == KvEvictionPolicy::Belady)
             .then_some("global_input_trace_order_v1");

@@ -295,6 +295,8 @@ struct DisaggFlowState {
     stale_transfer_events: usize,
     /// Shared links for bandwidth-priced transfers; `None` keeps fixed delays.
     links: Option<TransferLinks>,
+    /// Rank-pair plan for grouped caches with different attention TP sizes.
+    cross_tp_transfer: Option<super::cross_tp::CrossTpTransfer>,
     conformance_capture: Option<HandoffConformanceCapture>,
 }
 
@@ -328,9 +330,14 @@ struct TransferLinks {
     destination_rate: f64,
     transfers: FairTransfers,
     handoffs: FxHashMap<u64, HandoffId>,
-    jobs: FxHashMap<HandoffId, u64>,
+    jobs: FxHashMap<HandoffId, TransferJobs>,
     next_job: u64,
     completed: Vec<HandoffId>,
+}
+
+enum TransferJobs {
+    Single(u64),
+    Shards(Vec<u64>),
 }
 
 impl TransferLinks {
@@ -366,6 +373,24 @@ impl TransferLinks {
     ) {
         debug_assert!(ready_ms >= now_ms);
         self.advance(now_ms);
+        let id = self.submit_job(
+            handoff_id,
+            delay_ms,
+            source as u64,
+            destination as u64,
+            ready_ms,
+        );
+        self.jobs.insert(handoff_id, TransferJobs::Single(id));
+    }
+
+    fn submit_job(
+        &mut self,
+        handoff_id: HandoffId,
+        delay_ms: f64,
+        source: u64,
+        destination: u64,
+        ready_ms: f64,
+    ) -> u64 {
         let id = self.next_job;
         self.next_job += 1;
         self.transfers.submit(Job {
@@ -375,17 +400,42 @@ impl TransferLinks {
             bytes: delay_ms,
             links: [
                 Link {
-                    id: source as u64,
+                    id: source,
                     rate: 1.0,
                 },
                 Link {
-                    id: destination as u64,
+                    id: destination,
                     rate: self.destination_rate,
                 },
             ],
         });
         self.handoffs.insert(id, handoff_id);
-        self.jobs.insert(handoff_id, id);
+        id
+    }
+
+    fn submit_shards(
+        &mut self,
+        handoff_id: HandoffId,
+        source: usize,
+        destination: usize,
+        now_ms: f64,
+        ready_ms: f64,
+        shards: impl Iterator<Item = (u32, u32, f64)>,
+    ) {
+        self.advance(now_ms);
+        let jobs: Vec<_> = shards
+            .map(|(p, d, delay)| {
+                self.submit_job(
+                    handoff_id,
+                    delay,
+                    ((source as u64) << 32) | u64::from(p),
+                    ((destination as u64) << 32) | u64::from(d),
+                    ready_ms,
+                )
+            })
+            .collect();
+        debug_assert!(!jobs.is_empty());
+        self.jobs.insert(handoff_id, TransferJobs::Shards(jobs));
     }
 
     /// Release the share of a retiring handoff's transfer, if still in flight.
@@ -395,11 +445,17 @@ impl TransferLinks {
             self.advance(now_ms);
         }
         self.completed.retain(|completed| *completed != handoff_id);
-        let Some(id) = self.jobs.remove(&handoff_id) else {
+        let Some(jobs) = self.jobs.remove(&handoff_id) else {
             return;
         };
-        self.handoffs.remove(&id);
-        self.transfers.cancel(id);
+        let ids = match &jobs {
+            TransferJobs::Single(id) => std::slice::from_ref(id),
+            TransferJobs::Shards(ids) => ids,
+        };
+        for id in ids {
+            self.handoffs.remove(id);
+            self.transfers.cancel(*id);
+        }
     }
 
     /// Report transfers finished by `now_ms`. Service between events is
@@ -428,7 +484,17 @@ impl TransferLinks {
                 .handoffs
                 .remove(&id)
                 .expect("linked transfer must have a handoff");
-            self.jobs.remove(&handoff_id);
+            let std::collections::hash_map::Entry::Occupied(mut jobs) = self.jobs.entry(handoff_id)
+            else {
+                unreachable!("linked transfer must have pending jobs");
+            };
+            if let TransferJobs::Shards(ids) = jobs.get_mut() {
+                ids.retain(|&pending| pending != id);
+                if !ids.is_empty() {
+                    continue;
+                }
+            }
+            jobs.remove();
             self.completed.push(handoff_id);
         }
         // Same-time completions follow handoff order, as heap events do.
@@ -441,6 +507,7 @@ impl DisaggFlowState {
         handoff_order: HandoffOrder,
         handoff_latency_ms: f64,
         links: Option<TransferLinks>,
+        cross_tp_transfer: Option<super::cross_tp::CrossTpTransfer>,
         capture_conformance: bool,
     ) -> Self {
         Self {
@@ -453,6 +520,7 @@ impl DisaggFlowState {
             logical_in_flight: 0,
             stale_transfer_events: 0,
             links,
+            cross_tp_transfer,
             conformance_capture: capture_conformance.then(HandoffConformanceCapture::default),
         }
     }
@@ -860,7 +928,34 @@ impl DisaggFlowState {
         collector: &mut TraceCollector,
     ) -> Result<TransferStart> {
         // A PP prefill releases its KV after its later pipeline stages finish.
-        let ready_ms = now_ms + self.state(uuid)?.coordinator.pipeline_fill_ms();
+        let coordinator = &self.state(uuid)?.coordinator;
+        let ready_ms = now_ms + coordinator.pipeline_fill_ms();
+        let shards = self.cross_tp_transfer.as_ref().and_then(|plan| {
+            let (source, destination_bytes) = coordinator.transfer_footprint();
+            let bandwidth = source.bandwidth_gb_s.filter(|rate| *rate > 0.0)?;
+            Some(
+                plan.simulated_transfers(source, destination_bytes)
+                    .map(|(p, d, bytes)| {
+                        (
+                            p,
+                            d,
+                            crate::engine::transfer_delay_ms(bytes as f64, bandwidth),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let (delay_ms, shards) = if let Some(shards) = shards {
+            anyhow::ensure!(
+                self.links.is_some(),
+                "grouped cross-TP requires bandwidth-priced rank links"
+            );
+            // A serial upper bound only checks that the deadline is representable.
+            // The jobs below run in parallel on their rank links.
+            (shards.iter().map(|(_, _, delay)| delay).sum(), shards)
+        } else {
+            (delay_ms, Vec::new())
+        };
         if delay_ms > 0.0 {
             let rate = self
                 .links
@@ -892,7 +987,18 @@ impl DisaggFlowState {
             let (Some(source), Some(destination)) = ranks else {
                 bail!("offline disagg transfer for {uuid} has no prefill or decode rank");
             };
-            links.submit(handoff_id, delay_ms, source, destination, now_ms, ready_ms);
+            if shards.is_empty() {
+                links.submit(handoff_id, delay_ms, source, destination, now_ms, ready_ms);
+            } else {
+                links.submit_shards(
+                    handoff_id,
+                    source,
+                    destination,
+                    now_ms,
+                    ready_ms,
+                    shards.into_iter(),
+                );
+            }
             return Ok(TransferStart::Linked);
         }
         self.apply_handoff_fact(
@@ -1274,6 +1380,7 @@ where
                 handoff_order,
                 config.handoff_latency_ms(),
                 TransferLinks::new(prefill_bandwidth, decode_bandwidth),
+                config.cross_tp_transfer.clone(),
                 capture_conformance,
             ),
             collector,

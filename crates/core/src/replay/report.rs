@@ -43,6 +43,8 @@ pub struct ReplayReport {
     pub kv_eviction_policy: crate::engine::KvEvictionPolicy,
     /// Versioned forecast contract, present only for a lookahead eviction policy.
     pub kv_eviction_assumption: Option<&'static str>,
+    /// Rank-pair transfer model for a grouped handoff with different attention TP.
+    pub kv_transfer_provenance: Option<super::CrossTpTransfer>,
     /// Prefill tokens in completed, committed forward passes, including
     /// recomputation. This is measured from native pass metrics, not inferred
     /// from cache reuse ratios; an unfinished pass at a replay cutoff is excluded.
@@ -500,6 +502,9 @@ impl Serialize for ReplayReport {
         map.serialize_entry("kv_eviction_policy", &self.kv_eviction_policy)?;
         if let Some(assumption) = self.kv_eviction_assumption {
             map.serialize_entry("kv_eviction_assumption", assumption)?;
+        }
+        if let Some(provenance) = &self.kv_transfer_provenance {
+            map.serialize_entry("kv_transfer_provenance", provenance)?;
         }
         map.serialize_entry("committed_prefill_tokens", &self.committed_prefill_tokens)?;
         if let Some(g3) = &self.g3_offload {
@@ -2208,6 +2213,7 @@ impl TraceCollector {
             telemetry: None,
             kv_eviction_policy: crate::engine::KvEvictionPolicy::Lru,
             kv_eviction_assumption: None,
+            kv_transfer_provenance: None,
             committed_prefill_tokens: self.committed_prefill_tokens,
             g3_offload: self
                 .g3_offload

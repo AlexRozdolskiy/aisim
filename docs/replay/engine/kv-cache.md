@@ -1712,8 +1712,9 @@ full-state scratch count.
     whose last step is in flight, and vLLM then frees its blocks at once.
     Replay preempts the last of its running requests.
 
-  In `mode: disaggregated`, the prefill and decode deployments need equal
-  tensor parallelism, identical cache groups and the same `kv_cache_dtype`.
+  In `mode: disaggregated`, both deployments need the same `kv_cache_dtype`.
+  Equal tensor parallelism requires identical cache groups. Roles with different
+  attention TP need a [compatible group plan](kv-transfer.md#grouped-cross-tp).
   When both deployments identify an attention backend, the backends must match.
   Replay also compares the initialized model path and literal cache dtype when
   both runtimes recorded them. For example, `fp8` and `fp8_e4m3` can use the same

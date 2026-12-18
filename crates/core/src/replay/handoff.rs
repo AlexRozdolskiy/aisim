@@ -282,6 +282,17 @@ impl HandoffCoordinatorCore {
             .map_or(0.0, |timing| timing.pipeline_fill_ms)
     }
 
+    pub(super) fn transfer_footprint(&self) -> (HandoffTransferTiming, usize) {
+        (
+            self.source
+                .transfer_timing
+                .expect("transfer requires a held source"),
+            self.destination
+                .transferable_prompt_tokens
+                .expect("transfer requires a destination"),
+        )
+    }
+
     pub fn new_with_fallback(
         handoff_id: HandoffId,
         order: HandoffOrder,
@@ -464,14 +475,7 @@ impl HandoffCoordinatorCore {
         }
         if self.source.held && self.destination.reserved && !self.transfer.issued {
             self.transfer.issued = true;
-            let transfer_timing = self
-                .source
-                .transfer_timing
-                .expect("held source must retain transfer timing");
-            let transferable_prompt_tokens = self
-                .destination
-                .transferable_prompt_tokens
-                .expect("reserved destination must report its transferable footprint");
+            let (transfer_timing, transferable_prompt_tokens) = self.transfer_footprint();
             return Ok(vec![
                 self.issue(HandoffAction::StartTransfer {
                     handoff_id: self.handoff_id,

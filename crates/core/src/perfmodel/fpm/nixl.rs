@@ -615,6 +615,8 @@ pub(crate) struct Worker {
     metadata: TransferMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_widths: Option<transfer_widths::Evidence>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    group_layers: BTreeSet<Vec<BTreeSet<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
     // The earlier PP1 compact projection saved the group count without the full GPU page geometry.
@@ -826,6 +828,21 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             gpu_cache_layout: layout,
+            group_layers: groups
+                .and_then(|groups| {
+                    groups
+                        .iter()
+                        .map(|group| {
+                            group["layer_names"]
+                                .as_array()?
+                                .iter()
+                                .map(|name| Some(name.as_str()?.to_owned()))
+                                .collect()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .into_iter()
+                .collect(),
             host_buffer: host,
             use_mla,
             single_head_mla,
@@ -1085,6 +1102,7 @@ impl Worker {
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
         self.combine_backend_names(other)?;
+        self.group_layers.extend(other.group_layers.iter().cloned());
         if let Some(members) = &other.packed_mla_members {
             if self
                 .packed_mla_members
@@ -1513,6 +1531,36 @@ pub(crate) struct NixlIdentity {
 }
 
 impl NixlIdentity {
+    pub(crate) fn same_group_layers(&self, decode: &Self) -> bool {
+        let mut plans = self
+            .workers
+            .iter()
+            .chain(&decode.workers)
+            .flat_map(|w| &w.group_layers);
+        plans
+            .next()
+            .is_none_or(|first| plans.all(|plan| plan == first))
+    }
+
+    pub(crate) fn push(&self) -> bool {
+        self.metadata.transfer_mode == Some(TransferMode::Push)
+            || self
+                .workers
+                .iter()
+                .any(|worker| worker.metadata.transfer_mode == Some(TransferMode::Push))
+    }
+
+    pub(crate) fn contiguous_gpu_blocks(&self) -> bool {
+        !self.workers.is_empty()
+            && self.workers.iter().all(|worker| {
+                worker.host_buffer == Some(false)
+                    && worker
+                        .kv_cache_layout
+                        .as_ref()
+                        .is_some_and(Layouts::has_contiguous_blocks)
+            })
+    }
+
     pub(crate) fn compact_observation(
         entry: &Value,
         architecture: Option<&str>,
@@ -3534,13 +3582,15 @@ impl NixlIdentity {
             local: &[Worker],
             remote: &[Worker],
             excludes: impl Fn(&Worker, &Worker) -> bool,
+            same_route: impl Fn(u64, u64) -> bool,
         ) -> bool {
             local.iter().any(|worker| {
                 let mut compared = false;
                 for peer in remote {
-                    if worker.tp_rank.is_some()
-                        && peer.tp_rank.is_some()
-                        && worker.tp_rank != peer.tp_rank
+                    if worker
+                        .tp_rank
+                        .zip(peer.tp_rank)
+                        .is_some_and(|(p, d)| !same_route(p, d))
                     {
                         continue;
                     }
@@ -3552,57 +3602,89 @@ impl NixlIdentity {
                 compared
             })
         }
-        // Even an unmarked partial archive can name one mandatory conflicting peer at every TP rank.
-        fn all_ranks_exclude(
+        // An anonymous local rank conflicts when every possible route has a
+        // mandatory conflicting peer, even if some ranks were not observed.
+        fn all_routes_exclude(
             local: &[Worker],
             peers: &[Worker],
-            tp: u64,
+            (peer_tp, ranks_per_route): (u64, u64),
             excludes: impl Fn(&Worker, &Worker) -> bool,
         ) -> bool {
-            peers.len() as u64 >= tp
+            let routes = peer_tp / ranks_per_route;
+            peers.len() as u64 >= routes
                 && local.iter().filter(|w| w.tp_rank.is_none()).any(|w| {
                     peers
                         .iter()
-                        .filter_map(|p| p.tp_rank.filter(|&r| r < tp && excludes(w, p)))
+                        .filter_map(|p| {
+                            p.tp_rank
+                                .or((peer_tp == 1).then_some(0))
+                                .filter(|&r| r < peer_tp && excludes(w, p))
+                                .map(|rank| rank / ranks_per_route)
+                        })
                         .collect::<BTreeSet<_>>()
                         .len() as u64
-                        == tp
+                        == routes
                 })
         }
         let push = mode == Some(TransferMode::Push);
         let prefill_tp = self.identified_tp_size();
         let decode_tp = decode.identified_tp_size();
+        let factors = prefill_tp
+            .zip(decode_tp)
+            .and_then(|(p, d)| {
+                let narrow = p.min(d);
+                (narrow > 0 && p.max(d).is_multiple_of(narrow)).then(|| (p / narrow, d / narrow))
+            })
+            .unwrap_or((1, 1));
+        let same_route = |p, d| p / factors.0 == d / factors.1;
         let bound_tp = match (prefill_tp, decode_tp) {
             (Some(a), Some(b)) if a != b => None,
             _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
         };
         let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
+        let p_size = prefill_tp.or(bound_tp);
+        let d_size = decode_tp.or(bound_tp);
         let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
-            let rank = |w: &Worker| w.tp_rank.or((bound_tp == Some(1)).then_some(0));
+            let rank = |w: &Worker, tp| w.tp_rank.or((tp == Some(1)).then_some(0));
             if self.workers.iter().any(|p| {
-                decode
-                    .workers
-                    .iter()
-                    .any(|d| rank(p).is_some() && rank(p) == rank(d) && test(p, d))
+                decode.workers.iter().any(|d| {
+                    rank(p, p_size)
+                        .zip(rank(d, d_size))
+                        .is_some_and(|(p_rank, d_rank)| same_route(p_rank, d_rank) && test(p, d))
+                })
             }) {
                 return true;
             }
             // At TP > 1 a partial capture may omit the true peer of an anonymous worker.
             // A full peer roster can still prove that every possible placement conflicts.
-            if let Some(tp) = bound_tp.filter(|&t| t > 1) {
-                all_ranks_exclude(&self.workers, &decode.workers, tp, test)
-                    || all_ranks_exclude(&decode.workers, &self.workers, tp, |d, p| test(p, d))
+            if let Some((p, d)) = p_size
+                .zip(d_size)
+                .filter(|&(p, d)| p.min(d) > 0 && p.max(d) > 1)
+            {
+                all_routes_exclude(&self.workers, &decode.workers, (d, factors.1), test)
+                    || all_routes_exclude(&decode.workers, &self.workers, (p, factors.0), |d, p| {
+                        test(p, d)
+                    })
                     || decode
                         .rosters
                         .iter()
-                        .any(|r| has_no_peer(&self.workers, r, test))
-                    || self
-                        .rosters
-                        .iter()
-                        .any(|r| has_no_peer(&decode.workers, r, |d, p| test(p, d)))
+                        .any(|r| has_no_peer(&self.workers, r, test, same_route))
+                    || self.rosters.iter().any(|r| {
+                        has_no_peer(
+                            &decode.workers,
+                            r,
+                            |d, p| test(p, d),
+                            |d, p| same_route(p, d),
+                        )
+                    })
             } else {
-                has_no_peer(&self.workers, &decode.workers, test)
-                    || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
+                has_no_peer(&self.workers, &decode.workers, test, same_route)
+                    || has_no_peer(
+                        &decode.workers,
+                        &self.workers,
+                        |d, p| test(p, d),
+                        |d, p| same_route(p, d),
+                    )
             }
         };
         if self
@@ -5253,7 +5335,7 @@ mod tests {
             serde_json::from_value(json!({"prefill":role("prefill"),"decode":role("decode")}))
                 .unwrap();
         let topology: ReplayTopology = serde_json::from_value(json!({"kind":"disaggregated","prefill":{"initial_workers":1},"decode":{"initial_workers":1}})).unwrap();
-        engine.validate_topology(&topology)
+        engine.validate_topology(&topology).map(|_| ())
     }
 
     #[test]
@@ -7033,6 +7115,80 @@ mod tests {
         assert!(archive("prefill", &[row, &reordered]).is_ok());
         large[0] = b;
         assert!(archive("prefill", &[&large[..24], &reordered]).is_err());
+    }
+
+    #[test]
+    fn cross_tp_routes_match_narrow_ranks_and_allow_partial_observations() {
+        let worker = |tp_rank, name| Worker {
+            tp_rank,
+            gpu_cache_layout: Layouts::named(name),
+            kv_cache_layout: Layouts::named(name),
+            host_buffer: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            workers: vec![worker(Some(0), "BLHNC"), worker(Some(1), "BLNHC")],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            workers: vec![worker(Some(1), "BLHNC"), worker(Some(2), "BLNHC")],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[1] = worker(Some(2), "BLHNC");
+        assert_eq!(prefill.mismatch(&decode).unwrap().0, "kv_cache_layout");
+
+        let anonymous = NixlIdentity {
+            workers: vec![worker(None, "BLNHC")],
+            ..prefill
+        };
+        assert_eq!(anonymous.mismatch(&decode).unwrap().0, "kv_cache_layout");
+        decode.workers.pop();
+        assert!(anonymous.mismatch(&decode).is_none());
+
+        let tp1 = NixlIdentity {
+            tp_size: Some(1),
+            workers: vec![worker(None, "BLNHC")],
+            ..Default::default()
+        };
+        let tp2 = NixlIdentity {
+            tp_size: Some(2),
+            workers: vec![worker(None, "BLHNC")],
+            ..Default::default()
+        };
+        assert_eq!(tp1.mismatch(&tp2).unwrap().0, "kv_cache_layout");
+        assert_eq!(tp2.mismatch(&tp1).unwrap().0, "kv_cache_layout");
+    }
+
+    #[test]
+    fn cross_tp_pair_rejects_conflicting_observed_layer_membership() {
+        let worker = |layers: &[&str]| Worker {
+            group_layers: BTreeSet::from([vec![
+                layers.iter().map(|name| (*name).to_owned()).collect(),
+            ]]),
+            ..Default::default()
+        };
+        let mut observed = worker(&["attn.0"]);
+        observed.combine(&worker(&["attn.1"])).unwrap();
+        let prefill = NixlIdentity {
+            workers: vec![observed],
+            ..Default::default()
+        };
+        let decode = NixlIdentity {
+            workers: vec![worker(&["attn.0"])],
+            ..Default::default()
+        };
+        let error =
+            crate::replay::CrossTpTransfer::for_observed((1, &[]), (2, &[]), &prefill, &decode)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("matching cache group layer memberships")
+        );
     }
 
     #[test]

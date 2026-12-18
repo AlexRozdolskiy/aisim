@@ -15,6 +15,8 @@ mod canonical;
 mod capture;
 pub(crate) mod components;
 pub(crate) mod core;
+pub(crate) mod cross_tp;
+pub use cross_tp::CrossTpTransfer;
 mod disagg;
 mod error;
 pub(crate) mod event;
@@ -45,6 +47,7 @@ pub(crate) struct OfflineDisaggReplayConfig {
     pub(crate) num_prefill_workers: usize,
     pub(crate) num_decode_workers: usize,
     pub(crate) handoff_latency_ms: f64,
+    pub(crate) cross_tp_transfer: Option<cross_tp::CrossTpTransfer>,
 }
 
 impl OfflineDisaggReplayConfig {

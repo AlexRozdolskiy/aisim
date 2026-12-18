@@ -331,8 +331,8 @@ def _prefix_caching_prediction(profile, root, version):
 
 
 _PD_PAIRING = (
-    "grouped FPM cache P/D requires prefill and decode deployments with equal tensor parallelism and identical "
-    "cache groups"
+    "grouped FPM cache P/D requires prefill and decode deployments with the same cache layout and identical cache "
+    "groups at equal tensor parallelism"
 )
 _PD_MARKERS = (
     "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and transfer_bytes_per_block; "
@@ -998,6 +998,33 @@ def _pd_prediction(profile, root, *, bandwidth=None):
     if bandwidth is not None:
         engine["kv_transfer"] = {"bytes_per_token": "auto", "bandwidth_gb_per_second": bandwidth}
     return raw
+
+
+def test_predict_grouped_cross_tp_reports_rank_pair_model(grouped_case, tmp_path):
+    profile, root = grouped_case
+    profile = _with_transfer_markers(_with_state_group(profile, blocks_per_request=1))
+    tp1 = profile["deployments"][1]
+    for group in tp1["resources"]["cache_groups"]:
+        if group["kind"] != "state":
+            group["transfer_bytes_per_block"] *= 2
+    _write_timings(root, profile, version="0.31.0")
+    raw = _pd_prediction(profile, root, bandwidth=1.0)
+    raw["engine"]["workers"]["prefill"]["parallelism"] = {
+        "tensor": 1,
+        "attention_data": 2,
+        "moe_tensor": 1,
+        "moe_expert": 2,
+    }
+    path = tmp_path / "cross-tp.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "prediction"
+    assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) == 0
+    report = json.loads((output / "prediction.json").read_text())
+    assert report["completed_requests"] == 2
+    transfer = report["kv_transfer_provenance"]
+    assert transfer["model"] == "grouped_kv_tp_reshard"
+    assert (transfer["prefill_tp"], transfer["decode_tp"], transfer["max_rank_pairs"]) == (1, 2, 2)
+    assert transfer["replicated_state_bytes"] == 64
 
 
 @pytest.mark.parametrize(
@@ -1848,8 +1875,12 @@ def test_grouped_kv_load_sizes_each_pd_role_by_its_bytes(grouped_case):
         "systems_paths": [str(root)],
     }
     candidates = parallel_configs_for(profile["model"], "h200_sxm", **search)
-    # The shared deployments pair only with their own shape.
-    assert {(candidate.prefill.shape.tp, candidate.decode.shape.tp) for candidate in candidates} == {(2, 2), (1, 1)}
+    assert {(candidate.prefill.shape.tp, candidate.decode.shape.tp) for candidate in candidates} == {
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+    }
     sample = {
         "model_name": profile["model"],
         "hardware_sku": "h200_sxm",
@@ -2107,7 +2138,7 @@ def test_grouped_unsupported_execution_modes_fail_before_replay(grouped_case, ch
         ("vllm_0330", None),
         ("no_markers", _PD_MARKERS),
         ("vllm_0300", _PD_VERSION),
-        ("unequal_tp", _PD_PAIRING),
+        ("unequal_tp", None),
         ("other_groups", _PD_PAIRING),
         ("linear_decode", _PD_PAIRING),
         ("transfer_bytes", _PD_TRANSFER),
@@ -2121,7 +2152,7 @@ def test_grouped_unsupported_execution_modes_fail_before_replay(grouped_case, ch
         ("matching_backend", None),
     ],
 )
-def test_grouped_pd_requires_equal_tp_identical_groups_and_markers(grouped_case, case, error):
+def test_grouped_pd_requires_compatible_groups_and_markers(grouped_case, case, error):
     from aisim.sweeper.config import SearchSpace
 
     profile, root = grouped_case
@@ -2554,11 +2585,13 @@ def test_grouped_pd_refuses_evidence_of_another_vllm_version(grouped_case):
         SearchSpace.model_validate(_pd_search(profile, root))
 
 
-def test_grouped_pd_recommendation_with_fixed_unequal_tp_gives_the_pairing_text(grouped_case):
+def test_grouped_pd_recommendation_with_incompatible_blocks_gives_the_pairing_text(grouped_case):
     from aisim.recommend import recommendation_to_sweeper
 
     profile, root = grouped_case
-    raw = _pd_prediction(_with_transfer_markers(profile), root)
+    profile = _with_transfer_markers(profile)
+    profile["deployments"][1]["resources"]["cache_groups"][0]["block_size_tokens"] = 48
+    raw = _pd_prediction(profile, root)
     workers = raw["engine"]["workers"]
     workers["decode"]["parallelism"] = {"tensor": 1, "attention_data": 2, "moe_tensor": 1, "moe_expert": 2}
     # A preset list for each role lowers to the pinned pairs of the two lists.
@@ -2566,7 +2599,7 @@ def test_grouped_pd_recommendation_with_fixed_unequal_tp_gives_the_pairing_text(
         worker["parallelism"] = {"preset": [{**worker["parallelism"], "replicas": 1, "pipeline": 1}]}
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
     config = CoreRecommendationConfig.model_validate(raw)
-    with pytest.raises(ValidationError, match=re.escape(_PD_PAIRING)):
+    with pytest.raises(ValidationError, match="incompatible block sizes"):
         recommendation_to_sweeper(config)
 
 
@@ -3126,7 +3159,8 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
     profile, root = grouped_case
     profile = _with_transfer_markers(profile)
     tensor, dep = profile["deployments"]
-    # Prefill workers run only at tensor 2 and decode workers only at DEP, so no pair has equal tensor parallelism.
+    # The decode block size cannot hold an integer number of prefill blocks.
+    dep["resources"]["cache_groups"][0]["block_size_tokens"] = 48
     profile["deployments"] = [
         {**deepcopy(tensor), "worker_type": "aggregated"},
         {**tensor, "worker_type": "prefill"},
@@ -3141,7 +3175,10 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
     }
     # Validation warns about nothing. The root configuration turns any warning outside pytest.warns into an error.
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=1152, osl=4, concurrency=1, request_count=2))
-    reason = "no prefill/decode deployment pair with equal tensor parallelism and identical cache groups"
+    reason = re.escape(
+        "no prefill/decode deployment pair with a compatible cross-TP group plan "
+        "(grouped cross-TP group full has incompatible block sizes: prefill 64, decode 48)"
+    )
     with pytest.warns(UserWarning, match=f"^smart-sweep: deployment_mode='disagg' skipped — {reason}$") as warnings:
         branches = enumerate_branches(config, max_seq_len=2048)
     assert len(warnings) == 1
@@ -3271,14 +3308,14 @@ def test_unpinned_pd_search_keeps_pairs_with_observed_transfer_sizes(grouped_cas
     assert {(p.prefill.shape.tp, p.decode.shape.tp) for p in pairs} == {(2, 2)}
 
 
-def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
+def test_grouped_pd_recommendation_enumerates_compatible_tp_pairs(grouped_case):
     from aisim.recommend import recommendation_to_sweeper
     from aisim.sweeper.search_space import enumerate_branches
 
     profile, root = grouped_case
     profile = _with_transfer_markers(profile)
     tensor, dep = profile["deployments"]
-    # The role-tagged deployments at tensor 2 pair. The DEP deployment serves only decode workers and pairs with none.
+    # The DEP deployment can serve decode only. Both decode shapes can use TP2 prefill.
     profile["deployments"] = [
         {**deepcopy(tensor), "worker_type": "prefill"},
         {**tensor, "worker_type": "decode"},
@@ -3292,7 +3329,7 @@ def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
     assert [branch.deployment_mode for branch in branches] == ["disagg"]
     candidates = branches[0].parallel_configs
     assert candidates
-    assert all(candidate.prefill.shape.tp == candidate.decode.shape.tp == 2 for candidate in candidates)
+    assert {(candidate.prefill.shape.tp, candidate.decode.shape.tp) for candidate in candidates} == {(2, 1), (2, 2)}
 
 
 def test_grouped_search_checks_incompatible_deployments_before_creating_replica_pairs(grouped_case, monkeypatch):
@@ -3355,7 +3392,7 @@ def test_linear_pd_search_shares_decode_replicas_and_constructs_only_in_budget(g
     "case, error",
     [
         ("valid", None),
-        ("tp", "equal tensor parallelism and identical cache groups"),
+        ("tp", None),
         ("dtype", "matching kv_cache_dtype"),
         ("backend", "matching attention_backend"),
         ("model_dtype", "matching model_dtype"),
@@ -3658,6 +3695,8 @@ def test_warm_grouped_pd_search_keeps_the_supported_shape(grouped_case, role, ru
     profile, root = grouped_case
     profile = _with_transfer_markers(_with_prefix_evidence(profile))
     cold, warm = profile["deployments"]
+    # Keep the group plans distinct so the test isolates the warm evidence on each shape.
+    cold["resources"]["cache_groups"][0]["num_layers"] += 1
     memory = cold["resources"]["runtime_memory"]
     memory["runtime_framework_version"] = runtime_version
     if hash_block is None:
@@ -3719,6 +3758,7 @@ def test_warm_grouped_pd_search_compares_transfer_peers_before_installed_build(
     _write_timings(root, profile, version=version)
     tensor, dep = profile["deployments"]
     sender, receiver = ({**deepcopy(tensor), "worker_type": role} for role in ("prefill", "decode"))
+    dep["resources"]["cache_groups"][0]["num_layers"] += 1
     profile["deployments"] = [sender, receiver, dep]
     for row in (sender, receiver):
         row["attention_backend"] = "FLASH_ATTN"
@@ -5363,8 +5403,9 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     rows = sampler.suggest(16)
     assert {row.parallel_config.prefill.shape.tp for row in rows} == {1, 2}
     for row in rows:
-        tokens, seqs = (96, 8) if row.parallel_config.prefill.shape.tp == 1 else (128, 4)
         for role in ("prefill", "decode"):
+            rank = getattr(row.parallel_config, role)
+            tokens, seqs = (96, 8) if rank.shape.tp == 1 else (128, 4)
             assert (row.selection[f"{role}_max_num_batched_tokens"], row.selection[f"{role}_max_num_seqs"]) == (
                 tokens,
                 seqs,
@@ -5374,7 +5415,7 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     assert ranges.keys() <= branch.log_discrete_choices
     for row in {r.parallel_config.prefill.shape.tp: r for r in rows}.values():
         candidate = row.parallel_config
-        tokens, seqs = (96, 8) if candidate.prefill.shape.tp == 1 else (128, 4)
+        seqs = 8 if candidate.decode.shape.tp == 1 else 4
         for compatible in [True, False]:
             selection = dict(row.selection)
             if not compatible:
@@ -5444,11 +5485,12 @@ def test_grouped_heterogeneous_pd_search_keeps_only_valid_pairs(grouped_case):
     raw = {**_pd_search(profile, root), "decode_hardware_sku": "h100_sxm"}
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=1152, osl=4, concurrency=1, request_count=2))
     (branch,) = enumerate_branches(config, max_seq_len=2048)
-    # Each role is enumerated on its own hardware, and the pairs keep equal tensor parallelism.
-    assert {(candidate.prefill.shape, candidate.decode.shape) for candidate in branch.parallel_configs} == {
-        (shape, shape) for shape in {candidate.prefill.shape for candidate in branch.parallel_configs}
+    assert {(candidate.prefill.shape.tp, candidate.decode.shape.tp) for candidate in branch.parallel_configs} == {
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
     }
-    assert {candidate.prefill.shape.tp for candidate in branch.parallel_configs} == {1, 2}
 
 
 def test_direct_pd_checks_transfer_only_for_deployment_pairs_in_the_gpu_range(grouped_case):
@@ -5613,13 +5655,18 @@ def test_grouped_pd_recommendation_replays_every_candidate(
         worker["parallelism"] = {"preset": "default"}
         worker["kv_cache"]["prefix_caching"] = prefill_cache if name == "prefill" else decode_cache
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
-    raw["optimizer"] = {"algorithm": "random", "max_trials": 2, "parallelism": 1}
+    raw["optimizer"] = {"algorithm": "random", "max_trials": 4, "parallelism": 1}
     path = tmp_path / "recommend.yaml"
     path.write_text(yaml.safe_dump(raw))
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
     result = SweepResult.from_json((output / "recommendation.json").read_text())
-    assert sorted((c.config["prefill_tp"], c.config["decode_tp"]) for c in result.candidates) == [(1, 1), (2, 2)]
+    assert {(c.config["prefill_tp"], c.config["decode_tp"]) for c in result.candidates} == {
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+    }
     assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
     exported_path = output / "recommendations/0001.yaml"
     exported = CorePredictionConfig.from_yaml(exported_path)
@@ -8541,12 +8588,13 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
         if isinstance(sampler, RandomBranchSampler):
             assert {row.parallel_config.prefill.shape.tp for row in suggestions} == {1, 2}
         for suggestion in suggestions:
-            tokens, sequences = (128, 8) if suggestion.parallel_config.prefill.shape.tp == 2 else (256, 16)
+            deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
             for role in ("prefill", "decode"):
+                rank = getattr(suggestion.parallel_config, role)
+                tokens, sequences = (128, 8) if rank.shape.tp == 2 else (256, 16)
                 assert suggestion.selection[f"{role}_max_num_batched_tokens"] == tokens
                 assert suggestion.selection[f"{role}_max_num_seqs"] == sequences
-            deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
-            for engine_args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+                engine_args = getattr(deployment, f"{role}_engine_args")
                 assert engine_args["max_num_batched_tokens"] == tokens
                 assert engine_args["max_num_seqs"] == sequences
 

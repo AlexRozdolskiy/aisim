@@ -440,6 +440,7 @@ struct TestDisaggConfig {
     decode_args: MockEngineArgs,
     prefill_dp_size: u32,
     decode_dp_size: u32,
+    tensor_parallel_sizes: (u32, u32),
     num_prefill_workers: usize,
     num_decode_workers: usize,
 }
@@ -463,14 +464,14 @@ impl TestDisaggConfig {
             rank: MockEngineArgs::default(),
             prefill: Some(ReplayRoleConfig {
                 dp_size: self.prefill_dp_size,
-                tensor_parallel_size: 1,
+                tensor_parallel_size: self.tensor_parallel_sizes.0,
                 prefill_context_parallel_size: 1,
                 num_gpu_blocks_is_explicit: None,
                 rank: self.prefill_args.clone(),
             }),
             decode: Some(ReplayRoleConfig {
                 dp_size: self.decode_dp_size,
-                tensor_parallel_size: 1,
+                tensor_parallel_size: self.tensor_parallel_sizes.1,
                 prefill_context_parallel_size: 1,
                 num_gpu_blocks_is_explicit: None,
                 rank: self.decode_args.clone(),
@@ -488,6 +489,15 @@ impl TestDisaggConfig {
             num_prefill_workers: self.num_prefill_workers,
             num_decode_workers: self.num_decode_workers,
             handoff_latency_ms: 0.0,
+            cross_tp_transfer: if self.tensor_parallel_sizes.0 != self.tensor_parallel_sizes.1 {
+                engine.validate_topology(&crate::replay::ReplayTopology::Disaggregated {
+                    prefill: Default::default(),
+                    decode: Default::default(),
+                    handoff_latency_ms: 0.0,
+                })?
+            } else {
+                None
+            },
         })
     }
 }
@@ -498,6 +508,7 @@ fn disagg_config() -> TestDisaggConfig {
         decode_args: staged_args(WorkerType::Decode, 1000.0),
         prefill_dp_size: 1,
         decode_dp_size: 1,
+        tensor_parallel_sizes: (1, 1),
         num_prefill_workers: 2,
         num_decode_workers: 2,
     }
@@ -509,6 +520,7 @@ fn sglang_disagg_config() -> TestDisaggConfig {
         decode_args: sglang_staged_args(WorkerType::Decode, 1000.0),
         prefill_dp_size: 1,
         decode_dp_size: 1,
+        tensor_parallel_sizes: (1, 1),
         num_prefill_workers: 2,
         num_decode_workers: 2,
     }
@@ -596,6 +608,7 @@ fn cleanup_overtake_config(engine_type: EngineType) -> TestDisaggConfig {
         decode_args: cleanup_overtake_args(engine_type, WorkerType::Decode),
         prefill_dp_size: 1,
         decode_dp_size: 1,
+        tensor_parallel_sizes: (1, 1),
         num_prefill_workers: 2,
         num_decode_workers: 2,
     }
@@ -623,6 +636,7 @@ fn trtllm_disagg_config() -> TestDisaggConfig {
         decode_args: trtllm_staged_args(WorkerType::Decode),
         prefill_dp_size: 1,
         decode_dp_size: 1,
+        tensor_parallel_sizes: (1, 1),
         num_prefill_workers: 1,
         num_decode_workers: 1,
     }
@@ -690,7 +704,7 @@ fn request(
 fn simultaneous_handoffs_follow_arrival_order_across_replays() {
     let request_ids = [3, 1, 2].map(Uuid::from_u128);
     let run = || {
-        let mut flow = DisaggFlowState::new(HandoffOrder::SourceFirst, 0.0, None, false);
+        let mut flow = DisaggFlowState::new(HandoffOrder::SourceFirst, 0.0, None, None, false);
         let mut collector = TraceCollector::default();
         let handoffs = request_ids.map(|uuid| {
             flow.on_external_arrival(
@@ -2824,6 +2838,206 @@ fn grouped_glm_shaped_handoff_moves_the_measured_bytes() {
 }
 
 #[test]
+fn grouped_cross_tp_handoff_prices_each_rank_link() {
+    // Synthetic widths with a TP-sharded attention group, four sharded
+    // checkpoints and one replicated ring, on a shared logical block size.
+    for (p_tp, d_tp) in [(1, 2), (4, 8), (8, 4)] {
+        for mode in [
+            KvTransferTimingMode::FullPrompt,
+            KvTransferTimingMode::DestinationMissing,
+        ] {
+            let mut config = grouped_glm_disagg_config("0.33.0", false);
+            config.tensor_parallel_sizes = (p_tp, d_tp);
+            config.prefill_args.kv_transfer_timing_mode = mode;
+            config.decode_args.kv_transfer_bandwidth = Some(1.0);
+            for (args, tp) in [
+                (&mut config.prefill_args, p_tp),
+                (&mut config.decode_args, d_tp),
+            ] {
+                // At the narrower TP, each rank holds 8 MB of attention per
+                // block and 1 MB per checkpoint. The ring is 1 MB at either TP.
+                let divisor = u64::from(tp / p_tp.min(d_tp));
+                for (index, group) in args.kv_cache_groups.iter_mut().enumerate() {
+                    let bytes = match index {
+                        0 => 8_000_000 / divisor,
+                        1 => 1_000_000,
+                        _ => 1_000_000 / divisor,
+                    };
+                    group.transfer_bytes_per_block = Some(bytes);
+                }
+            }
+            let narrow = p_tp.min(d_tp) as usize;
+            let width = |tp| 12_000_000 * narrow / tp as usize + 1_000_000;
+            let source = crate::engine::HandoffTransferTiming {
+                mode,
+                full_prompt_tokens: width(p_tp),
+                kv_bytes_per_token: Some(1),
+                state_bytes: 0,
+                bandwidth_gb_s: Some(1.0),
+                pipeline_fill_ms: 0.0,
+            };
+            let plan = config
+                .runtime_config(false)
+                .unwrap()
+                .cross_tp_transfer
+                .unwrap();
+            let transfers: Vec<_> = plan.transfers(source, width(d_tp)).collect();
+            assert_eq!(transfers.len(), p_tp.max(d_tp) as usize);
+            assert_eq!(
+                transfers.iter().map(|(_, _, bytes)| *bytes).sum::<u64>(),
+                12_000_000 * narrow as u64 + 1_000_000
+            );
+            // One block and four checkpoints = 12 MB on the narrower rank.
+            // Its link handles 13 MB with the ring. Other narrower ranks
+            // handle 12 MB. The same accounting applies to fan-in and fan-out.
+            let [delay] = grouped_glm_transfer_ms(&config, &[request(1, 128, 2, 0.0)])[..] else {
+                unreachable!("one request")
+            };
+            assert!(
+                (delay - 13.0).abs() < 1e-9,
+                "{p_tp}->{d_tp} {mode:?} {delay}"
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_cross_tp_rejects_incompatible_geometry() {
+    use super::super::cross_tp::CrossTpTransfer;
+
+    let config = grouped_glm_disagg_config("0.33.0", false);
+    let mut prefill = ReplayRoleConfig {
+        rank: config.prefill_args,
+        ..Default::default()
+    };
+    let mut decode = ReplayRoleConfig {
+        tensor_parallel_size: 2,
+        rank: config.decode_args,
+        ..Default::default()
+    };
+    let plan = |p: &ReplayRoleConfig, d: &ReplayRoleConfig, push, contiguous| {
+        CrossTpTransfer::new(
+            (p.tensor_parallel_size, &p.rank.kv_cache_groups),
+            (d.tensor_parallel_size, &d.rank.kv_cache_groups),
+            push,
+            contiguous,
+        )
+    };
+    for (p_block, d_block) in [(1920, 960), (512, 256), (960, 512), (512, 960)] {
+        prefill.rank.kv_cache_groups[0].block_size_tokens = p_block;
+        decode.rank.kv_cache_groups[0].block_size_tokens = d_block;
+        let error = plan(&prefill, &decode, false, true).unwrap_err();
+        assert!(
+            error.to_string().contains("incompatible block sizes"),
+            "{error}"
+        );
+    }
+    prefill.rank.kv_cache_groups[0].block_size_tokens = 256;
+    decode.rank.kv_cache_groups[0].block_size_tokens = 512;
+    for (push, contiguous) in [(true, true), (false, false)] {
+        assert!(plan(&prefill, &decode, push, contiguous).is_err());
+    }
+    let transfer = plan(&prefill, &decode, false, true).unwrap();
+    let p_bytes = 21_978_496 + 92_288 + 4 * 9_768_960;
+    let d_bytes = p_bytes;
+    let transfers = transfer
+        .transfers(
+            crate::engine::HandoffTransferTiming {
+                mode: KvTransferTimingMode::DestinationMissing,
+                full_prompt_tokens: p_bytes,
+                kv_bytes_per_token: Some(1),
+                state_bytes: 0,
+                bandwidth_gb_s: Some(1.0),
+                pipeline_fill_ms: 0.0,
+            },
+            d_bytes,
+        )
+        .collect::<Vec<_>>();
+    // One 256-token page fits in half the decode block. State blocks move whole.
+    assert_eq!(transfers, [(0, 0, 50_157_376), (0, 1, 10_989_248)]);
+
+    decode.rank.kv_cache_groups[0].num_layers += 1;
+    assert!(
+        plan(&prefill, &decode, false, true)
+            .unwrap_err()
+            .to_string()
+            .contains("different plan")
+    );
+}
+
+#[test]
+fn cross_tp_representative_links_match_all_rank_pair_links() {
+    use super::super::cross_tp::CrossTpTransfer;
+    use crate::engine::HandoffTransferTiming;
+
+    for (p_tp, d_tp) in [(4, 8), (8, 4)] {
+        let config = grouped_glm_disagg_config("0.33.0", false);
+        let mut groups = [
+            config.prefill_args.kv_cache_groups,
+            config.decode_args.kv_cache_groups,
+        ];
+        let wide = if p_tp > d_tp { 0 } else { 1 };
+        for (index, group) in groups[wide].iter_mut().enumerate() {
+            if index != 1 {
+                group.transfer_bytes_per_block =
+                    group.transfer_bytes_per_block.map(|bytes| bytes / 2);
+            }
+        }
+        let plan =
+            CrossTpTransfer::new((p_tp, &groups[0]), (d_tp, &groups[1]), false, true).unwrap();
+        let start = |represented: bool| {
+            let mut links = TransferLinks::new(Some(1.0), Some(0.75)).unwrap();
+            for ordinal in 1..=24u128 {
+                let handoff = HandoffId::new(Uuid::from_u128(ordinal));
+                let size = groups[0][0].transfer_bytes_per_block.unwrap();
+                let fixed: u64 = groups[0][1..]
+                    .iter()
+                    .map(|g| g.transfer_bytes_per_block.unwrap())
+                    .sum();
+                let source = HandoffTransferTiming {
+                    mode: KvTransferTimingMode::FullPrompt,
+                    full_prompt_tokens: (size * (1 + ordinal as u64 % 5) + fixed) as usize,
+                    kv_bytes_per_token: Some(1),
+                    state_bytes: 0,
+                    bandwidth_gb_s: Some(1.0),
+                    pipeline_fill_ms: 0.0,
+                };
+                let shards: Vec<_> = if represented {
+                    plan.simulated_transfers(source, 0).collect()
+                } else {
+                    plan.transfers(source, 0).collect()
+                };
+                links.submit_shards(
+                    handoff,
+                    (ordinal % 3) as usize,
+                    (ordinal % 4) as usize,
+                    0.0,
+                    0.0,
+                    shards
+                        .into_iter()
+                        .map(|(p, d, bytes)| (p, d, bytes as f64 / 1e6)),
+                );
+            }
+            let mut completions = Vec::new();
+            while let Some(time) = links.next_event_ms() {
+                links.complete_due(time);
+                completions.extend(links.completed.drain(..).map(|handoff| (handoff, time)));
+            }
+            completions.sort_unstable_by_key(|row| row.0);
+            completions
+        };
+        let all = start(false);
+        let represented = start(true);
+        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), represented.len());
+        for ((id, all), (represented_id, represented)) in all.into_iter().zip(represented) {
+            assert_eq!(id, represented_id);
+            assert!((all - represented).abs() < 1e-9, "{all} {represented}");
+        }
+    }
+}
+
+#[test]
 fn grouped_destination_missing_mode_moves_the_missing_blocks_and_the_state() {
     // Every prompt is a run of the same token, so each shares the prefix of
     // the one before it. Each arrives after the one before it completes. The
@@ -3032,6 +3246,29 @@ fn a_transfer_with_only_pipeline_fill_completes_when_the_fill_ends() {
     assert_eq!(links.completed, [handoff_id]);
 }
 
+#[test]
+fn cross_tp_waits_for_every_shard_and_cancels_the_remaining_jobs() {
+    let mut links = TransferLinks::new(Some(1.0), Some(1.0)).unwrap();
+    let first = HandoffId::new(Uuid::from_u128(1));
+    let second = HandoffId::new(Uuid::from_u128(2));
+    // Both outgoing shards use source 0. The 1 ms shard first finishes in 2 ms.
+    links.submit_shards(
+        first,
+        0,
+        0,
+        0.0,
+        0.0,
+        [(0, 0, 1.0), (0, 1, 4.0)].into_iter(),
+    );
+    links.complete_due(2.0);
+    assert!(links.completed.is_empty());
+    links.submit_shards(second, 1, 0, 2.0, 2.0, [(0, 1, 2.0)].into_iter());
+    links.complete_due(3.0);
+    links.cancel(first, 3.0);
+    assert_eq!(links.next_event_ms(), Some(4.5));
+    links.complete_due(4.5);
+    assert_eq!(links.completed, [second]);
+}
 #[test]
 fn same_instant_transfers_compute_rates_once() {
     let mut links = TransferLinks::new(Some(1.0), Some(1.0)).unwrap();
@@ -3445,6 +3682,7 @@ fn shared_g2_outlives_a_prefill_role_scaled_to_zero_and_back() {
         decode_args: args(WorkerType::Decode),
         prefill_dp_size: 1,
         decode_dp_size: 1,
+        tensor_parallel_sizes: (1, 1),
         num_prefill_workers: 1,
         num_decode_workers: 1,
     };

@@ -262,6 +262,35 @@ The decode-side differences under
 [grouped caches](kv-cache.md#other-cache-modes) can also change the
 transferred blocks.
 
+### Grouped cross-TP
+
+Prefill and decode can use different attention TP sizes when one size divides
+the other. Both roles need the same cache groups in order, with the same kinds,
+layer counts, windows, and state policies. Recorded layer memberships must match
+when both profiles record them. Replay uses the connector payload widths in
+`transfer_bytes_per_block` and leaves allocation padding in each role's pool.
+
+Sharded state conserves total bytes across the participating ranks. A state with
+the same transfer width on both roles contributes one copy per handoff. Token
+groups must use one shard ratio and block mapping across the plan. Replicated
+attention can supply a copy to each decode rank. The transfer completes when
+all participating rank pairs finish.
+
+NIXL can send a physical state copy to each receiver replica. The cross-TP
+model charges a single copy of replicated state across the request.
+
+The model uses the profile's group blocks as transfer blocks. Push requires
+matching block sizes and layouts. Pull can use a larger decode block for full
+attention if the decode block size is a multiple of the prefill block size and
+the decode profile identifies contiguous GPU blocks. A partly filled decode
+block is charged at the prefill block granularity. The model follows the
+[vLLM NIXL shard and block rules](https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L263-L383).
+It does not infer a separate kernel block size from a logical block size.
+
+The prediction reports `kv_transfer_provenance` for cross-TP grouped pairs.
+It includes both TP sizes, the maximum rank-pair count, the block ratio, and the
+modeled byte widths for token and state groups.
+
 <a id="link-sharing"></a>
 
 ### Link sharing
@@ -285,6 +314,8 @@ the same bandwidth. A native ReplaySpec can set the roles'
 `kv_transfer_bandwidth` separately; the slower link then limits even a transfer
 alone on its links. A decode role that omits it leaves receiving links
 unlimited, so only the prefill ranks' sending links are shared.
+Grouped cross-TP uses a separate sending or receiving link for each TP rank
+within the selected attention-DP rank.
 
 <a id="handoff"></a>
 

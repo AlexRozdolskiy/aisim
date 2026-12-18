@@ -30,6 +30,7 @@ use crate::replay::components::{
 };
 use crate::replay::core::EngineEventBatch;
 use crate::replay::core::round_robin::PoolRoundRobinPlacement;
+use crate::replay::cross_tp::CrossTpTransfer;
 use crate::replay::disagg::DisaggRuntimeImpl;
 use crate::replay::error::runtime_error;
 use crate::replay::protocol::DirectRequest;
@@ -516,7 +517,11 @@ impl ReplayEngineConfig {
         Ok(())
     }
 
-    pub(crate) fn validate_topology(&self, topology: &ReplayTopology) -> ReplayResult<()> {
+    /// Validate both roles and return the rank-pair transfer plan for grouped cross-TP.
+    pub(crate) fn validate_topology(
+        &self,
+        topology: &ReplayTopology,
+    ) -> ReplayResult<Option<CrossTpTransfer>> {
         self.validate_eviction_geometry(&self.rank)?;
         if self.kv_eviction_policy == KvEvictionPolicy::Belady {
             if !matches!(topology, ReplayTopology::Aggregated { .. }) || self.dp_size != 1 {
@@ -572,10 +577,16 @@ impl ReplayEngineConfig {
                 }
                 // Both roles must price the same cache representation. Grouped
                 // ranks report payload bytes and linear ranks report tokens.
-                if prefill.kv_cache_groups != decode.kv_cache_groups {
+                let same_tp = prefill_role.tensor_parallel_size == decode_role.tensor_parallel_size;
+                if same_tp && prefill.kv_cache_groups != decode.kv_cache_groups {
                     return Err(ReplayError::InvalidSpec(
                         "kv_cache_groups must be identical on the prefill and decode roles"
                             .to_string(),
+                    ));
+                }
+                if prefill.kv_cache_groups.is_empty() != decode.kv_cache_groups.is_empty() {
+                    return Err(ReplayError::InvalidSpec(
+                        "grouped KV cache requires groups on both prefill and decode roles".into(),
                     ));
                 }
                 if !prefill.kv_cache_groups.is_empty() {
@@ -584,13 +595,6 @@ impl ReplayEngineConfig {
                     {
                         return Err(ReplayError::InvalidSpec(
                             "grouped prefill and decode roles require prefill_context_parallel_size=1".into(),
-                        ));
-                    }
-                    // The handoff moves one TP rank's cache with one vLLM rule set.
-                    if prefill_role.tensor_parallel_size != decode_role.tensor_parallel_size {
-                        return Err(ReplayError::InvalidSpec(
-                            "grouped prefill and decode roles require equal tensor_parallel_size"
-                                .into(),
                         ));
                     }
                     if prefill.vllm_version != decode.vllm_version {
@@ -618,10 +622,20 @@ impl ReplayEngineConfig {
                             )));
                         }
                     }
+                    if !same_tp {
+                        return CrossTpTransfer::for_observed(
+                            (prefill_role.tensor_parallel_size, &prefill.kv_cache_groups),
+                            (decode_role.tensor_parallel_size, &decode.kv_cache_groups),
+                            &prefill_identity[1],
+                            &decode_identity[1],
+                        )
+                        .map(Some)
+                        .map_err(|e| ReplayError::InvalidSpec(format!("{e:#}")));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1149,7 +1163,7 @@ pub fn run_engine_handoff_conformance(
     factory: ReplayEngineFactory,
     request: DirectRequest,
 ) -> ReplayResult<crate::replay::NormalizedHandoffConformance> {
-    if [config.prefill.as_ref(), config.decode.as_ref()]
+    let cross_tp_transfer = if [config.prefill.as_ref(), config.decode.as_ref()]
         .into_iter()
         .map(|role| role.map_or(&config.rank, |worker| &worker.rank))
         .any(|rank| !rank.kv_cache_groups.is_empty())
@@ -1158,8 +1172,10 @@ pub fn run_engine_handoff_conformance(
             prefill: Default::default(),
             decode: Default::default(),
             handoff_latency_ms: 0.0,
-        })?;
-    }
+        })?
+    } else {
+        None
+    };
     let prefill_factory = factory.role_factory(&config, WorkerStage::Prefill, true)?;
     let decode_factory = factory.role_factory(&config, WorkerStage::Decode, true)?;
     let backend = prefill_factory.backend();
@@ -1176,6 +1192,7 @@ pub fn run_engine_handoff_conformance(
         num_prefill_workers: 1,
         num_decode_workers: 1,
         handoff_latency_ms: 0.0,
+        cross_tp_transfer,
     };
     DisaggRuntimeImpl::<
         PoolRoundRobinPlacement<KvEventBatch>,

@@ -45,6 +45,12 @@ impl Layouts {
         }
     }
 
+    pub(super) fn has_contiguous_blocks(&self) -> bool {
+        self.names()
+            .iter()
+            .all(|name| !matches!(name.as_str(), "LHBNC" | "BHLNC"))
+    }
+
     pub(super) fn from_names(mut names: Vec<String>) -> Option<Self> {
         names.sort_unstable();
         names.dedup();
