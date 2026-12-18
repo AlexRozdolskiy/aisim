@@ -8064,7 +8064,8 @@ def _widen_afd_fixture(raw, timing):
 
 
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
-def test_afd_real_incompatible_tp_keeps_viable_sibling(tmp_path, synthetic_alias_data, requested):
+@pytest.mark.parametrize("single_layout", [False, True])
+def test_afd_real_incompatible_tp_keeps_viable_sibling(tmp_path, synthetic_alias_data, requested, single_layout):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     worker = _aggregate_afd(raw)
     _widen_afd_fixture(raw, timing)
@@ -8076,7 +8077,8 @@ def test_afd_real_incompatible_tp_keeps_viable_sibling(tmp_path, synthetic_alias
     spec = yaml.safe_load(path.read_text())
     spec["node"]["num_gpus_per_node"] = 8
     path.write_text(yaml.safe_dump(spec))
-    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    worker["timing"]["systems_paths"] = [str(timing)] if single_layout else [str(timing), str(hardware)]
+    raw["optimization"]["max_topology_candidates"] = 1
     worker["afd"].update(a_batch_size=18, num_microbatches=3, tp_a=1)
     raw["engine"]["backend_version"] = requested
     raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
@@ -8110,8 +8112,16 @@ def test_afd_real_incompatible_tp_keeps_viable_sibling(tmp_path, synthetic_alias
     # A malformed policy on the selected root must still fail, not disappear
     # behind topology pruning.
     (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: current}}\n")
-    with pytest.raises((ValueError, RuntimeError), match="invalid.*(version policy|current slot)"):
-        _planner_run(raw)
+    if single_layout:
+        # With no competing layout, policy validation occurs during candidate
+        # construction or replay. The public planner reports the refusal there.
+        result = _planner_run(raw)
+        assert not result.selected_candidates
+        [rejected] = result.candidates
+        assert "invalid version policy" in rejected.reason
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="invalid.*(version policy|current slot)"):
+            _planner_run(raw)
 
 
 @pytest.mark.parametrize("source", ["sdk_defaults", "pin"])
@@ -8280,3 +8290,25 @@ def test_resolver_refreshes_fleet_dependent_backward_fill(tmp_path, synthetic_al
     assert warm.config == fresh.config
     assert warm.config["systems_paths"] == [str(synthetic_alias_data)]
     assert _resolved_aggregate_replay(warm).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("include_fallback", [False, True])
+def test_next_ignores_unused_fallback_until_selected(tmp_path, synthetic_alias_data, include_fallback):
+    from aisim_core.sdk.perf_database import resolve_query_version
+
+    fallback = tmp_path / "unselected"
+    shutil.copytree(synthetic_alias_data, fallback)
+    roots = [synthetic_alias_data, fallback] if include_fallback else [synthetic_alias_data]
+    space, sample = _ordinary_aggregate_sample(roots)
+    space.backend_version = "next"
+    before = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    assert before.config["systems_paths"] == [str(synthetic_alias_data)]
+    assert before.backend_version == "0.32.0"
+    for root in (synthetic_alias_data, fallback):
+        for family in ("gemm", "attention"):
+            base = root / f"data/{_SYSTEM}/{family}/vllm"
+            shutil.copytree(base / "0.32.0", base / "0.34.0")
+
+    # Only a selected root should keep its explicit next admission.
+    assert resolve_query_version(_SYSTEM, "vllm", "next", systems_paths=[str(synthetic_alias_data)]) == "0.32.0"
+    assert resolve_query_version(_SYSTEM, "vllm", "next", systems_paths=[str(fallback)]) == "0.34.0"

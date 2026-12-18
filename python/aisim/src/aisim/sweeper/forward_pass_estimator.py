@@ -452,14 +452,13 @@ class ForwardPassEstimatorResolver:
                         entry = os.path.join(path, name)
                         if os.path.islink(entry):
                             observation.observe(entry)
+                # Explicit next queries pin a fleet release until a cache refresh.
+                # Only Core may admit it when the request reaches this root.
+                if request.backend_version == "next":
+                    continue
                 slots = _version_slots(request.system, request.backend, [root], include_next=False)
-                version = request.backend_version or "current"
-                if version == "next":
-                    from aisim_core.sdk.perf_database import resolve_query_version
-
-                    version = resolve_query_version(request.system, request.backend, version, systems_paths=[root])
-                else:
-                    version = (slots or {}).get(version, version)
+                requested = request.backend_version or "current"
+                version = (slots or {}).get(requested, requested)
                 if slots and version not in versions:
                     dirless.append((root, version))
             admission = admission_revision(dirless)

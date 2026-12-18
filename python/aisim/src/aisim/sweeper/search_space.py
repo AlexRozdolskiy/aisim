@@ -1719,7 +1719,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
     )
 
 
-def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bounds):
+def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bounds, attention_heads):
     """Price nodes from each pool's timing source before combining role budgets."""
     from itertools import product
 
@@ -1733,13 +1733,19 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         lo, hi = tp_bounds
         return tuple(tp for tp in range(max(1, lo), min(width, hi) + 1) if width % tp == 0)
 
+    def supports_attention_tp(topology):
+        # Discard incompatible shapes before pool probes and candidate counting.
+        return attention_heads is None or attention_heads % topology.a_tp_size == 0
+
     def single_layout(layout):
         choices = requested_tp
         if tp_bounds is not None:
             choices = bounded_tp(layout.gpus_per_node)
             if not choices:
                 raise NoViableParallelConfig(f"{role} AFD pool has no tensor parallel size within the requested bounds")
-        return enumerate_afd_topologies(replace(layout, a_tp_size_candidates=choices))
+        return enumerate_afd_topologies(
+            replace(layout, a_tp_size_candidates=choices), candidate_filter=supports_attention_tp
+        )
 
     roots_by_system = {
         system: resolve_systems_paths(
@@ -1787,15 +1793,9 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         attention_backend=space.attention_backend,
     )
     version = space.requested_backend_version("sglang")
-    attention_heads = validate_afd_model(space.model_name)["n"]
 
     @cache
     def selected_layout(tp, width, ep):
-        # The real A-pool constructor uses these query heads at attention TP.
-        # Reject incompatible speculative choices before a later fallback can
-        # obscure that refusal with an unrelated alias error.
-        if attention_heads % tp:
-            return None
         requests = afd_pool_requests(
             model=space.model_name,
             hardware=space.hardware_sku,
@@ -1834,8 +1834,8 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         try:
             domain = enumerate_afd_topologies(
                 replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width, a_tp_size_candidates=tp_choices),
-                candidate_filter=lambda t: selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size)
-                == (a_width, f_width),
+                candidate_filter=lambda t: supports_attention_tp(t)
+                and selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size) == (a_width, f_width),
             )
         except AFDInfeasible as exc:
             if exc.category not in (AFDReasonCategory.GPU_BUDGET, AFDReasonCategory.NO_FEASIBLE_TOPOLOGY):
@@ -1876,7 +1876,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
             validate_afd_routing_location(afd["routing_location"])
             for tp in _choices(afd.get("tp_a"), default=[1]):
                 validate_afd_attention_tp(tp)
-    validate_afd_model(ss.model_name)
+    attention_heads = validate_afd_model(ss.model_name).get("n")
     for role in roles:
         legacy_role = "agg" if role == "aggregated" else role
         if role in ss.afd_roles:
@@ -1927,6 +1927,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
                 ),
                 tp_bounds=tp_bounds,
+                attention_heads=attention_heads,
             )
             choices = {
                 name: frozenset(values) if values is not None else None
