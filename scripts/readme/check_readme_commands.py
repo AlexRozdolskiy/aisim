@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -211,6 +212,22 @@ def run_profile(profile: str, workspace: Path, output: Path, blocks: dict, manif
                 )
                 if row["status"] == "passed":
                     assert_outputs(entry, cwd, log)
+                    if name == "dynamo-install" and "AICONFIGURATOR_SYSTEMS_PATH" not in env:
+                        # Use the installed wheel's pin and fetch outside the prediction timeout.
+                        prefetch = ROOT / "scripts/performance/prefetch_op_latency.py"
+                        code, timed_out = run_shell(
+                            f"python3 -I {shlex.quote(str(prefetch))}",
+                            cwd,
+                            env,
+                            output / "dynamo-prefetch.log",
+                            timeout=entry["timeout"],
+                        )
+                        if code or timed_out:
+                            row.update(
+                                status="timeout" if timed_out else "failed",
+                                returncode=code,
+                                reason="Op-latency data prefetch failed. See dynamo-prefetch.log.",
+                            )
             except (OSError, ValueError, KeyError) as error:
                 row.update(status="failed", reason=str(error))
             row["seconds"] = round(time.monotonic() - started, 2)
