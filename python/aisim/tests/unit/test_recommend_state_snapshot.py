@@ -5794,17 +5794,29 @@ def test_unavailable_split_checks_ordinary_capacity_before_trial_budget(
             assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("version", ["current", "0.32.0"])
-@pytest.mark.parametrize("search_pin", [False, True])
+@pytest.mark.parametrize(
+    ("version", "search_pin", "fleet"),
+    [
+        ("current", False, False),
+        ("current", True, False),
+        ("0.32.0", False, False),
+        ("0.32.0", True, False),
+        (None, False, True),
+        (None, False, False),
+    ],
+)
 @pytest.mark.parametrize("fits", [False, True])
 def test_unavailable_external_worker_capacity_filters_split(
-    tmp_path, synthetic_gemma_alias_data, version, search_pin, fits
+    tmp_path, synthetic_gemma_alias_data, version, search_pin, fleet, fits
 ):
     from aisim.sweeper.search import Sweeper
     from aisim.sweeper.search_space import enumerate_branches
 
     raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
     (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    if fleet:
+        # GEMM alone identifies a release for sizing but cannot supply timing.
+        _add_fleet_version(hardware, "0.32.0")
     engine = raw["engine"]
     engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[ordinary])
     workers = engine["workers"]
@@ -5820,6 +5832,10 @@ def test_unavailable_external_worker_capacity_filters_split(
     fields["decode_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
     config.search_space = SearchSpace.model_validate(fields)
     modes = {b.deployment_mode for b in enumerate_branches(config)}
+    if version is None and not fleet:
+        # Without a pin or discoverable release, a bound cannot rule out the split.
+        assert modes == {"agg", "disagg"}
+        return
     # The unavailable estimator cannot claim the one-trial budget when its
     # own release can hold only 304 of the required 512 tokens.
     if not fits:
@@ -6773,3 +6789,38 @@ def test_external_worker_selects_own_default_with_fixed_peer(tmp_path, synthetic
     [candidate] = result.selected_candidates
     assert candidate.metrics["completed_requests"] == 8
     assert candidate.config["backend_version"] == "0.34.0"
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("mode", ["op_level", "auto", "fpm_interpolation"])
+def test_external_worker_inherits_search_roots(tmp_path, synthetic_alias_data, monkeypatch, role, mode):
+    from aisim.sweeper.search import Sweeper
+
+    first, second = _replay_roots(tmp_path, synthetic_alias_data)
+    # The two roots agree on 0.32.0, but only the ambient one advertises 0.34.0.
+    gemm = f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet"
+    shutil.copyfile(Path(first) / gemm, Path(second) / gemm)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", second)
+
+    def replay(root):
+        timing = _external_op_config([root], worker_type=role, **_operation_controls(mode))
+        timing.pop("backend_version")
+        if root is None:
+            timing.pop("systems_paths")
+        config = _external_sdk_search(timing, role=role, systems_paths=[first], backend_version=None)
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        metric = "mean_ttft_ms" if role == "prefill" else "mean_tpot_ms"
+        assert candidate.config["forward_pass_estimators"][role]["config"]["systems_paths"] == [root or first]
+        return candidate.config["backend_version"], candidate.metrics[metric]
+
+    version, explicit = replay(first)
+    assert version == "0.32.0"
+    version, inherited = replay(None)
+    assert version == "0.32.0"
+    assert inherited == pytest.approx(explicit)
+    version, override = replay(second)
+    assert version == "0.34.0"
+    assert override < explicit

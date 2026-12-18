@@ -742,6 +742,9 @@ def _materialize_one(
                 and getattr(space, f"{role}_num_gpu_blocks") is None
                 and (
                     role in forward_pass_estimators
+                    # Encoder deployments bypass estimator resolution, but
+                    # the language worker still reserves scheduler memory.
+                    or space.encoder is not None
                     or (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
                 )
             ):

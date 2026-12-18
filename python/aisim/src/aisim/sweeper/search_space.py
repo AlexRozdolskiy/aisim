@@ -800,34 +800,34 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     )
     if not roles:
         return lambda config: True  # Explicit token bounds were already applied.
+
+    def capacity_version(hardware, root, version):
+        # A partial fleet may identify a default release even if it cannot
+        # supply timing. Each root must answer using its own catalog.
+        try:
+            if version is None:
+                return resolve_backend_version(hardware, backend, systems_paths=[root])
+            if not isinstance(version, str) or version in ("", "unknown"):
+                return None
+            if version not in ("previous", "current", "next"):
+                return version
+            slots = get_version_slots(hardware, backend, [root], snapshot_backed=True, include_next=version == "next")
+            return (slots or {}).get(version)
+        except (NoPerfDatabase, VersionPolicyError):
+            return None  # An indeterminate root cannot prove the shape infeasible.
+
     options_by_role = {}
     requested = space.requested_backend_version(backend)
     for role in ordinary:
         options_by_role[role] = set()
         timing = space.external_operation_config(role) or {}
         version = timing.get("backend_version") or requested
+        hardware = space.hardware_sku_for(role)
         for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
             # An unused root without this SKU cannot supply timing or capacity.
-            if not (Path(root) / f"{space.hardware_sku_for(role)}.yaml").is_file():
+            if not (Path(root) / f"{hardware}.yaml").is_file():
                 continue
-            if not isinstance(version, str) or version in ("", "unknown"):
-                options_by_role[role].add((None, (root,)))
-                continue
-            if version not in ("previous", "current", "next"):
-                options_by_role[role].add((version, (root,)))
-                continue
-            try:
-                slots = get_version_slots(
-                    space.hardware_sku_for(role),
-                    backend,
-                    [root],
-                    snapshot_backed=True,
-                    include_next=version == "next",
-                )
-            except VersionPolicyError:
-                options_by_role[role].add((None, (root,)))
-                continue
-            options_by_role[role].add(((slots or {}).get(version), (root,)))
+            options_by_role[role].add((capacity_version(hardware, root, version), (root,)))
     options = set().union(*options_by_role.values())
     best = _selected_capacity_space(space, {}, requested, backend=backend)
 

@@ -454,10 +454,15 @@ class ForwardPassEstimatorResolver:
                     if requested is not None and saved != UNKNOWN_IDENTITY
                     else saved
                 )
+            # Match capacity's role and search roots before consulting ambient
+            # defaults. Explicit worker paths (including legacy paths) win.
             if (
-                state_snapshot_reference(config) is not None
-                and not config.get("systems_paths")
+                not config.get("systems_paths")
                 and not config.get("systems_path")
+                and (
+                    state_snapshot_reference(config) is not None
+                    or self._search_space.external_operation_config(role) is not None
+                )
             ):
                 roots = self._search_space.systems_paths_for(role)
                 if roots is not None:

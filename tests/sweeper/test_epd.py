@@ -300,6 +300,18 @@ def test_runner_and_export_guards():
         from_sweeper_candidate({"config": {"encoder": asdict(_encoder())}}, workload={})
 
 
+def _stub_language_catalog(monkeypatch):
+    # Pair the synthetic encoder release with synthetic language capacity.
+    # Pool and serialization tests must not depend on the installed catalog.
+    monkeypatch.setattr(search_mod, "resolve_backend_version", lambda *a, systems_paths=None: "0.5.14")
+
+    def capacity(shape, *, backend_version, **kwargs):
+        assert backend_version == "0.5.14"
+        return 1_048_576
+
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_tokens", capacity)
+
+
 @pytest.mark.parametrize(
     "gpu_budget,failure",
     [(2, None), (8, None), (8, "build"), (8, "version"), (8, "kv"), (8, "backend"), (8, "projection")],
@@ -316,7 +328,7 @@ def test_complete_sweeper_selection_and_serialization(monkeypatch, gpu_budget, f
     catalog = {"one": _encoder(), "two": _encoder(workers=2)}
     monkeypatch.setattr(search_mod, "enumerate_branches", lambda *a, **kw: [branch])
     monkeypatch.setattr(search_mod, "resolve_encoder_catalog", lambda c: catalog)
-    monkeypatch.setattr(search_mod, "resolve_backend_version", lambda *a, systems_paths=None: "0.5.14")
+    _stub_language_catalog(monkeypatch)
     if failure in {"build", "version", "kv"}:
 
         def fail_build(*args, **kwargs):
@@ -432,7 +444,7 @@ def _stub_pool_search(monkeypatch):
     monkeypatch.setattr(
         search_mod, "resolve_encoder_catalog", lambda c: {"one": _encoder(), "two": _encoder(workers=2)}
     )
-    monkeypatch.setattr(search_mod, "resolve_backend_version", lambda *a, systems_paths=None: "0.5.14")
+    _stub_language_catalog(monkeypatch)
 
 
 class _PoolSampler:
@@ -574,7 +586,7 @@ def test_worker_paths_share_one_language_replay(monkeypatch, path, outcome):
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_runner_defers_only_the_encoder_overlay(monkeypatch):
-    monkeypatch.setattr(search_mod, "resolve_backend_version", lambda *a, systems_paths=None: "0.5.14")
+    _stub_language_catalog(monkeypatch)
     config = _config()
     catalog = {
         "one": _encoder(),
@@ -1056,6 +1068,45 @@ def test_native_epd_search_smoke(mode, total_gpus):
     assert candidate.metrics["output_throughput_tok_s"] > 0
     assert candidate.provenance.runner_metadata["metric_semantics"] == "analytical_epd_overlay"
     assert candidate.config["encoder"]["image_count"] == 1
+
+
+@pytest.mark.parametrize("limits", [[4096], [8192], [4096, 8192], [8192, 4096]])
+def test_encoder_search_rechecks_sampled_language_capacity(limits):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+
+    pytest.importorskip("aisim._runtime")
+    config = _config(
+        search_space=_config().search_space.model_dump()
+        | {
+            "backend": ["vllm"],
+            "backend_version": "0.32.0",
+            "parallel_configs": [{"tp": 1, "replicas": 1}],
+            "gpu_budget": 2,
+            "context_length": 65536,
+            "agg_gpu_memory_utilization": 0.2,
+            "agg_block_size": 16,
+            "agg_max_num_batched_tokens": limits,
+            "agg_max_num_seqs": [256],
+            "encoder": {"tp": [1], "batch_size": [1], "workers": [1]},
+        },
+        workload=_config().workload.model_dump() | {"num_request_ratio": 1},
+        sweep={
+            "algorithm": "random",
+            "seed": 42,
+            "max_trials": len(limits),
+            "parallel_evals": 1,
+            "max_eval_seconds": None,
+        },
+    )
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    if limits == [8192]:
+        with pytest.raises(NoViableParallelConfig):
+            sweeper.run(config)
+        return
+    result = sweeper.run(config)
+    # Only the smaller reservation leaves room for a 65,536-token sequence.
+    assert [c.config["agg_max_num_batched_tokens"] for c in result.selected_candidates] == [4096]
+    assert result.selected_candidates[0].metrics["completed_requests"] == 8
 
 
 @pytest.mark.parametrize("mode", ["afd"])
