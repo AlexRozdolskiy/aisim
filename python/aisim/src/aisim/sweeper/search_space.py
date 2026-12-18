@@ -488,22 +488,15 @@ def _estimator_root_kwargs(search_space, role, backend):
 
 
 def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
-    from ..config.engine import resolve_block_size
-
     token_name = f"{role}_max_num_batched_tokens"
     sequence_name = f"{role}_max_num_seqs"
     tokens = getattr(search_space, token_name)
     sequences = getattr(search_space, sequence_name)
     memory = getattr(search_space, f"{role}_gpu_memory_utilization")
-    block_size = getattr(search_space, f"{role}_block_size")
     blocks = getattr(search_space, f"{role}_num_gpu_blocks")
     memory_values = memory if isinstance(memory, list) else [memory]
-    concrete_memory = [float(value) for value in memory_values if value is not None]
     default_memory = 0.88 if backend == "sglang" else 0.9
-    block_values = block_size if isinstance(block_size, list) else [block_size]
-    fixed_tokens = (
-        int(blocks) * min(resolve_block_size(backend, value) for value in block_values) if blocks is not None else None
-    )
+    fixed_tokens = int(blocks) * _largest_block_size(search_space, role, backend) if blocks is not None else None
     timing = getattr(search_space, f"{role}_timing_model") or {}
     config = timing.get("config")
     if (
@@ -513,15 +506,22 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
         and isinstance(config, dict)
     ):
         from ..capacity import _recorded_kv_blocks
+        from .model_hw import _block_capacity
 
         sizes = _capacity_block_sizes(search_space, role, backend)
-        recorded = [_recorded_kv_blocks(config, {"block_size": size}) for size in sizes]
-        if all(value is not None for value in recorded):
-            fixed_tokens = max(blocks * size for blocks, size in zip(recorded, sizes, strict=True))
+        # Read and validate the recorded raw token bound independently of a
+        # trial's page size. Enumeration is existential over the whole domain;
+        # exact trials still reject a page larger than the recorded pool.
+        recorded = _recorded_kv_blocks(config, {"block_size": 1})
+        if recorded is not None:
+            fixed_tokens = _block_capacity(recorded, sizes)
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
-        min(concrete_memory) if concrete_memory else default_memory,
+        search_space.engine_float_ranges.get(
+            f"{role}_gpu_memory_utilization",
+            [0, max(default_memory if value is None else float(value) for value in memory_values)],
+        )[1],
         fixed_tokens,
     )
 
@@ -792,13 +792,13 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                     include_next=requested == "next",
                 )
             except VersionPolicyError:
-                return lambda config: True
+                options_by_role[role].add((None, (root,)))
+                continue
             if not slots or requested not in slots:
-                return lambda config: True
+                options_by_role[role].add((None, (root,)))
+                continue
             options_by_role[role].add((slots[requested], (root,)))
     options = set().union(*options_by_role.values())
-    if not options:
-        return lambda config: True
     best = _selected_capacity_space(space, {}, requested, backend=backend)
 
     @cache
@@ -818,6 +818,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
             return blocks * _largest_block_size(space, role, backend) > minimum
         capacities = []
         for version, roots in options_by_role[role] if role in ordinary else options:
+            if version is None:
+                capacities.append(math.inf)
+                continue
             try:
                 capacity = estimate_kv_tokens(
                     shape,
@@ -839,7 +842,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                 capacity = math.inf  # An unsupported bound leaves this release unknown.
             capacities.append(capacity)
         block_sizes = _capacity_block_sizes(best, role, backend)
-        return any(
+        return not capacities or any(
             capacity is not None and (math.isinf(capacity) or _block_capacity(capacity, block_sizes) > minimum)
             for capacity in capacities
         )

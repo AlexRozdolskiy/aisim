@@ -109,7 +109,6 @@ logger = logging.getLogger(__name__)
 _CACHEABLE_FAILURES = frozenset(
     {
         ReasonCategory.GPU_BUDGET,
-        ReasonCategory.KV_CAPACITY,
         ReasonCategory.SLA_CONSTRAINT,
         ReasonCategory.LOAD_CONSTRAINT,
     }
@@ -722,7 +721,14 @@ def _materialize_one(
         active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
         if any(
             ("aggregated" if role == "agg" else role) not in space.afd_roles
-            and _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
+            and (
+                _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
+                or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
+                or (
+                    isinstance(memory_choices := getattr(space, f"{role}_gpu_memory_utilization"), list)
+                    and len(memory_choices) > 1
+                )
+            )
             for role in active_roles
         ):
             try:

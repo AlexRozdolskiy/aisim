@@ -6067,3 +6067,334 @@ def test_automatic_page_range_keeps_interior_fit(tmp_path, synthetic_gemma_alias
         raw["traffic"]["source"].update(input_tokens=270, output_tokens=16)
         [candidate] = _planner_run(raw).selected_candidates
         assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def _external_sdk_search(timing, *, role="prefill", workload=None, **fields):
+    from aisim.sweeper.config import SmartSearchConfig
+
+    peer = "decode" if role == "prefill" else "prefill"
+    return SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "current",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            f"{role}_timing_model": {"type": "external", "provider": "aic", "config": timing},
+            f"{peer}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            "prefill_num_gpu_blocks": 1024,
+            "decode_num_gpu_blocks": 1024,
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+            **fields,
+        },
+        workload=workload or {"isl": 128, "osl": 16, "request_count": 8, "concurrency": 4},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+
+
+def _external_op_config(roots, **fields):
+    return {
+        "model": _MODEL,
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "worker_type": "prefill",
+        "backend_version": "current",
+        "estimation_mode": "op_level",
+        "kv_block_size": _BLOCK,
+        "systems_paths": roots,
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("release", ["current", "0.30.0"])
+def test_repair_external_alias_uses_selected_root(tmp_path, synthetic_alias_data, release):
+    from aisim.sweeper.search import Sweeper
+
+    hardware = _hardware_policy(tmp_path, "0.30.0")
+    timing = _external_op_config([hardware, str(synthetic_alias_data)], backend_version=release)
+    config = _external_sdk_search(timing, systems_paths=[hardware, str(synthetic_alias_data)])
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    if release == "current":
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "0.32.0"
+        assert candidate.metrics["completed_requests"] == 8
+    else:
+        assert not result.selected_candidates
+        assert any("conflicts with requested" in (record.reason or "") for record in result.candidates)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "memory",
+    [
+        {"gpu_memory_utilization": 0.9},
+        {"cuda_graph_reserved_bytes": 0},
+        {"mem_fraction_static": 0.88, "free_gpu_memory_fraction": 0.9},
+    ],
+)
+def test_repair_external_replay_config_adaptation(synthetic_alias_data, legacy, memory):
+    from aisim.sweeper.search import Sweeper
+
+    timing = _external_op_config([str(synthetic_alias_data)], **memory)
+    if legacy:
+        timing["model_path"] = timing.pop("model")
+        timing["systems_path"] = timing.pop("systems_paths")[0]
+        timing.update(tp_size=1, pp_size=1, attention_dp_size=1)
+        timing.pop("worker_type")
+        timing.pop("estimation_mode")
+    config = _external_sdk_search(timing, systems_paths=[str(synthetic_alias_data)])
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert all(config.search_space.prefill_timing_model["config"][name] == value for name, value in memory.items())
+    assert all(candidate.config["prefill_timing_model"]["config"][name] == value for name, value in memory.items())
+
+
+def test_repair_memory_choices_keep_single_root_aggregate(tmp_path, synthetic_gemma_alias_data):
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    worker = engine["workers"]["decode"]
+    worker["timing"] = {}
+    worker["kv_cache"] = {"block_size": 64, "capacity": {"memory_fraction": {"choices": [0.03002, 0.08]}}}
+    engine.update(
+        mode="aggregated",
+        systems_paths=[ordinary],
+        backend_version="current",
+        context_length=300,
+        workers={"aggregated": worker},
+    )
+    raw["traffic"]["source"].update(input_tokens=270, output_tokens=16)
+    raw["optimizer"].update(max_trials=2, seed=42)
+    result = _planner_run(raw)
+    [candidate] = result.selected_candidates
+    assert candidate.config["agg_gpu_memory_utilization"] == 0.08
+    assert candidate.metrics["completed_requests"] == 8
+    assert result.counts.infeasible == 1
+
+
+@pytest.mark.parametrize(
+    "domain,limit,context,expected",
+    [
+        ([16, 32], 24, 15, 16),
+        ([32], 24, 15, None),
+        ([16, 22, 64], 308, 307, 308),
+        ([16, 64], 308, 307, None),
+        ("range", 308, 307, 308),
+    ],
+)
+def test_repair_recorded_capacity_page_domain(tmp_path, synthetic_alias_data, domain, limit, context, expected):
+    from aisim.capacity import _recorded_kv_blocks
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import _role_runtime, enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    fitted = _planner(
+        "prefill",
+        kinds=("prefill",),
+        system=_SYSTEM,
+        backend_version="0.32.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+        deployment_limits={**_LIMITS, "max_kv_tokens": limit},
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, "recorded-pages", include_perf_db=False))
+    timing["systems_paths"] = [str(synthetic_alias_data)]
+    fields = {
+        "prefill_num_gpu_blocks": None,
+        "prefill_block_size": [16, 64] if domain == "range" else domain,
+        "context_length": context,
+    }
+    if domain == "range":
+        fields["engine_integer_log_ranges"] = {"prefill_block_size": [16, 64]}
+    config = _external_sdk_search(timing, workload={"isl": 8, "osl": 2, "request_count": 8, "concurrency": 1}, **fields)
+    assert _role_runtime(config.search_space, "vllm", "prefill")[3] == (expected or (0 if limit == 24 else 304))
+    if expected is None:
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config)
+    else:
+        assert enumerate_branches(config)
+    # Exact trial sizing must continue to reject zero pages.
+    with pytest.raises(ValueError, match="does not cover one scheduler block"):
+        _recorded_kv_blocks(timing, {"block_size": limit + 1})
+
+
+def test_repair_snapshot_replacement_requires_revalidation(tmp_path, synthetic_alias_data):
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        system=_SYSTEM,
+        backend_version="0.32.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, "replace", include_perf_db=False))
+    config = _external_sdk_search(timing, role="decode", backend_version=None)
+    space = config.search_space
+    assert space.for_deployment_mode("disagg").requested_backend_version("vllm") == "0.32.0"
+    space.decode_timing_model = {
+        "type": "external",
+        "provider": "aic",
+        "config": {
+            **_external_op_config([str(synthetic_alias_data)]),
+            "worker_type": "decode",
+            "backend_version": None,
+        },
+    }
+    with pytest.raises(ValueError, match="snapshot reference changed; revalidate"):
+        space.for_deployment_mode("disagg")
+    refreshed = SearchSpace.model_validate(space.model_dump())
+    assert refreshed.for_deployment_mode("disagg").requested_backend_version("vllm") is None
+
+
+@pytest.mark.parametrize("saved", ["unknown", "0.5.23", "0.5.21"])
+def test_repair_external_snapshot_with_afd(tmp_path, synthetic_alias_data, saved):
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _, timing_root = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version=saved)
+    for name in ("n_a_nodes", "n_f_nodes"):
+        del raw["engine"]["workers"]["decode"]["afd"][name]
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    space = config.search_space
+    snapshot = space.state_snapshot_role("prefill")
+    timing = _snapshot_config(snapshot.path)
+    timing.update(backend_version=None, systems_paths=[str(timing_root)])
+    # Direct SDK external timing uses the same saved estimator, outside role controls.
+    space.role_estimator_controls.pop("prefill")
+    space._state_snapshots.clear()
+    space.prefill_timing_model = {"type": "external", "provider": "aic", "config": timing}
+    branch = enumerate_branches(config)[0]
+    selection = {"deployment_mode": "disagg", "backend": "sglang"}
+    for name, choices in branch.knob_choices.items():
+        selection[name] = choices[0]
+    sample = unroll_sample(search_space=space, selection=selection, parallel_config=branch.parallel_configs[0])
+    resolver = ForwardPassEstimatorResolver(space)
+    if saved == "0.5.21":
+        with pytest.raises(ValueError, match="snapshot records"):
+            resolver.resolve_candidate(sample)
+    else:
+        resolved = resolver.resolve_candidate(sample)
+        assert resolved["prefill"].backend_version == saved
+        assert resolver.resolve_afd_version(sample, resolved) == "0.5.23"
+
+
+@pytest.mark.parametrize("bound", ["resolver", "blocks", "unknown"])
+def test_repair_missing_policy_keeps_explicit_capacity_bounds(tmp_path, synthetic_gemma_alias_data, bound):
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    engine = raw["engine"]
+    engine.update(backend_version="current", mode={"choices": ["aggregated", "disaggregated"]})
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    workers["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    workers["decode"]["timing"].update(estimation_mode="fpm_interpolation", fallback_policy="deny")
+    if bound == "blocks":
+        workers["decode"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 8}
+    else:
+        workers["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    for root in (hardware, Path(ordinary)):
+        (root / "query_versions.yaml").unlink()
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    calls = []
+
+    def capacity(backend, role, shape):
+        calls.append(role)
+        return 128 if role == "decode" and bound == "resolver" else None
+
+    branches = enumerate_branches(config, fixed_capacity_resolver=capacity)
+    assert {branch.deployment_mode for branch in branches} == ({"agg", "disagg"} if bound == "unknown" else {"agg"})
+    assert "decode" in calls
+    if bound != "unknown":
+        config.sweep.max_trials = 1
+        result = Sweeper(
+            runner_factory=EngineReplayRunnerFactory(), fixed_capacity_resolver=capacity, show_progress=False
+        ).run(config)
+        assert result.counts.feasible == 1
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_repair_capacity_rejection_retries_same_suggestion(tmp_path, synthetic_gemma_alias_data, monkeypatch, recovers):
+    from aisim.sweeper.sampler import Suggestion
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, "fixed", multi_root=True)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    raw["engine"]["backend_version"] = "current"
+    raw["engine"]["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    attempts = 0
+    original = ForwardPassEstimatorResolver.resolve_candidate
+
+    def resolve(resolver, sample):
+        nonlocal attempts
+        attempts += 1
+        return original(resolver, sample)
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_candidate", resolve)
+
+    def capacity(backend, role, shape):
+        if role != "decode":
+            return None
+        return 1024 if attempts == 0 or (recovers and attempts > 1) else 128
+
+    class RepeatingSampler:
+        def __init__(self, branch, study_id, objectives=None, **kwargs):
+            self.branch = branch
+
+        def suggest(self, count):
+            selection = {name: choices[0] for name, choices in self.branch.knob_choices.items()}
+            selection.update(deployment_mode="disagg", backend="vllm")
+            return [Suggestion(selection=selection, parallel_config=self.branch.parallel_configs[0], handle=None)]
+
+        def observe(self, suggestion, metrics):
+            pass
+
+        def observe_infeasible(self, suggestion, reason):
+            pass
+
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    config.sweep.max_rounds = 2
+    config.sweep.max_trials = 2
+    config.sweep.candidates_per_round = 1
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(),
+        fixed_capacity_resolver=capacity,
+        sampler_factory=RepeatingSampler,
+        show_progress=False,
+    ).run(config)
+    assert attempts == 2
+    assert result.counts.infeasible == (1 if recovers else 2)
+    assert bool(result.selected_candidates) is recovers
+    if recovers:
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+def test_repair_external_native_snapshot_uses_authored_alias_policy(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    fitted = _calibrate(
+        _native("prefill", systems_paths=[str(synthetic_alias_data)], backend_version="0.32.0"), "prefill"
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, "native-alias", include_perf_db=True))
+    hardware = _hardware_policy(tmp_path, "0.30.0")
+    (Path(hardware) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+    timing["systems_paths"] = [hardware]
+    config = _external_sdk_search(timing, backend_version="previous", systems_paths=[hardware])
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.selected_candidates, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.metrics["completed_requests"] == 8

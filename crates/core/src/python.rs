@@ -320,7 +320,7 @@ fn validate_public_agentic_engine(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AicTimingConfig {
+pub(crate) struct AicTimingConfig {
     #[serde(alias = "model_path")]
     model: String,
     backend: String,
@@ -442,7 +442,7 @@ const fn one() -> u32 {
 }
 
 impl AicTimingConfig {
-    fn estimator_request(
+    pub(crate) fn estimator_request(
         &self,
         worker_type: ForwardPassWorkerType,
     ) -> Result<ForwardPassPerfModelConfig> {

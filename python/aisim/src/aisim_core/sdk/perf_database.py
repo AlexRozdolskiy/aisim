@@ -27,6 +27,7 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError, PerfDataNotAv
 from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
+_DATABASE_CACHE_LOCK = Lock()
 logger = logging.getLogger(__name__)
 
 # Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
@@ -1950,13 +1951,14 @@ def get_database(
         # loaded before any exact measurements existed. Reuse the YAML this
         # lookup already read so refreshes rebuild changed hardware without
         # discarding unchanged templates or adding another filesystem scan.
-        backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
-        cached = backend_cache.get(version)
-        if cached is not None and (
-            getattr(cached, "system_spec", system_spec) != system_spec
-            or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
-        ):
-            backend_cache.pop(version)
+        with _DATABASE_CACHE_LOCK:
+            backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
+            cached = backend_cache.get(version)
+            if cached is not None and (
+                getattr(cached, "system_spec", system_spec) != system_spec
+                or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
+            ):
+                backend_cache.pop(version)
 
         data_dir_abs = os.path.join(systems_root, data_dir)
         paths = [p for v, p in _iter_backend_version_dirs(data_dir_abs, backend) if v == version]
@@ -1982,7 +1984,8 @@ def get_database(
                         **extra_database_kwargs,
                     )
                     database.dirless_next_load = False
-                    databases_cache[cache_key][backend][version] = database
+                    with _DATABASE_CACHE_LOCK:
+                        databases_cache[cache_key][backend][version] = database
                     return database
                 except Exception:
                     if effective_strict:
@@ -2051,7 +2054,8 @@ def get_database(
             # gate; the spec builders read this marker to carry the
             # dir-less-next tolerance on the wire.
             database.dirless_next_load = True
-            databases_cache[cache_key][backend][version] = database
+            with _DATABASE_CACHE_LOCK:
+                databases_cache[cache_key][backend][version] = database
             return database
         except Exception:
             if effective_strict:
@@ -2073,7 +2077,8 @@ def get_database(
                 database = PerfDatabase(
                     system, backend, version, systems_root, database_mode=database_mode, **extra_database_kwargs
                 )
-                databases_cache[cache_key][backend][version] = database
+                with _DATABASE_CACHE_LOCK:
+                    databases_cache[cache_key][backend][version] = database
                 return database
             except Exception:
                 if effective_strict:
@@ -2124,23 +2129,11 @@ def _cached_configured_database_view(
     dirless_next_load: bool,
 ) -> PerfDatabase:
     """Build one lightweight immutable query view per normalized configuration."""
-    view = copy.copy(root_template)
-    view.dirless_next_load = dirless_next_load
+    view = _copy_database_with_dirless_eligibility(root_template, dirless_next_load)
     view._root_database_template = root_template
     view._default_database_mode = mode
     view._transfer_policy = policy
     view._is_query_view = True
-
-    # Lazy support resolution binds loaded op tables onto its database. Rebind
-    # it to the configured copy while preserving already-resolved values; the
-    # loaded table objects themselves remain shared and read-only.
-    supported = getattr(root_template, "supported_quant_mode", None)
-    if isinstance(supported, _LazySupportMatrix):
-        lazy_support = _LazySupportMatrix(view)
-        lazy_support._resolved = {key: list(value) for key, value in supported._resolved.items()}
-        view.supported_quant_mode = lazy_support
-    elif isinstance(supported, dict):
-        view.supported_quant_mode = copy.deepcopy(supported)
 
     return view
 
@@ -2148,12 +2141,25 @@ def _cached_configured_database_view(
 @functools.cache
 def _mutable_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
     """A separate mutable template for a different lookup eligibility."""
+    return _copy_database_with_dirless_eligibility(database, eligible)
+
+
+def _copy_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """Share immutable tables only while their source selection stays the same."""
     template = copy.copy(database)
     template.dirless_next_load = eligible
+    changed = bool(getattr(database, "dirless_next_load", False)) != eligible
+    if changed:
+        for name in list(vars(template)):
+            if name.endswith("_data") or name in {"_table_view_probe_spec", "_source_reports_materialized"}:
+                delattr(template, name)
+        template.data_provenance = {}
+        template._fallback_warned = set()
     supported = getattr(database, "supported_quant_mode", None)
-    if isinstance(supported, _LazySupportMatrix):
+    if changed or isinstance(supported, _LazySupportMatrix):
         template.supported_quant_mode = _LazySupportMatrix(template)
-        template.supported_quant_mode._resolved = {key: list(value) for key, value in supported._resolved.items()}
+        if not changed:
+            template.supported_quant_mode._resolved = {key: list(value) for key, value in supported._resolved.items()}
     elif isinstance(supported, dict):
         template.supported_quant_mode = copy.deepcopy(supported)
     return template

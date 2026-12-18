@@ -333,10 +333,9 @@ class ForwardPassEstimatorResolver:
                 )
             else:
                 legacy = "agg" if role == "aggregated" else role
-                if (
-                    requested in {None, "current", "previous", "next"}
-                    and legacy in resolved
-                    and resolved[legacy].backend_version != UNKNOWN_IDENTITY
+                if legacy in resolved and (
+                    resolved[legacy].backend_version == UNKNOWN_IDENTITY
+                    or requested in {None, "current", "previous", "next"}
                 ):
                     # Compare the canonical companion selection below. A
                     # combined policy lookup can select a hardware-only root.
@@ -362,7 +361,10 @@ class ForwardPassEstimatorResolver:
         sample["afd_selected_systems_paths"] = {
             role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
         }
-        if any(self.resolved_role_version(sample, role, spec) != version for role, spec in resolved.items()):
+        if any(
+            self.resolved_role_version(sample, role, spec) not in {UNKNOWN_IDENTITY, version}
+            for role, spec in resolved.items()
+        ):
             raise ForwardPassEstimatorResolutionError(
                 "Core resolved inconsistent backend versions across AFD/P/D roles"
             )
@@ -378,12 +380,21 @@ class ForwardPassEstimatorResolver:
         """Concrete deployed release, separate from a snapshot's restoration spelling."""
         version = spec.backend_version
         if version in {"current", "previous", "next"}:
-            return self.resolve_deployment_alias(sample, version, roles=(role,))
+            return self.resolve_deployment_alias(sample, version, roles=(role,), resolved={role: spec})
         return version
 
-    def resolve_deployment_alias(self, sample: dict[str, Any], alias: str, *, roles: tuple[str, ...]) -> str:
+    def resolve_deployment_alias(
+        self,
+        sample: dict[str, Any],
+        alias: str,
+        *,
+        roles: tuple[str, ...],
+        resolved: dict[str, ForwardPassEstimatorSpec] | None = None,
+    ) -> str:
         """Resolve an alias on the specified timing or automatic-capacity roles."""
         from aisim_core.sdk.perf_database import get_version_slots
+
+        from .state_snapshot import state_snapshot_reference
 
         versions = set()
         for role in roles:
@@ -396,6 +407,11 @@ class ForwardPassEstimatorResolver:
                 if sample.get(f"{role}_timing_model") is not None
                 else controls.get("systems_paths", space.systems_paths)
             )
+            spec = (resolved or {}).get(role)
+            # Ordinary timing must agree on the root Core actually selected.
+            # Fitted/snapshot timing can instead rely on hardware-only policy.
+            if spec is not None and state_snapshot_reference(spec.config) is None and spec.performance_data_root:
+                roots = (spec.performance_data_root,)
             slots = get_version_slots(
                 system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"
             )
@@ -414,16 +430,29 @@ class ForwardPassEstimatorResolver:
         """Direct SDK AIC timing participates in release selection too."""
         timing = sample.get(f"{role}_timing_model") or {}
         if timing.get("type") == "external" and timing.get("provider") == "aic":
-            from .state_snapshot import state_snapshot_reference
+            from .state_snapshot import resolve_snapshot_version, saved_snapshot_config, state_snapshot_reference
 
             raw = timing.get("config")
             if not isinstance(raw, dict):
                 raise ForwardPassEstimatorResolutionError(f"{role} external AIC timing config must be a mapping")
             config = dict(raw)
             if config.get("backend_version") is None:
-                config["backend_version"] = self._search_space.for_deployment_mode(
-                    sample["deployment_mode"]
-                ).requested_backend_version(sample["backend"])
+                requested = self._search_space.for_deployment_mode(sample["deployment_mode"]).requested_backend_version(
+                    sample["backend"]
+                )
+                saved = saved_snapshot_config(config.get("estimator_config")).get("backend_version")
+                config["backend_version"] = (
+                    resolve_snapshot_version(
+                        requested,
+                        saved,
+                        system=_role_hardware_sku(sample, role),
+                        backend=sample["backend"],
+                        roots=self._search_space.systems_paths_for(role),
+                        role=role,
+                    )
+                    if requested is not None and saved != UNKNOWN_IDENTITY
+                    else saved
+                )
             if (
                 state_snapshot_reference(config) is not None
                 and not config.get("systems_paths")
@@ -433,7 +462,9 @@ class ForwardPassEstimatorResolver:
                 if roots is not None:
                     config["systems_paths"] = roots
             try:
-                return ForwardPassPerfModelConfig(**RustForwardPassPerfModel.normalize_config(config))
+                return ForwardPassPerfModelConfig(
+                    **RustForwardPassPerfModel.normalize_replay_config(config, "aggregated" if role == "agg" else role)
+                )
             except (TypeError, ValueError) as exc:
                 raise ForwardPassEstimatorResolutionError(f"invalid {role} external AIC timing config: {exc}") from exc
         return self._request(sample, role)
@@ -689,7 +720,7 @@ class ForwardPassEstimatorResolver:
             if version == UNKNOWN_IDENTITY:
                 continue
             expected = (
-                self.resolve_deployment_alias(sample, requested, roles=(role,))
+                self.resolve_deployment_alias(sample, requested, roles=(role,), resolved=resolved)
                 if requested in {"current", "previous", "next"}
                 else requested
             )

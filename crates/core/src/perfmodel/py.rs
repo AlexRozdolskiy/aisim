@@ -2349,6 +2349,21 @@ impl PyForwardPassPerfModel {
         serde_json::to_string(&config).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Adapt replay-only memory fields and legacy spellings through replay's own schema.
+    #[staticmethod]
+    fn normalize_replay_config(config_json: &str, worker_type: &str) -> PyResult<String> {
+        let timing: crate::python::AicTimingConfig =
+            serde_json::from_str(config_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let role = serde_json::from_value(serde_json::Value::String(worker_type.to_owned()))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let config = timing
+            .estimator_request(role)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .resolve()
+            .map_err(aic_to_py)?;
+        serde_json::to_string(&config).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     /// Resolve the deployment identity used by learned artifacts and checkpoints.
     #[staticmethod]
     fn learned_identity(config_json: &str) -> PyResult<String> {

@@ -1889,6 +1889,12 @@ is retained as a legacy migration value type; new construction has one complete
 config and no separate options argument. The raw PyO3 class also exposes
 `normalize_config` and migration helpers for JSON-oriented consumers.
 
+For external AIC replay timing, `normalize_replay_config(config, worker_type)`
+uses replay's Rust adapter to migrate legacy spellings and separate replay memory
+settings from the canonical estimator request. Keep the original replay memory
+settings for capacity sizing and conflict validation; construct the returned
+estimator request through `best_available`.
+
 ## Decode context parallelism
 
 Op-level DCP declarations are model- and backend-specific: DeepSeek-V3-class

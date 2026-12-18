@@ -19,6 +19,7 @@ Field names are snake_case.
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -749,7 +750,7 @@ class SearchSpace(BaseModel):
     engine_integer_log_ranges: dict[str, list[int]] = Field(default_factory=dict)
     # Validated snapshots of roles whose estimator controls name one.
     _state_snapshots: dict[str, Any] = PrivateAttr(default_factory=dict)
-    _external_snapshot_versions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
+    _external_snapshot_versions: dict[str, tuple[str, str, dict[str, Any]]] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -1099,7 +1100,11 @@ class SearchSpace(BaseModel):
                 saved = saved_snapshot_config(config.get("estimator_config"))
                 version = saved.get("backend_version")
                 if saved.get("backend") in self.backend and version not in (None, "unknown"):
-                    self._external_snapshot_versions[role] = (saved["backend"], version)
+                    self._external_snapshot_versions[role] = (
+                        saved["backend"],
+                        version,
+                        deepcopy(state_snapshot_reference(config)),
+                    )
                     if config.get("backend_version") is None:
                         # Restoration requires the original spelling, independently
                         # of the concrete release chosen for capacity.
@@ -1201,11 +1206,15 @@ class SearchSpace(BaseModel):
             for role in roles:
                 if role not in self._external_snapshot_versions:
                     continue
-                backend, saved = self._external_snapshot_versions[role]
+                backend, saved, reference = self._external_snapshot_versions[role]
                 requested = self.requested_backend_version(backend)
                 model = getattr(self, f"{role}_timing_model") or {}
                 if model.get("type") != "external" or model.get("provider") != "aic":
                     continue
+                from .state_snapshot import state_snapshot_reference
+
+                if state_snapshot_reference(model.get("config")) != reference:
+                    raise ValueError(f"external {role} snapshot reference changed; revalidate SearchSpace")
                 roots = self.systems_paths_for(role)
                 recorded = saved
                 if saved in ("current", "previous", "next"):

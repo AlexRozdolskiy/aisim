@@ -776,3 +776,68 @@ def _settle_directory_timestamps(monkeypatch):
 
     settled = time.time_ns() + 10_000_000_000
     monkeypatch.setattr(pdb, "time", SimpleNamespace(time_ns=lambda: settled), raising=False)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("warm_operation", [False, True])
+def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_operation):
+    from aisim_core.sdk.common import GEMMQuantMode
+    from aisim_core.sdk.engine_table_view import fetch_table_view
+    from aisim_core.sdk.operations.gemm import GEMM
+
+    lookup = pdb.get_database_view if configured else pdb.get_database
+    old = lookup(_BETA, "vllm", "1.1.0", systems_paths=systems_root)
+    assert old.dirless_next_load
+    if warm_operation:
+        assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
+    before = fetch_table_view(old, "_gemm_data")
+    memo = old._table_view_probe_spec
+
+    _write_gemm(Path(systems_root), _BETA, "1.1.0")
+    table = Path(systems_root) / f"data/{_BETA}/gemm/vllm/1.1.0/gemm_perf.parquet"
+    rows = pq.read_table(table).to_pylist()
+    for row in rows:
+        row["latency"] *= 3
+    rows.append({**rows[0], "gemm_dtype": "fp8", "latency": 0.7})
+    pq.write_table(pa.Table.from_pylist(rows), table)
+    new = lookup(_BETA, "vllm", "1.1.0", systems_paths=systems_root)
+    assert not new.dirless_next_load
+    after = fetch_table_view(new, "_gemm_data")
+    assert after[GEMMQuantMode.bfloat16][16][16][16]["latency"] == pytest.approx(0.3)
+    assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
+    assert GEMM.supported_quant_modes(new) == {GEMMQuantMode.bfloat16, GEMMQuantMode.fp8}
+    assert old._table_view_probe_spec == memo
+    assert fetch_table_view(old, "_gemm_data") == before
+    if warm_operation:
+        assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
+
+
+def test_concurrent_hardware_refresh_keeps_replacement(systems_root):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    old = pdb.get_database_view(_ALPHA, "vllm", "1.0.0", systems_paths=systems_root)
+
+    class SlowSpec(type(old.system_spec)):
+        def __ne__(self, other):
+            # Yield after observing the old template. Without atomic eviction,
+            # both readers can retain it while one installs its replacement.
+            time.sleep(0.02)
+            return super().__ne__(other)
+
+    old._root_database_template.system_spec = SlowSpec(old.system_spec)
+    path = Path(systems_root) / f"{_ALPHA}.yaml"
+    path.write_text(path.read_text() + "\n# finished hardware refresh\n")
+    barrier = Barrier(2)
+
+    def load(_):
+        barrier.wait(timeout=10)
+        return pdb.get_database_view(_ALPHA, "vllm", "1.0.0", systems_paths=systems_root)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        views = list(pool.map(load, range(2)))
+    assert all(view is not old for view in views)
+    assert all(view._hardware_identity != old._hardware_identity for view in views)
+    replacement = pdb.get_database_view(_ALPHA, "vllm", "1.0.0", systems_paths=systems_root)
+    assert replacement in views

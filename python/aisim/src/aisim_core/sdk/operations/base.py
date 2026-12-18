@@ -263,6 +263,7 @@ class OpShellKit:
             database.version,
             database.enable_shared_layer,
             getattr(database, "_hardware_identity", None),
+            bool(getattr(database, "dirless_next_load", False)),
         )
 
     @classmethod

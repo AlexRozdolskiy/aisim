@@ -563,6 +563,15 @@ class RustForwardPassPerfModel:
         )
 
     @staticmethod
+    def normalize_replay_config(config: Mapping[str, Any], worker_type: str) -> dict[str, Any]:
+        """Adapt external AIC timing with Rust's replay schema; retain memory fields on the rank."""
+        import aisim_core
+
+        return json.loads(
+            aisim_core.RustForwardPassPerfModel.normalize_replay_config(_json_dumps(dict(config)), worker_type)
+        )
+
+    @staticmethod
     def normalize_config(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
         """Validate the Rust-owned configuration.
 
