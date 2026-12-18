@@ -1,0 +1,103 @@
+{
+  "hardware": "gb200",
+  "profile_sha256": "d3b3d702ad5061591c5fd996aa63f71ebc6f4e35639b4c283baf5b70676337ba",
+  "loads": [
+    {
+      "concurrency": 1,
+      "requests_joined": 64,
+      "measured_w_per_gpu": {
+        "lower": 249.47438035025473,
+        "nominal": 249.7972432885416,
+        "upper": 249.8428460096365
+      },
+      "replay_w_per_gpu": 251.31761014489047,
+      "power_coverage": 1.0,
+      "nominal_power_error_pct": 0.6086403662159956,
+      "worst_absolute_power_error_pct": 0.7388453243366788,
+      "pass": true,
+      "measured_j_per_gpu": {
+        "lower": 362298.997,
+        "nominal": 362767.8744797058,
+        "upper": 362834.101
+      },
+      "replay_j_per_gpu": 357504.0442273748,
+      "mean_measured_ms": {
+        "ttft": 102.11033076120657,
+        "tpot": 88.60239246835893,
+        "e2e": 22695.720410192735
+      },
+      "mean_replay_ms": {
+        "ttft": 98.38381962687906,
+        "tpot": 86.78961524699692,
+        "e2e": 22229.735707611093
+      },
+      "mixed_measured_steps": 0,
+      "measured_scheduler_coverage": 1.0
+    },
+    {
+      "concurrency": 4,
+      "requests_joined": 64,
+      "measured_w_per_gpu": {
+        "lower": 259.7115918963876,
+        "nominal": 260.1841344165741,
+        "upper": 260.21340110610544
+      },
+      "replay_w_per_gpu": 254.99126643269946,
+      "power_coverage": 1.0,
+      "nominal_power_error_pct": -1.9958434419988458,
+      "worst_absolute_power_error_pct": 2.0068661533986787,
+      "pass": true,
+      "measured_j_per_gpu": {
+        "lower": 96782.19649999999,
+        "nominal": 96958.29069244384,
+        "upper": 96969.197
+      },
+      "replay_j_per_gpu": 103210.79470362308,
+      "mean_measured_ms": {
+        "ttft": 207.3483501735609,
+        "tpot": 90.52244012487148,
+        "e2e": 23290.57058201579
+      },
+      "mean_replay_ms": {
+        "ttft": 15085.636136309688,
+        "tpot": 98.70338704852946,
+        "e2e": 40254.9998336847
+      },
+      "mixed_measured_steps": 16,
+      "measured_scheduler_coverage": 0.9999656622195845
+    },
+    {
+      "concurrency": 8,
+      "requests_joined": 64,
+      "measured_w_per_gpu": {
+        "lower": 260.8151061379531,
+        "nominal": 260.85390823939025,
+        "upper": 260.8580926671296
+      },
+      "replay_w_per_gpu": 254.99126643269946,
+      "power_coverage": 1.0,
+      "nominal_power_error_pct": -2.247480916141975,
+      "worst_absolute_power_error_pct": 2.24904896545286,
+      "pass": true,
+      "measured_j_per_gpu": {
+        "lower": 95588.35449999999,
+        "nominal": 95602.5754133606,
+        "upper": 95604.109
+      },
+      "replay_j_per_gpu": 103210.79470362308,
+      "mean_measured_ms": {
+        "ttft": 21603.0660092365,
+        "tpot": 89.31581551827121,
+        "e2e": 44378.59896639566
+      },
+      "mean_replay_ms": {
+        "ttft": 39310.22437862185,
+        "tpot": 98.70338704852946,
+        "e2e": 64479.588075996864
+      },
+      "mixed_measured_steps": 31,
+      "measured_scheduler_coverage": 1.0
+    }
+  ],
+  "pass": true
+}

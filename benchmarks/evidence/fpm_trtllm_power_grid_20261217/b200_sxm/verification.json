@@ -1,0 +1,627 @@
+{
+  "schema_version": 8,
+  "parquet_sha256": "12ff9ddb21fab28de0e6bc7a14f9265b679b18e713bbd0f4c8f4274b4c876a5b",
+  "native_readback_sha256": "615367291edeb07751f3442f0b7fe8d10af678714899d9ac33d21d8f880adadf",
+  "exact_native_lookups": 78,
+  "measured_power_rows": {
+    "decode": 48,
+    "prefill": 30
+  },
+  "source_plan_sha256": [
+    "7c016a4a665fe42f81b02fb63c10745b22dec8bea286c73ac7dcf1df3d2c905b"
+  ],
+  "score_sha256": "2e4aec735b084a89ec3be1e31d51007399c7a9e664feb7a5b2e228c2549d6aa8",
+  "acquisition_run": 7770192,
+  "gpu_count": 2,
+  "allocation_wall_s": 7492,
+  "allocation_gpu_s": 14984,
+  "allocation_phase_split_s": null,
+  "loads": [
+    {
+      "concurrency": 1,
+      "requests": 64,
+      "input_tokens": 2048,
+      "output_tokens": 256,
+      "arrival_offsets_ms": [
+        0.0,
+        11536.53003499494,
+        23084.972429991467,
+        34617.79313799343,
+        46143.51967899711,
+        57658.79246901022,
+        69194.94724299875,
+        80718.2940839848,
+        92248.18605199107,
+        103776.92726199166,
+        115296.5880179836,
+        126833.48100900184,
+        138354.82330500963,
+        149904.5257359976,
+        161423.16079998272,
+        172973.87774300296,
+        184516.64863000042,
+        196023.22514698608,
+        207553.34260998643,
+        219082.0975670067,
+        230616.05812399648,
+        242143.47781299148,
+        253673.31703100353,
+        265186.38703098986,
+        276716.222062998,
+        288234.552111011,
+        299777.6251669857,
+        311305.0417100021,
+        322828.8232279883,
+        334363.0646390084,
+        345885.29404599103,
+        357387.0823479956,
+        368915.90853899834,
+        380454.2446839914,
+        391985.7005930098,
+        403543.8545359939,
+        415094.4936820015,
+        426623.54417701135,
+        438144.64304200374,
+        449678.1317779969,
+        461195.18662200426,
+        472729.6980129904,
+        484248.44312199275,
+        495774.86801100895,
+        507307.7353260014,
+        518823.81654300843,
+        530354.3774150021,
+        541905.0212779839,
+        553419.2288449849,
+        564955.0200279918,
+        576505.1231760008,
+        588046.8492539949,
+        599578.8908459945,
+        611119.5128500112,
+        622654.6350139834,
+        634187.0420909836,
+        645724.5202329941,
+        657287.7815350075,
+        668818.1930999854,
+        680355.6550439971,
+        691878.9601899916,
+        703399.3251179927,
+        714908.9041480038,
+        726439.4046140078
+      ],
+      "source_sha256": {
+        "arrivals_jsonl": "ef94181b054a9f0a77b02745cfaae4461e25fb8000c7ff226af1174429e50b65",
+        "requests_json": "e3d786ee59e4a78bcc47d23cd7d3fbe8d715ce564816c47ead418d953a1e42f4",
+        "measured_json": "d595fe154a86c4a3426cca0b811ddb1eab3f773ed1ee45f9a5f08a49b982e528"
+      },
+      "measured_scheduler_active_s": 737.5197029139381,
+      "measured_scheduler_coverage": 1.0,
+      "measured_latency_ms": {
+        "ttft": {
+          "samples": 64,
+          "mean": 53.522911059644684,
+          "median": 49.7912619903218,
+          "p90": 50.53495298488997
+        },
+        "tpot": {
+          "samples": 64,
+          "mean": 45.00831225349804,
+          "median": 45.017073511753196,
+          "p90": 45.09637081178416
+        },
+        "e2e": {
+          "samples": 64,
+          "mean": 11530.642535701645,
+          "median": 11529.807193495799,
+          "p90": 11549.814475001767
+        },
+        "itl": null
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
+    },
+    {
+      "concurrency": 4,
+      "requests": 64,
+      "input_tokens": 2048,
+      "output_tokens": 256,
+      "arrival_offsets_ms": [
+        0.0,
+        0.9890090150292963,
+        1.9455479923635721,
+        2.904488006606698,
+        11954.812743992079,
+        12001.262791018235,
+        12001.487047004048,
+        12002.397441014182,
+        23902.83956201165,
+        23960.715427994728,
+        23961.25621299143,
+        23961.494426999707,
+        35900.299422995886,
+        35948.09167800122,
+        35949.21204901766,
+        35949.716288014315,
+        47976.69369599316,
+        48023.00022600684,
+        48023.3621270163,
+        48024.03809200041,
+        60001.01731199538,
+        60047.95113601722,
+        60048.70805301471,
+        60049.458060995676,
+        71895.4754070146,
+        71895.9481260099,
+        71941.90153799718,
+        71942.8262230067,
+        83949.07682601479,
+        83949.46334100678,
+        83995.36116200034,
+        83995.79578699195,
+        96051.40134700923,
+        96051.88266400364,
+        96052.15338600101,
+        96052.62468801811,
+        107978.19370499928,
+        108023.94657500554,
+        108024.19457500218,
+        108024.58970400039,
+        119978.37154800072,
+        120024.4722260104,
+        120024.91900901077,
+        120025.30008301255,
+        131990.81381500582,
+        132037.15013101464,
+        132037.40541500156,
+        132038.05525100324,
+        143972.8258200048,
+        144018.2811630075,
+        144018.9493240032,
+        144019.33835700038,
+        155967.59007600485,
+        156013.7826850114,
+        156014.22588399146,
+        156014.50743101304,
+        167964.04021800845,
+        168010.8133710164,
+        168011.10793100088,
+        168011.4752910158,
+        180000.56833701092,
+        180046.66413299856,
+        180047.14068799512,
+        180047.39068300114
+      ],
+      "source_sha256": {
+        "arrivals_jsonl": "1cd0d8ffe5875261a2e7cb060bb2f565c4d0c601078f95fea08c48e9fcd688c9",
+        "requests_json": "30711ca97a48cf0995e1aad531fc2423d32151b8c2db7d3a73d20bf86b172cd7",
+        "measured_json": "6e3bbb2df0ea8ab53d87a2e607e8496740aee6cc87c669c4150e5984d9ce6b0d"
+      },
+      "measured_scheduler_active_s": 192.01163940000697,
+      "measured_scheduler_coverage": 1.0,
+      "measured_latency_ms": {
+        "ttft": {
+          "samples": 64,
+          "mean": 157.05150901521847,
+          "median": 166.75476248201448,
+          "p90": 187.45323701296002
+        },
+        "tpot": {
+          "samples": 64,
+          "mean": 46.44807922635593,
+          "median": 46.40481797847029,
+          "p90": 46.702217427424756
+        },
+        "e2e": {
+          "samples": 64,
+          "mean": 12001.31171173598,
+          "median": 11998.037929006387,
+          "p90": 12055.421655008104
+        },
+        "itl": null
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
+    },
+    {
+      "concurrency": 8,
+      "requests": 64,
+      "input_tokens": 2048,
+      "output_tokens": 256,
+      "arrival_offsets_ms": [
+        0.0,
+        0.949606008362025,
+        1.9206720171496272,
+        2.986564999446273,
+        3.9400940004270524,
+        4.864325019298121,
+        6.080549006583169,
+        7.365379016846418,
+        12013.395699003013,
+        12066.24842400197,
+        12066.705912002362,
+        12066.949783999007,
+        24071.75372200436,
+        24124.099663022207,
+        24124.859803006984,
+        24125.16918501933,
+        36088.00161301042,
+        36142.47434400022,
+        36142.71385001484,
+        36143.13558200956,
+        47998.51277802372,
+        48059.61775401374,
+        48060.10215400602,
+        48060.49675101531,
+        60018.28552701045,
+        60073.13426802284,
+        60073.63579701632,
+        60074.16835901677,
+        71945.44329601922,
+        71998.76292899717,
+        71999.27262600977,
+        71999.664175004,
+        83937.19723200775,
+        83990.00060799881,
+        83990.68435499794,
+        83992.05900399829,
+        95946.8808210222,
+        96000.79444699804,
+        96001.17463100469,
+        96001.57294800738,
+        107854.54765200848,
+        107907.41811101907,
+        107908.1010830123,
+        107908.35890802555,
+        119817.10214400664,
+        119879.1922290111,
+        119879.56172402482,
+        119879.92572801886,
+        131827.1733400179,
+        131880.91182900826,
+        131881.3514210051,
+        131882.09285101038,
+        143783.80951102008,
+        143838.9269740146,
+        143839.18044701568,
+        143839.74276602385,
+        155807.74910500622,
+        155862.51384401112,
+        155862.76296101278,
+        155863.33425401244,
+        167841.66331699817,
+        167894.35175602557,
+        167894.96860600775,
+        167895.23789400118
+      ],
+      "source_sha256": {
+        "arrivals_jsonl": "d0f6a9e9a206d2dc1f907194c67e950279719765de59de549771aade8ec91311",
+        "requests_json": "2b988155cb2e63d43fd3fd3da6db92c281cfcdcf280174a39a5ca12b3a8f2a5f",
+        "measured_json": "551db59aeb19001e4e3dcf3ec5bbf825aef6a97bc2e34325d7bd1f26d35d7ac5"
+      },
+      "measured_scheduler_active_s": 191.84643374499865,
+      "measured_scheduler_coverage": 1.0,
+      "measured_latency_ms": {
+        "ttft": {
+          "samples": 64,
+          "mean": 11351.450574126375,
+          "median": 12092.25042599428,
+          "p90": 12179.032611020375
+        },
+        "tpot": {
+          "samples": 64,
+          "mean": 46.57924443480285,
+          "median": 46.612848945112674,
+          "p90": 46.88273881180851
+        },
+        "e2e": {
+          "samples": 64,
+          "mean": 23229.157905001102,
+          "median": 23962.981568009127,
+          "p90": 24073.806013999274
+        },
+        "itl": null
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
+    }
+  ],
+  "profile": {
+    "aic_revision": "582e54b5f85f628c25a6406e76ed1d139f8b76b5-overlay-a3c0ed1c30d3113abaffc8f566d96640d1005a0367ad23e93f0d07696887c4a7-serving-ab92920f71bb4b2c3c808eb17dc038373245a61f7417649226c4622f82535479",
+    "shape": {
+      "rows": 78,
+      "columns": 51
+    },
+    "cell_key": [
+      "cell_id"
+    ],
+    "coordinate_key_within_profile": [
+      "workload_kind",
+      "batch_size",
+      "total_prefill_tokens",
+      "total_kv_read_tokens"
+    ],
+    "columns": [
+      {
+        "name": "cell_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_path",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "system",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "weight_quantization",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "gemm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "moe_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_resolution",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "comm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_cache_dtype",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "parallel_strategy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "pp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "dp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_ep",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "cp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "attention_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "enable_wideep",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "enable_eplb",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "model_config_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "execution_profile",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "engram_residency",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_modality",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "workload_kind",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "batch_size",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "requests"
+      },
+      {
+        "name": "total_prefill_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "total_kv_read_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "partition_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_seed_regime",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "latency_ms",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "ms"
+      },
+      {
+        "name": "power_w",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "W/GPU"
+      },
+      {
+        "name": "global_warmup_iterations",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "warmup_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_support_level",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_version",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "aic_database_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "source_plan_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "collector_attempt_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_run_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_grid_digest",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_text_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_token_ids_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_tokenizer_revision",
+        "arrow_type": "null",
+        "nullable": true
+      }
+    ],
+    "native_lookup_coverage_fraction": 1.0,
+    "measured_power_coverage_fraction": 1.0,
+    "replay_power_coverage": [
+      {
+        "concurrency": 1,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 4,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 8,
+        "fraction": 1.0
+      }
+    ],
+    "anomalies": [
+      {
+        "kind": "nvml_window_revalidation",
+        "previous_allowance_pct": 3.0,
+        "final_allowance_pct": 3.3,
+        "affected_profile_rows": 3,
+        "resolution": "Requalified three existing prefill measurements and reran Replay for all three captures."
+      }
+    ]
+  }
+}
