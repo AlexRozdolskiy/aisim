@@ -637,7 +637,8 @@ def test_literal_next_admission_survives_discovery_eviction(systems_root, first_
     for index in range(256):
         pdb._derive_fleet_next((), f"backend-{index}", "1.0.0", policy=policy)
     assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root) is db
-    assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root).version == "1.2.0"
+    expected_next = "1.1.0" if first_request == "next" else "1.2.0"
+    assert pdb.get_database(_BETA, "vllm", "next", systems_paths=systems_root).version == expected_next
     assert pdb.get_database(_BETA, "vllm", "1.1.0", systems_paths=systems_root) is db
 
 
@@ -881,16 +882,17 @@ def _settle_directory_timestamps(monkeypatch):
 
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize(
-    ("initial", "warm_operation"), [("next", False), ("next", True), ("estimate", True), ("override", True)]
+    ("initial", "warm_operation"),
+    [("next", False), ("next", True), ("estimate", True), ("override", True), ("sol", True)],
 )
 def test_exact_publication_rebuilds_lookup_state(systems_root, configured, initial, warm_operation):
-    from aisim_core.sdk.common import GEMMQuantMode
+    from aisim_core.sdk.common import DatabaseMode, GEMMQuantMode
     from aisim_core.sdk.engine_table_view import fetch_attention_lane_density, fetch_table_view
     from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
     from aisim_core.sdk.operations.gemm import GEMM
 
     lookup = pdb.get_database_view if configured else pdb.get_database
-    if initial == "estimate":
+    if initial in {"estimate", "sol"}:
         # The requested release is neither measured locally nor the fleet's next.
         _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
     elif initial == "override":
@@ -901,12 +903,20 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, initi
         (Path(systems_root) / "query_versions.yaml").write_text(yaml.safe_dump(policy))
     eligible = initial == "next"
     kwargs = dict(
-        systems_paths=systems_root, allow_missing_data=not eligible, allow_unlisted_version=initial == "estimate"
+        systems_paths=systems_root,
+        allow_missing_data=not eligible,
+        allow_unlisted_version=initial in {"estimate", "sol"},
     )
+    if initial == "sol":
+        kwargs.update(shared_layer=False)
+        if configured:
+            kwargs["database_mode"] = DatabaseMode.SOL
     old = lookup(_BETA, "vllm", "1.1.0", **kwargs)
+    if initial == "sol" and not configured:
+        old.set_default_database_mode(DatabaseMode.SOL)
     assert getattr(old, "dirless_next_load", False) is eligible
     if warm_operation:
-        assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
+        assert GEMM.supported_quant_modes(old) == (set() if initial == "sol" else {GEMMQuantMode.bfloat16})
     before = fetch_table_view(old, "_gemm_data")
     memo = old._table_view_probe_spec
     attention = "_context_attention_data"
@@ -942,11 +952,20 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, initi
         yaml.safe_dump({"schema_version": 1, "tables": {"context_attention_perf": {"status": "complete"}}})
     )
     new = lookup(_BETA, "vllm", "1.1.0", **kwargs)
+    if initial == "sol" and not configured:
+        new.set_default_database_mode(DatabaseMode.SOL)
     assert not getattr(new, "dirless_next_load", False)
     assert lookup(_BETA, "vllm", "1.1.0", **kwargs) is new
     after = fetch_table_view(new, "_gemm_data")
     assert after[GEMMQuantMode.bfloat16][16][16][16]["latency"] == pytest.approx(0.3)
-    assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
+    if initial == "sol":
+        assert before is None
+        silicon = pdb.get_database_view(
+            _BETA, "vllm", "1.1.0", systems_paths=systems_root, shared_layer=False, allow_unlisted_version=True
+        )
+        assert GEMM.supported_quant_modes(silicon) == {GEMMQuantMode.bfloat16, GEMMQuantMode.fp8}
+    else:
+        assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
     assert GEMM.supported_quant_modes(new) == {GEMMQuantMode.bfloat16, GEMMQuantMode.fp8}
     assert set(new.supported_quant_mode["gemm"]) == {"bfloat16", "fp8"}
     assert resolved_lane_order_for_op(new, attention, override="triton")[0] == "vllm_triton_attn"
@@ -954,7 +973,7 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, initi
     assert old._table_view_probe_spec == memo
     assert fetch_table_view(old, "_gemm_data") == before
     if warm_operation:
-        assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
+        assert GEMM.supported_quant_modes(old) == (set() if initial == "sol" else {GEMMQuantMode.bfloat16})
 
 
 def test_hardware_refresh_releases_retired_views(systems_root):
@@ -1014,3 +1033,65 @@ def test_concurrent_hardware_refresh_keeps_replacement(systems_root):
     assert all(view._hardware_identity != old._hardware_identity for view in views)
     replacement = pdb.get_database_view(_ALPHA, "vllm", "1.0.0", systems_paths=systems_root)
     assert replacement in views
+
+
+@pytest.mark.parametrize("level", ["data", "family", "backend", "version", "file"])
+def test_fleet_metadata_access_failure_is_provisional(systems_root, monkeypatch, level):
+    root = Path(systems_root)
+    version = root / f"data/{_ALPHA}/gemm/vllm/1.1.0"
+    denied = {
+        "data": root / f"data/{_ALPHA}",
+        "family": version.parents[1],
+        "backend": version.parent,
+        "version": version,
+        "file": version / "gemm_perf.parquet",
+    }[level]
+    stat = pdb.os.stat
+
+    def inaccessible(path, *args, **kwargs):
+        if Path(path) == denied:
+            raise PermissionError(str(path))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdb.os, "stat", inaccessible)
+        assert pdb.get_version_slots(_BETA, "vllm", systems_root, snapshot_backed=True)["next"] == "1.0.0"
+    assert pdb.get_version_slots(_BETA, "vllm", systems_root, snapshot_backed=True)["next"] == "1.1.0"
+
+
+def test_explicit_next_pin_survives_discovery_eviction(systems_root):
+    root = Path(systems_root)
+    assert pdb.resolve_query_version(_BETA, "vllm", "next", systems_root) == "1.1.0"
+    _write_gemm(root, _ALPHA, "1.2.0")
+    policy = pdb._version_policy_revision([systems_root])
+    for index in range(300):
+        pdb._derive_fleet_next((), f"backend-{index}", "1.0.0", policy=policy)
+    assert pdb.resolve_query_version(_BETA, "vllm", "next", systems_root) == "1.1.0"
+    pdb._derive_fleet_next.cache_clear()
+    assert pdb.resolve_query_version(_BETA, "vllm", "next", systems_root) == "1.2.0"
+
+
+def test_operation_revisions_live_only_as_long_as_their_views(systems_root):
+    import gc
+
+    from aisim_core.sdk.common import GEMMQuantMode
+    from aisim_core.sdk.operations.gemm import GEMM
+
+    caches = (GEMM._data_cache, GEMM._compute_scale_cache, GEMM._scale_matrix_cache)
+    held = pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root)
+    assert GEMM.supported_quant_modes(held) == {GEMMQuantMode.bfloat16}
+    held_key = GEMM._cache_key(held)
+    path = Path(systems_root) / f"{_ALPHA}.yaml"
+    for index in range(21):
+        path.write_text(path.read_text() + f"\n# hardware revision {index}\n")
+        view = pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root)
+        assert GEMM.supported_quant_modes(view) == {GEMMQuantMode.bfloat16}
+    current_key = GEMM._cache_key(view)
+    gc.collect()
+    for cache in caches:
+        assert {key for key in cache if key[0] == systems_root} == {held_key, current_key}
+    assert GEMM.supported_quant_modes(held) == {GEMMQuantMode.bfloat16}
+    del held
+    gc.collect()
+    for cache in caches:
+        assert {key for key in cache if key[0] == systems_root} == {current_key}

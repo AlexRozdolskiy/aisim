@@ -696,7 +696,10 @@ def _materialize_one(
                         roles == ("decode",)
                         and sample.get("kv_transfer_bytes_per_token") == "auto"
                         and sample.get("decode_num_gpu_blocks") is not None
-                        and not sample.get("decode_native_host_offload")
+                        and not (
+                            sample.get("decode_native_host_offload") is not None
+                            and sample.get("decode_kv_bytes_per_token", "auto") == "auto"
+                        )
                     )
                     backend_version = estimator_resolver.resolve_deployment_alias(
                         sample, backend_version, roles=roles, prefill_fallback=transfer_fallback
@@ -867,6 +870,8 @@ def _materialize_one(
             timing = args.get("timing_model")
             if timing:
                 sample[f"{role}_timing_model"] = deepcopy(timing)
+                if sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto" and args.get("kv_cache_bytes_per_token"):
+                    sample[f"{role}_kv_bytes_per_token"] = args["kv_cache_bytes_per_token"]
                 # A saved candidate has no live estimator to recover the
                 # prefill KV dtype. Persist the transfer size used for scoring.
                 if (

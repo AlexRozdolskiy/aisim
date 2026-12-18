@@ -1141,16 +1141,10 @@ def _candidate_prediction(
             timing = worker.get("timing") or {}
             roots = timing.get("systems_paths")
             if selected := sample.get("afd_selected_systems_paths", {}).get(public_role):
-                if not roots and engine.get("systems_paths") == ["default"] and len(selected) == 1:
-                    engine["systems_paths"] = list(selected)
-                else:
-                    worker["timing"] = {**timing, "systems_paths": list(selected)}
+                worker["timing"] = {**timing, "systems_paths": list(selected)}
             elif "default" in (roots or engine.get("systems_paths") or ()):
                 selected = deployment.performance_model_metadata[public_role]["estimator"]["systems_paths"]
-                if roots:
-                    worker["timing"] = {**timing, "systems_paths": list(selected)}
-                else:
-                    engine["systems_paths"] = list(selected)
+                worker["timing"] = {**timing, "systems_paths": list(selected)}
             continue
         block_size = resolve_block_size(sample["backend"], sample[f"{role}_block_size"])
         memory_fraction = sample[f"{role}_gpu_memory_utilization"]

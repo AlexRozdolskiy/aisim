@@ -9595,7 +9595,8 @@ def test_saved_matching_alias_validates_policy_at_startup(tmp_path, synthetic_al
         _space(raw)
 
 
-def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize("offload", [False, True])
+def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_alias_data, offload):
     from aisim.sweeper.search import Sweeper
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
@@ -9613,12 +9614,229 @@ def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_al
         attention_dp=1,
         synthetic_observations=True,
     )
-    timing = _snapshot_config(_moved(fitted, tmp_path, "saved", include_perf_db=False))
+    snapshot = _moved(fitted, tmp_path, "saved", include_perf_db=False)
+    timing = _snapshot_config(snapshot)
     timing["systems_paths"] = [other]
     cfg = _external_sdk_search(
-        timing, role="decode", backend_version="previous", systems_paths=[hardware], kv_transfer_bytes_per_token="auto"
+        timing,
+        role="decode",
+        backend_version="previous",
+        systems_paths=[hardware],
+        kv_transfer_bytes_per_token="auto",
+        decode_enable_prefix_caching=True,
+        decode_kv_bytes_per_token=2048,
+        decode_native_host_offload={"num_host_blocks": 4096} if offload else None,
     )
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(cfg)
     assert result.counts.feasible == 1, [c.reason for c in result.candidates]
     [candidate] = result.selected_candidates
     assert candidate.config["backend_version"] == "0.30.0"
+    raw = _planner_request(snapshot)
+    engine = raw["engine"]
+    engine.update(backend_version="previous", systems_paths=[hardware])
+    engine["workers"]["decode"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    engine["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    engine["kv_transfer"] = {"bytes_per_token": "auto"}
+    for role, worker in engine["workers"].items():
+        worker["kv_cache"].update(capacity={"type": "fixed", "blocks": 1024})
+        if role == "decode":
+            worker["timing"]["systems_paths"] = [other]
+            worker["kv_cache"].update(prefix_caching=True, bytes_per_token=2048)
+            if offload:
+                worker["kv_cache"]["host_offload"] = {"num_host_blocks": 4096}
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    for worker in prediction["engine"]["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    assert _replay(prediction).metrics["completed_requests"] == 8
+    [recommended] = _planner_run(raw).selected_candidates
+    assert recommended.metrics["completed_requests"] == 8
+    assert _replay(recommended.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_saved_external_fp8_host_geometry_matches_scoring(tmp_path, synthetic_gemma_alias_data, role, legacy):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.replay import ReplaySpec
+    from aisim.sweeper.search import Sweeper
+
+    model, timing = _external_fp8_gemma(tmp_path, synthetic_gemma_alias_data, role, legacy)
+    trace = tmp_path / "prefixes.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "timestamp": index * 1000,
+                    "input_length": 384,
+                    "output_length": 16,
+                    "hash_ids": [100 * (index % 3) + block for block in range(24)],
+                }
+            )
+            for index in range(12)
+        )
+    )
+    fields = {
+        "model_name": model,
+        "context_length": 512,
+        f"{role}_num_gpu_blocks": 40,
+        f"{role}_enable_prefix_caching": True,
+        f"{role}_kv_bytes_per_token": "auto",
+        f"{role}_native_host_offload": {
+            "num_host_blocks": 4096,
+            "h2d_bandwidth_gbps": 1.0,
+            "d2h_bandwidth_gbps": 1.0,
+        },
+    }
+    if role == "agg":
+        fields.update(deployment_mode=["agg"], gpu_budget=1, parallel_configs=[{"tp": 1}], agg_block_size=_BLOCK)
+    config = _external_sdk_search(
+        timing,
+        role=role,
+        systems_paths=[str(synthetic_gemma_alias_data)],
+        workload={"trace_path": str(trace), "trace_block_size": _BLOCK},
+        **fields,
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    saved = json.loads(json.dumps(candidate.config))
+    # Two layers x K/V x eight heads x 128 dimensions x one FP8 byte.
+    assert saved[f"{role}_kv_bytes_per_token"] == 4096
+    deployment = build_backend_deployment(saved, backend_version=saved["backend_version"])
+    assert getattr(deployment, f"{role}_engine_args")["kv_cache_bytes_per_token"] == 4096
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        replay = runner.run(
+            ReplaySpec(deployment, config.workload.model_dump(mode="json"), config.goal.model_dump(mode="json"))
+        )
+    finally:
+        runner.close()
+    assert replay.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 12
+    assert replay.metrics["mean_ttft_ms"] == pytest.approx(candidate.metrics["mean_ttft_ms"])
+
+
+def test_saved_afd_roots_skip_unused_default(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.replay import ReplaySpec
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    worker["timing"]["systems_paths"] = [str(timing), "default"]
+    [candidate] = _planner_run(raw).selected_candidates
+    saved = json.loads(json.dumps(candidate.config))
+    assert saved["afd_selected_systems_paths"]["aggregated"] == [str(timing)]
+
+    def unused():
+        pytest.fail("saved AFD roots must be applied before expanding an unused default")
+
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", unused)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._default_systems_path", unused)
+    deployment = build_backend_deployment(saved, backend_version=saved["backend_version"])
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        replay = runner.run(ReplaySpec(deployment, {"isl": 128, "osl": 16, "request_count": 8, "concurrency": 4}, {}))
+    finally:
+        runner.close()
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_tpot_ms"] == pytest.approx(candidate.metrics["mean_tpot_ms"])
+
+
+def test_afd_export_keeps_companion_capacity_roots(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.recommend import _run_recommendation
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    raw["engine"]["systems_paths"] = ["default"]
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    raw["engine"]["workers"]["prefill"]["kv_cache"]["capacity"] = {"type": "default", "memory_fraction": 0.01}
+    path = hardware / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["gpu"]["mem_capacity"] //= 2
+    path.write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(hardware))
+    monkeypatch.setattr("aisim_core.sdk.perf_database._default_systems_path", lambda: str(hardware))
+    prediction = {"engine": deepcopy(raw["engine"]), "traffic": raw["traffic"]}
+    worker = prediction["engine"]["workers"]["prefill"]
+    worker["parallelism"].pop("preset", None)
+    worker["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    direct = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    for field in ("n_a_nodes", "n_f_nodes"):
+        del raw["engine"]["workers"]["decode"]["afd"][field]
+    # Exercise the recommendation worker in process so its test-local default
+    # hardware root is the same one used by the direct Predict compilation.
+    [candidate] = _run_recommendation(
+        CoreRecommendationConfig.model_validate(raw),
+        stack="engine",
+        runner_factory=EngineReplayRunnerFactory(),
+        show_progress=False,
+    ).selected_candidates
+    exported = candidate.prediction_config
+    assert exported["engine"]["workers"]["decode"]["timing"]["systems_paths"] == [str(timing)]
+    assert exported["engine"]["systems_paths"] == [str(hardware)]
+    restored = prediction_to_replay_spec(CorePredictionConfig.model_validate(exported))
+    assert (
+        restored.backend_deployment.prefill_engine_args["num_gpu_blocks"]
+        == materialize_aic_num_gpu_blocks(direct.backend_deployment.prefill_engine_args)["num_gpu_blocks"]
+    )
+    replay = _replay(exported)
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_tpot_ms"] == pytest.approx(candidate.metrics["mean_tpot_ms"])
+
+
+def test_next_resolver_and_fresh_candidate_keep_pin_after_eviction(synthetic_alias_data, monkeypatch):
+    from aisim_core.sdk import perf_database as pdb
+
+    root = synthetic_alias_data
+    space, sample = _ordinary_aggregate_sample([root])
+    space.backend_version = "next"
+    resolver = ForwardPassEstimatorResolver(space)
+    assert resolver.resolve_candidate(sample)["agg"].backend_version == "0.32.0"
+    with monkeypatch.context() as patch:
+        _hide_newer_fleet_drop(patch, root, "vllm", "0.32.0", "0.34.0")
+    policy = pdb._version_policy_revision([str(root)])
+    for index in range(300):
+        pdb._derive_fleet_next((), f"backend-{index}", "0.32.0", policy=policy)
+    warm = resolver.resolve_candidate(sample)["agg"]
+    fresh = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    assert warm.backend_version == fresh.backend_version == "0.32.0"
+    assert _resolved_aggregate_replay(fresh).metrics["completed_requests"] == 8
+
+
+def test_predict_snapshot_retries_failed_file_metadata(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim_core.sdk import perf_database as pdb
+
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        system=_SYSTEM,
+        backend_version="0.32.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    snapshot = _moved(fitted, tmp_path, "metadata-decode", include_perf_db=False)
+    raw = _planner_request(snapshot)
+    raw["engine"].update(backend_version="next", systems_paths=[str(synthetic_alias_data)])
+    raw["engine"]["workers"]["decode"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    for worker in raw["engine"]["workers"].values():
+        worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    raw["engine"]["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    with monkeypatch.context() as patch:
+        _hide_newer_fleet_drop(patch, synthetic_alias_data, "vllm", "0.32.0", "0.34.0")
+    raw = {"engine": raw["engine"], "traffic": raw["traffic"]}
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    hidden = synthetic_alias_data / "data/other-sku/gemm/vllm/0.34.0/gemm_perf.parquet"
+    stat = pdb.os.stat
+
+    def inaccessible(path, *args, **kwargs):
+        if Path(path) == hidden:
+            raise PermissionError(str(path))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdb.os, "stat", inaccessible)
+        assert _replay(raw).metrics["completed_requests"] == 8
+    with pytest.raises(ValueError, match=r"0\.34\.0.*0\.32\.0"):
+        _replay(raw)

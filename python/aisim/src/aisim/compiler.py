@@ -2092,6 +2092,32 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
             )
         }
     for role, worker in geometry_roles.items():
+        if (
+            role == "decode"
+            and len(geometry_roles) == 1
+            and engine.kv_transfer is not None
+            and engine.kv_transfer.bytes_per_token == "auto"
+            and worker.kv_cache.capacity.type == "fixed"
+            and (
+                worker.kv_cache.bytes_per_token != "auto"
+                or (worker.kv_cache.host_offload is None and worker.kv_cache.hicache is None)
+            )
+        ):
+            from aisim_core.sdk.perf_database import get_version_slots
+
+            from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+            slots = get_version_slots(
+                worker.hardware or engine.hardware,
+                engine.backend,
+                list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
+                snapshot_backed=True,
+                include_next=requested == "next",
+            )
+            if not slots or requested not in slots:
+                # Decode needs no release for its fixed, fully sized cache.
+                # Only the source's automatic P/D transfer consumes this slot.
+                role, worker = "prefill", engine.workers.prefill
         versions.add(
             resolve_hardware_version_alias(
                 requested,

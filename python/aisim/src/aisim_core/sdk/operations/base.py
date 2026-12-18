@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import weakref
 from collections import defaultdict
 from typing import TYPE_CHECKING, ClassVar
 
@@ -18,6 +19,22 @@ if TYPE_CHECKING:
     from aisim_core.sdk.perf_database import PerfDatabase
 
 logger = logging.getLogger(__name__)
+
+
+class _OperationCacheLease:
+    def __init__(self, key):
+        self.key = key
+
+
+_OPERATION_CACHE_LEASES = weakref.WeakValueDictionary()
+
+
+def _release_operation_cache_key(key):
+    """Release every table for a revision after its last database/view dies."""
+    for cls in (Operation, *_all_operation_subclasses()):
+        for name, cache in vars(cls).items():
+            if name.endswith("_cache") and isinstance(cache, dict):
+                cache.pop(key, None)
 
 
 def _resolve_perf_data_path(perf_file: str) -> str:
@@ -256,7 +273,7 @@ class OpShellKit:
     @classmethod
     def _cache_key(cls, database: PerfDatabase) -> tuple:
         """Separate tables by roots, sibling-version reuse, and the loaded hardware definition."""
-        return (
+        key = (
             database.systems_root,
             database.system,
             database.backend,
@@ -266,6 +283,18 @@ class OpShellKit:
             bool(getattr(database, "dirless_next_load", False)),
             bool(getattr(database, "_missing_exact_data", False)),
         )
+        # Shallow database copies share this lease and retain their live tables.
+        # A hardware refresh can collect obsolete revisions without invalidating
+        # a view that a caller still holds.
+        lease = getattr(database, "_operation_cache_lease", None)
+        if lease is None or lease.key != key:
+            lease = _OPERATION_CACHE_LEASES.get(key)
+            if lease is None:
+                lease = _OperationCacheLease(key)
+                _OPERATION_CACHE_LEASES[key] = lease
+                weakref.finalize(lease, _release_operation_cache_key, key).atexit = False
+            database._operation_cache_lease = lease
+        return key
 
     @classmethod
     def load_data(cls, database: PerfDatabase) -> None:
@@ -358,7 +387,7 @@ def clear_all_op_caches() -> None:
 
     Used by:
     - production callers (long-running webapps) that need a manual eviction
-      lever; the per-op ``_data_cache`` is process-wide and never auto-evicts
+      lever while database views still retain their shared tables
     - test helpers that need a fully clean slate (the conftest autouse
       fixture clears only the counter, not data caches — clearing the
       caches would force a fresh-disk reload mid-suite)

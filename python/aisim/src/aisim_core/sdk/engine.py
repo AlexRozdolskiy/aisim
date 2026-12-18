@@ -1205,7 +1205,10 @@ def build_database_probe_spec_json(
         # get_database returned as valid must stay valid through the probe
         # handle (table views, ad-hoc op-list evaluation).
         "tolerate_dirless_version": bool(getattr(database, "dirless_next_load", False)),
-        "extra": {"hardware_identity": getattr(database, "_hardware_identity", "")},
+        "extra": {
+            "hardware_identity": getattr(database, "_hardware_identity", ""),
+            "missing_exact_data": str(bool(getattr(database, "_missing_exact_data", False))).lower(),
+        },
     }
     spec = {
         "schema_version": ENGINE_SPEC_SCHEMA_VERSION,

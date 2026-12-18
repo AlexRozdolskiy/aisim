@@ -100,6 +100,9 @@ OPERATIONS_DEF_INVENTORY = {
     ),
     "base.py": frozenset(
         {
+            # Table-cache lifetime ownership only; no per-op numerical values.
+            "_OperationCacheLease.__init__",
+            "_release_operation_cache_key",
             "OpShellKit._cache_key",
             "OpShellKit._engine_query",
             "OpShellKit._engine_query_is_context",

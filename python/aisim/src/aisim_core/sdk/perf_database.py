@@ -646,7 +646,7 @@ def _scan_fleet_next(
                 system_spec = yaml.load(source, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
                 observe(data_dir)
-                if not os.path.isdir(data_dir):
+                if not S_ISDIR(_path_mode(data_dir, on_error=incomplete)):
                     continue
                 for version, version_path in _iter_backend_version_dirs(
                     data_dir, backend, observe=observe, on_error=incomplete
@@ -668,11 +668,12 @@ _provisional_next: ContextVar[object | None] = ContextVar("aisim_provisional_nex
 
 
 class _FleetNextCache:
-    """Explicit next requests pin a release. Backward-fill probes only read existing pins."""
+    """Explicit next pins live until refresh. Only discovery probes use bounded caches."""
 
     def __init__(self):
         self._lock = Lock()
         self._entries: OrderedDict[tuple, str] = OrderedDict()
+        self._explicit_pins: dict[tuple, str] = {}
         self._drops: OrderedDict[tuple, _MeasuredDrop] = OrderedDict()
         self._negative: OrderedDict[tuple, tuple[str, _FleetObservation]] = OrderedDict()
         # Concrete admissions live until an explicit systems-cache refresh,
@@ -683,6 +684,7 @@ class _FleetNextCache:
     def cache_clear(self) -> None:
         with self._lock:
             self._entries = OrderedDict()
+            self._explicit_pins.clear()
             self._drops.clear()
             self._negative.clear()
             self._admissions.clear()
@@ -704,8 +706,12 @@ class _FleetNextCache:
             entries = self._entries
             if dirless_version in self._admissions.get(key, ()):
                 return dirless_version
+            if key in self._explicit_pins:
+                return self._explicit_pins[key]
             if key in entries:
                 entries.move_to_end(key)
+                if dirless_version is None:
+                    self._explicit_pins[key] = entries[key]
                 return entries[key]
             drop = self._drops.get(key) if dirless_version == current else None
             negative = self._negative.get(key) if dirless_version is not None else None
@@ -755,6 +761,8 @@ class _FleetNextCache:
                 return entries.get(key, value)
             admitted = entries.setdefault(key, value)
             self._admissions.setdefault(key, set()).add(admitted)
+            if dirless_version is None:
+                self._explicit_pins[key] = admitted
             if len(entries) > 256:
                 entries.popitem(last=False)
             return admitted
@@ -1147,16 +1155,34 @@ def _directory_entries(path, on_error):
         return ()
 
 
+def _path_mode(path, *, follow_symlinks=True, on_error=None):
+    """Like isfile/isdir, but distinguish absent entries from unreadable metadata."""
+    try:
+        return os.stat(path, follow_symlinks=follow_symlinks).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError:
+        if on_error is not None:
+            on_error()
+        return 0
+
+
+def _observed_path_mode(path, *, observe=None, on_error=None):
+    mode = _path_mode(path, follow_symlinks=False, on_error=on_error)
+    if S_ISLNK(mode):
+        # An external target can change without changing the parent directory.
+        if observe is not None:
+            observe(path)
+        return _path_mode(path, on_error=on_error)
+    return mode
+
+
 def _database_version_dir_has_perf_files(version_path: str, *, observe=None, on_error=None) -> bool:
     for entry in _directory_entries(version_path, on_error):
         if entry.startswith(".") or entry in _DATABASE_VERSION_METADATA_FILES:
             continue
         path = os.path.join(version_path, entry)
-        # Directory metadata does not change when an external symlink target
-        # appears. Include the followed file in negative-probe dependencies.
-        if observe is not None and os.path.islink(path):
-            observe(path)
-        if os.path.isfile(path):
+        if S_ISREG(_observed_path_mode(path, observe=observe, on_error=on_error)):
             return True
     return False
 
@@ -1494,9 +1520,7 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None, on_
     """
     for entry in _directory_entries(data_dir, on_error):
         entry_path = os.path.join(data_dir, entry)
-        if observe is not None and not entry.startswith(".") and os.path.islink(entry_path):
-            observe(entry_path)
-        if entry.startswith(".") or not os.path.isdir(entry_path):
+        if entry.startswith(".") or not S_ISDIR(_observed_path_mode(entry_path, observe=observe, on_error=on_error)):
             continue
         if entry == backend:  # canonical FPM or legacy OP layout
             if observe is not None:
@@ -1514,16 +1538,16 @@ def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None, on_
             backend_path = os.path.join(entry_path, backend)
             if observe is not None:
                 observe(backend_path)
-            if os.path.isdir(backend_path):
+            if S_ISDIR(_path_mode(backend_path, on_error=on_error)):
                 yield from _iter_version_subdirs(backend_path, observe=observe, on_error=on_error)
 
 
 def _iter_version_subdirs(backend_path: str, *, observe=None, on_error=None):
     for version in _directory_entries(backend_path, on_error):
         version_path = os.path.join(backend_path, version)
-        if observe is not None and not version.startswith((".", "_")) and os.path.islink(version_path):
-            observe(version_path)
-        if not version.startswith((".", "_")) and os.path.isdir(version_path):
+        if not version.startswith((".", "_")) and S_ISDIR(
+            _observed_path_mode(version_path, observe=observe, on_error=on_error)
+        ):
             yield version, version_path
 
 

@@ -615,6 +615,8 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
         if role in sample["afd_roles"]:
             topology = dict(sample["afd_roles"][role])
             settings = sample.get("afd_worker_settings", {}).get(role, {})
+            if roots := sample.get("afd_selected_systems_paths", {}).get(role):
+                settings = {**settings, "timing": {**(settings.get("timing") or {}), "systems_paths": list(roots)}}
             identity = AFDTopology.from_mapping({k: v for k, v in topology.items() if k != "chunked_prefill_size"})
             parallel[role] = {"type": "afd", **identity.provenance()}
             parallel[f"{prefix}replicas"] = 1
@@ -642,8 +644,6 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
                     attention_backend=meta.get("attention_backend"),
                 )
             )
-            if roots := sample.get("afd_selected_systems_paths", {}).get(role):
-                meta["estimator"]["systems_paths"] = list(roots)
             raw = {
                 "afd": topology,
                 "aic_model_path": sample["model_name"],
