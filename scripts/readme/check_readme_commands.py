@@ -212,7 +212,7 @@ def run_profile(profile: str, workspace: Path, output: Path, blocks: dict, manif
                 )
                 if row["status"] == "passed":
                     assert_outputs(entry, cwd, log)
-                    if name == "dynamo-install":
+                    if name == "dynamo-install" and "AICONFIGURATOR_SYSTEMS_PATH" not in env:
                         # Use the installed wheel's pin and fetch outside the prediction timeout.
                         prefetch = ROOT / "scripts/performance/prefetch_op_latency.py"
                         code, timed_out = run_shell(

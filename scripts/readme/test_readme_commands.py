@@ -23,8 +23,10 @@ def test_every_readme_command_is_registered():
         read_blocks(readme, {**manifest, "stale": {}})
 
 
-@pytest.mark.parametrize("prefetch_returncode", [0, 1])
-def test_dynamo_prefetch_runs_in_installed_environment(monkeypatch, tmp_path, prefetch_returncode):
+@pytest.mark.parametrize(("explicit_systems_root", "prefetch_returncode"), [(False, 0), (False, 1), (True, 1)])
+def test_dynamo_prefetch_runs_in_installed_environment(
+    monkeypatch, tmp_path, explicit_systems_root, prefetch_returncode
+):
     workspace = tmp_path / "workspace"
     output = tmp_path / "results"
     manifest = {
@@ -33,6 +35,9 @@ def test_dynamo_prefetch_runs_in_installed_environment(monkeypatch, tmp_path, pr
     }
     commands = {"dynamo-install": "install", "dynamo-predict": "predict"}
     calls = []
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if explicit_systems_root:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "systems"))
 
     def run(command, cwd, env, log, timeout):
         calls.append((command, log.name, timeout))
@@ -45,9 +50,14 @@ def test_dynamo_prefetch_runs_in_installed_environment(monkeypatch, tmp_path, pr
     report = harness.run_profile("dynamo", workspace, output, commands, manifest)
 
     assert calls[0] == ("install", "dynamo-install.log", 1800)
+    statuses = [row["status"] for row in report["checks"]]
+    if explicit_systems_root:
+        assert calls[1:] == [("predict", "dynamo-predict.log", 180)]
+        assert statuses == ["passed", "passed"]
+        return
+
     assert calls[1][1:] == ("dynamo-prefetch.log", 1800)
     assert shlex.split(calls[1][0]) == ["python3", "-I", str(ROOT / "scripts/performance/prefetch_op_latency.py")]
-    statuses = [row["status"] for row in report["checks"]]
     if prefetch_returncode:
         assert len(calls) == 2
         assert statuses == ["failed", "blocked"]
