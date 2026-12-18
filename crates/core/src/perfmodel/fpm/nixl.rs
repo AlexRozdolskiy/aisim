@@ -7354,6 +7354,25 @@ mod tests {
         let wide = identity(2, vec![worker(0, 0, &[a]), worker(1, 1, &[b])]);
         assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
         assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
+
+        let partial = |first, second| {
+            let mut workers = vec![worker(0, 0, &[first]), worker(1, 1, &[second])];
+            for worker in &mut workers {
+                worker.dp_rank = None;
+            }
+            let mut role = identity(2, workers);
+            role.phase_width = Some(4);
+            role
+        };
+        assert!(narrow.mismatch(&partial(a, a)).is_none());
+        assert_eq!(
+            narrow.mismatch(&partial(a, b)).unwrap().0,
+            "kv_cache_layout"
+        );
+        let narrow = identity(1, vec![worker(0, 0, &["LBHNC"])]);
+        let mut repacked = partial("LBHNC", "LBNHC");
+        repacked.workers[1].permit_permute = Some(true);
+        assert!(narrow.mismatch(&repacked).is_none());
     }
 
     #[test]
@@ -7595,6 +7614,19 @@ mod tests {
         assert!(compare(&narrow, &common).is_none());
         assert_eq!(compare(&narrow, &mixed).unwrap().0, "attention_backend");
         assert_eq!(compare(&mixed, &narrow).unwrap().0, "attention_backend");
+        let with_layout = |role: &NixlIdentity| {
+            let mut workers = role.workers.clone();
+            for worker in &mut workers {
+                worker.gpu_cache_layout = Layouts::named("LBHNC");
+            }
+            roster(workers)
+        };
+        assert_eq!(
+            compare(&with_layout(&narrow), &with_layout(&mixed))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
         let mut many_dp = roster([vec![worker(&["A"]); 16], vec![worker(&["B"]); 16]].concat());
         many_dp.tp_size = Some(2);
         assert_eq!(compare(&narrow, &many_dp).unwrap().0, "attention_backend");

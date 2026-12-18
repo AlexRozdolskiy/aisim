@@ -301,6 +301,7 @@ pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
 struct Engine {
     workers: BTreeMap<u64, Worker>,
     layouts: u8,
+    observed_ranks_only: bool,
 }
 
 #[derive(Clone, Default)]
@@ -377,8 +378,8 @@ pub(super) fn engines_routable(
         return true;
     }
     let unknown = Engine {
-        workers: BTreeMap::new(),
         layouts: ALL,
+        ..Default::default()
     };
     let mut engines: Vec<_> = prefill.engines.iter().collect();
     if engines.is_empty() {
@@ -425,7 +426,7 @@ pub(super) fn engines_routable(
                             .map(|(_, worker)| (index, worker)),
                     );
                 }
-                if ((workers.len() - offset) as u64) < factor {
+                if !engine.observed_ranks_only && ((workers.len() - offset) as u64) < factor {
                     workers.push((index, &unknown_worker));
                 }
             }
@@ -716,8 +717,8 @@ pub(super) struct RouteBackendChecks<F> {
     pub handshake: Option<(u8, BackendNameRule)>,
 }
 
-/// Check PP1 handoffs whose complete rosters lost some coordinates. Each rank
-/// must reach every peer in its TP route under one GPU order per engine.
+/// Check PP1 handoffs with missing worker coordinates. Each rank must reach
+/// every peer in its TP route under one GPU order per engine.
 pub(super) fn anonymous_layout_mismatch(
     roles: [&super::NixlIdentity; 2],
     tp: [usize; 2],
@@ -731,7 +732,6 @@ pub(super) fn anonymous_layout_mismatch(
     let fixed = roles.map(|role| role.rosters.is_empty());
     if narrow == 0
         || !tp[0].max(tp[1]).is_multiple_of(narrow)
-        || fixed == [true, true]
         || (tp[0] == tp[1] && fixed.contains(&true))
         || roles.iter().zip(tp).any(|(role, width)| {
             role.rosters
@@ -748,8 +748,8 @@ pub(super) fn anonymous_layout_mismatch(
         let role = roles[side];
         let width = tp[side] as u64;
         let mut deployment = role.engines.clone();
-        // A worker whose DP coordinate was lost still has the same TP route
-        // in every engine. Leave its physical layout independent of the others.
+        // A worker whose DP coordinate was lost still has a known TP route.
+        // Its layout cannot constrain unobserved ranks in an unspecified engine.
         if role.phase_width != Some(width) {
             deployment
                 .engines
@@ -761,6 +761,7 @@ pub(super) fn anonymous_layout_mismatch(
                     Some(Engine {
                         workers: BTreeMap::from([(rank, worker.clone())]),
                         layouts: possible_gpu(worker),
+                        observed_ranks_only: true,
                     })
                 }));
         }
@@ -775,6 +776,25 @@ pub(super) fn anonymous_layout_mismatch(
     }
     let factors = tp.map(|width| width / narrow);
     let ranks_per_route = factors.map(|n| n as u64);
+    let layouts_fit = |p: &Deployment, d: &Deployment| {
+        let [p_ranks, d_ranks] = ranks_per_route;
+        let (remote, local, widths) = if push {
+            (d, p, (d_ranks, p_ranks))
+        } else {
+            (p, d, (p_ranks, d_ranks))
+        };
+        engines_routable(remote, local, widths, version, no_repack, layouts, push)
+    };
+    if fixed == [true, true] {
+        // The caller already checks registered engines and backends for known routes.
+        let [p, d] = &fixed_deployments;
+        let added_ranks = p
+            .engines
+            .iter()
+            .chain(&d.engines)
+            .any(|e| e.observed_ranks_only);
+        return (added_ranks && !layouts_fit(p, d)).then_some("kv_cache_layout");
+    }
     let packed = roles
         .iter()
         .all(|role| role.workers.iter().any(has_packed_evidence));
@@ -813,26 +833,26 @@ pub(super) fn anonymous_layout_mismatch(
         return None;
     }
     supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
-    let compatible = |p: &Worker, d: &Worker, a: u8, b: u8| {
+    let compatible = |p: &Worker, d: &Worker, a: u8, b: u8, check_backend: bool| {
         let (sender, receiver, orders) = if push { (d, p, (b, a)) } else { (p, d, (a, b)) };
         p.tp_rank
             .zip(d.tp_rank)
             .is_none_or(|(p, d)| p / ranks_per_route[0] == d / ranks_per_route[1])
-            && (backend.pair_fits)(p, d)
+            && (!check_backend || (backend.pair_fits)(p, d))
             && !packed_members_conflict(p, d, (a, b), push)
             && (receiver.use_mla == Some(true)
                 || worker_pair_routable(sender, receiver, orders, version, no_repack))
     };
-    let fits_fixed_peer = |side: usize, slot: usize, worker: &Worker, orders: u8| {
+    let fits_fixed_peer = |side: usize, slot: usize, worker: &Worker, orders: u8, check_backend| {
         let peer = 1 - side;
         let route = (slot % tp[side]) as u64 / ranks_per_route[side];
         fixed_deployments[peer]
             .route_workers(route, ranks_per_route[peer])
             .all(|(other, peer_orders)| {
                 if side == 0 {
-                    compatible(worker, other, orders, peer_orders)
+                    compatible(worker, other, orders, peer_orders, check_backend)
                 } else {
-                    compatible(other, worker, peer_orders, orders)
+                    compatible(other, worker, peer_orders, orders, check_backend)
                 }
             })
     };
@@ -877,7 +897,33 @@ pub(super) fn anonymous_layout_mismatch(
                 .map(|worker| (route as u64, worker));
             super::roster::routed_backends_fit(workers, check)
         };
-    let assignment_fits = |placements: &[RosterPlacement; 2]| {
+    let backends_fit = |p: &Deployment, d: &Deployment| {
+        let workers = [p, d]
+            .into_iter()
+            .zip(ranks_per_route)
+            .flat_map(|(role, factor)| {
+                role.engines.iter().flat_map(move |engine| {
+                    engine
+                        .workers
+                        .iter()
+                        .map(move |(&rank, worker)| (rank / factor, worker))
+                })
+            });
+        backend
+            .handshake
+            .is_none_or(|check| super::roster::routed_backends_fit(workers, check))
+            && p.engines.iter().all(|source| {
+                d.engines.iter().all(|dest| {
+                    source.workers.iter().all(|(&p_rank, w)| {
+                        let first = (p_rank / ranks_per_route[0]) * ranks_per_route[1];
+                        dest.workers
+                            .range(first..first + ranks_per_route[1])
+                            .all(|(_, other)| (backend.pair_fits)(w, other))
+                    })
+                })
+            })
+    };
+    let assignment_fits = |placements: &[RosterPlacement; 2], check_backend: bool| {
         let deployment = |side: usize| {
             if fixed[side] {
                 Some(fixed_deployments[side].clone())
@@ -892,42 +938,7 @@ pub(super) fn anonymous_layout_mismatch(
             return false;
         };
         place_observations(&mut [p, d], &supplemental, &|[p, d]| {
-            let workers = [p, d]
-                .into_iter()
-                .zip(ranks_per_route)
-                .flat_map(|(role, factor)| {
-                    role.engines.iter().flat_map(move |engine| {
-                        engine
-                            .workers
-                            .iter()
-                            .map(move |(&rank, worker)| (rank / factor, worker))
-                    })
-                });
-            if backend
-                .handshake
-                .is_some_and(|check| !super::roster::routed_backends_fit(workers, check))
-            {
-                return false;
-            }
-            if p.engines.iter().any(|source| {
-                d.engines.iter().any(|dest| {
-                    source.workers.iter().any(|(&p_rank, w)| {
-                        let first = (p_rank / ranks_per_route[0]) * ranks_per_route[1];
-                        dest.workers
-                            .range(first..first + ranks_per_route[1])
-                            .any(|(_, other)| !(backend.pair_fits)(w, other))
-                    })
-                })
-            }) {
-                return false;
-            }
-            let [p_ranks, d_ranks] = ranks_per_route;
-            let (remote, local, widths) = if push {
-                (d, p, (d_ranks, p_ranks))
-            } else {
-                (p, d, (p_ranks, d_ranks))
-            };
-            engines_routable(remote, local, widths, version, no_repack, layouts, push)
+            (!check_backend || backends_fit(p, d)) && layouts_fit(p, d)
         })
     };
     let [prefill, decode] = roles;
@@ -938,23 +949,36 @@ pub(super) fn anonymous_layout_mismatch(
             super::roster::handoff_workers_fit(&role.rosters, callback)
         }
     };
-    let fits = place(prefill, &|p| {
-        place(decode, &|d| {
-            place_rosters(
-                [
-                    RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
-                    RosterPlacement::new(d, &decode.workers, tp[1], layouts),
-                ],
-                tp,
-                factors,
-                &compatible,
-                &fits_fixed_peer,
-                &fits_first_backend,
-                &assignment_fits,
-            )
+    let fits = |check_backend| {
+        place(prefill, &|p| {
+            place(decode, &|d| {
+                place_rosters(
+                    [
+                        RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
+                        RosterPlacement::new(d, &decode.workers, tp[1], layouts),
+                    ],
+                    tp,
+                    factors,
+                    &|p, d, a, b| compatible(p, d, a, b, check_backend),
+                    &|side, slot, worker, orders| {
+                        fits_fixed_peer(side, slot, worker, orders, check_backend)
+                    },
+                    &|roles, side, slot, worker| {
+                        !check_backend || fits_first_backend(roles, side, slot, worker)
+                    },
+                    &|roles| assignment_fits(roles, check_backend),
+                )
+            })
         })
-    });
-    (!fits).then_some(if packed {
+    };
+    if fits(true) {
+        return None;
+    }
+    // Report the backend when the layouts fit without its constraints.
+    if (packed || has_layout) && cross_tp_backend && fits(false) {
+        return Some("attention_backend");
+    }
+    Some(if packed {
         "packed MLA member pages"
     } else if has_layout {
         "kv_cache_layout"
