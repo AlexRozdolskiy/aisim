@@ -7965,9 +7965,18 @@ mod tests {
                 .to_string()
                 .contains("layer \"a\" is recorded in groups 0 and 1")
         );
-        let invalid = json!({"cache": {"groups": [{}, {"layer_names": ["b", 7]}]}});
-        let error = Worker::observed(&invalid, None).err().unwrap().to_string();
-        assert!(error.contains("group 1") && error.contains("layer_names"));
+    }
+
+    #[test]
+    fn worker_observation_rejects_malformed_group_layer_names() {
+        for layer_names in [json!("b"), json!(null), json!(["b", 7])] {
+            let invalid = json!({"cache": {"groups": [{}, {"layer_names": layer_names}]}});
+            assert!(matches!(
+                Worker::observed(&invalid, None),
+                Err(AicError::InvalidEngineConfig(message))
+                    if message == "cache group 1 layer_names must be an array of strings"
+            ));
+        }
     }
 
     #[test]
