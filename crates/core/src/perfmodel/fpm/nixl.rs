@@ -8368,6 +8368,75 @@ mod tests {
                 .map(|(field, _, _)| field),
             Some("attention_backend and kv_cache_layout")
         );
+        let mut unchecked = decode("BLHNC");
+        unchecked.metadata.enforce_handshake_compat = Some(false);
+        assert_eq!(
+            flexible.mismatch(&unchecked).map(|(field, _, _)| field),
+            Some("kv_cache_layout")
+        );
+        unchecked.workers[1].gpu_cache_layout = Layouts::named("BLNHC");
+        assert!(flexible.mismatch(&unchecked).is_none());
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_checks_dp_less_workers_against_engine_orders() {
+        let worker = |tp_rank, dp_rank, layout, permit_permute| Worker {
+            tp_rank,
+            dp_rank,
+            backends: vec!["a".into()],
+            gpu_cache_layout: Layouts::named(layout),
+            host_buffer: Some(false),
+            permit_permute: Some(permit_permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut sender = worker(Some(0), Some(0), "LBNHC", true);
+        sender.host_buffer = Some(true);
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            version: Some("0.31.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![sender],
+            ..Default::default()
+        };
+        let decode = |tp_rank| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            workers: vec![
+                worker(Some(0), Some(0), "LBNHC", true),
+                worker(Some(0), Some(1), "LBNHC", true),
+                worker(tp_rank, None, "LBHNC", false),
+            ],
+            ..Default::default()
+        };
+        let mismatch = |decode: &NixlIdentity| prefill.mismatch(decode).map(|(field, _, _)| field);
+        for tp_rank in [None, Some(1)] {
+            let mut decode = decode(tp_rank);
+            assert_eq!(
+                mismatch(&decode),
+                Some("attention_backend and kv_cache_layout")
+            );
+            decode.phase_width = Some(12);
+            assert_eq!(mismatch(&decode), None);
+            decode.phase_width = Some(8);
+            decode.workers[1].gpu_cache_layout =
+                Layouts::from_names(vec!["LBHNC".into(), "LBNHC".into()]);
+            assert_eq!(mismatch(&decode), None);
+        }
+        // Each unseen engine supplies only one GPU order.
+        let mut decode = decode(Some(1));
+        decode.workers.push(worker(Some(1), None, "BLHNC", true));
+        decode.phase_width = Some(12);
+        assert_eq!(
+            mismatch(&decode),
+            Some("attention_backend and kv_cache_layout")
+        );
+        decode.phase_width = Some(16);
+        assert_eq!(mismatch(&decode), None);
     }
 
     #[test]

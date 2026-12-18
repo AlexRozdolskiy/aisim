@@ -808,10 +808,16 @@ fn partial_pull_routes_fit(
     layouts: u8,
     version: Option<&str>,
     no_repack: bool,
-    check: (u8, BackendNameRule),
+    check: Option<(u8, BackendNameRule)>,
 ) -> bool {
     type Observation<'a> = (&'a Worker, Option<usize>);
     type Route<'a> = [Vec<Observation<'a>>; 2];
+    let dp_counts = std::array::from_fn::<_, 2, _>(|side| {
+        roles[side]
+            .phase_width
+            .filter(|&width| width > 0 && width.is_multiple_of(tp[side] as u64))
+            .map(|width| width / tp[side] as u64)
+    });
     let registration_observed = |worker: &Worker| {
         worker.has_layout()
             || worker.host_buffer.is_some()
@@ -824,44 +830,53 @@ fn partial_pull_routes_fit(
     };
     if !roles.iter().enumerate().any(|(side, role)| {
         role.workers.iter().any(|worker| {
-            worker.tp_rank.is_none()
-                && registration_observed(worker)
-                && route_of(side, worker).is_none()
+            registration_observed(worker)
+                && (worker.tp_rank.is_none() && route_of(side, worker).is_none()
+                    || worker.dp_rank.is_none() && dp_counts[side].is_some_and(|dp| dp > 1))
         })
     }) {
         return true;
     }
     let mut routes = BTreeMap::<_, Route<'_>>::new();
     let mut unranked = BTreeMap::new();
-    let mut engines = BTreeMap::new();
     let mut engine_orders = Vec::new();
+    let mut anonymous_engines = [None, None];
     for (side, role) in roles.into_iter().enumerate() {
-        let single_dp = role.phase_width == Some(tp[side] as u64);
+        let first_engine = engine_orders.len();
+        let mut engines = BTreeMap::new();
+        let mut anonymous_workers = 0;
         for worker in &role.workers {
             let route = route_of(side, worker);
             let incomplete = worker.tp_rank.is_none()
-                && (registration_observed(worker) || !worker.backends.is_empty());
+                && (registration_observed(worker)
+                    || check.is_some() && !worker.backends.is_empty());
             if route.is_none() && !incomplete {
                 continue;
             }
-            let engine = worker.dp_rank.or(single_dp.then_some(0)).map(|dp| {
-                let index = *engines.entry((side, dp)).or_insert_with(|| {
-                    let index = engine_orders.len();
-                    engine_orders.push(layouts);
+            let engine = worker
+                .dp_rank
+                .or((dp_counts[side] == Some(1)).then_some(0))
+                .map(|dp| {
+                    let index = *engines.entry(dp).or_insert_with(|| {
+                        let index = engine_orders.len();
+                        engine_orders.push(layouts);
+                        index
+                    });
+                    engine_orders[index] &= possible_gpu(worker);
                     index
                 });
-                engine_orders[index] &= possible_gpu(worker);
-                index
-            });
+            anonymous_workers += usize::from(engine.is_none());
             if let Some(route) = route {
                 routes.entry(route).or_default()[side].push((worker, engine));
             } else {
                 // Only observations with the same engine constraint can share a search entry.
-                let backend = (
-                    &worker.backends,
-                    &worker.first_backend_names,
-                    worker.selected_names_known(check.1),
-                );
+                let backend = check.map(|(_, rule)| {
+                    (
+                        &worker.backends,
+                        &worker.first_backend_names,
+                        worker.selected_names_known(rule),
+                    )
+                });
                 let registration = (
                     &worker.gpu_cache_layout,
                     &worker.kv_cache_layout,
@@ -873,29 +888,54 @@ fn partial_pull_routes_fit(
                 unranked.insert((side, engine, backend, registration), worker);
             }
         }
+        if let Some(dp) = dp_counts[side]
+            && anonymous_workers > 0
+            && engines.keys().all(|&rank| rank < dp)
+        {
+            let unseen = dp - engines.len() as u64;
+            // Enough unseen engines can supply every allowed GPU order.
+            if unseen < u64::from(layouts.count_ones()) {
+                engine_orders.resize(
+                    engine_orders.len() + (unseen as usize).min(anonymous_workers),
+                    layouts,
+                );
+                anonymous_engines[side] = Some(first_engine..engine_orders.len());
+            }
+        }
     }
     let registrations_fit = |[p, d]: &Route<'_>, orders: &[u8]| {
-        let registration = |&(worker, engine): &Observation<'_>| {
+        // With fixed engine orders, an anonymous worker can use any order
+        // backed by an engine on its side. TP routing does not depend on DP.
+        let anonymous_orders = anonymous_engines.each_ref().map(|engines| {
+            engines.as_ref().map_or(layouts, |engines| {
+                orders[engines.clone()]
+                    .iter()
+                    .fold(0, |domain, order| domain | order)
+            })
+        });
+        let registration = |side: usize, &(worker, engine): &Observation<'_>| {
             registration_options(
                 worker,
-                engine.map_or(layouts, |i| orders[i]),
+                engine.map_or(anonymous_orders[side], |i| orders[i]),
                 version,
                 no_repack,
             )
         };
         let senders: Vec<_> = p
             .iter()
-            .map(|worker| announced(&registration(worker)))
+            .map(|worker| announced(&registration(0, worker)))
             .collect();
-        let receivers: Vec<_> = d.iter().map(registration).collect();
+        let receivers: Vec<_> = d.iter().map(|worker| registration(1, worker)).collect();
         routes_fit(&senders, &receivers)
     };
     let fits = |route: &Route<'_>| {
         registrations_fit(route, &engine_orders)
-            && super::roster::routed_backends_fit(
-                route.iter().flatten().map(|&(w, _)| (0, w)),
-                check,
-            )
+            && check.is_none_or(|check| {
+                super::roster::routed_backends_fit(
+                    route.iter().flatten().map(|&(w, _)| (0, w)),
+                    check,
+                )
+            })
     };
     let mut routes: Vec<_> = routes.into_values().collect();
     if !routes.iter().all(&fits) {
@@ -1037,7 +1077,6 @@ pub(super) fn anonymous_layout_mismatch(
             return Some("kv_cache_layout");
         }
         if !push
-            && let Some(check) = backend.handshake
             && !partial_pull_routes_fit(
                 roles,
                 tp,
@@ -1045,10 +1084,14 @@ pub(super) fn anonymous_layout_mismatch(
                 layouts,
                 version,
                 no_repack,
-                check,
+                backend.handshake,
             )
         {
-            return Some("attention_backend and kv_cache_layout");
+            return Some(if backend.handshake.is_some() {
+                "attention_backend and kv_cache_layout"
+            } else {
+                "kv_cache_layout"
+            });
         }
         return None;
     }
