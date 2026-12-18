@@ -212,7 +212,7 @@ def _engine_args_payload(
             payload["aic_backend_version"] = sample_capacity_version(
                 sample, role, backend_version, peer.config if peer is not None else None
             )
-            if external_aic and not snapshot and isinstance(config, dict) and "kv_cache_dtype" in config:
+            if external_aic and not snapshot and isinstance(config, dict):
                 from .forward_pass_estimator import replay_memory_controls
 
                 # Rebuilding a saved candidate need not supply the live estimator.
@@ -222,9 +222,23 @@ def _engine_args_payload(
                     if forward_pass_estimator is not None
                     else replay_memory_controls(config, payload["worker_type"])
                 )
-                if resolved.get("kvcache_quant_mode") is not None:
-                    payload["aic_kv_cache_dtype"] = resolved["kvcache_quant_mode"]
+                quant_names = {
+                    "gemm_quant_mode": "gemm_dtype",
+                    "moe_quant_mode": "moe_dtype",
+                    "fmha_quant_mode": "fmha_dtype",
+                    "kvcache_quant_mode": "kv_cache_dtype",
+                    "comm_quant_mode": "comm_dtype",
+                }
+                for name in ENGINE_MODEL_CONTROL_FIELDS:
+                    target = quant_names.get(name, name)
+                    if is_active_engine_model_control(name, resolved.get(name)):
+                        payload[f"aic_{target}"] = resolved[name]
             payload = materialize_aic_num_gpu_blocks(payload)
+            if external_aic and not snapshot:
+                # These rank fields were only inputs to sizing. Timing keeps
+                # the controls nested; duplicating them at replay is invalid.
+                for name in ENGINE_MODEL_CONTROL_FIELDS:
+                    payload.pop(f"aic_{quant_names.get(name, name)}", None)
         for name in (
             "systems_path",
             "aic_backend_version",

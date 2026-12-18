@@ -519,3 +519,43 @@ def test_disagg_prefill_vision_sizes_only_the_prefill_capacity_against_the_tower
     # The runtime deducts the tower and the embedding cache on the prefill rank only.
     assert controls[0] == {"colocated_encoder": True, "reserved_bytes": 100 << 20, "encoder_parallel": "tp"}
     assert "colocated_encoder" not in controls[1]
+
+
+def test_capacity_cache_rejects_policy_change_during_sizing(tmp_path, monkeypatch):
+    from aisim.sweeper import kv_load
+
+    policy = tmp_path / "query_versions.yaml"
+    original = "defaults: {vllm: {current: 0.32.0}}\n"
+    policy.write_text(original)
+    roots = (str(tmp_path),)
+    kwargs = dict(
+        model_name="unused",
+        hardware_sku="h200_sxm",
+        backend="vllm",
+        backend_version="current",
+        systems_paths=roots,
+        policy_revision=kv_load.alias_policy_revision("current", roots),
+        max_num_tokens=512,
+        max_batch_size=1,
+        memory_fraction=0.9,
+        nextn=0,
+    )
+    shape = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+
+    def change_policy(*args, **kwargs):
+        policy.write_text("defaults: {vllm: {current: 0.35.0}}\n")
+        return 12800
+
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    try:
+        monkeypatch.setattr(kv_load, "estimate_kv_tokens", change_policy)
+        with pytest.raises(InfeasibleKVCapacity, match="version policy changed while sizing"):
+            kv_load._per_rank_capacity_tokens(shape, **kwargs)
+        assert kv_load._per_rank_capacity_tokens.cache_info().currsize == 0
+        policy.write_text(original)
+        kwargs["policy_revision"] = kv_load.alias_policy_revision("current", roots)
+        # Retry after restoring the policy, without a cached mixed-revision value.
+        monkeypatch.setattr(kv_load, "estimate_kv_tokens", lambda *args, **kwargs: 6400)
+        assert kv_load._per_rank_capacity_tokens(shape, **kwargs) == 6400
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()

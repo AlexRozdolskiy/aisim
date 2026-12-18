@@ -122,7 +122,7 @@ def replay_memory_controls(config: dict[str, Any], worker_type: str) -> dict[str
     return RustForwardPassPerfModel.normalize_replay_config(controls, worker_type)
 
 
-def hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | None, ...]:
+def hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | None, ...] | None:
     """Invalidate cached estimates and root selections after in-place or atomic hardware YAML edits."""
     revisions = []
     for root in roots:
@@ -131,6 +131,10 @@ def hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | No
             revisions.append(hashlib.sha256(data).digest())
         except FileNotFoundError:
             revisions.append(None)
+        except OSError:
+            # An unused fallback need not be readable. Disable reuse and let
+            # Core diagnose it only if selection reaches this root.
+            return None
     return tuple(revisions)
 
 
@@ -161,9 +165,15 @@ def _dataset_revision(request: ForwardPassPerfModelConfig) -> tuple | None:
 
 
 def _pool_hardware_revisions(pool_requests):
-    return tuple(
+    revisions = tuple(
         hardware_revision(request.system, resolve_systems_paths(request.systems_paths)) for request in pool_requests
     )
+    return None if None in revisions else revisions
+
+
+def _pool_dataset_revisions(pool_requests):
+    revisions = tuple(_dataset_revision(request) for request in pool_requests)
+    return None if None in revisions else revisions
 
 
 def preserves_afd_selection(pair, expected_roots, version, ordered):
@@ -220,6 +230,7 @@ def resolve_afd_selection(
     # describe a valid deployment if the policy changed between probes.
     revisions = _afd_policy_revisions(requested, systems, pool_requests)
     hardware = _pool_hardware_revisions(pool_requests)
+    dataset = _pool_dataset_revisions(pool_requests)
     versions = (
         {requested}
         if literal
@@ -284,6 +295,8 @@ def resolve_afd_selection(
         raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD pools; retry the request")
     if hardware != _pool_hardware_revisions(pool_requests):
         raise ForwardPassEstimatorResolutionError("hardware changed while resolving AFD pools; retry the request")
+    if dataset != _pool_dataset_revisions(pool_requests):
+        raise ForwardPassEstimatorResolutionError("dataset changed while resolving AFD pools; retry the request")
     return version, tuple(role_roots), tuple(selected_roots)
 
 
@@ -383,7 +396,7 @@ class ForwardPassEstimatorResolver:
                 roots = resolve_systems_paths(
                     (settings.get("timing") or {}).get("systems_paths") or space.systems_paths
                 )
-                if len(roots) <= 1 or requested not in (None, "current", "previous", "next"):
+                if len(roots) <= 1:
                     systems.update(
                         (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
                     )
@@ -425,20 +438,29 @@ class ForwardPassEstimatorResolver:
                 )
         ordered = tuple(sorted(systems))
         revisions = _afd_policy_revisions(requested, ordered, pools)
+        hardware = _pool_hardware_revisions(pools)
+        dataset = _pool_dataset_revisions(pools)
         key = (
             backend,
             requested,
             ordered,
             revisions,
-            _pool_hardware_revisions(pools),
+            hardware,
+            dataset,
             tuple(resolve_systems_paths(request.systems_paths) for request in pools),
             tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
         )
-        if key not in self._afd_versions:
-            self._afd_versions[key] = resolve_afd_backend_version(
-                backend, requested, ordered, pool_requests=tuple(pools)
-            )
-        version, roots_by_role = self._afd_versions[key]
+        selection = self._afd_versions.get(key) if hardware is not None and dataset is not None else None
+        if selection is None:
+            selection = resolve_afd_backend_version(backend, requested, ordered, pool_requests=tuple(pools))
+            if (
+                hardware is not None
+                and hardware == _pool_hardware_revisions(pools)
+                and dataset is not None
+                and dataset == _pool_dataset_revisions(pools)
+            ):
+                self._afd_versions[key] = selection
+        version, roots_by_role = selection
         sample["afd_selected_systems_paths"] = {
             role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
         }
@@ -692,7 +714,7 @@ class ForwardPassEstimatorResolver:
                 hardware,
                 dataset,
             )
-            cached = self._resolved.get(cache_key) if dataset is not None else None
+            cached = self._resolved.get(cache_key) if dataset is not None and hardware is not None else None
             if cached is not None:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
@@ -776,7 +798,7 @@ class ForwardPassEstimatorResolver:
         )
         if hardware != hardware_revision(request.system, roots):
             raise ForwardPassEstimatorResolutionError("hardware changed during estimator selection; retry the request")
-        if dataset is not None and dataset == _dataset_revision(request):
+        if hardware is not None and dataset is not None and dataset == _dataset_revision(request):
             self._resolved[cache_key] = deepcopy(spec)
         return spec
 

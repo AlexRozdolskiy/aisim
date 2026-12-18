@@ -7494,8 +7494,16 @@ def _ordinary_prefill_snapshot_decode(tmp_path, release):
 
 
 @pytest.mark.parametrize("release", ["0.26.0", "0.32.0"])
-def test_known_snapshot_conflict_pruned_before_branch_budget(tmp_path, synthetic_gemma_alias_data, release):
+@pytest.mark.parametrize("capacity_settled", ["multi_root", "single_root", "fixed_blocks"])
+def test_known_snapshot_conflict_pruned_before_branch_budget(
+    tmp_path, synthetic_gemma_alias_data, release, capacity_settled
+):
     raw = _ordinary_prefill_snapshot_decode(tmp_path, release)
+    prefill = raw["engine"]["workers"]["prefill"]
+    if capacity_settled == "single_root":
+        prefill["timing"]["systems_paths"].pop(0)
+    elif capacity_settled == "fixed_blocks":
+        prefill["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
     expected = {"agg", "disagg"} if release == "0.26.0" else {"agg"}
     raw["optimizer"].update(max_trials=len(expected), seed=42)
     result = _planner_run(raw)
@@ -7524,3 +7532,334 @@ def test_ordinary_reused_resolver_refreshes_skipped_hardware(tmp_path, synthetic
     for check in (ForwardPassEstimatorResolver(space), resolver):
         with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
             check.resolve_candidate(sample)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_external_fp8_weights_use_the_same_capacity_for_load_and_deployment(
+    tmp_path, synthetic_gemma_alias_data, legacy
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.search import Sweeper
+
+    raw, _ = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    measured = synthetic_gemma_alias_data
+    gemm = measured / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet"
+    table = pq.read_table(gemm).to_pydict()
+    table["gemm_dtype"] = ["fp8"] * len(table["latency"])
+    pq.write_table(pa.table(table), gemm)
+    timing = _external_op_config(
+        [str(measured)], model=raw["engine"]["model"], worker_type="aggregated", cuda_graph_reserved_bytes=340 << 20
+    )
+    if legacy:
+        timing = _legacy_external_config(timing)
+        timing["gemm_dtype"] = "fp8"
+    else:
+        timing["gemm_quant_mode"] = "fp8"
+    config = _external_sdk_search(
+        timing,
+        role="agg",
+        model_name=raw["engine"]["model"],
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        parallel_configs=[{"tp": 1}],
+        systems_paths=[str(measured)],
+        context_length=2048,
+        agg_num_gpu_blocks=None,
+        agg_block_size=_BLOCK,
+        agg_gpu_memory_utilization=[0.03002],
+        agg_max_num_batched_tokens=[4096],
+        agg_max_num_seqs=[256],
+        workload={"isl": 1920, "osl": 16, "request_count": 8, "kv_load_ratio": 1.0},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+    [candidate] = result.selected_candidates
+    deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+    # FP8 GEMM halves the two-layer fixture's matrix weights. The extra
+    # 20 MiB holds 2,560 BF16 KV tokens (8,192 bytes/token), lifting the
+    # 1,840-token BF16 budget to 4,400 whole-page tokens.
+    assert candidate.config["agg_kv_capacity_tokens"] == deployment.agg_engine_args["num_gpu_blocks"] * _BLOCK == 4400
+    assert candidate.config["concurrency"] == 2
+    assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_external_fp8_snapshot_memory_controls_survive_preflight(tmp_path, synthetic_gemma_alias_data, packed):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _ = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
+    model = raw["engine"]["model"]
+    for path in (synthetic_gemma_alias_data / f"data/{_SYSTEM}/attention/vllm/0.32.0").glob("*_attention_perf.parquet"):
+        table = pq.read_table(path).to_pydict()
+        table["kv_cache_dtype"] = ["fp8"] * len(table["latency"])
+        pq.write_table(pa.table(table), path)
+    fitted = _calibrate(
+        _native(
+            "aggregated",
+            model=model,
+            backend_version="0.32.0",
+            kvcache_quant_mode="fp8",
+            systems_paths=(str(synthetic_gemma_alias_data),),
+        ),
+        "aggregated",
+    )
+    snapshot = _moved(fitted, tmp_path, "fp8-aggregate", include_perf_db=packed)
+    timing = {
+        **_snapshot_config(snapshot),
+        "systems_paths": [str(synthetic_gemma_alias_data)],
+        "cuda_graph_reserved_bytes": 340 << 20,
+    }
+    config = _external_sdk_search(
+        timing,
+        role="agg",
+        model_name=model,
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        parallel_configs=[{"tp": 1}],
+        systems_paths=[str(synthetic_gemma_alias_data)],
+        context_length=2048,
+        agg_num_gpu_blocks=None,
+        agg_block_size=_BLOCK,
+        agg_gpu_memory_utilization=[0.03002],
+        agg_max_num_batched_tokens=[4096],
+        agg_max_num_seqs=[256],
+        workload={"isl": 1920, "osl": 16, "request_count": 8, "kv_load_ratio": 1.0},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+    [candidate] = result.selected_candidates
+    deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+    # Same two-layer FP8 KV oracle as test_external_fp8_capacity_matches_deployment.
+    assert candidate.config["agg_kv_capacity_tokens"] == deployment.agg_engine_args["num_gpu_blocks"] * _BLOCK == 3680
+    assert candidate.metrics["completed_requests"] == 8
+
+
+def _aggregate_afd(raw):
+    engine = raw["engine"]
+    worker = engine["workers"]["decode"]
+    engine.update(mode="aggregated", workers={"aggregated": worker})
+    for name in ("n_a_nodes", "n_f_nodes"):
+        worker["afd"].pop(name)
+    raw["optimizer"].update(max_trials=1, seed=42)
+    return worker
+
+
+@pytest.mark.parametrize("requested", ["current", "0.5.23"])
+def test_afd_dataset_selection_survives_export_and_pin_changes(tmp_path, synthetic_alias_data, monkeypatch, requested):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tests.unit.data.test_op_publish import _build
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(spec))
+    worker["afd"].update(a_batch_size=18, num_microbatches=3)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    raw["engine"]["backend_version"] = requested
+    first, second = tmp_path / "first-afd-publish", tmp_path / "second-afd-publish"
+    shutil.copy(synthetic_alias_data / "perf_data_reuse_manifest.yaml", timing)
+    (timing / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {sglang: {current: 0.5.23, previous: 0.5.21}}\noverrides: {}\n"
+    )
+    _build(timing, first)
+    gemm = timing / f"data/{_SYSTEM}/gemm/sglang/0.5.23/gemm_perf.parquet"
+    table = pq.read_table(gemm).to_pydict()
+    table["latency"] = [10 * value for value in table["latency"]]
+    pq.write_table(pa.table(table), gemm)
+    _build(timing, second)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(first))
+    [candidate] = _planner_run(raw).selected_candidates
+    sample = deepcopy(candidate.config)
+    resolver = ForwardPassEstimatorResolver(_space(raw))
+
+    def select(check):
+        assert check.resolve_afd_version(sample, check.resolve_candidate(sample)) == "0.5.23"
+        return sample["afd_selected_systems_paths"]["aggregated"]
+
+    initial = select(resolver)
+    assert select(resolver) == initial
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(second))
+    changed = select(resolver)
+    assert changed != initial
+    assert select(ForwardPassEstimatorResolver(_space(raw))) == changed
+    [updated] = _planner_run(raw).selected_candidates
+    exported = _replay(updated.prediction_config)
+    assert exported.metrics["completed_requests"] == updated.metrics["completed_requests"] == 8
+    assert exported.metrics["mean_tpot_ms"] == updated.metrics["mean_tpot_ms"]
+    assert updated.metrics["mean_tpot_ms"] > candidate.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize(("tp", "limit"), [(2, 10000), (1, 1), ([1, 8], 10000)])
+def test_afd_unused_widths_do_not_abort_selectable_layouts(tmp_path, synthetic_alias_data, tp, limit):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(spec))
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    _widen_afd_fixture(raw, timing)
+    worker["afd"].update(tp_a={"choices": tp} if isinstance(tp, list) else tp, a_batch_size=18, num_microbatches=3)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    raw["optimizer"].update(max_trials=4 if isinstance(tp, list) else 1)
+    raw["optimization"]["max_topology_candidates"] = limit
+    result = _planner_run(raw)
+    assert result.selected_candidates, [c.reason for c in result.candidates]
+    assert all(c.metrics["completed_requests"] == 8 for c in result.selected_candidates)
+    assert all(c.config["afd_roles"]["aggregated"]["gpus_per_node"] == 8 for c in result.selected_candidates)
+
+
+def test_afd_width_discovery_refreshes_between_plans(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.perf_database import load_system_spec
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 2
+    path.write_text(yaml.safe_dump(spec))
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 4
+    assert load_system_spec(_SYSTEM, systems_paths=[str(timing)])["node"]["num_gpus_per_node"] == 2
+
+    def run():
+        config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        return Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+
+    assert run().selected_candidates[0].metrics["completed_requests"] == 8
+    spec["node"]["num_gpus_per_node"] = 1
+    path.write_text(yaml.safe_dump(spec))
+    other = yaml.safe_load((hardware / path.name).read_text())
+    other["node"]["num_gpus_per_node"] = 4
+    (hardware / path.name).write_text(yaml.safe_dump(other))
+    [candidate] = run().selected_candidates
+    assert candidate.config["afd_roles"]["aggregated"]["gpus_per_node"] == 1
+    assert candidate.metrics["completed_requests"] == 8
+
+
+def test_unreadable_unused_hardware_bypasses_resolver_cache(tmp_path, synthetic_gemma_alias_data, monkeypatch):
+    raw = _ordinary_prefill_snapshot_decode(tmp_path, "0.32.0")
+    # Use ordinary aggregate timing only, with a working primary and an
+    # unreadable fallback. Core never needs to open that fallback.
+    engine = raw["engine"]
+    worker = engine["workers"]["prefill"]
+    roots = worker["timing"]["systems_paths"]
+    worker["timing"]["systems_paths"] = roots[::-1]
+    engine.update(mode="aggregated", workers={"aggregated": worker})
+    engine.pop("kv_transfer", None)
+    raw["optimizer"].update(max_trials=1, seed=42)
+    fallback = Path(roots[0]) / f"{_SYSTEM}.yaml"
+    original = Path.read_bytes
+
+    def read(path):
+        if path == fallback:
+            raise PermissionError(str(path))
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    result = _planner_run(raw)
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    resolver = ForwardPassEstimatorResolver(_space(raw))
+    for _ in range(2):
+        assert resolver.resolve_candidate(deepcopy(candidate.config))["agg"].backend_version == "0.32.0"
+        assert not resolver._resolved
+
+
+def test_afd_mutable_dataset_pin_does_not_cache_selection(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim.sweeper import forward_pass_estimator as fpe
+    from aisim_core import data
+    from aisim_core.data.ensure import DataPin
+
+    raw, _, _ = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    _aggregate_afd(raw)
+    [candidate] = _planner_run(raw).selected_candidates
+    resolver = ForwardPassEstimatorResolver(_space(raw))
+    pin_from_environment = data.ensure.pin_from_environment
+    native_select = fpe.resolve_afd_backend_version
+    selections = []
+
+    def select(*args, **kwargs):
+        # A mutable remote ref cannot identify a reusable local selection.
+        # Keep the actual native probes on the offline synthetic publication.
+        with monkeypatch.context() as context:
+            context.setattr(data.ensure, "pin_from_environment", pin_from_environment)
+            result = native_select(*args, **kwargs)
+        selections.append(result)
+        return result
+
+    monkeypatch.setattr(data.ensure, "pin_from_environment", lambda: DataPin(repo="test/data", revision="main"))
+    monkeypatch.setattr(fpe, "resolve_afd_backend_version", select)
+    for _ in range(2):
+        sample = deepcopy(candidate.config)
+        assert resolver.resolve_afd_version(sample, {}) == "0.5.23"
+        assert not resolver._afd_versions
+    assert len(selections) == 2
+
+
+def _widen_afd_fixture(raw, timing):
+    """Enough attention heads and experts for the 1/2/4/8-GPU test layouts."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    model = Path(raw["engine"]["model"])
+    wider = model.with_name("wide-moe")
+    shutil.copytree(model, wider)
+    raw["engine"]["model"] = str(wider)
+    path = wider / "config.json"
+    config = json.loads(path.read_text())
+    config.update(hidden_size=32, num_attention_heads=8, num_key_value_heads=8, num_experts=8)
+    path.write_text(json.dumps(config))
+    raw["engine"]["workers"]["aggregated"]["afd"]["f_moe_ep_size"] = "f_gpu_count"
+    moe = timing / f"data/{_SYSTEM}/moe/sglang/0.5.23/moe_perf.parquet"
+    rows = pq.read_table(moe).to_pylist()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{**row, "hidden_size": 32, "num_experts": 8, "moe_ep_size": ep} for row in rows for ep in (1, 2, 4, 8)]
+        ),
+        moe,
+    )
+    spec = yaml.safe_load((timing / f"{_SYSTEM}.yaml").read_text())
+    nccl = timing / f"data/{_SYSTEM}/comm/nccl/{spec['misc']['nccl_version']}/nccl_perf.parquet"
+    nccl.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"nccl_dtype": "half", "op_name": op, "num_gpus": width, "message_size": size, "latency": 0.001}
+                for op in ("all_reduce", "all_gather", "reduce_scatter", "alltoall")
+                for width in (2, 4, 8)
+                for size in (1, 1 << 20)
+            ]
+        ),
+        nccl,
+    )
+    custom = timing / f"data/{_SYSTEM}/comm/sglang/0.5.23/custom_allreduce_perf.parquet"
+    custom.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"num_gpus": width, "message_size": size, "latency": 0.001}
+                for width in (2, 4, 8)
+                for size in (1, 1 << 20)
+            ]
+        ),
+        custom,
+    )

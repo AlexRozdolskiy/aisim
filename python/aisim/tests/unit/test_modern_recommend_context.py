@@ -173,7 +173,9 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 @pytest.mark.parametrize("environment_root", [False, True])
 @pytest.mark.parametrize("roots", [None, ["default"]])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path, roots, pinned, environment_root):
+def test_compiled_timing_carries_the_pinned_dataset_roots(
+    monkeypatch, tmp_path, roots, pinned, environment_root, request
+):
     import aisim_core.data.ensure as ensure
     from aisim_core.data.default_systems import default_systems_path
     from aisim_core.sdk import perf_database
@@ -190,7 +192,9 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
     pin = ensure.DataPin(local_root=tmp_path, saved_source=True)
     monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin if pinned else None)
     monkeypatch.setattr(ensure, "ensure_data", ensure_data)
-    monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
+    previous_paths = perf_database.explicit_systems_paths()
+    perf_database.restore_systems_paths(None)
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous_paths))
     if environment_root:
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     else:

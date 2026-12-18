@@ -167,7 +167,7 @@ def test_get_supported_databases_multiple_paths(temp_systems_dir: Path, perf_dat
 def test_build_no_databases_message_with_missing_path(temp_systems_dir: Path, perf_database):
     custom_systems_dir = temp_systems_dir / "custom_systems"
     custom_systems_dir.mkdir()
-    previous_paths = perf_database.get_systems_paths()
+    previous_paths = perf_database.explicit_systems_paths()
     try:
         perf_database.set_systems_paths(str(custom_systems_dir))
         message = perf_database.build_no_databases_message()
@@ -176,11 +176,11 @@ def test_build_no_databases_message_with_missing_path(temp_systems_dir: Path, pe
         assert str(custom_systems_dir) in message
         assert "adding `default`" in message
     finally:
-        perf_database.set_systems_paths(previous_paths)
+        perf_database.restore_systems_paths(previous_paths)
 
 
 def test_build_no_databases_message_with_existing_empty_path(temp_systems_dir: Path, perf_database):
-    previous_paths = perf_database.get_systems_paths()
+    previous_paths = perf_database.explicit_systems_paths()
     try:
         perf_database.set_systems_paths("default")
         message = perf_database.build_no_databases_message()
@@ -188,7 +188,7 @@ def test_build_no_databases_message_with_existing_empty_path(temp_systems_dir: P
         assert "Configured systems paths:" in message
         assert "already included" in message
     finally:
-        perf_database.set_systems_paths(previous_paths)
+        perf_database.restore_systems_paths(previous_paths)
 
 
 def test_set_systems_paths_invalid_entry_raises(temp_systems_dir: Path, perf_database):

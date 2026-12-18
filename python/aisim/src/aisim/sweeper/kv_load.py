@@ -72,7 +72,7 @@ def _per_rank_capacity_tokens(
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
     policy_revision: AliasPolicyRevision | None = None,
     systems_generation: int = 0,
-    hardware_revision: tuple[bytes | None, ...] = (),
+    hardware_revision: tuple[bytes | None, ...] | None = (),
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -102,6 +102,8 @@ def _per_rank_capacity_tokens(
     # capacity belonging to a different hardware description.
     if hardware_revision and hardware_revision != _hardware_revision(hardware_sku, systems_paths):
         raise InfeasibleKVCapacity("hardware changed while sizing KV capacity; retry the request")
+    if policy_revision is not None and policy_revision != alias_policy_revision(backend_version, systems_paths):
+        raise InfeasibleKVCapacity("version policy changed while sizing KV capacity; retry the request")
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
@@ -194,7 +196,9 @@ def _role_capacity_tokens(
         from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
 
         hardware = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
-        per_rank_tokens = _per_rank_capacity_tokens(
+        revision = _hardware_revision(hardware, paths)
+        capacity = _per_rank_capacity_tokens if revision is not None else _per_rank_capacity_tokens.__wrapped__
+        per_rank_tokens = capacity(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
             hardware_sku=hardware,
@@ -203,7 +207,7 @@ def _role_capacity_tokens(
             systems_paths=paths,
             policy_revision=alias_policy_revision(version, paths),
             systems_generation=_SYSTEMS_CACHE_GENERATION,
-            hardware_revision=_hardware_revision(hardware, paths),
+            hardware_revision=revision,
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(

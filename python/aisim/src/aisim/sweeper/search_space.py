@@ -460,7 +460,10 @@ def _engine_memory_kwargs(search_space, role="agg"):
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if getattr(search_space, name) not in (None, False)
     }
-    timing = search_space.external_data_config(role)
+    external = getattr(search_space, f"{role}_timing_model") or {}
+    timing = (
+        external.get("config") if external.get("type") == "external" and external.get("provider") == "aic" else None
+    )
     if timing:
         from .forward_pass_estimator import replay_memory_controls
 
@@ -573,6 +576,13 @@ def _has_external_data_timing(search_space, roles) -> bool:
     """External timing selects its own release, including its root's default."""
     return any(
         search_space.external_data_config(role) is not None for role in roles if role not in search_space.afd_roles
+    )
+
+
+def _has_snapshot_timing(search_space, roles) -> bool:
+    return any(
+        search_space.state_snapshot_role(role) is not None or role in search_space._external_snapshot_versions
+        for role in roles
     )
 
 
@@ -1358,7 +1368,11 @@ def _heterogeneous_disagg_configs(
             if minimum <= prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
         ]
     # Fixed KV pools can skip memory sizing, but not release agreement.
-    if configs and (deferred_peer or _has_external_data_timing(search_space, role_hardware)):
+    if configs and (
+        deferred_peer
+        or _has_external_data_timing(search_space, role_hardware)
+        or _has_snapshot_timing(search_space, role_hardware)
+    ):
         configs = _filter_ordinary_peer_capacity(
             search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=deferred_peer
         )
@@ -1662,7 +1676,10 @@ def _legal_parallel_configs(
         )
         if not configs:
             raise NoViableParallelConfig("ordinary aggregate has no legal shape at its selected release")
-    elif deployment_mode == "disagg" and _has_external_data_timing(search_space, ("prefill", "decode")):
+    elif deployment_mode == "disagg" and (
+        _has_external_data_timing(search_space, ("prefill", "decode"))
+        or _has_snapshot_timing(search_space, ("prefill", "decode"))
+    ):
         # A shared hardware root does not imply shared literal timing pins.
         configs = _filter_ordinary_peer_capacity(
             search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=False
@@ -1698,7 +1715,7 @@ def _afd_pool_domain(space, role, systems, paths, config):
     """Price nodes from each pool's timing source before combining role budgets."""
     from itertools import product
 
-    from aisim_core.sdk.perf_database import load_system_spec
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths
 
     from ..afd_config import afd_worker_timing
     from .forward_pass_estimator import afd_pool_requests, resolve_afd_selection, resolve_systems_paths
@@ -1708,12 +1725,13 @@ def _afd_pool_domain(space, role, systems, paths, config):
         return enumerate_afd_topologies(config)
     roots = resolve_systems_paths(paths)
 
+    @cache
+    def system_spec(system, pool):
+        # Reuse within this plan only. A later plan must see YAML edits.
+        return _read_system_spec_from_paths(pool, system)
+
     def widths(system):
-        return {
-            int(spec["node"]["num_gpus_per_node"])
-            for root in roots
-            if (spec := load_system_spec(system, systems_paths=[root]))
-        }
+        return {int(spec["node"]["num_gpus_per_node"]) for root in roots if (spec := system_spec(system, (root,)))}
 
     layouts = sorted(product(*(widths(system) for system in systems)))
     if len(layouts) <= 1:
@@ -1749,31 +1767,35 @@ def _afd_pool_domain(space, role, systems, paths, config):
         )
         _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
         return tuple(
-            int(load_system_spec(system, systems_paths=list(pool))["node"]["num_gpus_per_node"])
+            int(system_spec(system, pool)["node"]["num_gpus_per_node"])
             for system, pool in zip(systems, selected, strict=True)
         )
 
     candidates = []
     accepted = []
     for a_width, f_width in layouts:
+        tp_choices = tuple(tp for tp in config.a_tp_size_candidates if a_width % tp == 0)
+        if config.a_tp_size_candidates and not tp_choices:
+            continue
         try:
-            domain = enumerate_afd_topologies(replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width))
+            domain = enumerate_afd_topologies(
+                replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width, a_tp_size_candidates=tp_choices),
+                candidate_filter=lambda t: selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size)
+                == (a_width, f_width),
+            )
         except AFDInfeasible as exc:
             if exc.category not in (AFDReasonCategory.GPU_BUDGET, AFDReasonCategory.NO_FEASIBLE_TOPOLOGY):
                 raise
             continue
-        valid = [
-            t
-            for t in domain.candidates
-            if selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size) == (a_width, f_width)
-        ]
-        if valid:
-            candidates.extend(valid)
+        if domain.candidates:
+            candidates.extend(domain.candidates)
             accepted.append(domain)
+            if len(candidates) > config.max_candidates:
+                raise AFDInfeasible(
+                    AFDReasonCategory.CANDIDATE_LIMIT, "selected AFD layouts exceed max_topology_candidates"
+                )
     if not candidates:
         raise NoViableParallelConfig(f"{role} AFD pools have no measured layout within the GPU budget")
-    if len(candidates) > config.max_candidates:
-        raise AFDInfeasible(AFDReasonCategory.CANDIDATE_LIMIT, "selected AFD layouts exceed max_topology_candidates")
     provenance = dict(accepted[0].provenance)
     if len(accepted) > 1:
         provenance["gpu_budget"] = {"layouts": [domain.provenance["gpu_budget"] for domain in accepted]}
