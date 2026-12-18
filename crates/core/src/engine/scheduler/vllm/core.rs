@@ -20,6 +20,8 @@
 // TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token
 // and whole-round rules and generation row order adapted (Apache-2.0); see
 // THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM a9aab9605ab233104355a72770a8cc13ce365280 attention-DP
+// context balancing adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -38,6 +40,7 @@ use crate::engine::common::utils::{
 };
 use crate::engine::config::LoadCopyStart;
 use crate::engine::external_kv_connector::{AdmittedStep, KvConnector, RunningStep};
+use crate::engine::generalized::AttentionDpBalanceRankStatus;
 use crate::engine::host_offload::{G2Binding, HostTierHandle, TransferId};
 use crate::engine::kv_manager::AllocationRequirement;
 use crate::engine::kv_manager::StateAlignRules;
@@ -815,6 +818,62 @@ impl SchedulerState {
     }
 }
 
+fn rewind_kvcm_snapshot_cost(
+    sequence: &RequestKvState,
+    status: RequestStatus,
+    block_size: usize,
+    max_model_len: Option<usize>,
+    aic_nextn: Option<usize>,
+    mode: crate::engine::SpecStateMode,
+    kv_manager: &G1Manager,
+    restored_snapshot: Option<u64>,
+    cost: &mut PrefillCost,
+    deepest_snapshot: impl FnOnce(&[(usize, u64)], usize) -> usize,
+) -> Option<usize> {
+    let attention = cost
+        .cached_tokens
+        .min(
+            sequence
+                .len()
+                .saturating_sub(usize::from(!policy::generation_complete(
+                    sequence,
+                    max_model_len,
+                ))),
+        )
+        / block_size
+        * block_size;
+    let candidates = (1..=attention / block_size)
+        .filter_map(|blocks| {
+            sequence
+                .lease
+                .sequence_hash(blocks - 1)
+                .map(|hash| (blocks * block_size, hash))
+        })
+        .collect::<Vec<_>>();
+    let cached = deepest_snapshot(&candidates, attention).max(
+        restored_snapshot
+            .and_then(|restored| {
+                candidates
+                    .iter()
+                    .find_map(|&(tokens, hash)| (hash == restored).then_some(tokens))
+            })
+            .unwrap_or(0),
+    );
+    let cached = rewind_position(
+        cached,
+        status == RequestStatus::Preempted,
+        aic_nextn.is_some(),
+        mode,
+    );
+    let removed = cost.cached_tokens.saturating_sub(cached);
+    cost.cached_tokens = cached;
+    cost.active_cached_tokens =
+        kv_manager.active_cached_prefix_blocks(&sequence.lease, cached / block_size) * block_size;
+    cost.new_tokens = cost.new_tokens.saturating_add(removed);
+    cost.new_blocks = cost.new_blocks.saturating_add(removed / block_size);
+    (attention > cached).then_some(attention)
+}
+
 pub(crate) struct VllmCore {
     pub(super) args: MockEngineArgs,
     dp_rank: u32,
@@ -1483,6 +1542,374 @@ impl VllmCore {
             }
             core
         })
+    }
+
+    fn settle_previous_pass(&mut self, now_ms: f64) -> bool {
+        // With async scheduling, vLLM and TensorRT-LLM form this pass while
+        // the previous one runs and process its outputs afterwards, unless
+        // that pass ran nothing or ended before now.
+        // TODO: Extract the shared batch queue and completion handling when
+        // vLLM and TensorRT-LLM implement a common scheduler interface. Keep
+        // framework-specific scheduling policy in each implementation.
+        let previous_in_flight =
+            self.args.max_concurrent_batches > 1 && self.last_pass_end_ms == Some(now_ms);
+        // vLLM frees skipped blocks on the processed token count, so a block
+        // of the step in flight stays one step longer (v0.31 `mgr:549-556`,
+        // v0.32 `mgr:552-559`, v0.33 `mgr:561-568`). A decode worker runs its
+        // connector as `kv_consumer` or `kv_both`, and a prefill worker as
+        // `kv_both` or `kv_producer`. vLLM counts `kv_both` as a consumer
+        // (v0.31, v0.32 and v0.33 `kv_transfer.py:11-12`). With a consumer
+        // connector vLLM pairs the longer hold with a stop: it does not
+        // preempt a request that the step in flight runs (v0.31
+        // `sched:175-181`, `:773-775`, v0.32 `sched:186-192`, `:804-806`,
+        // v0.33 `sched:189-195`, `:940-942`). The hold without the stop
+        // would preempt a request where vLLM waits one step. An aggregated
+        // rank has no connector and frees on the processed count in the
+        // layouts named below. A grouped
+        // prefill or decode rank frees on it too and has the stop (see
+        // `in_flight_requests`). Replay does not model the role of a
+        // connector, so a grouped prefill rank has the stop of a `kv_both`
+        // connector, which a `kv_producer` connector lacks. A linear prefill
+        // or decode rank has no stop and frees on the computed count.
+        // The flag has an effect only on a rank with cache groups, through the
+        // processed count: the hold rules of its allocation use that count, and
+        // so does the forward check of a grouped request on an aggregated rank.
+        // An aggregated rank with cache groups has no offload tier and so no
+        // connector. A linear state cache does not use the count: it frees a
+        // previous state copy at the next allocation of its request on every
+        // rank.
+        // On an aggregate worker the layout controls when window blocks can
+        // retire and the forward-capacity check. State copies on that worker
+        // retain their existing scheduler-step and computed-token lifetimes.
+        let aggregated_hold = self.args.worker_type == WorkerType::Aggregated
+            && self
+                .kv_manager
+                .grouped_prefix_rules()
+                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold);
+        self.kv_manager.set_previous_pass_in_flight(
+            previous_in_flight && (aggregated_hold || self.kv_manager.grouped_transfer().is_some()),
+        );
+        if !previous_in_flight {
+            let finished = std::mem::take(&mut self.finished_in_flight);
+            self.free_finished(finished);
+            self.in_flight_requests.clear();
+        }
+        previous_in_flight
+    }
+
+    /// Context and generation occupancy for attention-DP balancing.
+    pub(crate) fn adp_balance_status(&mut self, now_ms: f64) -> AttentionDpBalanceRankStatus {
+        let previous_in_flight = self.settle_previous_pass(now_ms);
+        let mut remaining_budget = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
+        // Track decode-only budget separately so running prefills ahead of a
+        // running decode do not hide generation work that would run if this
+        // pass defers context.
+        let mut decode_budget = remaining_budget;
+        let mut num_gen_requests = 0usize;
+        let mut has_running_ctx = false;
+        let mut generation_stopped = false;
+        let mut running_ctx_stopped = false;
+        for uuid in &self.state.running {
+            if remaining_budget == 0 && decode_budget == 0 {
+                break;
+            }
+            let Some(request) = self.state.requests.get(uuid) else {
+                continue;
+            };
+            if !self.state.running_members.contains(uuid)
+                || request.status != RequestStatus::Running
+            {
+                continue;
+            }
+            if self.kv_manager.requires_write_preparation()
+                && !self.kv_manager.can_compute(
+                    &request.sequence.lease,
+                    request.sequence.len(),
+                    request.sequence.len(),
+                )
+            {
+                continue;
+            }
+            let remaining_known = request
+                .sequence
+                .len()
+                .saturating_sub(request.num_computed_tokens);
+            if request.prompt_is_prebuilt() {
+                if generation_stopped || decode_budget == 0 {
+                    continue;
+                }
+                if let Some(nextn) = self.native_mtp_depth {
+                    let Some(work) = policy::plan_mtp_work(
+                        request.sequence.len(),
+                        request.num_computed_tokens,
+                        request.pending_draft_count,
+                        nextn,
+                        !policy::generation_complete(&request.sequence, self.args.max_model_len),
+                        decode_budget,
+                        self.args.max_model_len,
+                        false,
+                    ) else {
+                        if request.num_computed_tokens > 0
+                            && self.args.max_num_batched_tokens.unwrap_or(usize::MAX) < nextn + 1
+                        {
+                            continue;
+                        }
+                        generation_stopped = true;
+                        continue;
+                    };
+                    if work.slot_end.div_ceil(self.args.block_size) > self.args.num_gpu_blocks {
+                        continue;
+                    }
+                    decode_budget = decode_budget.saturating_sub(work.query_tokens);
+                    remaining_budget = remaining_budget.saturating_sub(work.query_tokens);
+                } else {
+                    let draft_tokens = policy::scheduled_draft_tokens(
+                        self.args.scheduling_policy(),
+                        self.args.worker_type,
+                        request.drafts_ready,
+                        self.args.aic_nextn,
+                        request.sequence.len(),
+                        self.args.max_model_len,
+                    );
+                    let desired = self
+                        .aligned_prefill_tokens(
+                            request,
+                            request.num_computed_tokens,
+                            remaining_known.min(decode_budget),
+                        )
+                        .0;
+                    if draft_tokens > 0
+                        && policy::verification_round_is_whole(self.args.scheduling_policy())
+                        && desired.saturating_add(draft_tokens) > decode_budget
+                    {
+                        generation_stopped = true;
+                        continue;
+                    }
+                    if desired == 0 && remaining_known > 0 {
+                        continue;
+                    }
+                    let consumed = desired.saturating_add(draft_tokens).min(decode_budget);
+                    decode_budget = decode_budget.saturating_sub(consumed);
+                    remaining_budget = remaining_budget.saturating_sub(consumed);
+                }
+                num_gen_requests += 1;
+            } else {
+                if running_ctx_stopped || remaining_budget == 0 {
+                    continue;
+                }
+                let prompt_remaining = request
+                    .sequence
+                    .num_input_tokens()
+                    .saturating_sub(request.num_computed_tokens);
+                if prompt_remaining > 0
+                    && !self.args.enable_chunked_prefill
+                    && prompt_remaining > remaining_budget
+                {
+                    running_ctx_stopped = true;
+                    continue;
+                }
+                if let Some(nextn) = self.native_mtp_depth {
+                    let Some(work) = policy::plan_mtp_work(
+                        request.sequence.len(),
+                        request.num_computed_tokens,
+                        request.pending_draft_count,
+                        nextn,
+                        !policy::generation_complete(&request.sequence, self.args.max_model_len),
+                        remaining_budget,
+                        self.args.max_model_len,
+                        false,
+                    ) else {
+                        if request.num_computed_tokens > 0
+                            && self.args.max_num_batched_tokens.unwrap_or(usize::MAX) < nextn + 1
+                        {
+                            continue;
+                        }
+                        running_ctx_stopped = true;
+                        continue;
+                    };
+                    if work.slot_end.div_ceil(self.args.block_size) > self.args.num_gpu_blocks {
+                        continue;
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(work.query_tokens);
+                } else {
+                    let (scheduled, _) = self.aligned_prefill_tokens(
+                        request,
+                        request.num_computed_tokens,
+                        remaining_known.min(remaining_budget),
+                    );
+                    if scheduled == 0 && remaining_known > 0 {
+                        continue;
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(scheduled);
+                }
+                has_running_ctx = true;
+            }
+        }
+
+        let max_num_running = self.args.max_num_seqs.unwrap_or(usize::MAX);
+        let idle_engine_admits_arrival =
+            num_gen_requests == 0 && !has_running_ctx && !previous_in_flight;
+        let mut has_schedulable_waiting = false;
+        if self.state.running_members.len() < max_num_running
+            && remaining_budget > 0
+            && !self.pending_destinations.has_pending()
+        {
+            for uuid in self.state.waiting.iter().copied() {
+                if !self.state.waiting_members.contains(&uuid) {
+                    continue;
+                }
+                let Some(request) = self.state.requests.get(&uuid) else {
+                    continue;
+                };
+                if policy::should_reject_for_model_len(
+                    request.sequence.num_input_tokens(),
+                    self.args.max_model_len,
+                ) || !self.accepts_sequence_length(request.sequence.len())
+                {
+                    continue;
+                }
+                let arrived_after_decision = if self.args.launch.is_some() {
+                    previous_in_flight && request.arrival_ms >= self.next_decision_ms
+                } else {
+                    request.admissible_from_pass > self.passes_executed
+                };
+                if arrived_after_decision && !idle_engine_admits_arrival {
+                    break;
+                }
+
+                // shortcut: native_host_offload is rejected with attention_dp_balance.
+                // This read-only probe consults both G1 and kvcm_v2 admission gates;
+                // it skips only side-effecting kv_connector lookups, which are vLLM-only.
+                let mut raw_cost = self.kv_manager.peek_native_waiting_prefill_cost(
+                    &request.sequence.sequence,
+                    &request.sequence.lease,
+                );
+                if let Some(kvcm) = self.kvcm_v2.as_ref().filter(|kvcm| kvcm.has_state_pool())
+                    && request.sequence.sequence.enable_prefix_caching()
+                {
+                    let restored = kvcm.restored_snapshot(uuid);
+                    let mode = self.args.trtllm_hybrid_snapshots.as_ref().map_or(
+                        crate::engine::SpecStateMode::IntermediatePromotion,
+                        |snapshots| snapshots.spec_state_mode,
+                    );
+                    rewind_kvcm_snapshot_cost(
+                        &request.sequence,
+                        request.status,
+                        self.args.block_size,
+                        self.args.max_model_len,
+                        self.args.aic_nextn,
+                        mode,
+                        &self.kv_manager,
+                        restored,
+                        &mut raw_cost,
+                        |candidates, attention| kvcm.peek_deepest_snapshot(candidates, attention),
+                    );
+                }
+                let running_seqs = self
+                    .state
+                    .running
+                    .iter()
+                    .filter(|running_uuid| self.state.running_members.contains(*running_uuid))
+                    .filter_map(|running_uuid| self.state.requests.get(running_uuid))
+                    .filter(|request| request.status == RequestStatus::Running)
+                    .map(|request| &request.sequence);
+                let decision = if let Some(decision) = policy::decide_grouped_waiting_admission(
+                    &request.sequence,
+                    &self.kv_manager,
+                    remaining_budget,
+                    self.args.enable_chunked_prefill,
+                    &raw_cost,
+                    self.kv_manager.grouped_prefix_rules().is_some(),
+                ) {
+                    decision
+                } else {
+                    policy::decide_waiting_admission_with_cost(
+                        policy::WaitingAdmissionConfig {
+                            policy: self.args.scheduling_policy(),
+                            num_gpu_blocks: self.args.num_gpu_blocks,
+                            block_size: self.args.block_size,
+                            mtp_enabled: self.eagle_block_drop(),
+                        },
+                        &request.sequence,
+                        request.status == RequestStatus::Waiting,
+                        running_seqs,
+                        &self.kv_manager,
+                        request
+                            .host_offload
+                            .as_deref()
+                            .map(VllmHostRequestState::reserved_blocks)
+                            .unwrap_or_default(),
+                        0,
+                        || self.destination_handoff_completion_headroom(Some(uuid)),
+                        raw_cost,
+                    )
+                };
+                let prefill_cost = match decision {
+                    AdmissionDecision::Admit { prefill_cost } => prefill_cost,
+                    AdmissionDecision::Reject => continue,
+                    AdmissionDecision::Wait => break,
+                };
+                if let Some(kvcm) = &self.kvcm_v2 {
+                    let committed_blocks = self.kvcm_committed_token_blocks(
+                        Some(uuid),
+                        prefill_cost.active_cached_tokens / self.args.block_size,
+                    );
+                    match kvcm.admission(
+                        uuid,
+                        request.sequence.to_completion_blocks(),
+                        committed_blocks,
+                    ) {
+                        KvcmAdmission::Admit => {}
+                        KvcmAdmission::Wait => break,
+                        KvcmAdmission::Reject => continue,
+                    }
+                }
+                let prompt_remaining = request
+                    .sequence
+                    .num_input_tokens()
+                    .saturating_sub(request.num_computed_tokens + prefill_cost.cached_tokens);
+                if prompt_remaining > 0
+                    && !self.args.enable_chunked_prefill
+                    && prompt_remaining > remaining_budget
+                {
+                    break;
+                }
+                if let Some(nextn) = self.native_mtp_depth {
+                    let effective_computed = request
+                        .num_computed_tokens
+                        .saturating_add(prefill_cost.cached_tokens);
+                    let pad_waiting =
+                        !has_running_ctx && (effective_computed > 0 || num_gen_requests > 0);
+                    let Some(work) = policy::plan_mtp_work(
+                        request.sequence.len(),
+                        effective_computed,
+                        request.pending_draft_count,
+                        nextn,
+                        !policy::generation_complete(&request.sequence, self.args.max_model_len),
+                        remaining_budget,
+                        self.args.max_model_len,
+                        pad_waiting,
+                    ) else {
+                        if effective_computed > 0
+                            && self.args.max_num_batched_tokens.unwrap_or(usize::MAX) < nextn + 1
+                        {
+                            continue;
+                        }
+                        break;
+                    };
+                    if work.slot_end.div_ceil(self.args.block_size) > self.args.num_gpu_blocks {
+                        continue;
+                    }
+                }
+                has_schedulable_waiting = true;
+                break;
+            }
+        }
+        AttentionDpBalanceRankStatus {
+            has_ctx_work: has_running_ctx || has_schedulable_waiting,
+            has_gen_requests: num_gen_requests > 0,
+            has_free_ctx_slot: num_gen_requests < max_num_running,
+        }
     }
 
     /// The rank's group is about to schedule a pass. Idle siblings also
@@ -2180,7 +2607,9 @@ impl VllmCore {
             .state
             .running
             .iter()
+            .filter(|uuid| self.state.running_members.contains(*uuid))
             .filter_map(|uuid| self.state.requests.get(uuid))
+            .filter(|request| request.status == RequestStatus::Running)
             .map(|request| &request.sequence);
         self.args
             .num_gpu_blocks
@@ -3716,55 +4145,7 @@ impl VllmCore {
             adapter.note_pass_start();
         }
         self.state.compact_running();
-        // With async scheduling, vLLM and TensorRT-LLM form this pass while
-        // the previous one runs and process its outputs afterwards, unless
-        // that pass ran nothing or ended before now.
-        // TODO: Extract the shared batch queue and completion handling when
-        // vLLM and TensorRT-LLM implement a common scheduler interface. Keep
-        // framework-specific scheduling policy in each implementation.
-        let previous_in_flight =
-            self.args.max_concurrent_batches > 1 && self.last_pass_end_ms == Some(now_ms);
-        // vLLM frees skipped blocks on the processed token count, so a block
-        // of the step in flight stays one step longer (v0.31 `mgr:549-556`,
-        // v0.32 `mgr:552-559`, v0.33 `mgr:561-568`). A decode worker runs its
-        // connector as `kv_consumer` or `kv_both`, and a prefill worker as
-        // `kv_both` or `kv_producer`. vLLM counts `kv_both` as a consumer
-        // (v0.31, v0.32 and v0.33 `kv_transfer.py:11-12`). With a consumer
-        // connector vLLM pairs the longer hold with a stop: it does not
-        // preempt a request that the step in flight runs (v0.31
-        // `sched:175-181`, `:773-775`, v0.32 `sched:186-192`, `:804-806`,
-        // v0.33 `sched:189-195`, `:940-942`). The hold without the stop
-        // would preempt a request where vLLM waits one step. An aggregated
-        // rank has no connector and frees on the processed count in the
-        // layouts named below. A grouped
-        // prefill or decode rank frees on it too and has the stop (see
-        // `in_flight_requests`). Replay does not model the role of a
-        // connector, so a grouped prefill rank has the stop of a `kv_both`
-        // connector, which a `kv_producer` connector lacks. A linear prefill
-        // or decode rank has no stop and frees on the computed count.
-        // The flag has an effect only on a rank with cache groups, through the
-        // processed count: the hold rules of its allocation use that count, and
-        // so does the forward check of a grouped request on an aggregated rank.
-        // An aggregated rank with cache groups has no offload tier and so no
-        // connector. A linear state cache does not use the count: it frees a
-        // previous state copy at the next allocation of its request on every
-        // rank.
-        // On an aggregate worker the layout controls when window blocks can
-        // retire and the forward-capacity check. State copies on that worker
-        // retain their existing scheduler-step and computed-token lifetimes.
-        let aggregated_hold = self.args.worker_type == WorkerType::Aggregated
-            && self
-                .kv_manager
-                .grouped_prefix_rules()
-                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold);
-        self.kv_manager.set_previous_pass_in_flight(
-            previous_in_flight && (aggregated_hold || self.kv_manager.grouped_transfer().is_some()),
-        );
-        if !previous_in_flight {
-            let finished = std::mem::take(&mut self.finished_in_flight);
-            self.free_finished(finished);
-            self.in_flight_requests.clear();
-        }
+        let previous_in_flight = self.settle_previous_pass(now_ms);
         let finished_in_flight = std::mem::take(&mut self.finished_in_flight);
         let poll_index = self.passes_executed;
         self.release_due_activations(poll_index, now_ms);
@@ -3775,10 +4156,12 @@ impl VllmCore {
                 .get(uuid)
                 .is_some_and(VllmRequestState::prompt_is_prebuilt)
         });
-        let defer_prefills = self.throttle_prefills
-            && self.args.engine_type == EngineType::Vllm
-            && !self.prefill_capacity_bound
-            && has_running_decode;
+        let defer_prefills = policy::defers_prefills(
+            self.args.scheduling_policy(),
+            self.throttle_prefills,
+            self.prefill_capacity_bound,
+            has_running_decode,
+        );
         let waiting_capacity_hint = self
             .state
             .waiting_members
@@ -4059,58 +4442,24 @@ impl VllmCore {
                 if let Some(kvcm) = self.kvcm_v2.as_mut().filter(|kvcm| kvcm.has_state_pool())
                     && request.sequence.sequence.enable_prefix_caching()
                 {
-                    let attention = cost
-                        .cached_tokens
-                        .min(request.sequence.len().saturating_sub(usize::from(
-                            !policy::generation_complete(
-                                &request.sequence,
-                                self.args.max_model_len,
-                            ),
-                        )))
-                        / self.args.block_size
-                        * self.args.block_size;
-                    let candidates = (1..=attention / self.args.block_size)
-                        .filter_map(|blocks| {
-                            request
-                                .sequence
-                                .lease
-                                .sequence_hash(blocks - 1)
-                                .map(|hash| (blocks * self.args.block_size, hash))
-                        })
-                        .collect::<Vec<_>>();
-                    let cached = kvcm.deepest_snapshot(&candidates, attention).max(
-                        kvcm.restored_snapshot(uuid)
-                            .and_then(|restored| {
-                                candidates.iter().find_map(|&(tokens, hash)| {
-                                    (hash == restored).then_some(tokens)
-                                })
-                            })
-                            .unwrap_or(0),
-                    );
+                    let restored = kvcm.restored_snapshot(uuid);
                     let mode = self.args.trtllm_hybrid_snapshots.as_ref().map_or(
                         crate::engine::SpecStateMode::IntermediatePromotion,
                         |snapshots| snapshots.spec_state_mode,
                     );
-                    let cached = rewind_position(
-                        cached,
-                        request.status == RequestStatus::Preempted,
-                        self.args.aic_nextn.is_some(),
+                    let junction = rewind_kvcm_snapshot_cost(
+                        &request.sequence,
+                        request.status,
+                        self.args.block_size,
+                        self.args.max_model_len,
+                        self.args.aic_nextn,
                         mode,
+                        &self.kv_manager,
+                        restored,
+                        &mut cost,
+                        |candidates, attention| kvcm.deepest_snapshot(candidates, attention),
                     );
-                    let removed = cost.cached_tokens.saturating_sub(cached);
-                    cost.cached_tokens = cached;
-                    cost.active_cached_tokens = self.kv_manager.active_cached_prefix_blocks(
-                        &request.sequence.lease,
-                        cached / self.args.block_size,
-                    ) * self.args.block_size;
-                    cost.new_tokens = cost.new_tokens.saturating_add(removed);
-                    cost.new_blocks = cost
-                        .new_blocks
-                        .saturating_add(removed / self.args.block_size);
-                    request
-                        .sequence
-                        .lease
-                        .set_junction((attention > cached).then_some(attention));
+                    request.sequence.lease.set_junction(junction);
                 }
                 if keeps_loaded_prefix {
                     let requires_logits =
@@ -4578,7 +4927,13 @@ impl VllmCore {
             // continue on throttled steps; only requests needing more than the
             // final token of local prefill work remain queued.
             let external_tokens = connector_hit.as_ref().map_or(0, |hit| hit.external);
-            if defer_prefills && prefill_cost.new_tokens > 1 + external_tokens {
+            if defer_prefills
+                && policy::defers_waiting_prefill(
+                    self.args.scheduling_policy(),
+                    prefill_cost.new_tokens,
+                    external_tokens,
+                )
+            {
                 break;
             }
 
@@ -5244,6 +5599,38 @@ impl VllmCore {
         self.args.aic_nextn.is_some() && !self.args.disable_eagle_block_drop
     }
 
+    fn aligned_prefill_tokens(
+        &self,
+        request: &VllmRequestState,
+        effective_computed_before: usize,
+        desired: usize,
+    ) -> (usize, Option<usize>) {
+        // Recorded at the waiting lookup (see the admission loop).
+        let junction = request.sequence.lease.junction();
+        match self.kv_manager.grouped_prefix_rules() {
+            // Grouped allocation plans each state's checkpoint together with
+            // the other groups sharing its rank-local pool.
+            Some(rules) => (
+                rules.align_split(
+                    effective_computed_before,
+                    request.sequence.num_input_tokens(),
+                    request.sequence.len(),
+                    desired,
+                    request.sequence.lease.grouped_junction(),
+                    self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                ),
+                None,
+            ),
+            None => self.align_state_prefill(
+                effective_computed_before,
+                request.sequence.num_input_tokens(),
+                request.sequence.len(),
+                desired,
+                junction,
+            ),
+        }
+    }
+
     /// Modified simulation of vLLM v0.29.0's align split. Copyright contributors to the vLLM project.
     /// Source: https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/sched/scheduler.py
     /// A block-floored shared-prefix `junction`, recorded at admission, also
@@ -5428,30 +5815,13 @@ impl VllmCore {
         } else {
             None
         };
-        // Recorded at the waiting lookup (see the admission loop).
-        let junction = request.sequence.lease.junction();
         let (desired_tokens, prefill_checkpoint) = mtp.map_or_else(
-            || match self.kv_manager.grouped_prefix_rules() {
-                // Grouped allocation plans each state's checkpoint together
-                // with the other groups sharing its rank-local pool.
-                Some(rules) => (
-                    rules.align_split(
-                        effective_computed_before,
-                        prompt_len,
-                        request.sequence.len(),
-                        remaining_known_tokens.min(*token_budget),
-                        request.sequence.lease.grouped_junction(),
-                        self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
-                    ),
-                    None,
-                ),
-                None => self.align_state_prefill(
+            || {
+                self.aligned_prefill_tokens(
+                    request,
                     effective_computed_before,
-                    prompt_len,
-                    request.sequence.len(),
                     remaining_known_tokens.min(*token_budget),
-                    junction,
-                ),
+                )
             },
             |work| (work.query_tokens, None),
         );

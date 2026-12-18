@@ -1290,6 +1290,27 @@ pub struct PassLaunchConfig {
     pub eager_queue_fraction: f64,
 }
 
+/// TensorRT-LLM attention-DP context-prefill balancing.
+///
+/// Modified simulation contract from NVIDIA TensorRT-LLM commit
+/// `a9aab9605ab233104355a72770a8cc13ce365280`,
+/// `tensorrt_llm/_torch/pyexecutor/py_executor.py` (`_balance_adp_requests`),
+/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionDpBalanceConfig {
+    /// Group passes to wait for context work on every rank before admitting it anyway.
+    #[serde(default = "default_adp_balance_timeout_iters")]
+    pub timeout_iters: usize,
+    /// Group passes to wait once every rank has context work before admitting it.
+    #[serde(default)]
+    pub batching_wait_iters: usize,
+}
+
+const fn default_adp_balance_timeout_iters() -> usize {
+    50
+}
+
 impl PassLaunchConfig {
     fn validate(&self) -> Result<()> {
         for (field, ms) in [
@@ -1448,6 +1469,9 @@ pub struct EngineConfig {
     /// for completed loads. See [`PassLaunchConfig`] for the MTP restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PassLaunchConfig>,
+    /// TensorRT-LLM attention-DP context balancing. Unset disables balancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_dp_balance: Option<AttentionDpBalanceConfig>,
     /// Whether complete blocks remain reusable after request release.
     #[serde(default = "default_true")]
     pub enable_prefix_caching: bool,
@@ -1591,6 +1615,8 @@ struct EngineConfigWire {
     async_scheduling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<PassLaunchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
     #[serde(default = "default_true")]
     enable_prefix_caching: bool,
     #[serde(default = "default_true")]
@@ -1697,6 +1723,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             prefill_decode_interval: wire.prefill_decode_interval,
             async_scheduling: wire.async_scheduling,
             launch: wire.launch,
+            attention_dp_balance: wire.attention_dp_balance,
             enable_prefix_caching: wire.enable_prefix_caching,
             enable_chunked_prefill: wire.enable_chunked_prefill,
             speedup_ratio: wire.speedup_ratio,
@@ -1752,6 +1779,7 @@ impl Default for EngineConfig {
             prefill_decode_interval: 0,
             async_scheduling: None,
             launch: None,
+            attention_dp_balance: None,
             enable_prefix_caching: true,
             enable_chunked_prefill: true,
             speedup_ratio: 1.0,
@@ -2387,6 +2415,24 @@ impl EngineConfig {
             ensure!(
                 self.worker_type == WorkerType::Aggregated,
                 "launch is supported only on aggregated workers"
+            );
+        }
+        if let Some(balance) = &self.attention_dp_balance {
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "attention_dp_balance is supported only on aggregated workers"
+            );
+            ensure!(
+                self.native_host_offload.is_none(),
+                "attention_dp_balance does not support native_host_offload"
+            );
+            ensure!(
+                balance.timeout_iters > 0,
+                "attention_dp_balance.timeout_iters must be positive"
+            );
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "attention_dp_balance is supported only for backend=trtllm"
             );
         }
         ensure!(
@@ -5869,6 +5915,88 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn attention_dp_balance_validates_backend_and_timeout() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "attention_dp_balance": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.attention_dp_balance,
+            Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            })
+        );
+        config.validate().unwrap();
+
+        config.attention_dp_balance = Some(AttentionDpBalanceConfig {
+            timeout_iters: 0,
+            batching_wait_iters: 0,
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance.timeout_iters must be positive")
+        );
+
+        let config = EngineConfig {
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance is supported only for backend=trtllm")
+        );
+
+        let config = EngineConfig {
+            backend: Backend::Trtllm,
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            native_host_offload: Some(
+                NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2),
+            ),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance does not support native_host_offload")
+        );
+
+        for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+            let config = EngineConfig {
+                backend: Backend::Trtllm,
+                worker_type,
+                attention_dp_balance: Some(AttentionDpBalanceConfig {
+                    timeout_iters: 50,
+                    batching_wait_iters: 0,
+                }),
+                ..EngineConfig::default()
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("attention_dp_balance is supported only on aggregated workers")
+            );
+        }
     }
 
     #[test]

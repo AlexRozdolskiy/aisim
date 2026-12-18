@@ -1,11 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// TensorRT-LLM a9aab9605ab233104355a72770a8cc13ce365280 `_balance_adp_requests` adapted
+// (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::num::NonZeroU32;
 
 use anyhow::{Result, bail};
 
-use crate::engine::{IterationMs, RankWork};
+use crate::engine::{AttentionDpBalanceConfig, IterationMs, RankWork};
+
+/// One rank's context/generation occupancy for TensorRT-LLM attention-DP balancing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttentionDpBalanceRankStatus {
+    /// Whether the rank has context work running or ready to admit.
+    pub has_ctx_work: bool,
+    /// Whether the rank has generation requests.
+    pub has_gen_requests: bool,
+    /// Whether the rank's generation count is below its running-slot limit.
+    pub has_free_ctx_slot: bool,
+}
 
 /// Stable identity of one logical mock engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -312,6 +325,20 @@ pub trait RankEngine: Sized {
     /// `wave_step` starts at zero and resets after every rank drains. The
     /// default is a no-op for rank engines without group-step scheduling.
     fn prepare_group_pass(&mut self, _wave_step: u64, _dp_size: NonZeroU32) {}
+
+    /// TensorRT-LLM attention-DP balancing configuration owned by this rank.
+    fn attention_dp_balance_config(&self) -> Option<AttentionDpBalanceConfig> {
+        None
+    }
+
+    /// Occupancy visible to TensorRT-LLM attention-DP context balancing.
+    /// `None` means the rank implementation does not expose that snapshot.
+    fn adp_balance_status(&mut self, _now_ms: f64) -> Option<AttentionDpBalanceRankStatus> {
+        None
+    }
+
+    /// Defer or admit context work for TensorRT-LLM attention-DP balancing.
+    fn set_adp_balance_defer_prefills(&mut self, _defer: bool) {}
 
     /// Whether this rank scheduled an EXTEND/prefill in the prepared pass.
     /// Reset the observation in `prepare_group_pass`, including for idle ranks.

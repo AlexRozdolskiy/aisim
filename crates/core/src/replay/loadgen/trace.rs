@@ -1900,6 +1900,18 @@ impl AgenticTrace {
         Ok(self)
     }
 
+    pub fn ignore_delays(mut self) -> Result<Self> {
+        for node in &mut self.nodes {
+            node.not_before_ms = 0.0;
+            for dependency in &mut node.dependencies {
+                dependency.delay_ms = 0.0;
+            }
+        }
+        self.graph_digest =
+            canonical_agentic_graph_digest(self.block_size, &mut self.nodes, &self.hash_values)?;
+        Ok(self)
+    }
+
     pub fn into_trace_driver_with_block_size(
         self,
         engine_block_size: usize,

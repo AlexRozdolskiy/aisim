@@ -1370,6 +1370,13 @@ class Sweeper:
         capabilities.require_replay_spec_version(REPLAY_SPEC_API_VERSION)
         # Each candidate's runner check would only mark it failed, so refuse unsupported warmup once here.
         capabilities.require_agentic_warmup_policy(config.workload.agentic_warmup_policy)
+        if (
+            config.workload.agentic_warmup_requests_per_lane is not None
+            and not capabilities.supports_agentic_warmup_requests_per_lane
+        ):
+            raise ValueError("runner does not support agentic_warmup_requests_per_lane")
+        if config.workload.ignore_trace_delays and not capabilities.supports_ignore_trace_delays:
+            raise ValueError("runner does not support ignore_trace_delays")
         capabilities.require_session_affinity(config.search_space.session_affinity_active())
         encoder_catalog = None
         output_requirements = self._output_requirements

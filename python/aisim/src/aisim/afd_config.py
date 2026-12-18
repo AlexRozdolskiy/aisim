@@ -99,6 +99,7 @@ def validate_afd_worker(worker):
         getattr(scheduler, "prefill_schedule_interval", 1) not in (None, 1)
         or getattr(scheduler, "async_scheduling", None) is not None
         or getattr(scheduler, "launch", None) is not None
+        or getattr(scheduler, "attention_dp_balance", None) is not None
     ):
         raise ValueError("AFD uses the SGLang scheduler; vLLM scheduling controls are unsupported")
     return worker

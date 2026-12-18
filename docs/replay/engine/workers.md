@@ -64,6 +64,7 @@ engine:
 | `workers.<role>.scheduler.session_affinity` | `false` | predict and fixed in recommend | Keep each session on its first worker and attention-DP rank. See [Session affinity](#session-affinity). |
 | `workers.<role>.scheduler.async_scheduling` | vLLM: on except with ngram drafts or MTP + G2 without a recurrent state cache. TensorRT-LLM: on for aggregated and decode workers, off for prefill workers. | predict only | Boolean for [vLLM async scheduling](#vllm-async-scheduling) and [TensorRT-LLM overlap scheduling](#tensorrt-llm-overlap-scheduler). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
+| `workers.aggregated.scheduler.attention_dp_balance` | Unset | predict only | Aggregated TensorRT-LLM only. `{timeout_iters: 50, batching_wait_iters: 0}` by default when the block is present. Balances context prefills across attention-DP ranks. See [TensorRT-LLM attention-DP context balancing](#trtllm-adp-context-balancing). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
 | `workers.{aggregated,prefill}.frontend` | Unset | fixed | Ordered `stages`, each `{workers, service_ms, concurrency_scale}`, plus optional `measured_for` (model, frontend, feature transport and image shape the stages were measured on). Exclusive with `host_profile`. Unset together with `host_profile`, a worker with images encodes them on the GPU and prices no frontend stage, so its TTFT starts at the scheduler. |
 | `workers.{aggregated,prefill}.host_profile` | Unset | fixed | `{path, frontend}` with `frontend` `python` (SGLang's default HTTP server with its `TokenizerManager`) or `rust` (the embedded Rust server, `SGLANG_RUST_SERVER=1`, whose Rust extensions are built from an SGLang source tree). Frontend stages from a host cost table written by `python -m aisim.vl.collect`; a relative `path` resolves against the working directory of `collect` and `predict` alike. The table describes SGLang's CPU image-processor path (`--image-processor-backend pil`); SGLang 0.5.19's default `auto` on a GPU host runs the fast torchvision processor on the serving GPU, which is not priced, so a deployment matches its table only when launched with that flag. No table is read or measured unless this field is set. Unavailable on a monolithic prefill companion of an AFD role. |
@@ -784,6 +785,34 @@ With `async_scheduling: false`, an arrival joins the next pass and a finished
 request's blocks serve the next pass, as in TensorRT-LLM's serial
 `_executor_loop`. Behavior follows
 [TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/pyexecutor/py_executor.py)
+(Apache-2.0).
+
+<a id="trtllm-adp-context-balancing"></a>
+
+### TensorRT-LLM attention-DP context balancing
+
+`attention_dp_balance` mirrors TensorRT-LLM's `_balance_adp_requests` for an
+aggregated worker with attention DP greater than 1. While every rank is still
+generating, a rank holding new context work waits for context work to be
+present on every rank. If that does not happen within `timeout_iters` group
+passes, replay admits the context anyway; `timeout_iters` counts group passes,
+including pure-decode passes, as TensorRT-LLM does. Once every rank has context
+work, `batching_wait_iters` counts additional full-generation passes to batch
+before the contexts are admitted. A rank whose generation is not yet running
+does not hold back cold-start context work.
+
+```yaml
+engine:
+  backend: trtllm
+  workers:
+    aggregated:
+      parallelism: {attention_data: 4}
+      scheduler:
+        attention_dp_balance: {timeout_iters: 50, batching_wait_iters: 0}
+```
+
+Behavior follows
+[TensorRT-LLM a9aab960](https://github.com/NVIDIA/TensorRT-LLM/blob/a9aab9605ab233104355a72770a8cc13ce365280/tensorrt_llm/_torch/pyexecutor/py_executor.py)
 (Apache-2.0).
 
 ### SGLang batch-selection cost

@@ -401,6 +401,28 @@ Modified for the shared replay scheduler core and per-arrival placement in
 virtual time; the forced-acceptance pool values come from SplitMix64, not
 `torch.rand`. No TensorRT-LLM code is vendored.
 
+## TensorRT-LLM attention-DP context balancing
+
+The paths in this entry are relative to the repository root. The
+`attention_dp_balance` configuration and group state machine in
+`crates/core/src/engine/{config.rs,generalized/contracts.rs,generalized/engine.rs}`,
+the scheduler policy and occupancy snapshot in
+`crates/core/src/engine/scheduler/{mod.rs,rank.rs,vllm/core.rs,vllm/policy.rs}`,
+the focused tests in `crates/core/src/engine/generalized/tests.rs` and
+`tests/test_cli_config.py`, and the description in
+`docs/replay/engine/workers.md` are modified behavioral adaptations of
+NVIDIA TensorRT-LLM at commit
+`a9aab9605ab233104355a72770a8cc13ce365280`:
+https://github.com/NVIDIA/TensorRT-LLM/tree/a9aab9605ab233104355a72770a8cc13ce365280
+
+Original path: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
+(`_balance_adp_requests`). Copyright (c) 2022-2026 NVIDIA CORPORATION &
+AFFILIATES. All rights reserved. Licensed under Apache-2.0; the full license
+is reproduced in `LICENSE`. Upstream license:
+https://github.com/NVIDIA/TensorRT-LLM/blob/a9aab9605ab233104355a72770a8cc13ce365280/LICENSE
+Modified for AISim's group-pass scheduler in virtual time. No TensorRT-LLM
+code is vendored.
+
 ## AIPerf AgentX snapshot oracle
 
 The reference sampling vectors and recycling contract in repository-root

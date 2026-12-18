@@ -151,6 +151,155 @@ fn trtllm_hybrid_fixed_pool_waits_independently_of_token_pool() {
 }
 
 #[test]
+fn trtllm_attention_dp_balance_hides_context_without_a_kvcm_state_slot() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(20, 1));
+    let running = hybrid_submit(&mut core, 820_051, vec![1; 4], 8);
+    let waiting = hybrid_submit(&mut core, 820_052, vec![2; 4], 8);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [running]
+    );
+    assert_eq!(core.state.requests[&waiting].status, RequestStatus::Waiting);
+
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_gen_requests);
+    assert!(status.has_free_ctx_slot);
+    assert!(
+        !status.has_ctx_work,
+        "kvcm_v2's occupied state slot makes the waiting context unschedulable"
+    );
+}
+
+fn trtllm_rewind_probe_args() -> MockEngineArgs {
+    let mut args = trtllm_hybrid_args(32, 4);
+    args.max_num_batched_tokens = Some(13);
+    args.enable_chunked_prefill = false;
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .spec_state_mode = crate::engine::SpecStateMode::StateReplay;
+    args
+}
+
+fn trtllm_rewind_probe_core(evict_snapshot: bool) -> VllmCore {
+    let mut core = VllmCore::new(trtllm_rewind_probe_args());
+    let source = (0..12).collect::<Vec<_>>();
+    hybrid_submit(&mut core, 820_060, source.clone(), 0);
+    hybrid_step(&mut core);
+    hybrid_step(&mut core);
+
+    if evict_snapshot {
+        for (id, first_token) in [(820_061, 100), (820_062, 200), (820_065, 400)] {
+            hybrid_submit(
+                &mut core,
+                id,
+                (first_token..first_token + 8).collect::<Vec<_>>(),
+                0,
+            );
+            hybrid_step(&mut core);
+        }
+    }
+
+    core.args.max_num_batched_tokens = Some(9);
+    let running = hybrid_submit(&mut core, 820_063, vec![50; 4], 20);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [running]
+    );
+
+    let mut waiting_tokens = source[..8].to_vec();
+    waiting_tokens.extend(300..304);
+    hybrid_submit(&mut core, 820_064, waiting_tokens, 4);
+    core
+}
+
+#[test]
+fn trtllm_adp_balance_probe_rewinds_evicted_kvcm_snapshot() {
+    let mut evicted = trtllm_rewind_probe_core(true);
+    let evicted_status = evicted.adp_balance_status(0.0);
+    assert!(evicted_status.has_gen_requests);
+    assert!(
+        !evicted_status.has_ctx_work,
+        "without the backing snapshot the rewound twelve-token prompt exceeds the eight-token budget"
+    );
+
+    let mut backed = trtllm_rewind_probe_core(false);
+    let backed_status = backed.adp_balance_status(0.0);
+    assert!(backed_status.has_gen_requests);
+    assert!(
+        backed_status.has_ctx_work,
+        "the backed eight-token prefix leaves only four uncached prompt tokens"
+    );
+}
+
+#[test]
+fn trtllm_adp_balance_probe_caps_running_prefill_at_snapshot_boundary() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.max_num_batched_tokens = Some(10);
+    args.enable_chunked_prefill = true;
+    let mut core = VllmCore::new(args);
+    let long = hybrid_submit(&mut core, 820_070, (0..24).collect(), 0);
+    let short = hybrid_submit(&mut core, 820_071, vec![100], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == long));
+    assert!(pass.admissions.iter().any(|a| a.uuid == short));
+    assert_eq!(core.state.requests[&long].num_computed_tokens, 8);
+    assert_eq!(core.state.requests[&short].num_computed_tokens, 1);
+
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_ctx_work);
+    assert!(status.has_gen_requests);
+}
+
+#[test]
+fn trtllm_adp_balance_probe_settles_non_overlapped_finished_kvcm_leases() {
+    let mut args = trtllm_hybrid_args(32, 2);
+    args.max_concurrent_batches = 2;
+    let mut core = VllmCore::new(args);
+    let finished = hybrid_submit(&mut core, 820_080, vec![1; 4], 1);
+    let running = hybrid_submit(&mut core, 820_081, vec![2; 4], 4);
+    let waiting = hybrid_submit(&mut core, 820_082, vec![3; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == finished));
+    assert!(pass.admissions.iter().any(|a| a.uuid == running));
+    assert!(!core.state.requests.contains_key(&finished));
+    assert_eq!(core.state.requests[&waiting].status, RequestStatus::Waiting);
+
+    assert!(
+        !core.adp_balance_status(pass.end_ms).has_ctx_work,
+        "the overlapped probe still charges the finished request's lease"
+    );
+    assert!(
+        core.adp_balance_status(pass.end_ms + 1.0).has_ctx_work,
+        "the non-overlapped probe settles that lease before pricing admission"
+    );
+}
+
+#[test]
+fn trtllm_adp_balance_probe_counts_running_decode_behind_full_budget_prefill() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.max_num_batched_tokens = Some(10);
+    args.enable_chunked_prefill = true;
+    let mut core = VllmCore::new(args);
+    let long = hybrid_submit(&mut core, 820_090, (0..24).collect(), 0);
+    let short = hybrid_submit(&mut core, 820_091, vec![100], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == long));
+    assert!(pass.admissions.iter().any(|a| a.uuid == short));
+    assert_eq!(core.state.requests[&long].num_computed_tokens, 8);
+    assert_eq!(core.state.requests[&short].num_computed_tokens, 1);
+
+    // Budget equals the next snapshot-aligned prefill chunk (8 tokens),
+    // exhausting remaining_budget before visiting the trailing decode request.
+    core.args.max_num_batched_tokens = Some(8);
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_ctx_work);
+    assert!(status.has_gen_requests);
+}
+
+#[test]
 fn trtllm_hybrid_intermediate_promotion_reserves_verification_width_slots() {
     let mut args = trtllm_hybrid_args(32, 6);
     args.aic_nextn = Some(2);

@@ -167,6 +167,13 @@ class PassLaunchConfig(StrictModel):
     eager_queue_fraction: Annotated[float, Field(strict=True, ge=0, lt=1, allow_inf_nan=False)]
 
 
+class AttentionDpBalanceConfig(StrictModel):
+    """TensorRT-LLM attention-DP context-prefill balancing."""
+
+    timeout_iters: PositiveInt = 50
+    batching_wait_iters: NonNegativeInt = 0
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
@@ -216,6 +223,14 @@ class SchedulerPredictionConfig(StrictModel):
             "With an offloading_v0_32 or simple_cpu_v0_32 CPU tier, a finished load is admitted only after vLLM "
             "(Model Runner V2) polls the connector. With MTP and G2, launch timing requires a recurrent state cache "
             "and disable_eagle_block_drop=true."
+        ),
+    )
+    attention_dp_balance: AttentionDpBalanceConfig | None = Field(
+        default=None,
+        description=(
+            "TensorRT-LLM attention-DP workers only: balance context prefills across attention-DP ranks. "
+            "Unset disables balancing; timeout_iters waits for context work on every rank before admitting it anyway, "
+            "and batching_wait_iters holds full context batches while generation continues."
         ),
     )
 
@@ -2395,6 +2410,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("launch", "vllm", None),
+            ("attention_dp_balance", "trtllm", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -2408,6 +2424,8 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (
             engine.backend != "trtllm" or role != "aggregated"
         ):

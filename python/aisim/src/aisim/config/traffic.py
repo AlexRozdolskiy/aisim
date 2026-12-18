@@ -224,6 +224,10 @@ class TrafficPredictionLoad(StrictModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
         return result
 
     type: Literal[
@@ -240,7 +244,9 @@ class TrafficPredictionLoad(StrictModel):
     agentic_lanes: PositiveInt | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -264,6 +270,10 @@ class TrafficRecommendationLoad(StrictModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
         return result
 
     type: Literal[
@@ -282,7 +292,9 @@ class TrafficRecommendationLoad(StrictModel):
     agentic_lanes: PositiveInt | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -321,6 +333,7 @@ def _validate_load_fields(load) -> None:
             "speedup",
             "agentic_lanes",
             "agentic_snapshot",
+            "agentic_warmup_requests_per_lane",
             "agentic_profile",
         )
         if getattr(load, name, None) is not None
@@ -329,6 +342,8 @@ def _validate_load_fields(load) -> None:
         used.add("agentic_warmup")
     if load.agentic_warmup_policy != "repeated_prefixes":
         used.add("agentic_warmup_policy")
+    if load.ignore_trace_delays:
+        used.add("ignore_trace_delays")
     allowed = {
         "concurrency": {"concurrency"},
         "poisson": {"requests_per_second", "sessions_per_second", "seed"},
@@ -340,7 +355,9 @@ def _validate_load_fields(load) -> None:
             "agentic_snapshot",
             "agentic_warmup",
             "agentic_warmup_policy",
+            "agentic_warmup_requests_per_lane",
             "agentic_profile",
+            "ignore_trace_delays",
         },
     }[load.type]
     unexpected = used - allowed
@@ -378,6 +395,16 @@ class _TrafficConfigBase(StrictModel):
             raise ValueError("live_trajectory_v1 requires agentic_warmup and agentic_profile")
         if load.agentic_warmup_policy == "primers_only" and not load.agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
+        if load.agentic_warmup_requests_per_lane is not None:
+            if not load.agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if load.agentic_warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+        if load.ignore_trace_delays:
+            if load.speedup is not None:
+                raise ValueError("ignore_trace_delays cannot be combined with speedup")
+            if not isinstance(source, TraceSource) or source.format not in {"weka", "agentic_mooncake", "dynamo"}:
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if load.agentic_snapshot is not None and load.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
         if (

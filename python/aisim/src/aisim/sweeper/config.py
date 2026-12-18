@@ -349,8 +349,10 @@ class Workload(BaseModel):
     agentic_lanes: int | None = Field(default=None, strict=True, gt=0)
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_warmup_policy: Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"] = "repeated_prefixes"
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
     # Closed-loop replay over a *trace*: cap in-flight requests at this many (the
     # trace's timestamps are ignored; a new request starts as one finishes). For a
     # *synthetic* closed-loop workload use ``concurrency`` or ``kv_load_ratio`` instead.
@@ -413,6 +415,10 @@ class Workload(BaseModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
         # Saved workloads without a chat template serialize as before it existed.
         if self.weka_chat_template is None:
             result.pop("weka_chat_template", None)
@@ -495,6 +501,23 @@ class Workload(BaseModel):
             raise ValueError("live_trajectory_v1 requires agentic_warmup and agentic_profile")
         if self.agentic_warmup_policy == "primers_only" and not self.agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
+        if self.agentic_warmup_requests_per_lane is not None:
+            if not self.agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if self.agentic_warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+        if self.ignore_trace_delays:
+            if self.arrival_speedup_ratio != 1.0 or self.load_search_field == "arrival_speedup_ratio":
+                raise ValueError("ignore_trace_delays cannot be combined with arrival_speedup_ratio")
+            if (
+                self.trace_path is None
+                or self.source_type != "trace"
+                or self.load_type != "trace_timestamps"
+                or self.replay_concurrency is not None
+                or self.load_search_field == "replay_concurrency"
+                or self.trace_format not in {"weka", "agentic_mooncake", "dynamo"}
+            ):
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if self.agentic_snapshot is not None and self.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
         if (

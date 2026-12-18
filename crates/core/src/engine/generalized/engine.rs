@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// TensorRT-LLM a9aab9605ab233104355a72770a8cc13ce365280 `_balance_adp_requests` adapted
+// (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::num::NonZeroU32;
 
@@ -10,7 +12,7 @@ use super::contracts::{
     GeneralizedEngineConfig, PassId, RankEffects, RankEngine, RankIdentity, RankPassStarted,
     SameTimestampRetry, ScheduledPass, SchedulerCommand,
 };
-use crate::engine::IterationMs;
+use crate::engine::{AttentionDpBalanceConfig, IterationMs};
 
 /// One rank's scheduled pass, by DP rank.
 type RankScheduledPass<C> =
@@ -27,6 +29,12 @@ struct PendingGroupPass<P> {
     end_ms: f64,
     idle_telemetry_end_ms: f64,
     by_rank: Vec<PendingRankPass<P>>,
+}
+
+struct AdpBalanceState {
+    config: AttentionDpBalanceConfig,
+    ctx_waiting_iters: usize,
+    batching_wait_iters: usize,
 }
 
 /// Single-rank or attention-DP grouped generalized mock engine.
@@ -47,6 +55,7 @@ pub struct GeneralizedMockerEngine<C: RankEngine> {
     next_wave_step: u64,
     pending_pass: Option<PendingGroupPass<C::PendingPass>>,
     poisoned: Option<String>,
+    adp_balance: Option<AdpBalanceState>,
 }
 
 impl<C: RankEngine> GeneralizedMockerEngine<C> {
@@ -100,6 +109,22 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
                     .with_context(|| format!("constructing attention-DP rank {dp_rank}"))?,
             );
         }
+        let adp_balance = if dp_size.get() > 1 {
+            let config = ranks[0].attention_dp_balance_config();
+            ensure!(
+                ranks
+                    .iter()
+                    .all(|rank| rank.attention_dp_balance_config() == config),
+                "all attention-DP ranks must agree on attention_dp_balance"
+            );
+            config.map(|config| AdpBalanceState {
+                config,
+                ctx_waiting_iters: 0,
+                batching_wait_iters: 0,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             identity,
             dp_size,
@@ -108,7 +133,13 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
             next_wave_step: 0,
             pending_pass: None,
             poisoned: None,
+            adp_balance,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_attention_dp_balance(&self) -> bool {
+        self.adp_balance.is_some()
     }
 
     /// Apply a command to one rank.
@@ -248,6 +279,52 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
         let mut pending = Vec::with_capacity(self.ranks.len());
         for rank in &mut self.ranks {
             rank.prepare_group_pass(wave_step, self.dp_size);
+        }
+        if self.adp_balance.is_some()
+            && let Some(statuses) = self
+                .ranks
+                .iter_mut()
+                .map(|rank| rank.adp_balance_status(now_ms))
+                .collect::<Option<Vec<_>>>()
+        {
+            let all_free = statuses.iter().all(|status| status.has_free_ctx_slot);
+            let all_ctx = statuses.iter().all(|status| status.has_ctx_work);
+            let all_gen = statuses.iter().all(|status| status.has_gen_requests);
+            let balance = self
+                .adp_balance
+                .as_mut()
+                .expect("attention-DP balance state checked above");
+            // Match TensorRT-LLM py_executor.py::_balance_adp_requests
+            // (a9aab9605ab233104355a72770a8cc13ce365280): ctx_waiting_iters
+            // intentionally ticks through pure-decode passes, wrapping at
+            // timeout_iters or resetting when !all_gen; batching_wait_iters
+            // resets only after reaching config.batching_wait_iters.
+            let defer_ctx = if all_free && all_ctx {
+                balance.ctx_waiting_iters = 0;
+                if all_gen {
+                    if balance.batching_wait_iters < balance.config.batching_wait_iters {
+                        balance.batching_wait_iters += 1;
+                        true
+                    } else {
+                        balance.batching_wait_iters = 0;
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                balance.ctx_waiting_iters += 1;
+                let timeout_reached = balance.ctx_waiting_iters >= balance.config.timeout_iters;
+                if timeout_reached || !all_gen {
+                    balance.ctx_waiting_iters = 0;
+                    false
+                } else {
+                    true
+                }
+            };
+            for rank in &mut self.ranks {
+                rank.set_adp_balance_defer_prefills(defer_ctx);
+            }
         }
         // Every ready rank commits its scheduling before any pricing: a
         // rank's batch never depends on its duration, while an attention-DP

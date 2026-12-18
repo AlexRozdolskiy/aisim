@@ -275,20 +275,20 @@ intro = "Offline engine stack only. Results are qualified functional_only, not h
 [[sections.rows]]
 name = "Weka, Agentic Mooncake and agentic Dynamo traces"
 doc = "replay/workloads.md#agentic-load-controls"
-# runner.py supported_agentic_backends: vLLM and SGLang; agentic_qualification="functional_only".
-cells = ["supported:functional", "supported:functional", "not_supported"]
-note = "Dependency-graph replay in lanes; Weka is the AgentX source format."
+# runner.py supported_agentic_backends: vLLM, SGLang, and aggregated TensorRT-LLM; agentic_qualification="functional_only".
+cells = ["supported:functional", "supported:functional", "limited:aggregated"]
+note = "Dependency-graph replay in lanes; Weka is the AgentX source format. TensorRT-LLM is aggregated only; disaggregated P/D is rejected."
 
 [[sections.rows]]
 name = "Seeded snapshots"
 doc = "replay/workloads.md#agentic-snapshot"
-cells = ["supported", "supported", "not_supported"]
+cells = ["supported", "supported", "limited:aggregated"]
 note = "Cut sampled uniformly between 25% and 75% of each play; import AIPerf cuts for parity runs."
 
 [[sections.rows]]
 name = "Warmup, continuous profile"
 doc = "replay/workloads.md#agentic-profile"
-cells = ["limited", "limited", "not_supported"]
+cells = ["limited", "limited", "limited:aggregated"]
 note = "Sequential lane recycling only (no random or shuffle); AIPerf --cache-bust is not implemented; engine.detokenization is rejected with a profile."
 
 [[sections.rows]]
@@ -307,8 +307,8 @@ note = "g3_offload under its G3 local limits, below a G2 host offload. KVCR pull
 [[sections.rows]]
 name = "Speculative decoding"
 doc = "replay/engine/speculation.md#mtp"
-cells = ["limited", "limited", "not_supported"]
-note = "MTP and EAGLE-family schemes with KV kept in GPU memory; canonical MTP also with vLLM G2, and MTP on a hybrid G2. SGLang HiCache accepts these schemes; no test covers that combination."
+cells = ["limited", "limited", "limited:aggregated nextn"]
+note = "vLLM and SGLang support MTP and EAGLE-family schemes with KV kept in GPU memory; canonical MTP also works with vLLM G2, and MTP works on a hybrid G2. SGLang HiCache accepts these schemes without dedicated tests. Aggregated TensorRT-LLM supports only legacy nextn speculation with KV in GPU memory; canonical MTP and EAGLE-family schemes are rejected."
 
 [[sections.rows]]
 name = "KV-aware routing, Planner"

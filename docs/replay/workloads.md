@@ -77,7 +77,8 @@ the current SA convention.
 | `traffic.load.agentic_snapshot.initial_selections` | unset | `x` | `-` | Exact initial `{source_play_id, t_star_ms}` selections in lane order, one per lane, in the loaded graph's clock (Weka: per-play relative milliseconds). Requires `corpus_cursor`. Unset retains the original seed-based sampler. |
 | `traffic.load.agentic_snapshot.corpus_cursor` | unset | `x` | `-` | Unsigned 64-bit next sequential corpus draw, including any skipped initial draws. Requires `initial_selections` and must be at least the lane count. Recycled plays start at turn zero. |
 | `traffic.load.agentic_warmup` | `false` | `x` | `-` | Optional boolean; `true` requires `agentic_snapshot` and positive `agentic_lanes`. Primes caches before measurement; see [warmup](#agentic-warmup). |
-| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` repeats saved prefixes without advancing the plays; `live_trajectory_v1` advances the live dependency graph during ten additional one-token requests per lane; `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`, which runs them offline and with `predict --online`. |
+| `traffic.load.agentic_warmup_requests_per_lane` | `10` | `x` | `-` | Positive integer overriding warmup requests per lane for `repeated_prefixes` and `live_trajectory_v1`; requires `agentic_warmup: true` and cannot combine with `primers_only`. |
+| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` repeats saved prefixes without advancing the plays; `live_trajectory_v1` advances the live dependency graph during additional one-token requests per lane (ten by default); `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`, which runs them offline and with `predict --online`. |
 | `traffic.load.agentic_profile` | `null` (unset) | `x` | `-` | Optional object; `{}` enables continuous lane replenishment with the defaults below and releases requests that depend on others in their play from dependency events alone, as AIPerf does. Requires `trace_timestamps`, positive `agentic_lanes`, and `agentic_snapshot`; cannot be combined with `traffic.stop.max_virtual_time_seconds`. Unset preserves finite replay. See [continuous profile](#agentic-profile). |
 | `traffic.load.agentic_profile.duration_seconds` | `3600` when enabled | `x` | `-` | Positive finite admission duration, starting at the preparation barrier or simulation start without warmup. No new workload requests or replacement plays are issued after the deadline. |
 | `traffic.load.agentic_profile.response_grace_seconds` | `30` when enabled | `x` | `-` | Nonnegative finite time for already submitted requests to respond after the admission deadline; remaining client requests are then canceled. |
@@ -85,6 +86,7 @@ the current SA convention.
 | `traffic.load.agentic_profile.tree_idle_cap_seconds` | `300` when enabled | `x` | `-` | Positive finite idle cap for advancing a play's pending workload timers when that play has no outstanding requests. |
 | `traffic.load.agentic_profile.global_idle_cap_seconds` | `10` when enabled | `x` | `-` | Positive finite idle cap for advancing pending workload timers when the entire client workload has no outstanding requests. Engine completions and server cleanup keep their actual timestamps. |
 | `traffic.load.agentic_profile.burst_phase_starts` | `false` | `x` | `-` | Align each lane's first eligible profiling request to the phase start. Also start primers together for `live_trajectory_v1` and `primers_only` warmup. |
+| `traffic.load.ignore_trace_delays` | `false` | `x` | `-` | Optional boolean; `true` zeroes authored root/remaining timestamps and dependency delays in `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay while preserving dependency edges. Requires `trace_timestamps` without `replay_concurrency` and cannot combine with `speedup`/`arrival_speedup_ratio`. |
 | `traffic.stop.requests` | `100` for default traffic | `x` | `-` | Positive integer; 10× default concurrency; synthetic request source only. |
 | `traffic.stop.requests_per_load_unit` | `null` | `x` | `-` | Positive; synthetic request source only. |
 | `traffic.stop.sessions` | `null` | `x` | `-` | Positive integer; synthetic session source only. |
@@ -224,7 +226,11 @@ input; only a numeric trace-load field can be a domain.
 Mooncake session traces it scales both first-turn arrival timestamps and inter-turn delays. For
 agentic traces it scales root-node timestamps and the combined dependency delay and tool wait.
 `speedup` is deliberately rejected with `load.type: concurrency`: concurrency replaces authored
-first-arrival pacing, and inter-turn or dependency delays remain unscaled.
+first-arrival pacing, and inter-turn or dependency delays remain unscaled. For agentic timestamp
+traces, `ignore_trace_delays: true` instead removes authored idle time entirely: root and residual
+arrival offsets, primer lead stagger, and dependency delays become zero, while dependency ordering
+still waits for the triggering dispatch or completion. It cannot be combined with `speedup` or
+closed-loop trace concurrency.
 
 <a id="same-timestamp-admission"></a>
 
@@ -248,11 +254,11 @@ arrival order, or with short prompts ahead of long ones.
 |---|---|---|---|---|---|
 | `mooncake` | One request or session turn with a full prompt | `trace_timestamps`, `concurrency` | Timestamp load only | Supported | None specific to the format. |
 | `mooncake-delta` | One session turn; follow-up input is only the new input delta | `trace_timestamps`, `concurrency` | Timestamp load only | Supported | Aggregated deployment only; `planner.policy` must be `disabled`. |
-| `agentic_mooncake` | One request node in a dependency graph | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang Engine replay; `planner.policy` must be `disabled`. |
-| `weka` | A raw kv-cache-tester or published AgentX JSON/JSONL corpus; directories are traversed recursively and JSONL files may contain multiple plays | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang Engine replay; source block size is embedded and the result is functionally qualified. |
+| `agentic_mooncake` | One request node in a dependency graph | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang, or aggregated TensorRT-LLM, Engine replay; `planner.policy` must be `disabled`. |
+| `weka` | A raw kv-cache-tester or published AgentX JSON/JSONL corpus; directories are traversed recursively and JSONL files may contain multiple plays | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang, or aggregated TensorRT-LLM, Engine replay; source block size is embedded and the result is functionally qualified. |
 | `applied_compute_agentic` | One complete session, expanded into `num_turns + 1` requests | `concurrency` | Not supported; omit it | Supported | Source rows have no first-turn timestamps. |
 | `dynamo` standard trace | Native request-trace records, possibly across multiple files | `trace_timestamps`, `concurrency` | Timestamp load only | Supported | The embedded trace block size is authoritative. |
-| `dynamo` agentic trace | Native agentic request-trace records, possibly across multiple files | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang Engine replay; `planner.policy` must be `disabled`. |
+| `dynamo` agentic trace | Native agentic request-trace records, possibly across multiple files | `trace_timestamps` | Supported | Not supported; omit it | Offline aggregated or disaggregated vLLM/SGLang, or aggregated TensorRT-LLM, Engine replay; `planner.policy` must be `disabled`. |
 
 The `dynamo` loader detects whether its records are standard or agentic and applies the corresponding
 row above. If `traffic.source.block_size` is supplied for `dynamo` or `weka`, it must match the
@@ -439,8 +445,8 @@ traffic:
 | `agentic_warmup` | Measurement starts with cold caches. | Caches are primed before measurement starts. |
 | `agentic_profile` | The run ends when the selected plays finish. | Lanes keep taking new plays until a deadline. |
 
-Supported runtimes: offline `engine` stack, vLLM or SGLang, aggregated or P/D
-workers and HBM-only KV cache, including
+Supported runtimes: offline `engine` stack, vLLM or SGLang with aggregated or P/D
+workers, or TensorRT-LLM with aggregated workers, using HBM-only KV cache and including
 [speculative decoding](engine/speculation.md) with explicit acceptance
 assumptions; ngram requires vLLM. vLLM additionally
 supports [G2 host offload](engine/kv-cache.md#agentic-g2) with static workers
@@ -449,7 +455,7 @@ of any count and `attention_data`, and an aggregated SGLang worker supports
 MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
 [G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
-aggregated and prefill workers. TensorRT-LLM
+aggregated and prefill workers. Disaggregated TensorRT-LLM
 is rejected. Online P/D runs on the engine stack only. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
@@ -601,7 +607,7 @@ runtime dependency.
 | Stage | Requests | Output |
 | --- | --- | --- |
 | Primer | For each conversation that has both history and remaining requests, its last historical request's full input | 1 token each |
-| Warmup | 10 per lane, repeating that lane's primer inputs (or its first remaining request if it has no history) | 1 token each |
+| Warmup | 10 per lane by default, or `agentic_warmup_requests_per_lane`, repeating that lane's primer inputs (or its first remaining request if it has no history) | 1 token each |
 | Profile | The remaining requests of each play | Original output lengths |
 
 Within a lane, preparation requests run one after another; lanes prepare in
@@ -630,7 +636,8 @@ This policy primes predecessor streams with globally aligned lead times, capped
 by `agentic_profile.global_idle_cap_seconds`. After all primers settle, it runs
 the actual dependency graph with zero authored idle delay and one output token
 per request. Primers do not consume the additional quota of ten admitted
-requests per lane. Spawns, joins, rootless children and sequential corpus
+requests per lane (`agentic_warmup_requests_per_lane` overrides that quota).
+Spawns, joins, rootless children and sequential corpus
 recycling continue during warmup; an exhausted lane pauses without discarding
 its next request. At the all-settled barrier, the surviving frontier resumes
 with original output lengths and source-clock offsets. One global minimum is

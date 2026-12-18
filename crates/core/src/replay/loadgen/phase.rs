@@ -137,34 +137,22 @@ pub(super) struct AgenticPreparation {
     engine_block_size: u32,
     include_replay_hashes: bool,
     policy: AgenticWarmupPolicy,
+    warmup_requests_per_lane: usize,
     live_started: bool,
     live_counts: Vec<usize>,
     live_requests: FxHashSet<Uuid>,
 }
 
 impl AgenticPreparation {
-    pub(super) fn new(
-        prepared: &PreparedAgenticSnapshots,
-        engine_block_size: u32,
-        include_replay_hashes: bool,
-    ) -> Result<Self> {
-        Self::with_policy(
-            prepared,
-            engine_block_size,
-            include_replay_hashes,
-            AgenticWarmupPolicy::RepeatedPrefixes,
-            10_000.0,
-            1.0,
-        )
-    }
-
-    pub(super) fn with_policy(
+    pub(super) fn with_policy_and_options(
         prepared: &PreparedAgenticSnapshots,
         engine_block_size: u32,
         include_replay_hashes: bool,
         policy: AgenticWarmupPolicy,
         primer_idle_cap_ms: f64,
         speedup: f64,
+        warmup_requests_per_lane: usize,
+        ignore_trace_delays: bool,
     ) -> Result<Self> {
         ensure!(
             speedup.is_finite() && speedup > 0.0,
@@ -173,6 +161,10 @@ impl AgenticPreparation {
         ensure!(
             engine_block_size > 0,
             "warmup engine block size must be positive"
+        );
+        ensure!(
+            policy == AgenticWarmupPolicy::PrimersOnly || warmup_requests_per_lane > 0,
+            "agentic_warmup_requests_per_lane must be greater than 0"
         );
         let mut this = Self {
             lanes: Vec::new(),
@@ -186,6 +178,7 @@ impl AgenticPreparation {
             engine_block_size,
             include_replay_hashes,
             policy,
+            warmup_requests_per_lane,
             live_started: false,
             live_counts: vec![0; prepared.context().lane_count()],
             live_requests: FxHashSet::default(),
@@ -223,7 +216,7 @@ impl AgenticPreparation {
             let mut source_indices = primers.clone();
             if policy == AgenticWarmupPolicy::RepeatedPrefixes {
                 source_indices.extend(
-                    (0..AGENTIC_WARMUP_REQUESTS_PER_LANE)
+                    (0..warmup_requests_per_lane)
                         .map(|ordinal| warmup_sources[ordinal % warmup_sources.len()]),
                 );
             }
@@ -299,9 +292,13 @@ impl AgenticPreparation {
                     .iter()
                     .map(|&index| {
                         let start = lane.snapshot.context.recorded_start_ms(index);
-                        let lead = ((lane.snapshot.evidence.t_star_ms - start) / speedup)
-                            .max(0.0)
-                            .min(primer_idle_cap_ms);
+                        let lead = if ignore_trace_delays {
+                            0.0
+                        } else {
+                            ((lane.snapshot.evidence.t_star_ms - start) / speedup)
+                                .max(0.0)
+                                .min(primer_idle_cap_ms)
+                        };
                         max_lead_ms = max_lead_ms.max(lead);
                         lead
                     })
@@ -314,6 +311,10 @@ impl AgenticPreparation {
             }
         }
         Ok(this)
+    }
+
+    pub(super) fn warmup_requests_per_lane(&self) -> usize {
+        self.warmup_requests_per_lane
     }
 
     pub(super) fn live_active(&self) -> bool {
@@ -329,7 +330,7 @@ impl AgenticPreparation {
     }
 
     pub(super) fn lane_has_budget(&self, lane: usize) -> bool {
-        self.live_active() && self.live_counts[lane] < AGENTIC_WARMUP_REQUESTS_PER_LANE
+        self.live_active() && self.live_counts[lane] < self.warmup_requests_per_lane
     }
 
     pub(super) fn ready_to_start_live(&self) -> bool {
@@ -727,7 +728,7 @@ impl AgenticPreparation {
                 && self
                     .live_counts
                     .iter()
-                    .all(|&count| count == AGENTIC_WARMUP_REQUESTS_PER_LANE))
+                    .all(|&count| count == self.warmup_requests_per_lane))
         {
             return Ok(Some(AgenticPreparationTransition::OpenProfile));
         }
@@ -817,7 +818,7 @@ impl AgenticPreparation {
                         warmup_expected: if self.policy == AgenticWarmupPolicy::PrimersOnly {
                             0
                         } else {
-                            AGENTIC_WARMUP_REQUESTS_PER_LANE
+                            self.warmup_requests_per_lane
                         },
                         warmup_completed: requests
                             .iter()
@@ -940,6 +941,164 @@ mod tests {
             .enable_agentic_profile(super::super::AgenticProfileOptions::default())
             .unwrap();
         driver
+    }
+
+    #[test]
+    fn repeated_prefixes_honor_configured_warmup_requests_per_lane() {
+        let count = 3;
+        let mut driver = WorkloadDriver::new_agentic_warmup_with_options(
+            prepared(1, 50.0),
+            64,
+            true,
+            1.0,
+            AgenticWarmupPolicy::RepeatedPrefixes,
+            10_000.0,
+            count,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            driver.agentic_phase_evidence().unwrap().lanes[0].warmup_expected,
+            count
+        );
+        let mut now = 0.0;
+        for _ in 0..(count + 2) {
+            let at = driver.next_ready_time_ms().unwrap();
+            assert!(at >= now);
+            let ready = driver.pop_ready(at, 1).pop().unwrap();
+            driver.on_output_token(ready.request_uuid, 0).unwrap();
+            driver.on_complete(ready.request_uuid, at + 1.0).unwrap();
+            now = at + 1.0;
+        }
+        assert_eq!(
+            driver.finish_agentic_preparation(now).unwrap(),
+            Some(AgenticPreparationTransition::OpenProfile)
+        );
+        let lane = driver.agentic_phase_evidence().unwrap().lanes.remove(0);
+        assert_eq!(lane.primers_expected, 2);
+        assert_eq!(lane.primers_completed, 2);
+        assert_eq!(lane.warmup_expected, count);
+        assert_eq!(lane.warmup_completed, count);
+    }
+
+    #[test]
+    fn live_warmup_honors_configured_requests_per_lane() {
+        let count = 2;
+        let mut driver = WorkloadDriver::new_agentic_warmup_with_options(
+            prepared(1, 50.0),
+            64,
+            true,
+            1.0,
+            AgenticWarmupPolicy::LiveTrajectoryV1,
+            10_000.0,
+            count,
+            false,
+        )
+        .unwrap();
+        driver
+            .enable_agentic_profile(super::super::AgenticProfileOptions::default())
+            .unwrap();
+        assert_eq!(
+            driver.agentic_phase_evidence().unwrap().lanes[0].warmup_expected,
+            count
+        );
+        let mut now = 0.0;
+        for _ in 0..40 {
+            driver.finish_agentic_preparation(now).unwrap();
+            driver.advance_agentic_profile(now).unwrap();
+            let Some(at) = driver.next_ready_time_ms() else {
+                break;
+            };
+            now = now.max(at);
+            let ready = driver.pop_ready_compact(now, 100);
+            assert!(!ready.is_empty());
+            for turn in &ready {
+                driver.on_output_token(turn.request_uuid, 0).unwrap();
+            }
+            now += 1.0;
+            for turn in ready {
+                driver
+                    .on_causal_terminal(turn.request_uuid, now, ReplayTerminalStatus::Completed)
+                    .unwrap();
+                driver.on_quiescent(turn.request_uuid, now).unwrap();
+            }
+            let warmup = driver
+                .agentic_phase_evidence()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|request| request.phase == AgenticReplayPhase::Warmup)
+                .count();
+            if warmup == count {
+                break;
+            }
+        }
+        let evidence = driver.agentic_phase_evidence().unwrap();
+        assert_eq!(
+            evidence
+                .requests
+                .iter()
+                .filter(|request| request.phase == AgenticReplayPhase::Warmup)
+                .count(),
+            count
+        );
+        assert_eq!(evidence.lanes[0].warmup_completed, count);
+        assert_eq!(
+            driver.finish_agentic_preparation(now).unwrap(),
+            Some(AgenticPreparationTransition::OpenProfile)
+        );
+    }
+
+    #[test]
+    fn ignore_trace_delays_aligns_primers_and_live_handoff_without_dropping_dependencies() {
+        let mut driver = WorkloadDriver::new_agentic_warmup_with_options(
+            prepared(1, 50.0),
+            64,
+            true,
+            1.0,
+            AgenticWarmupPolicy::LiveTrajectoryV1,
+            10_000.0,
+            1,
+            true,
+        )
+        .unwrap();
+        driver
+            .enable_agentic_profile(super::super::AgenticProfileOptions::default())
+            .unwrap();
+        let primers = driver.pop_ready(0.0, 100);
+        assert_eq!(primers.len(), 2);
+        assert!(
+            primers
+                .iter()
+                .all(|turn| turn.request.arrival_timestamp_ms == Some(0.0))
+        );
+        for turn in primers {
+            driver.on_output_token(turn.request_uuid, 0).unwrap();
+            driver
+                .on_causal_terminal(turn.request_uuid, 1.0, ReplayTerminalStatus::Completed)
+                .unwrap();
+            driver.on_quiescent(turn.request_uuid, 1.0).unwrap();
+        }
+        assert_eq!(driver.finish_agentic_preparation(1.0).unwrap(), None);
+        let live = driver.pop_ready_compact(1.0, 100);
+        assert_eq!(
+            live.len(),
+            1,
+            "the one-request lane budget admits one frontier node"
+        );
+        driver.on_output_token(live[0].request_uuid, 0).unwrap();
+        driver
+            .on_causal_terminal(live[0].request_uuid, 2.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.on_quiescent(live[0].request_uuid, 2.0).unwrap();
+        assert_eq!(
+            driver.finish_agentic_preparation(2.0).unwrap(),
+            Some(AgenticPreparationTransition::OpenProfile)
+        );
+        assert_eq!(driver.next_ready_time_ms(), Some(2.0));
+        let frontier = driver.pop_ready_compact(2.0, 100);
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].authored_request_id.as_deref(), Some("b-future"));
     }
 
     #[test]

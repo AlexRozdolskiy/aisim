@@ -221,9 +221,10 @@ impl EngineFactory {
                 self.config.native_host_offload.is_none()
                     && self.config.kv_connector.is_none()
                     && self.belady_oracle.is_none()
-                    && self.config.launch.is_none(),
+                    && self.config.launch.is_none()
+                    && self.config.attention_dp_balance.is_none(),
                 "a custom scheduler owns its KV tiers and its pass launch; unset host_offload, \
-                 kv_connector, launch and the Belady policy"
+                 kv_connector, launch, attention_dp_balance and the Belady policy"
             );
             return SchedulerRank::with_scheduler(
                 identity,
@@ -259,9 +260,11 @@ impl EngineFactory {
             self.config.sglang.mamba_cache.is_none() || dp_size.get() == 1,
             "sglang.mamba_cache currently requires dp_size=1"
         );
-        GeneralizedMockerEngine::new_with_rank_factory(identity, dp_size, |rank_identity| {
-            self.build_rank(rank_identity)
-        })
+        Ok(GeneralizedMockerEngine::new_with_rank_factory(
+            identity,
+            dp_size,
+            |rank_identity| self.build_rank(rank_identity),
+        )?)
     }
 }
 
@@ -1053,6 +1056,66 @@ mod tests {
         assert!(shared.contains("needs {dp_rank}"), "{shared}");
         // A rank without its worker does not run without a connector.
         assert!(build("absent.sock", 1).is_err());
+    }
+
+    #[test]
+    fn composed_ranks_auto_wire_and_validate_attention_dp_balance() {
+        let balance = crate::engine::AttentionDpBalanceConfig {
+            timeout_iters: 50,
+            batching_wait_iters: 0,
+        };
+        let config = |attention_dp_balance| EngineConfig {
+            backend: crate::engine::Backend::Trtllm,
+            attention_dp_balance,
+            ..EngineConfig::default()
+        };
+        let dp_size = NonZeroU32::new(2).unwrap();
+        let identity = EngineIdentity::new(0);
+        let factory = EngineFactory::new(config(Some(balance))).unwrap();
+        let engine = Engine::new_with_rank_factory(identity, dp_size, |rank_identity| {
+            factory.build_rank(rank_identity)
+        })
+        .unwrap();
+        assert!(engine.has_attention_dp_balance());
+
+        let unbalanced = EngineFactory::new(config(None)).unwrap();
+        let error = Engine::new_with_rank_factory(identity, dp_size, |rank_identity| {
+            if rank_identity.dp_rank == 0 {
+                factory.build_rank(rank_identity)
+            } else {
+                unbalanced.build_rank(rank_identity)
+            }
+        })
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("all attention-DP ranks must agree on attention_dp_balance"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn custom_scheduler_rejects_attention_dp_balance() {
+        let config = EngineConfig {
+            backend: crate::engine::Backend::Trtllm,
+            attention_dp_balance: Some(crate::engine::AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            ..EngineConfig::default()
+        };
+        let error = EngineFactory::new(config)
+            .unwrap()
+            .with_scheduler(|_, _| {
+                unreachable!("validation must reject the custom scheduler first")
+            })
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains("attention_dp_balance"), "{error}");
     }
 
     #[test]

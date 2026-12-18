@@ -64,7 +64,7 @@ The opt-in control is `traffic.load.agentic_warmup: true`, alongside positive
 `agentic_lanes` and `agentic_snapshot: {seed: ...}`. Omitting the control keeps
 the existing cold snapshot behavior. The built-in Engine runner supports offline
 vLLM and SGLang replay with either aggregated workers or separate prefill/decode
-pools and HBM-only KV cache, including
+pools, or aggregated TensorRT-LLM replay, with HBM-only KV cache, including
 [speculative decoding](../engine/speculation.md) with explicit acceptance
 assumptions; ngram requires vLLM. vLLM also supports local or shared
 [G2 host offload](../engine/kv-cache.md#agentic-g2) on static workers of any count and
@@ -92,8 +92,8 @@ placement, cache capacity, and eviction; preparing a prefix does not guarantee
 it remains resident on every worker.
 
 Weka, Agentic Mooncake, and agentic Dynamo trace inputs use this same offline
-path. Reading a Dynamo trace does not require the Dynamo integration. Agentic
-TensorRT-LLM, G3 offload outside
+path. Reading a Dynamo trace does not require the Dynamo integration. Disaggregated
+agentic TensorRT-LLM, G3 offload outside
 [its scope](../engine/kv-cache.md#g3-offload), and G2 offload with speculation
 other than those MTP cases are rejected;
 the built-in runner does not silently change the requested configuration.
@@ -211,7 +211,9 @@ reference's primer timing.
 2. Advance the existing dependency graph, including dispatch-triggered spawns,
    completion-triggered joins, rootless children and lane recycling. Compress
    authored idle delays to zero and request one output token. Admit exactly ten
-   additional requests per lane, excluding primers; preserve deferred requests
+   additional requests per lane by default, excluding primers;
+   `traffic.load.agentic_warmup_requests_per_lane` overrides that count for both
+   this policy and `repeated_prefixes`. Preserve deferred requests
    and cache identities when a lane reaches its quota.
 3. Wait for all submitted server work to settle. Prepare the surviving frontier
    using each tree's source clock; the earliest eligible offset becomes formal

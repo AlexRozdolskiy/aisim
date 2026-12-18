@@ -460,6 +460,7 @@ class RunnerCapabilities:
     agentic_qualification: str | None = None
     supports_analytical_epd: bool = False
     supported_agentic_backends: tuple[str, ...] = ("*",)
+    supported_agentic_backend_topologies: tuple[tuple[str, str], ...] | None = field(default=None, kw_only=True)
     supports_agentic_host_offload: bool = True
     supports_agentic_speculative_decoding: bool = True
     supports_agentic_snapshots: bool = False
@@ -490,6 +491,8 @@ class RunnerCapabilities:
     supports_weka_chat_template: bool = False
     supports_kvcr_g3: bool = False
     supports_telemetry: bool = False
+    supports_agentic_warmup_requests_per_lane: bool = field(default=False, kw_only=True)
+    supports_ignore_trace_delays: bool = field(default=False, kw_only=True)
 
     def supports_backend_topology(self, backend: str, topology: str) -> bool:
         """Return whether a backend/topology pair is supported.
@@ -501,6 +504,16 @@ class RunnerCapabilities:
         return any(
             (supported_backend in (backend, "*")) and (supported_topology in (topology, "*"))
             for supported_backend, supported_topology in self.supported_backend_topologies
+        )
+
+    def supports_agentic_backend_topology(self, backend: str, topology: str) -> bool:
+        """Return whether an agentic backend/topology pair is supported."""
+
+        if self.supported_agentic_backend_topologies is None:
+            return True
+        return any(
+            (supported_backend in (backend, "*")) and (supported_topology in (topology, "*"))
+            for supported_backend, supported_topology in self.supported_agentic_backend_topologies
         )
 
     def supports_execution_mode(self, mode: str) -> bool:
@@ -824,6 +837,32 @@ class RunnerCapabilities:
         if warmup_policy == "primers_only" and not agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
         self.require_agentic_warmup_policy(warmup_policy)
+        warmup_requests_per_lane = spec.workload.get("agentic_warmup_requests_per_lane")
+        if warmup_requests_per_lane is not None:
+            if type(warmup_requests_per_lane) is not int or warmup_requests_per_lane <= 0:
+                raise ValueError("agentic_warmup_requests_per_lane must be a positive integer")
+            if not agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+            if not self.supports_agentic_warmup_requests_per_lane:
+                raise ValueError("runner does not support agentic_warmup_requests_per_lane")
+        ignore_trace_delays = spec.workload.get("ignore_trace_delays", False)
+        if type(ignore_trace_delays) is not bool:
+            raise ValueError("ignore_trace_delays must be a boolean")
+        if ignore_trace_delays:
+            speedup = spec.workload.get("arrival_speedup_ratio", 1.0)
+            if not isinstance(speedup, (int, float)) or isinstance(speedup, bool) or speedup != 1.0:
+                raise ValueError("ignore_trace_delays cannot be combined with arrival_speedup_ratio")
+            if (
+                spec.workload.get("source_type") != "trace"
+                or spec.workload.get("load_type") != "trace_timestamps"
+                or spec.workload.get("replay_concurrency") is not None
+                or trace_format not in {"weka", "agentic_mooncake", "dynamo"}
+            ):
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
+            if not self.supports_ignore_trace_delays:
+                raise ValueError("runner does not support ignore_trace_delays")
         if agentic_snapshot is not None:
             try:
                 snapshot = AgenticSnapshotOptions.model_validate(agentic_snapshot)
@@ -838,7 +877,7 @@ class RunnerCapabilities:
             if not self.supports_agentic_snapshots:
                 raise ValueError("runner does not support agentic snapshots")
         agentic_topology_required = trace_format in {"weka", "agentic_mooncake"} or (
-            trace_format == "dynamo" and agentic_lanes is not None
+            trace_format == "dynamo" and (agentic_lanes is not None or ignore_trace_delays)
         )
         if agentic_topology_required and deployment.deployment_mode not in self.supported_agentic_topologies:
             raise ValueError(
@@ -848,6 +887,11 @@ class RunnerCapabilities:
         if agentic_topology_required:
             if "*" not in self.supported_agentic_backends and deployment.backend not in self.supported_agentic_backends:
                 raise ValueError(f"runner does not support agentic execution with backend {deployment.backend!r}")
+            if not self.supports_agentic_backend_topology(deployment.backend, deployment.deployment_mode):
+                raise ValueError(
+                    f"runner does not support agentic execution with backend {deployment.backend!r} "
+                    f"and topology {deployment.deployment_mode!r}"
+                )
             roles = (
                 [("aggregated", deployment.agg_engine_args)]
                 if deployment.deployment_mode == "agg"

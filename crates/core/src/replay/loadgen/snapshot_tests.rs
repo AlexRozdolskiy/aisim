@@ -255,6 +255,49 @@ fn full_play_start_handles_nonzero_source_clocks_without_changing_absolute_cuts(
 }
 
 #[test]
+fn snapshot_ignore_trace_delays_zeroes_residual_clock_but_preserves_dependency_order() {
+    let graph = boundary_graph();
+    let play = prepare(&graph, 100.0);
+    assert_eq!(request(&play, "at-cut").remaining_delay_ms, 30.0);
+    assert_eq!(request(&play, "child-next").remaining_delay_ms, 40.0);
+    let mut driver = WorkloadDriver::new_agentic_snapshots_with_options(
+        PreparedAgenticSnapshots::from_plays(vec![play]).unwrap(),
+        48,
+        true,
+        2.0,
+        true,
+    )
+    .unwrap();
+    assert_eq!(driver.total_turns(), 3);
+    assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+    let initial = driver.pop_ready(0.0, usize::MAX);
+    assert_eq!(initial.len(), 2);
+    assert_eq!(
+        initial
+            .iter()
+            .map(|turn| turn.authored_request_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("at-cut"), Some("child-next")]
+    );
+    let first = initial
+        .iter()
+        .find(|turn| turn.authored_request_id.as_deref() == Some("at-cut"))
+        .unwrap();
+    let child = initial
+        .iter()
+        .find(|turn| turn.authored_request_id.as_deref() == Some("child-next"))
+        .unwrap();
+    driver.on_complete(child.request_uuid, 4.0).unwrap();
+    assert!(driver.next_ready_time_ms().is_none());
+    driver.on_complete(first.request_uuid, 7.0).unwrap();
+    assert_eq!(driver.next_ready_time_ms(), Some(7.0));
+    let future = driver.pop_ready(7.0, usize::MAX).pop().unwrap();
+    assert_eq!(future.authored_request_id.as_deref(), Some("future"));
+    driver.on_complete(future.request_uuid, 8.0).unwrap();
+    assert!(driver.is_drained());
+}
+
+#[test]
 fn exact_cut_preserves_active_history_and_original_identity_with_residual_timers() {
     let graph = boundary_graph();
     let play = prepare(&graph, 100.0);

@@ -263,6 +263,15 @@ impl TrtllmKvcmV2 {
         position
     }
 
+    pub(crate) fn peek_deepest_snapshot(&self, candidates: &[(usize, u64)], limit: usize) -> usize {
+        candidates
+            .iter()
+            .filter(|(position, hash)| *position <= limit && self.snapshots.contains_key(hash))
+            .map(|(position, _)| *position)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn pin_snapshot(&mut self, hash: u64) -> bool {
         if let Some(snapshot) = self.snapshots.get_mut(&hash) {
             snapshot.pins += 1;

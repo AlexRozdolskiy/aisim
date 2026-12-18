@@ -387,6 +387,55 @@ fn compatible_agentic_loader_preserves_legacy_rows_and_independent_plays() {
 }
 
 #[test]
+fn agentic_ignore_delays_zeroes_clock_without_erasing_dependencies() {
+    let file = write_agentic_trace(&[
+        serde_json::json!({
+            "request_id": "root", "play_id": "play", "session_id": "session",
+            "model": "m", "input_length": 4, "output_length": 1, "hash_ids": [1],
+            "not_before_ms": 100.0, "dependencies": []
+        }),
+        serde_json::json!({
+            "request_id": "child", "play_id": "play", "session_id": "session",
+            "model": "m", "input_length": 4, "output_length": 1, "hash_ids": [2],
+            "not_before_ms": 150.0,
+            "dependencies": [{"request_id": "root", "relation": "sequence", "trigger": "completion", "delay_ms": 25.0}]
+        }),
+    ]);
+    let graph = load_agentic_mooncake(file.path(), 4).unwrap();
+    let graph = graph.normalize_starts();
+    let timed_digest = graph.graph_digest.clone();
+    let graph = graph.ignore_delays().unwrap();
+    assert_ne!(graph.graph_digest, timed_digest);
+    assert!(graph.nodes().iter().all(|node| node.not_before_ms() == 0.0));
+    let child = graph
+        .nodes()
+        .iter()
+        .find(|node| node.request_id() == "child")
+        .unwrap();
+    assert_eq!(child.dependencies().len(), 1);
+    assert_eq!(child.dependencies()[0].request_id, "root");
+    assert_eq!(
+        child.dependencies()[0].trigger,
+        AgenticDependencyTrigger::Completion
+    );
+    assert_eq!(child.dependencies()[0].delay_ms, 0.0);
+
+    let mut driver = WorkloadDriver::new_agentic_trace(graph, 4).unwrap();
+    assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+    let root = driver.pop_ready(0.0, usize::MAX);
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].authored_request_id.as_deref(), Some("root"));
+    assert!(driver.next_ready_time_ms().is_none());
+    driver.on_complete(root[0].request_uuid, 0.0).unwrap();
+    assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+    let child = driver.pop_ready(0.0, usize::MAX);
+    assert_eq!(child.len(), 1);
+    assert_eq!(child[0].authored_request_id.as_deref(), Some("child"));
+    driver.on_complete(child[0].request_uuid, 0.0).unwrap();
+    assert!(driver.is_drained());
+}
+
+#[test]
 fn legacy_snapshot_preserves_recorded_starts_without_adding_execution_gates() {
     for timestamp_field in ["timestamp", "created_time"] {
         let mut root = serde_json::json!({

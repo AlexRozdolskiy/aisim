@@ -454,6 +454,15 @@ impl G1Manager {
         self.inner.active_cached_prefix_blocks(lease, limit_blocks)
     }
 
+    /// Read-only form of [`Self::get_native_waiting_prefill_cost`].
+    pub(crate) fn peek_native_waiting_prefill_cost(
+        &self,
+        sequence: &RequestSequence,
+        lease: &BlockRequestLease,
+    ) -> PrefillCost {
+        self.inner.peek_waiting_lease_prefill_cost(sequence, lease)
+    }
+
     /// See [`VllmKvManager::get_waiting_lease_prefill_cost`].
     pub(crate) fn get_native_waiting_prefill_cost(
         &self,

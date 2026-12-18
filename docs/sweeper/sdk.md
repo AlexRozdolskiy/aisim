@@ -425,7 +425,9 @@ Every `Workload` field:
 | `agentic_snapshot.initial_selections` | `list[AgenticSnapshotSelection] \| None` | `None` (unset) | Exact imported `{source_play_id, t_star_ms}` cuts in lane order, with exactly one selection per `agentic_lanes`. Requires `corpus_cursor`; source IDs must exist in the input corpus and finite cuts must lie within the selected play's request-start bounds in the loaded graph's clock (Weka: play-relative milliseconds). Cuts are not re-sampled. |
 | `agentic_snapshot.corpus_cursor` | `int \| None` | `None` (unset) | Unsigned 64-bit next sequential source draw, including skipped draws. Requires `initial_selections` and must be at least their count; it may exceed the lane count. |
 | `agentic_warmup` | `bool` | `False` | Requires `agentic_snapshot` and positive lanes when enabled. Runs the preparation requests that `agentic_warmup_policy` selects before measured replay, preserving native cache state; see [warmup behavior](../replay/workloads.md#agentic-warmup). Failed preparation is retained as candidate evidence and excluded from ranking. |
-| `agentic_warmup_policy` | `Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"]` | `"repeated_prefixes"` | The default preserves the saved frontier and is omitted from serialized workloads. `live_trajectory_v1` advances the dependency graph with ten additional one-token admissions per lane; it requires `agentic_warmup: true`, `agentic_profile`, and a runner advertising `supports_agentic_live_warmup`. `primers_only` sends only the primers; it requires `agentic_warmup: true` and a runner advertising `supports_agentic_primers_only`. See [live trajectory](../replay/agentic/warmup.md#live-trajectory-policy) and [primers-only](../replay/agentic/warmup.md#primers-only-policy) policies. |
+| `agentic_warmup_policy` | `Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"]` | `"repeated_prefixes"` | The default preserves the saved frontier and is omitted from serialized workloads. `live_trajectory_v1` advances the dependency graph with ten additional one-token admissions per lane by default (configurable via `agentic_warmup_requests_per_lane`); it requires `agentic_warmup: true`, `agentic_profile`, and a runner advertising `supports_agentic_live_warmup`. `primers_only` sends only the primers; it requires `agentic_warmup: true` and a runner advertising `supports_agentic_primers_only`. See [live trajectory](../replay/agentic/warmup.md#live-trajectory-policy) and [primers-only](../replay/agentic/warmup.md#primers-only-policy) policies. |
+| `agentic_warmup_requests_per_lane` | `int \| None` | `None` (10) | Positive number of warmup admissions per lane. Requires `agentic_warmup: true`, cannot be combined with `agentic_warmup_policy: primers_only`, and requires a runner advertising `supports_agentic_warmup_requests_per_lane`. |
+| `ignore_trace_delays` | `bool` | `False` | Zero authored root/remaining-arrival offsets and inter-request dependency delays while preserving dependency triggers: dispatch-triggered children can start as soon as their parent is dispatched, while completion-triggered children still wait for parent completion. Requires `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp trace input and a runner advertising `supports_ignore_trace_delays`. The default `arrival_speedup_ratio: 1.0` is allowed; non-default `arrival_speedup_ratio` values, `arrival_speedup_ratio` searches, and `replay_concurrency` are incompatible. |
 | `agentic_profile` | `AgenticProfileOptions \| None` | `None` (unset) | Optional object; `{}` enables continuous lane replenishment with the defaults below. Requires `agentic_snapshot` and its agentic trace/lane controls; cannot be combined with `max_sim_time_ms`. Unset preserves finite replay. See [continuous profile](../replay/workloads.md#agentic-profile) for the complete configuration, results, and limits. |
 | `agentic_profile.duration_seconds` | `float` | `3600.0` when enabled | Positive finite admission duration, starting at the preparation barrier or simulation start without warmup. Stops new workload requests and replacement plays at the deadline. |
 | `agentic_profile.response_grace_seconds` | `float` | `30.0` when enabled | Nonnegative finite response window after admission closes; remaining client requests are then canceled. |
@@ -445,7 +447,7 @@ The synthetic fields are `isl`, `osl`, `request_rate`, `concurrency`, `kv_load_r
 shared synthetic knobs carried by `ReplaySpec.workload`.
 
 Profile controls are concrete workload values, not search dimensions. The built-in Engine runner
-supports profiles on offline aggregated or P/D vLLM/SGLang replay with HBM-only KV cache.
+supports profiles on offline aggregated or P/D vLLM/SGLang replay, or aggregated TensorRT-LLM replay, with HBM-only KV cache.
 vLLM also supports local or shared [G2 host offload](../replay/engine/kv-cache.md) on static
 workers of any count and attention DP, with optional
 [G3](../replay/engine/kv-cache.md#g3-offload) below it;
@@ -458,7 +460,9 @@ cuts for matched comparisons. The live warmup policy follows the pinned referenc
 request-count contract, not byte-exact HTTP prompt parity; see the
 [profile limits](../replay/workloads.md#agentic-profile). Injected runners must advertise
 `supports_agentic_profile` for `agentic_profile`, `supports_agentic_live_warmup` for
-`live_trajectory_v1`, `supports_agentic_primers_only` for `primers_only`, `supports_weka_client`
+`live_trajectory_v1`, `supports_agentic_primers_only` for `primers_only`,
+`supports_agentic_warmup_requests_per_lane` for `agentic_warmup_requests_per_lane`,
+`supports_ignore_trace_delays` for `ignore_trace_delays`, `supports_weka_client`
 for `weka_client: agentx`, and `supports_weka_chat_template` for `weka_chat_template`; unsupported
 runners fail validation.
 

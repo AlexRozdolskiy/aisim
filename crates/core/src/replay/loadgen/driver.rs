@@ -950,6 +950,7 @@ pub struct WorkloadDriver {
     agentic_preparation: Option<AgenticPreparation>,
     agentic_profile: Option<AgenticProfileState>,
     agentic_speedup: f64,
+    agentic_ignore_trace_delays: bool,
     sessions: Vec<SessionRuntime>,
     output_stream: SyntheticOutputStream,
     in_flight: FxHashMap<Uuid, InFlightTurn>,
@@ -1184,6 +1185,17 @@ impl WorkloadDriver {
         Ok(())
     }
 
+    fn same_time_replacement_budget(
+        warmup_requests_per_lane: Option<usize>,
+        source_play_count: usize,
+        lane_count: usize,
+    ) -> Result<usize> {
+        warmup_requests_per_lane
+            .map_or(Some(source_play_count), |quota| quota.checked_add(1))
+            .and_then(|budget| budget.checked_mul(lane_count))
+            .context("same-time replacement budget overflow")
+    }
+
     fn prepare_agentic_profile_play(
         &self,
         lane: usize,
@@ -1215,16 +1227,19 @@ impl WorkloadDriver {
         // the positive-duration source while this lane draws a zero-duration
         // source repeatedly. Each full corpus cycle can occupy one more lane
         // with future work, so allow a full cycle for every configured lane.
-        let same_time_budget = if self.live_warmup_active() {
-            // Unlike an unbounded profile, warmup is bounded by ten admissions
-            // per lane plus one fresh handoff frontier. Zero-time one-token
-            // passes are therefore finite even when full requests take time.
-            super::AGENTIC_WARMUP_REQUESTS_PER_LANE + 1
-        } else {
-            context.source_play_count()
-        }
-        .checked_mul(context.lane_count())
-        .context("same-time replacement budget overflow")?;
+        // Live warmup is bounded by its per-lane admissions plus one fresh
+        // handoff frontier, so zero-time one-token passes remain finite.
+        let warmup_requests_per_lane = self.live_warmup_active().then(|| {
+            self.agentic_preparation.as_ref().map_or(
+                super::AGENTIC_WARMUP_REQUESTS_PER_LANE,
+                AgenticPreparation::warmup_requests_per_lane,
+            )
+        });
+        let same_time_budget = Self::same_time_replacement_budget(
+            warmup_requests_per_lane,
+            context.source_play_count(),
+            context.lane_count(),
+        )?;
         if replacements > same_time_budget {
             bail!(
                 "agentic profile repeated a corpus cycle for every lane without virtual-time progress at {now_ms} ms"
@@ -1243,6 +1258,7 @@ impl WorkloadDriver {
             self.engine_block_size as usize,
             self.include_replay_hashes,
             self.agentic_speedup,
+            self.agentic_ignore_trace_delays,
         )?;
         appended.release_live_dependents_by_events()?;
         if self.live_warmup_active() {
@@ -1604,30 +1620,49 @@ impl WorkloadDriver {
         policy: AgenticWarmupPolicy,
         primer_idle_cap_ms: f64,
     ) -> Result<Self> {
-        if !primer_idle_cap_ms.is_finite() || primer_idle_cap_ms < 0.0 {
-            bail!("warmup primer idle cap must be finite and nonnegative");
-        }
-        let preparation = if policy == AgenticWarmupPolicy::RepeatedPrefixes {
-            AgenticPreparation::new(
-                &prepared,
-                u32::try_from(engine_block_size).context("engine block size exceeds u32")?,
-                include_replay_hashes,
-            )?
-        } else {
-            AgenticPreparation::with_policy(
-                &prepared,
-                u32::try_from(engine_block_size).context("engine block size exceeds u32")?,
-                include_replay_hashes,
-                policy,
-                primer_idle_cap_ms,
-                speedup,
-            )?
-        };
-        let mut driver = Self::new_agentic_snapshots(
+        Self::new_agentic_warmup_with_options(
             prepared,
             engine_block_size,
             include_replay_hashes,
             speedup,
+            policy,
+            primer_idle_cap_ms,
+            super::AGENTIC_WARMUP_REQUESTS_PER_LANE,
+            false,
+        )
+    }
+
+    pub fn new_agentic_warmup_with_options(
+        prepared: PreparedAgenticSnapshots,
+        engine_block_size: usize,
+        include_replay_hashes: bool,
+        speedup: f64,
+        policy: AgenticWarmupPolicy,
+        primer_idle_cap_ms: f64,
+        warmup_requests_per_lane: usize,
+        ignore_trace_delays: bool,
+    ) -> Result<Self> {
+        if !primer_idle_cap_ms.is_finite() || primer_idle_cap_ms < 0.0 {
+            bail!("warmup primer idle cap must be finite and nonnegative");
+        }
+        let engine_block_size_u32 =
+            u32::try_from(engine_block_size).context("engine block size exceeds u32")?;
+        let preparation = AgenticPreparation::with_policy_and_options(
+            &prepared,
+            engine_block_size_u32,
+            include_replay_hashes,
+            policy,
+            primer_idle_cap_ms,
+            speedup,
+            warmup_requests_per_lane,
+            ignore_trace_delays,
+        )?;
+        let mut driver = Self::new_agentic_snapshots_with_options(
+            prepared,
+            engine_block_size,
+            include_replay_hashes,
+            speedup,
+            ignore_trace_delays,
         )?;
         driver.agentic_preparation = Some(preparation);
         Ok(driver)
@@ -1840,10 +1875,14 @@ impl WorkloadDriver {
             {
                 continue;
             }
-            let offset = (context.recorded_start_ms(source_index)
-                - snapshots[state.node_to_play[index]].t_star_ms)
-                .max(0.0)
-                / self.agentic_speedup;
+            let offset = if self.agentic_ignore_trace_delays {
+                0.0
+            } else {
+                (context.recorded_start_ms(source_index)
+                    - snapshots[state.node_to_play[index]].t_star_ms)
+                    .max(0.0)
+                    / self.agentic_speedup
+            };
             if *node == AgenticNodeState::Ready {
                 if let Some(first_by_play) = &mut first_by_play {
                     let first = &mut first_by_play[state.node_to_play[index]];
@@ -2136,12 +2175,29 @@ impl WorkloadDriver {
         include_replay_hashes: bool,
         speedup: f64,
     ) -> Result<Self> {
+        Self::new_agentic_snapshots_with_options(
+            prepared,
+            engine_block_size,
+            include_replay_hashes,
+            speedup,
+            false,
+        )
+    }
+
+    pub(crate) fn new_agentic_snapshots_with_options(
+        prepared: PreparedAgenticSnapshots,
+        engine_block_size: usize,
+        include_replay_hashes: bool,
+        speedup: f64,
+        ignore_trace_delays: bool,
+    ) -> Result<Self> {
         Self::snapshot_driver(
             prepared.context,
             prepared.plays,
             engine_block_size,
             include_replay_hashes,
             speedup,
+            ignore_trace_delays,
         )
     }
 
@@ -2154,6 +2210,7 @@ impl WorkloadDriver {
         engine_block_size: usize,
         include_replay_hashes: bool,
         speedup: f64,
+        ignore_trace_delays: bool,
     ) -> Result<Self> {
         if !speedup.is_finite() || speedup <= 0.0 {
             bail!("snapshot speedup must be finite and greater than zero");
@@ -2208,7 +2265,11 @@ impl WorkloadDriver {
                 if request.source_request_id != source.request_id {
                     bail!("snapshot evidence does not match its source play");
                 }
-                let not_before_ms = request.remaining_delay_ms / speedup;
+                let not_before_ms = if ignore_trace_delays {
+                    0.0
+                } else {
+                    request.remaining_delay_ms / speedup
+                };
                 if !not_before_ms.is_finite() {
                     bail!("snapshot speedup overflows replay timing");
                 }
@@ -2219,7 +2280,11 @@ impl WorkloadDriver {
                     };
                     let edge = AgenticDependentEdge {
                         target_node: index,
-                        delay_ms: dependency.delay_ms / speedup,
+                        delay_ms: if ignore_trace_delays {
+                            0.0
+                        } else {
+                            dependency.delay_ms / speedup
+                        },
                     };
                     if !edge.delay_ms.is_finite() {
                         bail!("snapshot speedup overflows replay timing");
@@ -2336,6 +2401,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: speedup,
+            agentic_ignore_trace_delays: ignore_trace_delays,
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -2694,6 +2760,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: 1.0,
+            agentic_ignore_trace_delays: false,
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -2820,6 +2887,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: 1.0,
+            agentic_ignore_trace_delays: false,
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -5972,6 +6040,48 @@ mod tests {
     }
 
     #[test]
+    fn profile_replacement_ignore_trace_delays_zeroes_clock_but_preserves_dependency_order() {
+        let mut child = profile_row("b-child", "b", 160.0);
+        child.dependencies = vec![dependency(
+            "b-root",
+            AgenticDependencyTrigger::Completion,
+            50.0,
+            AgenticDependencyRelation::Sequence,
+        )];
+        let rows = vec![
+            profile_row("a", "a", 0.0),
+            profile_row("b-root", "b", 100.0),
+            child,
+        ];
+        let prepared = profile_snapshots(rows, 1);
+        let initial = prepared.context().prepare_play_from_start(0, 0).unwrap();
+        let mut driver = WorkloadDriver::new_agentic_snapshots_with_options(
+            PreparedAgenticSnapshots::from_plays(vec![initial]).unwrap(),
+            64,
+            true,
+            1.0,
+            true,
+        )
+        .unwrap();
+        driver
+            .enable_agentic_profile(AgenticProfileOptions::default())
+            .unwrap();
+        let first = driver.pop_ready(0.0, 1).pop().unwrap();
+        assert_eq!(first.authored_request_id.as_deref(), Some("a"));
+        driver
+            .on_terminal(first.request_uuid, 1.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(1.0).unwrap();
+        let replacement = driver.pop_ready(1.0, 1).pop().unwrap();
+        assert_eq!(replacement.authored_request_id.as_deref(), Some("b-root"));
+        assert!(driver.pop_ready(1.0, 1).is_empty());
+        driver.on_complete(replacement.request_uuid, 2.0).unwrap();
+        assert!(driver.pop_ready(1.999, 1).is_empty());
+        let child = driver.pop_ready(2.0, 1).pop().unwrap();
+        assert_eq!(child.authored_request_id.as_deref(), Some("b-child"));
+    }
+
+    #[test]
     fn profile_idle_guards_shift_pending_timers_without_waiting_for_old_cleanup() {
         let mut delayed = profile_row("later", "tree", 50_000.0);
         delayed.dependencies = vec![dependency(
@@ -6666,6 +6776,15 @@ mod tests {
         assert_eq!(before.corpus_cursor, after.corpus_cursor);
         assert_eq!(before.plays_started, after.plays_started);
     }
+
+    #[test]
+    fn same_time_replacement_budget_reports_warmup_quota_overflow() {
+        let error = WorkloadDriver::same_time_replacement_budget(Some(usize::MAX), 1, 1)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "same-time replacement budget overflow");
+    }
+
     #[test]
     fn profile_zero_time_corpus_cycle_fails_instead_of_spinning() {
         let mut driver = profile_driver(

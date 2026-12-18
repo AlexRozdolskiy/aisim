@@ -3176,6 +3176,23 @@ impl VllmKvManager {
             .count()
     }
 
+    /// Read-only admission probe for waiting requests. Unlike
+    /// [`Self::get_waiting_lease_prefill_cost`], this does not cache a grouped
+    /// hit or state miss on the lease.
+    pub(crate) fn peek_waiting_lease_prefill_cost(
+        &self,
+        sequence: &RequestSequence,
+        lease: &BlockRequestLease,
+    ) -> PrefillCost {
+        if self.grouped_prefix.is_some() {
+            return self.grouped_prefill_cost(sequence, lease).0;
+        }
+        if let Some(cost) = self.repeated_state_miss(sequence, lease) {
+            return cost;
+        }
+        self.lookup_prefill_cost(sequence, lease).0
+    }
+
     /// [`Self::get_lease_prefill_cost`] of a waiting request, which repeats
     /// its lookup every pass and keeps a [`StateMiss`] between them.
     /// A grouped prefix cache keeps its hit on the lease instead (see

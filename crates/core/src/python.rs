@@ -258,6 +258,29 @@ struct ServingPath {
 
 const AGENTIC_MODEL_PROJECTION_POLICY: &str = "project_to_configured_target";
 
+fn validate_agentic_aic_timing_models(
+    traffic: &TrafficSpec,
+    roles: &[(&str, &ReplayRoleConfig)],
+) -> Result<()> {
+    let target = traffic
+        .execution_model
+        .as_deref()
+        .map(str::trim)
+        .context("agentic execution requires a configured target model")?;
+    for (name, role) in roles {
+        if let TimingModelConfig::External { provider, config } = &role.rank.timing_model
+            && provider == "aic"
+        {
+            let model = config.get("model").and_then(serde_json::Value::as_str);
+            ensure!(
+                model == Some(target),
+                "{name} AIC timing model {model:?} must match agentic execution model {target:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_public_agentic_engine(
     input: &ReplayRuntimeInput,
     spec: &ReplaySpec,
@@ -282,10 +305,12 @@ fn validate_public_agentic_engine(
             ("decode", engine.role(crate::replay::WorkerStage::Decode)),
         ],
     };
+    let aggregated = matches!(spec.topology, ReplayTopology::Aggregated { .. });
     for (_, role) in &roles {
         ensure!(
-            matches!(role.rank.backend, Backend::Vllm | Backend::Sglang),
-            "agentic replay supports only vLLM and SGLang backends"
+            matches!(role.rank.backend, Backend::Vllm | Backend::Sglang)
+                || (aggregated && role.rank.backend == Backend::Trtllm),
+            "agentic replay supports vLLM and SGLang backends, or aggregated TensorRT-LLM"
         );
     }
     // Once any role enables G2 these checks apply to every role, also one
@@ -4714,192 +4739,241 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
 
     let replay_result = (|| -> Result<_> {
         match spec.topology.clone() {
-        ReplayTopology::Aggregated { .. } => {
-            let mut role = aggregated_role(&engine_config);
-            let capacity_is_explicit = role
-                .num_gpu_blocks_is_explicit
-                .unwrap_or_else(|| role_capacity_is_explicit(&serialized_engine, None));
-            let (timing, provenance) = resolve_role_timing(
-                &mut role,
-                capacity_is_explicit,
-                ForwardPassWorkerType::Aggregated,
-                afd_prefill_input_bound,
-                capture_performance_diagnostics,
-                &mut coverage_sources,
-                &mut afd_memory,
-            )?;
-            if let Some(timing) = timing.as_ref() {
-                power_sources.push(TimingPowerSource::new(Arc::clone(timing), &role.rank)?);
-            }
-            prediction_provenance.insert("aggregated".into(), provenance.unwrap_or_else(|| timing_provenance(&role.rank.timing_model)));
-            engine_config.dp_size = role.dp_size;
-            engine_config.tensor_parallel_size = role.tensor_parallel_size;
-            engine_config.prefill_context_parallel_size = role.prefill_context_parallel_size;
-            engine_config.num_gpu_blocks_is_explicit = role.num_gpu_blocks_is_explicit;
-            engine_config.rank = role.rank;
-            spec.engine = serde_json::to_value(&engine_config)
-                .context("serializing materialized native engine descriptor")?;
-            let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
-            let mut options = TrafficBuildOptions::new(engine_config.rank.block_size);
-            if sized_by_kv && let ReplayTopology::Aggregated { workers } = &spec.topology {
-                options = options.with_kv_capacity(
-                    ReplayRoleConfig {
-                        dp_size: engine_config.dp_size,
-                        tensor_parallel_size: engine_config.tensor_parallel_size,
-                        prefill_context_parallel_size: engine_config.prefill_context_parallel_size,
-                        num_gpu_blocks_is_explicit: engine_config.num_gpu_blocks_is_explicit,
-                        rank: engine_config.rank.clone(),
-                    },
-                    workers.initial_workers,
-                );
-            }
-            let built_input = traffic
-                .map(|traffic| build_traffic(traffic, &options))
-                .transpose()?;
-            if sized_by_kv && let Some(built) = &built_input {
-                spec.max_in_flight = built.max_in_flight;
-            }
-            if let Some(built) = &built_input {
-                validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
-            }
-            let resolved_basis = built_input
-                .as_ref()
-                .and_then(|built| built.weka_nested_timestamp_basis);
-            let input = built_input.map(|built| built.input);
-            let mut factory = timing.map_or_else(
-                ReplayEngineFactory::new,
-                ReplayEngineFactory::with_timing_model,
-            );
-            if let Some(timing) = &encoder_timing {
-                factory = factory.with_encoder_timing(Arc::clone(timing));
-            }
-            run_with_input(spec, factory, input, capture_artifacts, determinism, serving_path, telemetry_sample_interval_ms)
-                .map(|(report, artifacts)| (report, artifacts, resolved_basis))
-        }
-        ReplayTopology::Disaggregated { .. } => {
-            let mut prefill = engine_config
-                .prefill
-                .clone()
-                .unwrap_or_else(|| aggregated_role(&engine_config));
-            let mut decode = engine_config
-                .decode
-                .clone()
-                .unwrap_or_else(|| aggregated_role(&engine_config));
-            // Determine the loaded kind before compiling either timing model:
-            // Dynamo inputs may contain ordinary or agentic requests. Retain
-            // the built input so this validation does not load the trace twice.
-            let trace_input = if traffic.as_ref().is_some_and(|traffic| {
-                traffic.source_type == "trace"
-                    && matches!(
-                        traffic.trace_format.as_deref(),
-                        Some("weka" | "agentic_mooncake" | "dynamo")
-                    )
-            }) {
-                let traffic = traffic.as_ref().expect("trace traffic was checked");
-                let built = build_traffic(traffic.clone(), &TrafficBuildOptions::new(prefill.rank.block_size))?;
-                if let ReplayRuntimeInput::Workload(driver) = &built.input
-                    && driver.is_agentic()
-                {
-                    let target = traffic.execution_model
-                        .as_deref()
-                        .map(str::trim)
-                        .context("agentic execution requires a configured target model")?;
-                    for (name, role) in [("prefill", &prefill), ("decode", &decode)] {
-                        if let TimingModelConfig::External { provider, config } =
-                            &role.rank.timing_model
-                            && provider == "aic"
-                        {
-                            let model = config.get("model").and_then(serde_json::Value::as_str);
-                            ensure!(
-                                model == Some(target),
-                                "{name} AIC timing model {model:?} must match agentic execution model {target:?}"
-                            );
-                        }
+            ReplayTopology::Aggregated { .. } => {
+                let mut role = aggregated_role(&engine_config);
+                let capacity_is_explicit = role
+                    .num_gpu_blocks_is_explicit
+                    .unwrap_or_else(|| role_capacity_is_explicit(&serialized_engine, None));
+                let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
+                let trace_input = if !sized_by_kv
+                    && traffic.as_ref().is_some_and(|traffic| {
+                        traffic.source_type == "trace"
+                            && matches!(
+                                traffic.trace_format.as_deref(),
+                                Some("weka" | "agentic_mooncake" | "dynamo")
+                            )
+                    }) {
+                    let traffic = traffic.as_ref().expect("trace traffic was checked");
+                    let built = build_traffic(
+                        traffic.clone(),
+                        &TrafficBuildOptions::new(role.rank.block_size),
+                    )?;
+                    if let ReplayRuntimeInput::Workload(driver) = &built.input
+                        && driver.is_agentic()
+                    {
+                        validate_agentic_aic_timing_models(traffic, &[("aggregated", &role)])?;
                     }
+                    Some(built)
+                } else {
+                    None
+                };
+                let (timing, provenance) = resolve_role_timing(
+                    &mut role,
+                    capacity_is_explicit,
+                    ForwardPassWorkerType::Aggregated,
+                    afd_prefill_input_bound,
+                    capture_performance_diagnostics,
+                    &mut coverage_sources,
+                    &mut afd_memory,
+                )?;
+                if let Some(timing) = timing.as_ref() {
+                    power_sources.push(TimingPowerSource::new(Arc::clone(timing), &role.rank)?);
                 }
-                Some(built)
-            } else {
-                None
-            };
-            let prefill_capacity_is_explicit = prefill
-                .num_gpu_blocks_is_explicit
-                .unwrap_or_else(|| role_capacity_is_explicit(&serialized_engine, Some("prefill")));
-            let decode_capacity_is_explicit = decode
-                .num_gpu_blocks_is_explicit
-                .unwrap_or_else(|| role_capacity_is_explicit(&serialized_engine, Some("decode")));
-            let (prefill_timing, prefill_provenance) = resolve_role_timing(
-                &mut prefill,
-                prefill_capacity_is_explicit,
-                ForwardPassWorkerType::Prefill,
-                afd_prefill_input_bound,
-                capture_performance_diagnostics,
-                &mut coverage_sources,
-                &mut afd_memory,
-            )?;
-            let (decode_timing, decode_provenance) = resolve_role_timing(
-                &mut decode,
-                decode_capacity_is_explicit,
-                ForwardPassWorkerType::Decode,
-                afd_prefill_input_bound,
-                capture_performance_diagnostics,
-                &mut coverage_sources,
-                &mut afd_memory,
-            )?;
-            if let Some(timing) = prefill_timing.as_ref() {
-                power_sources.push(TimingPowerSource::new(Arc::clone(timing), &prefill.rank)?);
-            }
-            if let Some(timing) = decode_timing.as_ref() {
-                power_sources.push(TimingPowerSource::new(Arc::clone(timing), &decode.rank)?);
-            }
-            prediction_provenance.insert("prefill".into(), prefill_provenance.unwrap_or_else(|| timing_provenance(&prefill.rank.timing_model)));
-            prediction_provenance.insert("decode".into(), decode_provenance.unwrap_or_else(|| timing_provenance(&decode.rank.timing_model)));
-            engine_config.prefill = Some(prefill);
-            engine_config.decode = Some(decode);
-            spec.engine = serde_json::to_value(&engine_config)
-                .context("serializing materialized native engine descriptor")?;
-            let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
-            let mut options = TrafficBuildOptions::new(
-                engine_config
-                    .prefill
-                    .as_ref()
-                    .expect("prefill role was materialized")
-                    .rank
-                    .block_size,
-            );
-            if sized_by_kv && let ReplayTopology::Disaggregated { decode, .. } = &spec.topology {
-                options = options.with_kv_capacity(
-                    engine_config
-                        .decode
-                        .clone()
-                        .expect("decode role was materialized"),
-                    decode.initial_workers,
+                prediction_provenance.insert(
+                    "aggregated".into(),
+                    provenance.unwrap_or_else(|| timing_provenance(&role.rank.timing_model)),
                 );
+                engine_config.dp_size = role.dp_size;
+                engine_config.tensor_parallel_size = role.tensor_parallel_size;
+                engine_config.prefill_context_parallel_size = role.prefill_context_parallel_size;
+                engine_config.num_gpu_blocks_is_explicit = role.num_gpu_blocks_is_explicit;
+                engine_config.rank = role.rank;
+                spec.engine = serde_json::to_value(&engine_config)
+                    .context("serializing materialized native engine descriptor")?;
+                let mut options = TrafficBuildOptions::new(engine_config.rank.block_size);
+                if sized_by_kv && let ReplayTopology::Aggregated { workers } = &spec.topology {
+                    options = options.with_kv_capacity(
+                        ReplayRoleConfig {
+                            dp_size: engine_config.dp_size,
+                            tensor_parallel_size: engine_config.tensor_parallel_size,
+                            prefill_context_parallel_size: engine_config
+                                .prefill_context_parallel_size,
+                            num_gpu_blocks_is_explicit: engine_config.num_gpu_blocks_is_explicit,
+                            rank: engine_config.rank.clone(),
+                        },
+                        workers.initial_workers,
+                    );
+                }
+                let built_input = match trace_input {
+                    Some(built) => Some(built),
+                    None => traffic
+                        .map(|traffic| build_traffic(traffic, &options))
+                        .transpose()?,
+                };
+                if sized_by_kv && let Some(built) = &built_input {
+                    spec.max_in_flight = built.max_in_flight;
+                }
+                if let Some(built) = &built_input {
+                    validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
+                }
+                let resolved_basis = built_input
+                    .as_ref()
+                    .and_then(|built| built.weka_nested_timestamp_basis);
+                let input = built_input.map(|built| built.input);
+                let mut factory = timing.map_or_else(
+                    ReplayEngineFactory::new,
+                    ReplayEngineFactory::with_timing_model,
+                );
+                if let Some(timing) = &encoder_timing {
+                    factory = factory.with_encoder_timing(Arc::clone(timing));
+                }
+                run_with_input(
+                    spec,
+                    factory,
+                    input,
+                    capture_artifacts,
+                    determinism,
+                    serving_path,
+                    telemetry_sample_interval_ms,
+                )
+                .map(|(report, artifacts)| (report, artifacts, resolved_basis))
             }
-            let built_input = match trace_input {
-                // A KV-sized load is resolved by the build below.
-                Some(built) if !sized_by_kv => Some(built),
-                _ => traffic
-                    .map(|traffic| build_traffic(traffic, &options))
-                    .transpose()?,
-            };
-            if sized_by_kv && let Some(built) = &built_input {
-                spec.max_in_flight = built.max_in_flight;
+            ReplayTopology::Disaggregated { .. } => {
+                let mut prefill = engine_config
+                    .prefill
+                    .clone()
+                    .unwrap_or_else(|| aggregated_role(&engine_config));
+                let mut decode = engine_config
+                    .decode
+                    .clone()
+                    .unwrap_or_else(|| aggregated_role(&engine_config));
+                // Determine the loaded kind before compiling either timing model:
+                // Dynamo inputs may contain ordinary or agentic requests. Retain
+                // the built input so this validation does not load the trace twice.
+                let trace_input = if traffic.as_ref().is_some_and(|traffic| {
+                    traffic.source_type == "trace"
+                        && matches!(
+                            traffic.trace_format.as_deref(),
+                            Some("weka" | "agentic_mooncake" | "dynamo")
+                        )
+                }) {
+                    let traffic = traffic.as_ref().expect("trace traffic was checked");
+                    let built = build_traffic(
+                        traffic.clone(),
+                        &TrafficBuildOptions::new(prefill.rank.block_size),
+                    )?;
+                    if let ReplayRuntimeInput::Workload(driver) = &built.input
+                        && driver.is_agentic()
+                    {
+                        validate_agentic_aic_timing_models(
+                            traffic,
+                            &[("prefill", &prefill), ("decode", &decode)],
+                        )?;
+                    }
+                    Some(built)
+                } else {
+                    None
+                };
+                let prefill_capacity_is_explicit =
+                    prefill.num_gpu_blocks_is_explicit.unwrap_or_else(|| {
+                        role_capacity_is_explicit(&serialized_engine, Some("prefill"))
+                    });
+                let decode_capacity_is_explicit =
+                    decode.num_gpu_blocks_is_explicit.unwrap_or_else(|| {
+                        role_capacity_is_explicit(&serialized_engine, Some("decode"))
+                    });
+                let (prefill_timing, prefill_provenance) = resolve_role_timing(
+                    &mut prefill,
+                    prefill_capacity_is_explicit,
+                    ForwardPassWorkerType::Prefill,
+                    afd_prefill_input_bound,
+                    capture_performance_diagnostics,
+                    &mut coverage_sources,
+                    &mut afd_memory,
+                )?;
+                let (decode_timing, decode_provenance) = resolve_role_timing(
+                    &mut decode,
+                    decode_capacity_is_explicit,
+                    ForwardPassWorkerType::Decode,
+                    afd_prefill_input_bound,
+                    capture_performance_diagnostics,
+                    &mut coverage_sources,
+                    &mut afd_memory,
+                )?;
+                if let Some(timing) = prefill_timing.as_ref() {
+                    power_sources.push(TimingPowerSource::new(Arc::clone(timing), &prefill.rank)?);
+                }
+                if let Some(timing) = decode_timing.as_ref() {
+                    power_sources.push(TimingPowerSource::new(Arc::clone(timing), &decode.rank)?);
+                }
+                prediction_provenance.insert(
+                    "prefill".into(),
+                    prefill_provenance
+                        .unwrap_or_else(|| timing_provenance(&prefill.rank.timing_model)),
+                );
+                prediction_provenance.insert(
+                    "decode".into(),
+                    decode_provenance
+                        .unwrap_or_else(|| timing_provenance(&decode.rank.timing_model)),
+                );
+                engine_config.prefill = Some(prefill);
+                engine_config.decode = Some(decode);
+                spec.engine = serde_json::to_value(&engine_config)
+                    .context("serializing materialized native engine descriptor")?;
+                let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
+                let mut options = TrafficBuildOptions::new(
+                    engine_config
+                        .prefill
+                        .as_ref()
+                        .expect("prefill role was materialized")
+                        .rank
+                        .block_size,
+                );
+                if sized_by_kv && let ReplayTopology::Disaggregated { decode, .. } = &spec.topology
+                {
+                    options = options.with_kv_capacity(
+                        engine_config
+                            .decode
+                            .clone()
+                            .expect("decode role was materialized"),
+                        decode.initial_workers,
+                    );
+                }
+                let built_input = match trace_input {
+                    // A KV-sized load is resolved by the build below.
+                    Some(built) if !sized_by_kv => Some(built),
+                    _ => traffic
+                        .map(|traffic| build_traffic(traffic, &options))
+                        .transpose()?,
+                };
+                if sized_by_kv && let Some(built) = &built_input {
+                    spec.max_in_flight = built.max_in_flight;
+                }
+                if let Some(built) = &built_input {
+                    validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
+                }
+                let resolved_basis = built_input
+                    .as_ref()
+                    .and_then(|built| built.weka_nested_timestamp_basis);
+                let input = built_input.map(|built| built.input);
+                let mut factory = ReplayEngineFactory::with_optional_role_timing_models(
+                    prefill_timing,
+                    decode_timing,
+                );
+                if let Some(timing) = &encoder_timing {
+                    factory = factory.with_encoder_timing(Arc::clone(timing));
+                }
+                run_with_input(
+                    spec,
+                    factory,
+                    input,
+                    capture_artifacts,
+                    determinism,
+                    serving_path,
+                    telemetry_sample_interval_ms,
+                )
+                .map(|(report, artifacts)| (report, artifacts, resolved_basis))
             }
-            if let Some(built) = &built_input {
-                validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
-            }
-            let resolved_basis = built_input
-                .as_ref()
-                .and_then(|built| built.weka_nested_timestamp_basis);
-            let input = built_input.map(|built| built.input);
-            let mut factory =
-                ReplayEngineFactory::with_optional_role_timing_models(prefill_timing, decode_timing);
-            if let Some(timing) = &encoder_timing {
-                factory = factory.with_encoder_timing(Arc::clone(timing));
-            }
-            run_with_input(spec, factory, input, capture_artifacts, determinism, serving_path, telemetry_sample_interval_ms)
-            .map(|(report, artifacts)| (report, artifacts, resolved_basis))
-        }
         }
         .map_err(Into::into)
     })()
@@ -5508,6 +5582,84 @@ mod tests {
     };
 
     use super::*;
+
+    fn agentic_runtime_input() -> ReplayRuntimeInput {
+        use crate::replay::loadgen::{
+            AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope,
+            AgenticMooncakeHeader, AgenticMooncakeRow, AgenticTrace, WorkloadDriver,
+        };
+
+        let trace = AgenticTrace::from_agentic_mooncake_rows(
+            AgenticMooncakeHeader {
+                schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+                version: AGENTIC_MOONCAKE_VERSION,
+                block_size: 4,
+                hash_id_scope: AgenticHashIdScope::Local,
+                source: crate::replay::loadgen::AgenticSourceProvenance {
+                    format: "test".into(),
+                    digest: "agentic-validation".into(),
+                },
+            },
+            vec![AgenticMooncakeRow {
+                request_id: "root".into(),
+                play_id: "play".into(),
+                session_id: "session".into(),
+                model: "model".into(),
+                input_length: Some(4),
+                output_length: Some(1),
+                hash_ids: Some(vec![1]),
+                not_before_ms: 0.0,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        ReplayRuntimeInput::Workload(
+            WorkloadDriver::new_agentic_trace_with_lanes(trace, 4, 1).unwrap(),
+        )
+    }
+
+    fn agentic_validation_spec(topology: ReplayTopology) -> ReplaySpec {
+        ReplaySpec {
+            version: 1,
+            topology,
+            engine: serde_json::Value::Null,
+            adapters: ReplayAdapters {
+                placement: ProviderSpec::round_robin(),
+                scaling: ProviderSpec::no_scaling(),
+            },
+            max_sim_time_ms: None,
+            max_in_flight: None,
+            record_per_request: true,
+            sla: Default::default(),
+            encoder: None,
+            requests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_public_agentic_engine_accepts_only_aggregated_trtllm() {
+        let input = agentic_runtime_input();
+        let mut engine = ReplayEngineConfig::default();
+        engine.rank.backend = Backend::Trtllm;
+
+        let aggregated = agentic_validation_spec(ReplayTopology::aggregated(1));
+        validate_public_agentic_engine(&input, &aggregated, &engine).unwrap();
+
+        let disaggregated = agentic_validation_spec(ReplayTopology::Disaggregated {
+            prefill: WorkerPoolSpec::default(),
+            decode: WorkerPoolSpec::default(),
+            handoff_latency_ms: 0.0,
+        });
+        let error = validate_public_agentic_engine(&input, &disaggregated, &engine)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "agentic replay supports vLLM and SGLang backends, or aggregated TensorRT-LLM"
+            ),
+            "{error}"
+        );
+    }
 
     #[test]
     fn timing_provenance_reports_the_database_mode_only_for_database_estimators() {
@@ -6577,8 +6729,24 @@ mod tests {
                 // No lane flag: Dynamo agentic detection must follow loaded content.
                 let result = execute_json(&payload.to_string(), false);
                 if agentic {
-                    let error = format!("{:#}", result.unwrap_err());
-                    assert!(error.contains(message), "{format}: {error}");
+                    let report: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+                    assert_eq!(report["completed_requests"], 1);
+                    assert_eq!(report["agentic_qualification"], "functional_only");
+
+                    let mut mismatched = payload.clone();
+                    mismatched["spec"]["engine"]["rank"]["timing_model"] = serde_json::json!({
+                        "type": "external", "provider": "aic",
+                        "config": {"model": "different-model", "backend": "trtllm", "system": "test-system", "tp": 1}
+                    });
+                    let error = format!(
+                        "{:#}",
+                        execute_json(&mismatched.to_string(), false).unwrap_err()
+                    );
+                    assert!(
+                        error.contains("must match agentic execution model"),
+                        "{format}: {error}"
+                    );
+
                     // Public P/D must validate both roles, including a decode
                     // role whose invalid configuration is absent from prefill.
                     for invalid_role in ["prefill", "decode"] {

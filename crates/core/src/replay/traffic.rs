@@ -9,11 +9,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 use super::loadgen::{
-    AgenticProfileOptions, AgenticSnapshotOptions, AgenticWarmupPolicy, ArrivalSpec, DelaySpec,
-    DynamoRequestTrace, LengthSpec, SyntheticImages, SyntheticTraceSpec, Trace,
-    ValidatedAgenticGraph, WekaChatTemplate, WekaClient, WekaImportOptions,
-    WekaNestedTimestampBasis, WekaResolvedTimestampBasis, WorkloadDriver, load_agentic_mooncake,
-    load_weka_agentic_graph_cached,
+    AGENTIC_WARMUP_REQUESTS_PER_LANE, AgenticProfileOptions, AgenticSnapshotOptions,
+    AgenticWarmupPolicy, ArrivalSpec, DelaySpec, DynamoRequestTrace, LengthSpec, SyntheticImages,
+    SyntheticTraceSpec, Trace, ValidatedAgenticGraph, WekaChatTemplate, WekaClient,
+    WekaImportOptions, WekaNestedTimestampBasis, WekaResolvedTimestampBasis, WorkloadDriver,
+    load_agentic_mooncake, load_weka_agentic_graph_cached,
 };
 use super::{ReplayRoleConfig, ReplayRuntimeInput};
 
@@ -59,7 +59,11 @@ pub struct TrafficSpec {
     #[serde(default)]
     pub(crate) agentic_warmup: bool,
     #[serde(default)]
+    pub(crate) agentic_warmup_requests_per_lane: Option<usize>,
+    #[serde(default)]
     pub(crate) agentic_warmup_policy: AgenticWarmupPolicy,
+    #[serde(default)]
+    pub(crate) ignore_trace_delays: bool,
     #[serde(default)]
     pub(crate) agentic_profile: Option<AgenticProfileOptions>,
     #[serde(default)]
@@ -452,8 +456,11 @@ fn build_agentic_driver(
             .context("agentic_snapshot requires positive agentic_lanes")?;
         // Sample recorded time before applying speedup to remaining timers.
         let prepared = graph.into_prepared_snapshots(lanes, options.clone())?;
+        let warmup_requests_per_lane = traffic
+            .agentic_warmup_requests_per_lane
+            .unwrap_or(AGENTIC_WARMUP_REQUESTS_PER_LANE);
         let mut driver = if traffic.agentic_warmup {
-            WorkloadDriver::new_agentic_warmup_with_policy(
+            WorkloadDriver::new_agentic_warmup_with_options(
                 prepared,
                 engine_block_size,
                 replay_hashes,
@@ -463,13 +470,16 @@ fn build_agentic_driver(
                     .agentic_profile
                     .as_ref()
                     .map_or(10_000.0, |profile| profile.global_idle_cap_seconds * 1000.0),
+                warmup_requests_per_lane,
+                traffic.ignore_trace_delays,
             )
         } else {
-            WorkloadDriver::new_agentic_snapshots(
+            WorkloadDriver::new_agentic_snapshots_with_options(
                 prepared,
                 engine_block_size,
                 replay_hashes,
                 speedup,
+                traffic.ignore_trace_delays,
             )
         }?;
         if let Some(profile) = &traffic.agentic_profile {
@@ -483,8 +493,14 @@ fn build_agentic_driver(
             }
             lanes => lanes,
         };
+        let graph = graph.normalize_starts();
+        let graph = if traffic.ignore_trace_delays {
+            graph.ignore_delays()?
+        } else {
+            graph.speed_up_timing(speedup)?
+        };
         WorkloadDriver::new_agentic_trace_with_options(
-            graph.normalize_starts().speed_up_timing(speedup)?,
+            graph,
             engine_block_size,
             replay_hashes,
             lanes,
@@ -528,6 +544,41 @@ fn build_workload(traffic: TrafficSpec, options: &TrafficBuildOptions) -> Result
         traffic.agentic_warmup_policy != AgenticWarmupPolicy::PrimersOnly || traffic.agentic_warmup,
         "primers_only requires agentic_warmup"
     );
+    if let Some(count) = traffic.agentic_warmup_requests_per_lane {
+        ensure!(
+            count > 0,
+            "agentic_warmup_requests_per_lane must be greater than 0"
+        );
+        ensure!(
+            traffic.agentic_warmup,
+            "agentic_warmup_requests_per_lane requires agentic_warmup"
+        );
+        ensure!(
+            traffic.agentic_warmup_policy != AgenticWarmupPolicy::PrimersOnly,
+            "agentic_warmup_requests_per_lane cannot be combined with primers_only"
+        );
+    }
+    if traffic.ignore_trace_delays {
+        ensure!(
+            !traffic
+                .arrival_speedup_ratio
+                .is_some_and(|ratio| ratio != 1.0),
+            "ignore_trace_delays cannot be combined with arrival_speedup_ratio"
+        );
+        ensure!(
+            traffic.source_type == "trace"
+                && traffic.load_type.as_deref() == Some("trace_timestamps")
+                && traffic.replay_concurrency.is_none(),
+            "ignore_trace_delays requires agentic trace input"
+        );
+        ensure!(
+            matches!(
+                traffic.trace_format.as_deref(),
+                Some("weka" | "agentic_mooncake" | "dynamo")
+            ),
+            "ignore_trace_delays requires agentic trace input"
+        );
+    }
     if let Some(profile) = &traffic.agentic_profile {
         profile.validate()?;
         ensure!(
@@ -682,6 +733,10 @@ fn build_workload(traffic: TrafficSpec, options: &TrafficBuildOptions) -> Result
                     ensure!(
                         traffic.agentic_lanes.is_none(),
                         "agentic_lanes requires an agentic Dynamo trace"
+                    );
+                    ensure!(
+                        !traffic.ignore_trace_delays,
+                        "ignore_trace_delays requires agentic trace input"
                     );
                     let trace = trace.normalize_session_starts()?.speed_up_timing(speedup)?;
                     trace_driver(
@@ -973,6 +1028,137 @@ mod tests {
                     .contains("agentic_snapshot requires")
             );
         }
+    }
+
+    #[test]
+    fn warmup_requests_per_lane_validate_and_reach_the_agentic_driver() {
+        let base = serde_json::json!({
+            "source_type": "trace", "load_type": "trace_timestamps",
+            "trace_path": "unused", "trace_format": "weka", "agentic_lanes": 1,
+        });
+        assert_eq!(
+            serde_json::from_value::<TrafficSpec>(base.clone())
+                .unwrap()
+                .agentic_warmup_requests_per_lane,
+            None
+        );
+        for (count, warmup, policy, message) in [
+            (
+                serde_json::json!(0),
+                serde_json::json!(true),
+                "repeated_prefixes",
+                "agentic_warmup_requests_per_lane must be greater than 0",
+            ),
+            (
+                serde_json::json!(1),
+                serde_json::json!(false),
+                "repeated_prefixes",
+                "agentic_warmup_requests_per_lane requires agentic_warmup",
+            ),
+            (
+                serde_json::json!(1),
+                serde_json::json!(true),
+                "primers_only",
+                "agentic_warmup_requests_per_lane cannot be combined with primers_only",
+            ),
+        ] {
+            let mut traffic = base.clone();
+            traffic["agentic_warmup_requests_per_lane"] = count;
+            traffic["agentic_warmup"] = warmup;
+            traffic["agentic_warmup_policy"] = policy.into();
+            traffic["agentic_snapshot"] = serde_json::json!({"seed": 0});
+            let traffic = serde_json::from_value::<TrafficSpec>(traffic).unwrap();
+            assert!(
+                build_traffic(traffic, &TrafficBuildOptions::new(64))
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(message)
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = agentic_traffic(&write_trace(&dir, &AGENTIC_PLAY));
+        spec["agentic_lanes"] = 1.into();
+        spec["agentic_snapshot"] = serde_json::json!({"seed": 0});
+        spec["agentic_warmup"] = true.into();
+        spec["agentic_warmup_requests_per_lane"] = 3.into();
+        let traffic = serde_json::from_value::<TrafficSpec>(spec.clone()).unwrap();
+        let ReplayRuntimeInput::Workload(driver) =
+            build_traffic(traffic, &TrafficBuildOptions::new(4))
+                .unwrap()
+                .input
+        else {
+            panic!("traffic builds a workload driver");
+        };
+        let lane = driver.agentic_phase_evidence().unwrap().lanes[0].clone();
+        assert_eq!(lane.warmup_expected, 3);
+    }
+
+    #[test]
+    fn ignore_trace_delays_zeroes_agentic_clock_but_preserves_dependency_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = write_trace(
+            &dir,
+            &[
+                r#"{"schema":"dynamo.agentic_mooncake","version":2,"block_size":4,"hash_id_scope":"local","source":{"format":"test","digest":"v1"}}"#,
+                r#"{"request_id":"root","play_id":"play","session_id":"root","model":"m","input_length":4,"output_length":2,"hash_ids":[301],"not_before_ms":100,"dependencies":[]}"#,
+                r#"{"request_id":"next","play_id":"play","session_id":"root","model":"m","input_length":4,"output_length":2,"hash_ids":[302],"not_before_ms":150,"dependencies":[{"request_id":"root","trigger":"completion","delay_ms":25,"relation":"sequence"}]}"#,
+            ],
+        );
+        let mut spec = agentic_traffic(&trace);
+        spec["ignore_trace_delays"] = true.into();
+        let traffic = serde_json::from_value::<TrafficSpec>(spec.clone()).unwrap();
+        let ReplayRuntimeInput::Workload(mut driver) =
+            build_traffic(traffic, &TrafficBuildOptions::new(4))
+                .unwrap()
+                .input
+        else {
+            panic!("traffic builds a workload driver");
+        };
+        assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+        let root = driver.pop_ready(0.0, usize::MAX);
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].authored_request_id.as_deref(), Some("root"));
+        assert!(driver.next_ready_time_ms().is_none());
+        driver.on_complete(root[0].request_uuid, 0.0).unwrap();
+        assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+        let next = driver.pop_ready(0.0, usize::MAX);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].authored_request_id.as_deref(), Some("next"));
+
+        spec["arrival_speedup_ratio"] = 2.0.into();
+        assert!(
+            replay_error(spec)
+                .contains("ignore_trace_delays cannot be combined with arrival_speedup_ratio")
+        );
+    }
+
+    #[test]
+    fn ignore_trace_delays_rejects_non_agentic_and_standard_dynamo_traces() {
+        let mut spec = serde_json::json!({
+            "source_type": "trace", "load_type": "trace_timestamps",
+            "trace_path": "unused", "trace_format": "mooncake", "ignore_trace_delays": true,
+        });
+        assert!(
+            replay_error(spec.clone()).contains("ignore_trace_delays requires agentic trace input")
+        );
+
+        spec["trace_format"] = "dynamo".into();
+        spec["replay_concurrency"] = 1.into();
+        assert!(
+            replay_error(spec.clone()).contains("ignore_trace_delays requires agentic trace input")
+        );
+        spec.as_object_mut().unwrap().remove("replay_concurrency");
+        let dir = tempfile::tempdir().unwrap();
+        let trace = write_trace(
+            &dir,
+            &[
+                r#"{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":110,"request":{"request_id":"a","output_tokens":2,"request_received_ms":100,"total_time_ms":10,"replay":{"trace_block_size":4,"input_length":4,"input_sequence_hashes":[11]}}}"#,
+            ],
+        );
+        spec["trace_path"] = trace.into();
+        assert!(replay_error(spec).contains("ignore_trace_delays requires agentic trace input"));
     }
 
     #[derive(Debug, Clone, PartialEq)]

@@ -1228,6 +1228,8 @@ def _worker_engine_args(
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:
         payload["launch"] = worker.scheduler.launch.model_dump(mode="json")
+    if worker.scheduler.attention_dp_balance is not None:
+        payload["attention_dp_balance"] = worker.scheduler.attention_dp_balance.model_dump(mode="json")
     if engine.speculation is not None:
         payload["speculation"] = engine.speculation.model_dump(mode="json")
     if engine.backend_version is not None:
@@ -1666,10 +1668,14 @@ def _traffic(
                 workload["agentic_snapshot"] = load.agentic_snapshot.model_dump(mode="json")
             if load.agentic_warmup:
                 workload["agentic_warmup"] = True
+            if load.agentic_warmup_requests_per_lane is not None:
+                workload["agentic_warmup_requests_per_lane"] = load.agentic_warmup_requests_per_lane
             if load.agentic_warmup_policy != "repeated_prefixes":
                 workload["agentic_warmup_policy"] = load.agentic_warmup_policy
             if load.agentic_profile is not None:
                 workload["agentic_profile"] = load.agentic_profile.model_dump(mode="json")
+            if load.ignore_trace_delays:
+                workload["ignore_trace_delays"] = True
         if stop is not None and stop.max_virtual_time_seconds is not None:
             workload["max_sim_time_ms"] = 1_000.0 * stop.max_virtual_time_seconds
         return workload, None

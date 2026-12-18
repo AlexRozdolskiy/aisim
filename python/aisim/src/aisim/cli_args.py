@@ -82,7 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.choices["predict"].epilog = (
         "AgentX replay: use weka, agentic_mooncake, or agentic Dynamo traces with "
         "trace_timestamps and positive agentic_lanes. The engine stack supports "
-        "aggregated and P/D vLLM/SGLang with HBM-only KV cache, plus vLLM G2 on static workers "
+        "aggregated and P/D vLLM/SGLang, or aggregated TensorRT-LLM, with HBM-only KV cache, "
+        "plus vLLM G2 on static workers "
         "of any count and attention DP. G2 supports canonical MTP with prefix caching; "
         "other G2 speculation is unsupported. "
         "HBM-only AgentX supports speculative decoding with explicit acceptance assumptions. "
