@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from the vLLM NIXL TP shard and block pairing rules at 5a6706eb7264f6906bc32e39863abf7625d59605.
+// Adapts vLLM NIXL shard and block-ratio rules at 5a6706eb7264f6906bc32e39863abf7625d59605.
 // https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/utils.py
+// https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+// https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/validation.py
 // See THIRD_PARTY_NOTICES.md.
 
 use anyhow::{Context, ensure};

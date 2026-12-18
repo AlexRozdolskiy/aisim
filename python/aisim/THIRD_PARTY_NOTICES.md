@@ -1078,15 +1078,6 @@ and their regressions in `tests/test_fpm_grouped_workflow.py` also adapt
 by several transfer groups cannot be split into per-layer receive regions.
 These Rust checks and Python tests are modified adaptations.
 
-`crates/core/src/replay/cross_tp.rs` adapts shard and block-ratio rules from
-the following vLLM files at `5a6706eb7264f6906bc32e39863abf7625d59605`.
-The source is copyright contributors to the vLLM project and licensed under
-Apache-2.0. The Rust replay model modifies these rules to price link work.
-
-- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/utils.py
-- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
-- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/validation.py
-
 - https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
 - https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
 - https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
@@ -1161,6 +1152,15 @@ decoding, no HiSparse, no bounded replay window and no `all` Mamba cache mode.
 No upstream method body is copied. The identified upstream revisions have no
 root NOTICE file. The repository's Apache-2.0 LICENSE supplies the license
 text, and no upstream source file is vendored.
+
+`crates/core/src/replay/cross_tp.rs` adapts shard and block-ratio rules from
+the following vLLM files at `5a6706eb7264f6906bc32e39863abf7625d59605`.
+The source is copyright contributors to the vLLM project and licensed under
+Apache-2.0. The Rust replay model modifies these rules to price link work.
+
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/utils.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/validation.py
 
 The Rust pool checks in `crates/core/src/perfmodel/fpm/nixl/roster.rs` adapt the scheduler group and hash block rules in [`vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_utils.py) and the kernel block mapping in [`vllm/v1/worker/utils.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/worker/utils.py). Both files are copyright the contributors to the vLLM project and use Apache-2.0.
 
