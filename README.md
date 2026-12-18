@@ -168,13 +168,14 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 ### With Dynamo
 
 In a fresh Linux environment with Python 3.12, install the published AISim
-and Dynamo wheels together so pip can select compatible releases. This example
+and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
+is the first release that provides the integration for stable AISim wheels. This example
 includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash
 python3 -m pip install --extra-index-url https://pypi.nvidia.com \
-  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' ai-dynamo
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' 'ai-dynamo>=1.7.1'
 python3 -m pip check
 aisim predict --help
 ```
