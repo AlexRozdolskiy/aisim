@@ -39,12 +39,21 @@ impl CrossTpTransfer {
             source.same_group_layers(destination),
             "grouped cross-TP requires matching cache group layer memberships"
         );
-        Self::new(
+        let plan = Self::new(
             prefill,
             decode,
             source.push() || destination.push(),
             destination.contiguous_gpu_blocks(),
-        )
+        )?;
+        if plan.prefill_token_block_bytes > 0 {
+            let (narrow, wide) = if plan.prefill_tp < plan.decode_tp {
+                (source, destination)
+            } else {
+                (destination, source)
+            };
+            narrow.check_cross_tp_heads(wide, plan.token_shards)?;
+        }
+        Ok(plan)
     }
 
     pub(super) fn new(

@@ -1542,6 +1542,20 @@ impl NixlIdentity {
             .is_none_or(|first| plans.all(|plan| plan == first))
     }
 
+    /// Validate the plan against corresponding ordinary attention layers recorded on both roles.
+    pub(crate) fn check_cross_tp_heads(&self, wide: &Self, shards: u32) -> Result<(), AicError> {
+        for (layer, heads) in &self.metadata.layer_heads {
+            if let Some(peer) = wide.metadata.layer_heads.get(layer)
+                && let Some(field) = heads.shard_mismatch(peer, shards)
+            {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP attention layer {layer} has incompatible {field} for {shards} shards per narrow rank"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn push(&self) -> bool {
         self.metadata.transfer_mode == Some(TransferMode::Push)
             || self
@@ -6903,6 +6917,77 @@ mod tests {
             compact.architecture = Some("CustomModel".into());
             assert!(compact.mismatch(&measured).is_none());
         }
+    }
+
+    #[test]
+    fn cross_tp_transfer_checks_recorded_attention_head_geometry() {
+        use crate::perfmodel::FpmCacheGroup;
+        use crate::replay::CrossTpTransfer;
+
+        let observed = |count, width, content| NixlIdentity {
+            metadata: TransferMetadata {
+                layer_heads: BTreeMap::from([(
+                    "a".to_owned(),
+                    HeadGeometry {
+                        num_kv_heads: Some(count),
+                        head_size: Some(width),
+                        content_size: Some(content),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full", "kind": "attention", "num_layers": 1,
+                "block_size_tokens": 64, "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes,
+            }))
+            .unwrap()
+        };
+        let narrow = observed(4, 64, 64);
+        let narrow_group = [group(65_536)];
+        let wide_group = [group(32_768)];
+        let check = |wide: &NixlIdentity| {
+            CrossTpTransfer::for_observed((2, &narrow_group), (4, &wide_group), &narrow, wide)
+        };
+        assert!(check(&observed(2, 64, 64)).is_ok());
+        assert!(check(&NixlIdentity::default()).is_ok());
+        for (wide, field) in [
+            (observed(1, 128, 128), "head_size"),
+            (observed(2, 64, 128), "kv_cache_head_width"),
+            (observed(1, 64, 64), "num_kv_heads"),
+        ] {
+            assert!(check(&wide).unwrap_err().to_string().contains(field));
+            assert!(
+                CrossTpTransfer::for_observed((4, &wide_group), (2, &narrow_group), &wide, &narrow)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        let replicated = observed(1, 64, 64);
+        let replicated_group = [group(16_384)];
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &replicated_group),
+                (4, &replicated_group),
+                &replicated,
+                &replicated,
+            )
+            .is_ok()
+        );
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &wide_group),
+                (8, &replicated_group),
+                &observed(2, 64, 64),
+                &replicated,
+            )
+            .is_ok()
+        );
     }
 
     #[test]

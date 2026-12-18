@@ -116,6 +116,22 @@ impl HeadGeometry {
         })
     }
 
+    /// The narrow rank holds `shards` wide-rank slices with the same per-head widths.
+    pub(super) fn shard_mismatch(&self, wide: &Self, shards: u32) -> Option<&'static str> {
+        for (field, a, b) in [
+            ("head_size", self.head_size, wide.head_size),
+            ("kv_cache_head_width", self.content_size, wide.content_size),
+        ] {
+            if a.zip(b).is_some_and(|(a, b)| a != b) {
+                return Some(field);
+            }
+        }
+        self.num_kv_heads
+            .zip(wide.num_kv_heads)
+            .is_some_and(|(a, b)| u128::from(a) != u128::from(b) * u128::from(shards))
+            .then_some("num_kv_heads")
+    }
+
     pub(super) fn merge(&mut self, other: &Self) -> Result<(), AicError> {
         merge_observed(&mut self.num_kv_heads, other.num_kv_heads, "num_kv_heads")?;
         self.constrain_choices(other);

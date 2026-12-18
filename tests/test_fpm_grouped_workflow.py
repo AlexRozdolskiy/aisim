@@ -1027,6 +1027,40 @@ def test_predict_grouped_cross_tp_reports_rank_pair_model(grouped_case, tmp_path
     assert transfer["replicated_state_bytes"] == 64
 
 
+def test_grouped_cross_tp_rejects_equal_byte_ratios_with_different_head_sizes():
+    from aisim import _runtime
+
+    def role(phase, tp, heads, width):
+        # One FP16 key and value per head for every token in the block.
+        block_bytes = 4 * heads * width * 64
+        group = {
+            "name": "full",
+            "kind": "attention",
+            "num_layers": 1,
+            "block_size_tokens": 64,
+            "page_size_bytes": block_bytes,
+            "transfer_bytes_per_block": block_bytes,
+        }
+        spec = {
+            "kind": "attention",
+            "spec_type": "vllm.v1.kv_cache_interface.FullAttentionSpec",
+            "layer_names": ["a"],
+        }
+        worker = {
+            "schema_version": "aisimulate-runtime-observation/v1",
+            "kind": "worker",
+            "cache": {"groups": [spec]},
+            "raw_cache_config": {"groups": [{**spec, "num_kv_heads": heads, "head_size": width}]},
+        }
+        evidence = json.dumps({"artifacts": [{"evidence": worker}]})
+        return _runtime.GroupedPdObservation(phase, (evidence, None, "auto"), tp_size=tp, groups=json.dumps([group]))
+
+    prefill = role("prefill", 2, 4, 64)
+    assert prefill.requirement(role("decode", 4, 2, 64)) is None
+    requirement = prefill.requirement(role("decode", 4, 1, 128))
+    assert requirement is not None and "head_size" in requirement
+
+
 @pytest.mark.parametrize(
     "warm,context,state,needs_prefill",
     [
