@@ -20,6 +20,20 @@ from .config import archive_generator_overrides, delivery_environment_value, res
 from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
+_OFFLINE_CONTROL_NAMES = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+_OFFLINE_CONTROL_VALUES = {
+    "0": False,
+    "1": True,
+    "true": True,
+    "false": False,
+    "on": True,
+    "off": False,
+    "yes": True,
+    "no": False,
+}
+# The CUDA Programming Guide caps the JIT cache at 4 GiB.
+# https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-cache-maxsize
+_CUDA_CACHE_LIMIT_BYTES = 4 * 1024**3
 
 
 def private_values(overrides, *, verify=False, environment=None):
@@ -36,14 +50,30 @@ def private_values(overrides, *, verify=False, environment=None):
     }
 
 
-def _offline_flags(values):
+def _is_keyed_control(name, value):
+    if name == "VLLM_USE_FASTOKENS":
+        return value in {"0", "1"}
+    if name in _OFFLINE_CONTROL_NAMES:
+        return value.lower() in _OFFLINE_CONTROL_VALUES
+    if name == "CUDA_CACHE_MAXSIZE":
+        return re.fullmatch(r"[0-9]{1,10}", value) is not None and int(value) <= _CUDA_CACHE_LIMIT_BYTES
+    return False
+
+
+def _keyed_private_values(values):
+    """Use name-scoped masking only for recognized controls with a valid value."""
     if not isinstance(values, dict):
         return {}
-    return {
-        name: value
-        for name, value in values.items()
-        if name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
-    }
+    return {name: value for name, value in values.items() if value and _is_keyed_control(name, value)}
+
+
+def _matches_keyed_json_value(name, item, expected):
+    if name in _OFFLINE_CONTROL_NAMES:
+        if isinstance(item, str):
+            return item.lower() == expected.lower()
+        if isinstance(item, bool):
+            return item is _OFFLINE_CONTROL_VALUES[expected.lower()]
+    return item == expected or (type(item) in (bool, int, float) and str(item).lower() == expected.lower())
 
 
 def diagnostic_text_values(values):
@@ -95,46 +125,183 @@ def _ansi_c_interiors(value):
     return {"".join(octal), "".join(unicode_text)}
 
 
-def redact_ansi_c_words(text, values):
-    """Mask private substrings inside Bash's ANSI-C quotes without treating ordinary backslashes as escapes."""
+def _literal_redactions(text, forms, offset=0):
+    for form in forms:
+        for match in re.finditer(re.escape(form), text):
+            yield offset + match.start(), offset + match.end(), "<redacted>"
+
+
+def _apply_redactions(text, redactions):
+    chunks = []
+    cursor = 0
+    for start, end, replacement in sorted(redactions, key=lambda edit: (edit[0], -edit[1])):
+        if start >= cursor:
+            chunks.extend((text[cursor:start], replacement))
+        cursor = max(cursor, end)
+    chunks.append(text[cursor:])
+    return "".join(chunks)
+
+
+def _ansi_c_redactions(text, values):
     if "$'" not in text:
-        return text
+        return
     forms = {form for value in values if value for form in _ansi_c_interiors(value)}
-    if not forms:
-        return text
-    longest_first = sorted(forms, key=len, reverse=True)
+    if forms:
+        for match in re.finditer(r"\$'((?:\\.|[^'\\])*)('|\Z)", text, flags=re.DOTALL):
+            if match[1] in forms:
+                yield match.start(), match.end(), "<redacted>"
+            else:
+                yield from _literal_redactions(match[1], forms, offset=match.start(1))
 
-    def replace(match):
-        interior, closing_quote = match.groups()
-        if interior in forms:
-            return "<redacted>"
-        for form in longest_first:
-            interior = interior.replace(form, "<redacted>")
-        return "$'" + interior + closing_quote
 
-    return re.sub(r"\$'((?:\\.|[^'\\])*)('|\Z)", replace, text, flags=re.DOTALL)
+def redact_ansi_c_words(text, values):
+    """Preserve the ANSI-C masking interface used by runtime-probe diagnostics."""
+    return _apply_redactions(text, _ansi_c_redactions(text, values))
+
+
+def _literal_alternatives(forms):
+    return "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+
+
+def _keyed_redactions(text, name, value, *, json_value_quotes):
+    # Shell assignments, environment maps and flat {name, value} log entries.
+    key = re.escape(name)
+    # A JSON object inside a logged message can escape the field quotes.
+    field_quote = r"""(?:\\?["'])?"""
+    env_key = rf"(?<!\w){field_quote}{key}{field_quote}\s*[:=]\s*"
+    name_field = rf"(?<!\w){field_quote}name{field_quote}\s*:\s*{field_quote}{key}{field_quote}(?!\w)"
+    value_field = rf"(?<!\w){field_quote}value{field_quote}\s*:\s*"
+    field_separator = r"(?:\s*,\s*|[ \t]*\n[ \t]+)"
+    # Validated controls are ASCII tokens. Retained shell commands may quote them.
+    forms = {value, value.lower()}
+    delimiter = r"[\s,;}\])|&<>]"
+    color_escape = r"(?:\x1b|\\u001[bB])\[[0-9;:]*m"
+    # Shell commands embedded in JSON can end with multiple closing quotes.
+    closing = rf"""(?:\\?["']|{color_escape})*"""
+    # Match sentence punctuation without treating a decimal point as a delimiter.
+    sentence_end = rf"[.!?:]+(?={closing}(?:$|{delimiter}|\\[nrt]))"
+    end = rf"(?={closing}(?:$|{delimiter}|\\[nrt]|{sentence_end}))"
+    # A truncated record can end after the complete value but before its closing quote.
+    line_end = r"(?=[\r\n]|\Z)"
+    literal = _literal_alternatives(forms | {f"$'{form}'" for form in forms})
+    truncated = _literal_alternatives(f"$'{form}" for form in forms)
+    literal = rf"{literal}|(?:{truncated}){line_end}"
+    token = rf"""(?P<quote>\\?["']|)(?P<token>{literal})(?:(?P=quote){end}|{line_end})"""
+    patterns = (
+        rf"(?P<prefix>{env_key}|{name_field}{field_separator}{value_field}){token}",
+        rf"(?P<prefix>{value_field}){token}(?={field_separator}{name_field})",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            replacement = "<redacted>"
+            if not match["quote"] and (match_quote := re.search(r'(\\?")\s*:\s*$', match["prefix"])):
+                # Match the key's escaping when replacing an unquoted JSON scalar with a string.
+                quote = match_quote[1]
+                if quote in json_value_quotes:
+                    replacement = f"{quote}<redacted>{quote}"
+            yield match.start("token"), match.end("token"), replacement
+    # Bash xtrace can quote the entire assignment as one argument.
+    assignment = _literal_alternatives(forms)
+    pattern = rf"""(?<!\w)\$?(?P<quote>["']){key}=(?P<token>{assignment})(?:(?P=quote){end}|{line_end})"""
+    for match in re.finditer(pattern, text):
+        yield match.start("token"), match.end("token"), "<redacted>"
+
+
+_JSON_FIELD = re.compile(r'\s*"((?:[^"\\]|\\.)*)"\s*:\s*')
+_JSON_FIELD_END = re.compile(r"\s*([,}])")
+_JSON_RECORD_END = re.compile(r"[ \t]*(?:[\r\n]|\Z)")
+_ESCAPED_JSON_OBJECT = re.compile(r'\{(?=(?:[ \t]|\\[nrt])*\\")(?:[^"\\\x00-\x1f]|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt]))*')
+# A UTF-16 surrogate pair in a JSON string decodes to one Python character.
+_JSON_STRING_CHARACTER = re.compile(
+    r"\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.|[^\\]"
+)
+
+
+def _json_env_fields(text, position, decoder):
+    fields = {}
+    while match := _JSON_FIELD.match(text, position):
+        start = match.end()
+        try:
+            item, stop = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return fields
+        separator = _JSON_FIELD_END.match(text, stop)
+        if not separator and not _JSON_RECORD_END.match(text, stop):
+            # raw_decode can stop after a numeric prefix of an incomplete value.
+            return fields
+        if match[1] in {"name", "value"}:
+            fields[match[1]] = item, start, stop
+        if not separator or separator[1] == "}":
+            return fields
+        position = separator.end()
+    return fields
+
+
+def _json_env_redactions(text, keyed_values, *, quote_scalars, cut_escape=False):
+    """Match name and value fields within one JSON object, preserving the log text."""
+    if not keyed_values or '"name"' not in text or '"value"' not in text:
+        return
+    decoder = json.JSONDecoder()
+    for opening in re.finditer(r'\{\s*(?=")', text):
+        fields = _json_env_fields(text, opening.end(), decoder)
+        if fields.keys() != {"name", "value"}:
+            continue
+        name = fields["name"][0]
+        expected = keyed_values.get(name) if isinstance(name, str) else None
+        item, start, stop = fields["value"]
+        if expected is None or not _matches_keyed_json_value(name, item, expected):
+            continue
+        # An incomplete escape can extend a number but not a Boolean literal.
+        if cut_escape and stop == len(text) and type(item) in (int, float):
+            continue
+        if isinstance(item, str):
+            yield start + 1, stop - 1, "<redacted>"
+        else:
+            yield start, stop, '"<redacted>"' if quote_scalars else "<redacted>"
+
+
+def _escaped_json_env_redactions(text, keyed_values, *, quote_scalars):
+    if not keyed_values or r"\"name\"" not in text or r"\"value\"" not in text:
+        return
+    for match in _ESCAPED_JSON_OBJECT.finditer(text):
+        escaped = match[0]
+        try:
+            decoded = json.loads(f'"{escaped}"')
+        except ValueError:
+            continue
+        redactions = list(
+            _json_env_redactions(
+                decoded, keyed_values, quote_scalars=quote_scalars, cut_escape=text.startswith("\\", match.end())
+            )
+        )
+        if redactions:
+            # Keep the surrounding log text and its original escape sequences.
+            offsets = [char.start() for char in _JSON_STRING_CHARACTER.finditer(escaped)] + [len(escaped)]
+            offset = match.start()
+            for start, stop, replacement in redactions:
+                yield offset + offsets[start], offset + offsets[stop], json.dumps(replacement)[1:-1]
 
 
 def redact(text, values):
-    flags = _offline_flags(values)
+    keyed_values = _keyed_private_values(values)
     if isinstance(values, dict):
-        values = [value for name, value in values.items() if name not in flags]
+        values = [value for name, value in values.items() if name not in keyed_values]
     values = diagnostic_text_values(values)
-    text = redact_ansi_c_words(text, values)
-    forms = {form for value in values if value for form in diagnostic_value_forms(value)}
-    for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, "<redacted>")
-    for name, value in flags.items():
-        if name not in text:
-            continue
-        # Shell assignments, environment maps and flat {name, value} log entries.
-        env_key = rf"""(?<!\w)["']?{name}["']?\s*[:=]\s*"""
-        name_field = rf"""["']name["']\s*:\s*["']{name}["']"""
-        value_field = r"""["']value["']\s*:\s*"""
-        digit = rf"""(["']?){value}\2(?=$|[\s,;}}\])])"""
-        text = re.sub(rf"({env_key}|{name_field}\s*,\s*{value_field}){digit}", r"\1\2<redacted>\2", text)
-        text = re.sub(rf"({value_field}){digit}(?=\s*,\s*{name_field})", r"\1\2<redacted>\2", text)
-    return text
+    forms = {form for value in values for form in diagnostic_value_forms(value)}
+    # Do not insert a quote that can recreate a private value at a replacement boundary.
+    json_value_quotes = {quote for quote in ('"', r"\"") if not any(char in form for char in quote for form in forms)}
+    redactions = [
+        edit
+        for name, value in keyed_values.items()
+        if name in text
+        for edit in _keyed_redactions(text, name, value, json_value_quotes=json_value_quotes)
+    ]
+    redactions.extend(_json_env_redactions(text, keyed_values, quote_scalars='"' in json_value_quotes))
+    redactions.extend(_escaped_json_env_redactions(text, keyed_values, quote_scalars=r"\"" in json_value_quotes))
+    # Match both classes against the original text so neither can hide the other's match.
+    redactions.extend(_ansi_c_redactions(text, values))
+    redactions.extend(_literal_redactions(text, forms))
+    return _apply_redactions(text, redactions)
 
 
 def is_native_result(path: Path) -> bool:
@@ -226,7 +393,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=N
     """Sanitize retained text after exact transport verification, before archival."""
     if not values:
         return
-    flags = _offline_flags(values)
+    keyed_values = _keyed_private_values(values)
     for name in ("raw", "logs"):
         root = Path(directory) / name
         if not root.exists():
@@ -273,8 +440,9 @@ def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=N
                                     raise ValueError("private diagnostic key")
                                 result = {key: scrub(item, (*location, key)) for key, item in value.items()}
                                 for key, item in value.items():
-                                    flag = value.get("name") if key == "value" else key
-                                    if isinstance(flag, str) and flag in flags and item == flags[flag]:
+                                    env_name = value.get("name", key) if key == "value" else key
+                                    expected = keyed_values.get(env_name) if isinstance(env_name, str) else None
+                                    if expected is not None and _matches_keyed_json_value(env_name, item, expected):
                                         result[key] = "<redacted>"
                                 return result
                             return value
