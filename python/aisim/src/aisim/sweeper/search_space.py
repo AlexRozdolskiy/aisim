@@ -559,7 +559,8 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
         return False
     custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
     if role == "agg":
-        return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
+        ordinary = not custom or search_space.external_operation_config(role) is not None
+        return ordinary and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
     return any(
         other not in search_space.afd_roles
         and (
@@ -980,6 +981,19 @@ def _heterogeneous_disagg_configs(
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
     deferred_peer = any(_defer_capacity_to_ordinary_peer(search_space, role, backend) for role in ("prefill", "decode"))
+    # A fixed peer has no release requirement. When ordinary external
+    # timing already names the release, two unrelated catalog defaults
+    # must not rule it out before the estimator can be resolved.
+    if backend_version is None:
+        literals = {
+            version
+            for role in role_hardware
+            if (timing := search_space.external_operation_config(role)) is not None
+            and isinstance(version := timing.get("backend_version"), str)
+            and version not in {"", "current", "previous", "next", "unknown"}
+        }
+        if len(literals) == 1:
+            backend_version = next(iter(literals))
     # Shared roots resolve the version lazily in KV sizing, which fixed pools
     # can bypass entirely. Distinct roots still require a common version.
     if backend_version is None and (
@@ -1418,6 +1432,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)
+        float_ranges = dict(space.engine_float_ranges)
         allowed = {}
         for name, envelope, measured in settings:
             if name.endswith("_gpu_memory_utilization"):
@@ -1435,6 +1450,9 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
                 if not present:
                     mismatch = f"runtime memory requires the exact recorded {name}={envelope} in the search domain"
                     break
+                # A measured fraction constrains this topology to a single
+                # value. Do not let enumeration reuse the original upper bound.
+                float_ranges.pop(name, None)
                 updates[name] = envelope
                 allowed[name] = (envelope,)
                 continue
@@ -1460,7 +1478,13 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
             allowed[name] = options
         else:
             result.append(
-                (space.model_copy(update={**updates, "engine_integer_log_ranges": ranges}), topologies, allowed)
+                (
+                    space.model_copy(
+                        update={**updates, "engine_integer_log_ranges": ranges, "engine_float_ranges": float_ranges}
+                    ),
+                    topologies,
+                    allowed,
+                )
             )
     if not result:
         raise NoViableParallelConfig(mismatch)

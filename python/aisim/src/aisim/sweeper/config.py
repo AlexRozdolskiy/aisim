@@ -942,6 +942,22 @@ class SearchSpace(BaseModel):
             return self.decode_hardware_sku or self.hardware_sku
         raise ValueError(f"unknown engine role {role!r}")
 
+    def external_operation_config(self, role: str) -> dict[str, Any] | None:
+        """External AIC timing that still needs to select its own measurement source."""
+        from .state_snapshot import state_snapshot_reference
+
+        model = getattr(self, f"{role}_timing_model") or {}
+        config = model.get("config")
+        if (
+            model.get("type") == "external"
+            and model.get("provider") == "aic"
+            and isinstance(config, dict)
+            and state_snapshot_reference(config) is None
+            and config.get("estimation_mode") in (None, "op_level", "best_available")
+        ):
+            return config
+        return None
+
     def systems_paths_for(self, role: str) -> list[str] | None:
         snapshot = self._state_snapshots.get(role)
         if snapshot is not None and snapshot.packed_root is not None:
@@ -1233,7 +1249,11 @@ class SearchSpace(BaseModel):
                         )
                     # Only a custom companion can borrow this release. Ordinary
                     # estimators must select their own alias before comparison.
-                    if any(getattr(self, f"{peer}_timing_model") is None for peer in roles):
+                    if any(
+                        getattr(self, f"{peer}_timing_model") is None
+                        or self.external_operation_config(peer) is not None
+                        for peer in roles
+                    ):
                         continue
                 elif requested is not None:
                     continue

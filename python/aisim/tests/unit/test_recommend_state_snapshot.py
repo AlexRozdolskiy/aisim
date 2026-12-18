@@ -6537,3 +6537,115 @@ def test_external_afd_replay_preserves_snapshot_version(tmp_path, synthetic_alia
         [candidate] = result.selected_candidates
         assert candidate.config["backend_version"] == "0.5.23"
         assert candidate.metrics["completed_requests"] == 8
+
+
+def _replay_roots(tmp_path, synthetic_alias_data):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    first = shutil.copytree(synthetic_alias_data, tmp_path / "other")
+    for family in ("gemm", "attention"):
+        old = first / f"data/{_SYSTEM}/{family}/vllm/0.30.0"
+        old.rename(old.with_name("0.27.0"))
+        current = synthetic_alias_data / f"data/{_SYSTEM}/{family}/vllm/0.32.0"
+        shutil.copytree(current, current.with_name("0.34.0"))
+    (synthetic_alias_data / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.34.0, previous: 0.32.0}}\n")
+    gemm = first / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet"
+    table = pq.read_table(gemm).to_pydict()
+    table["latency"] = [v * 10 for v in table["latency"]]
+    pq.write_table(pa.table(table), gemm)
+    return [str(first), str(synthetic_alias_data)]
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("snapshot_peer", [False, True])
+def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data, role, snapshot_peer):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    roots = _replay_roots(tmp_path, synthetic_alias_data)
+    peer = "decode" if role == "prefill" else "prefill"
+    overrides = {}
+    if snapshot_peer:
+        fitted = _planner(
+            peer,
+            kinds=(peer,),
+            system=_SYSTEM,
+            backend_version="0.32.0",
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            synthetic_observations=True,
+        )
+        timing = _snapshot_config(_moved(fitted, tmp_path, peer, include_perf_db=False))
+        timing["systems_paths"] = [roots[1]]
+        overrides[f"{peer}_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+
+    def run(inherit):
+        model = _external_op_config(roots, worker_type=role, backend_version="previous")
+        if inherit:
+            model.pop("backend_version")
+        config = _external_sdk_search(model, role=role, systems_paths=roots, backend_version="previous", **overrides)
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        spec = candidate.config.get("forward_pass_estimators", {}).get(role)
+        if spec:
+            assert spec["config"]["systems_paths"] == [roots[1]]
+        return candidate.metrics["mean_ttft_ms" if role == "prefill" else "mean_tpot_ms"]
+
+    control = run(False)
+    assert run(True) == pytest.approx(control)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("blocks", [None, 1024])
+def test_external_worker_explicit_release_precedes_defaults(tmp_path, synthetic_alias_data, role, blocks):
+    from aisim.sweeper.search import Sweeper
+
+    first, second = _replay_roots(tmp_path, synthetic_alias_data)
+    timing = _external_op_config([second], worker_type=role, backend_version="0.32.0")
+    for requested in ("0.32.0", None):
+        config = _external_sdk_search(
+            timing, role=role, systems_paths=[first], backend_version=requested, **{f"{role}_num_gpu_blocks": blocks}
+        )
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("release", ["0.26.0", "0.32.0"])
+@pytest.mark.parametrize("leading", [True, False])
+def test_aggregate_external_current_uses_measured_root(tmp_path, synthetic_gemma_alias_data, release, leading):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search import Sweeper
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    other = "0.26.0" if release == "0.32.0" else "0.32.0"
+    for root, version in ((hardware, other), (ordinary, release)):
+        (Path(root) / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {version}}}}}\n")
+    engine = raw["engine"]
+    worker = engine["workers"]["decode"]
+    worker["timing"] = {}
+    worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"memory_fraction": 0.03002}}
+    engine.update(
+        mode="aggregated", systems_paths=[ordinary], backend_version="current", workers={"aggregated": worker}
+    )
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    roots = [str(hardware), ordinary] if leading else [ordinary]
+    timing = _external_op_config(roots, model=config.search_space.model_name, worker_type="aggregated")
+    fields = config.search_space.model_dump()
+    fields["agg_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+    config.search_space = SearchSpace.model_validate(fields)
+    try:
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    except NoViableParallelConfig:
+        assert release == "0.32.0"
+        return
+    if release == "0.32.0":
+        assert result.counts.infeasible == 1, [c.metrics for c in result.selected_candidates]
+    else:
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8

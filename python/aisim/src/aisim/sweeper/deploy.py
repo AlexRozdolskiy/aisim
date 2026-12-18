@@ -186,6 +186,15 @@ def _engine_args_payload(
                 if not config.get("systems_paths") and not config.get("systems_path") and payload.get("systems_path"):
                     config["systems_paths"] = payload["systems_path"]
                 payload["timing_model"] = {**timing, "config": config}
+            elif forward_pass_estimator is not None and forward_pass_estimator.performance_data_root:
+                # Replay the same measurements as the resolved estimator. A
+                # literal version alone can select an earlier root than its
+                # alias. Preserve replay-only memory fields and legacy names.
+                config = dict(config)
+                config.pop("systems_path", None)
+                config["systems_paths"] = [str(forward_pass_estimator.performance_data_root)]
+                config["backend_version"] = forward_pass_estimator.backend_version
+                payload["timing_model"] = {**timing, "config": config}
         if sample.get(f"{role}_num_gpu_blocks") is None:
             # Use the estimator selected for this deployment, even when the
             # serialized sample carries a different or absent estimator map.

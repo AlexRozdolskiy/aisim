@@ -1994,3 +1994,32 @@ def test_mamba_profile_rejects_inconsistent_physical_geometry(profile, geometry,
     )
     with pytest.raises(ValidationError, match=message):
         FpmModelProfile.model_validate(profile)
+
+
+@pytest.mark.parametrize("domain", ["fixed", "choices", "range"])
+def test_measured_linear_memory_domain(profile, timing_systems, domain):
+    from aisim.config import CoreRecommendationConfig
+    from aisim.recommend import recommendation_to_sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    _observed_profile(profile, fraction=0.8)
+    engine = _engine(profile)
+    engine.update(mode="aggregated", systems_paths=[timing_systems], context_length=1024)
+    fraction = {"fixed": 0.8, "choices": {"choices": [0.7, 0.8, 0.9]}, "range": {"range": {"min": 0.7, "max": 0.9}}}[
+        domain
+    ]
+    engine["workers"]["aggregated"].update(
+        parallelism={"preset": "default"},
+        kv_cache={"prefix_caching": False, "block_size": 64, "capacity": {"memory_fraction": fraction}},
+    )
+    raw = {
+        "engine": engine,
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 1, "output_tokens": 1},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 1},
+        },
+        "optimization": {"constraints": {"max_candidate_gpus": 2}},
+    }
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert enumerate_branches(config)
