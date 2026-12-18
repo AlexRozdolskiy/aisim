@@ -558,6 +558,7 @@ def test_direct_native_replay_checks_routing_before_data_loading(
 def test_prediction_source_policies_survive_saved_config_and_materialization():
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import CorePredictionConfig
+    from aisim_core.sdk.perf_database import get_systems_paths
 
     cfg = CorePredictionConfig.model_validate(
         {
@@ -589,6 +590,7 @@ def test_prediction_source_policies_survive_saved_config_and_materialization():
         assert rank["timing_model"]["config"]["estimator"] == {
             "enable_shared_layer": False,
             "strict_provenance": True,
+            "systems_paths": list(get_systems_paths()),
         }
 
 

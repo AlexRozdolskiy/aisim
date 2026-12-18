@@ -275,15 +275,16 @@ class ForwardPassPerfModelConfig:
             if payload[name] is None:
                 payload.pop(name)
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
+        # Standalone fitted identities do not consume operation datasets.
+        if not self.systems_paths and self.estimation_mode in {"fpm_regression", "fpm_learned"}:
+            resolve_systems_paths = False
         if resolve_systems_paths and not _names_systems_paths(self):
             from aisim_core.data.ensure import pin_from_environment
 
             # A pin (including a saved source) selects omitted roots. Without
             # one, preserve the SDK's usual default resolution and validation.
             resolve_systems_paths = pin_from_environment() is None
-        if resolve_systems_paths and (
-            self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
-        ):
+        if resolve_systems_paths:
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
                 self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
             )

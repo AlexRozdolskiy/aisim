@@ -961,6 +961,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     snapshot_version = None
     companion_kind = "snapshot"
     prepared_afd = {}
+    direct_roots = {}
     pool_requests = []
     for role in roles:
         worker = getattr(engine.workers, role)
@@ -985,6 +986,8 @@ def _roles_with_afd_deployment(engine, *, workload):
             # Only an unpinned single root can bypass canonical pool selection.
             # An operation-data pin owns the source even with one authored root.
             if len(roots) <= 1 and effective_roots == roots:
+                # Even one implicit SDK root can change after compilation.
+                direct_roots[role] = roots
                 systems.update(
                     (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
                 )
@@ -1069,7 +1072,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     version, roots_by_role, pool_roots = resolve_afd_selection(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
-    prefill_attention_roots = None
+    prefill_attention_roots = direct_roots.get("prefill")
     for index, (role, roots) in enumerate(zip(prepared_afd, roots_by_role, strict=True)):
         if role == "prefill":
             # Transfer geometry belongs to the selected A pool. An F-only
@@ -1132,12 +1135,7 @@ def _roles_with_afd_deployment(engine, *, workload):
                     backend=engine.backend,
                     backend_version=version,
                     system=worker.afd.a_system or engine.hardware,
-                    systems_paths=list(
-                        prefill_attention_roots
-                        or resolve_systems_paths(
-                            (worker.timing.systems_paths if worker.timing else None) or engine.systems_paths
-                        )
-                    ),
+                    systems_paths=list(prefill_attention_roots),
                     pp_size=1,
                     moe_tp_size=worker.afd.tp_a,
                     moe_ep_size=1,  # KV belongs to one A replica, independently of F-pool EP.
@@ -1151,9 +1149,14 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = prepared_afd.get(role) or _afd_role(
-                engine, worker, role, workload, model_config=model_config
-            )
+            if role in direct_roots:
+                roots = direct_roots[role]
+                raw, meta, topology = _afd_role(
+                    engine, worker, role, workload, model_config=model_config, pool_roots=(roots, roots)
+                )
+                meta["estimator"]["systems_paths"] = list(roots)
+            else:
+                raw, meta, topology = prepared_afd[role]
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1

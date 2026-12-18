@@ -867,6 +867,14 @@ def _materialize_one(
             timing = args.get("timing_model")
             if timing:
                 sample[f"{role}_timing_model"] = deepcopy(timing)
+                # A saved candidate has no live estimator to recover the
+                # prefill KV dtype. Persist the transfer size used for scoring.
+                if (
+                    role == "prefill"
+                    and sample.get("kv_transfer_bytes_per_token") == "auto"
+                    and args.get("kv_transfer_bytes_per_token") is not None
+                ):
+                    sample["kv_transfer_bytes_per_token"] = args["kv_transfer_bytes_per_token"]
                 # Capacity is rebuilt before the timing payload is inspected.
                 spec = forward_pass_estimators.get(role)
                 if (

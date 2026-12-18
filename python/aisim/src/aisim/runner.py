@@ -926,8 +926,7 @@ def _materialize_engine_execution_spec(
             versions = set(shared_versions.values()) - {None}
             if len(versions) > 1:
                 raise ValueError(
-                    "replay including cluster_shared host_offload requires one concrete backend_version "
-                    f"for both roles, got {sorted(versions)}"
+                    f"split replay requires one concrete backend_version for both roles, got {sorted(versions)}"
                 )
             # Only generated layouts on fixed, versionless snapshots borrow
             # their peer's release. The timing config must still restore unknown.

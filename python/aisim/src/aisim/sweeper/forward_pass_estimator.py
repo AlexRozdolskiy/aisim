@@ -17,6 +17,7 @@ from aisim_core.sdk import (
     ForwardPassPerfModelConfig,
     RustForwardPassPerfModel,
 )
+from aisim_core.sdk.perf_database import _provisional_next
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from ..config.engine import SPECULATION_ADAPTER
@@ -503,6 +504,7 @@ class ForwardPassEstimatorResolver:
         systems = set()
         pools = []
         pool_roles = []
+        direct_roots = {}
         roles = ("aggregated",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
         for role in roles:
             if role in sample["afd_roles"]:
@@ -522,6 +524,7 @@ class ForwardPassEstimatorResolver:
                         },
                     )
                     if effective_roots == roots:
+                        direct_roots[role] = list(roots)
                         systems.update(
                             (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
                         )
@@ -590,6 +593,7 @@ class ForwardPassEstimatorResolver:
         cacheable = hardware is not None and dataset is not None and direct is not None
         selection = self._afd_versions.get(key) if cacheable else None
         if selection is None:
+            provisional = _provisional_next.get()
             selection = resolve_afd_selection(backend, requested, ordered, pool_requests=tuple(pools))
             if (
                 cacheable
@@ -597,15 +601,19 @@ class ForwardPassEstimatorResolver:
                 and revisions == _afd_policy_revisions(requested, ordered, pools)
                 and dataset == self._pool_source_revisions(pools, hardware)
                 and direct == direct_catalog_revision()
+                and provisional is _provisional_next.get()
             ):
                 self._afd_versions[key] = selection
         version, roots_by_role, pool_roots = selection
         # The literal replay order may put a feed-forward-only root first.
         # Keep the selected attention source on both fresh and cached trials.
         sample.pop("afd_prefill_attention_systems_paths", None)
-        if "prefill" in pool_roles and sample.get("kv_transfer_bytes_per_token") == "auto":
-            sample["afd_prefill_attention_systems_paths"] = list(pool_roots[2 * pool_roles.index("prefill")])
-        sample["afd_selected_systems_paths"] = {
+        if sample.get("kv_transfer_bytes_per_token") == "auto":
+            if "prefill" in pool_roles:
+                sample["afd_prefill_attention_systems_paths"] = list(pool_roots[2 * pool_roles.index("prefill")])
+            elif "prefill" in direct_roots:
+                sample["afd_prefill_attention_systems_paths"] = direct_roots["prefill"]
+        sample["afd_selected_systems_paths"] = direct_roots | {
             role: list(roots) for role, roots in zip(pool_roles, roots_by_role, strict=True)
         }
         if any(
@@ -850,6 +858,7 @@ class ForwardPassEstimatorResolver:
             cached = self._resolved.get(cache_key) if dataset is not None and hardware is not None else None
             if cached is not None:
                 return deepcopy(cached)
+            provisional = _provisional_next.get()
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
             provenance = diagnostics.get("provenance")
@@ -935,6 +944,7 @@ class ForwardPassEstimatorResolver:
             dataset is not None
             and revision == alias_policy_revision(request.backend_version, roots)
             and dataset == self._source_revision(request, roots, hardware)
+            and provisional is _provisional_next.get()
         ):
             self._resolved[cache_key] = deepcopy(spec)
         return spec

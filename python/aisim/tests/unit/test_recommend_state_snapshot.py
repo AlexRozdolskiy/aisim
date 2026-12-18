@@ -2351,6 +2351,107 @@ def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(
         assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
+@pytest.mark.parametrize("mode", ["fpm_learned", "fpm_regression"])
+def test_fitted_identity_ignores_malformed_dataset_pin(tmp_path, monkeypatch, mode):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import ForwardPassPerfModelConfig
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    previous = perf_database.explicit_systems_paths()
+    try:
+        perf_database.restore_systems_paths(None)
+        config = ForwardPassPerfModelConfig(
+            model=_MODEL,
+            system=_SYSTEM,
+            backend="vllm",
+            worker_type="decode",
+            backend_version="0.32.0",
+            estimation_mode=mode,
+            estimator_config=_frozen_role_controls(tmp_path, "decode")["estimator_config"]
+            if mode == "fpm_learned"
+            else {},
+        )
+        expected = RustForwardPassPerfModel.learned_identity(config)
+        monkeypatch.setenv("AISIM_DATASET", "malformed")
+        monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "bad")
+        assert config.to_dict()["systems_paths"] == []
+        assert RustForwardPassPerfModel.learned_identity(config) == expected
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
+@pytest.mark.parametrize("source", ["predict", "sweep"])
+def test_afd_single_sdk_root_survives_replay(tmp_path, synthetic_alias_data, monkeypatch, source):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.sdk import perf_database
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    slower = shutil.copytree(timing, tmp_path / "slow")
+    gemm = slower / f"data/{_SYSTEM}/gemm/sglang/0.5.23/gemm_perf.parquet"
+    table = pq.read_table(gemm).to_pydict()
+    table["latency"] = [3 * value for value in table["latency"]]
+    pq.write_table(pa.table(table), gemm)
+    engine = raw["engine"]
+    workers = engine["workers"]
+    workers["prefill"]["timing"]["systems_paths"] = engine.pop("systems_paths")
+    workers["decode"]["timing"].pop("systems_paths")
+    previous = perf_database.explicit_systems_paths()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(slower))
+    try:
+        perf_database.set_systems_paths([str(timing)])
+        if source == "predict":
+            workers["prefill"]["parallelism"].pop("preset")
+            workers["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+            prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+            spec = prediction_to_replay_spec(prediction)
+
+            def run():
+                runner = EngineReplayRunnerFactory().create(0)
+                try:
+                    return runner.run(spec).metrics
+                finally:
+                    runner.close()
+
+            original = run()
+            perf_database.set_systems_paths([str(slower)])
+            changed = _replay(prediction).metrics
+            assert changed["mean_tpot_ms"] > original["mean_tpot_ms"]
+            assert run()["mean_tpot_ms"] == pytest.approx(original["mean_tpot_ms"])
+            assert spec.backend_deployment.performance_model_metadata["decode"]["estimator"]["systems_paths"] == [
+                str(timing)
+            ]
+        else:
+            for name in ("n_a_nodes", "n_f_nodes"):
+                workers["decode"]["afd"].pop(name)
+            from aisim.recommend import _candidate_prediction
+            from aisim.sweeper.search import Sweeper
+
+            # The SDK override lives in this process. The environment points
+            # to the slower root for workers that fail to retain the choice.
+            public = CoreRecommendationConfig.model_validate(raw)
+            result = Sweeper(
+                runner_factory=EngineReplayRunnerFactory(),
+                show_progress=False,
+                prediction_config_factory=lambda sample, spec: _candidate_prediction(
+                    public, sample, spec, adapter_sections={}
+                ),
+            ).run(recommendation_to_sweeper(public))
+            assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+            [candidate] = result.selected_candidates
+            perf_database.set_systems_paths([str(slower)])
+            exported = _replay(candidate.prediction_config)
+            assert exported.metrics["completed_requests"] == 8
+            assert exported.metrics["mean_tpot_ms"] == pytest.approx(candidate.metrics["mean_tpot_ms"])
+            assert candidate.config["afd_selected_systems_paths"]["decode"] == [str(timing)]
+            assert candidate.prediction_config["engine"]["workers"]["decode"]["timing"]["systems_paths"] == [
+                str(timing)
+            ]
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
 @pytest.mark.parametrize("requested", [None, "current"])
 def test_afd_alias_pins_selected_measurements_through_predict_recommend_and_export(
     tmp_path, synthetic_alias_data, requested
@@ -5319,6 +5420,42 @@ def test_unavailable_peer_capacity_honors_supplied_resolver(
     assert any(role == public_role for _, role, _ in calls)
 
 
+@pytest.mark.parametrize("override", [512, 1024, None])
+def test_unavailable_aggregate_capacity_uses_context_override(tmp_path, synthetic_gemma_alias_data, override):
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    aggregate = engine["workers"]["prefill"]
+    aggregate["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    aggregate["timing"] = {
+        "systems_paths": [str(hardware), ordinary],
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+    }
+    engine.update(
+        mode="aggregated",
+        workers={"aggregated": aggregate},
+        systems_paths=[ordinary],
+        backend_version="current",
+        context_length=1024,
+    )
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert config.search_space.context_length == 1024
+
+    def branches():
+        return enumerate_branches(config, max_seq_len=override, fixed_capacity_resolver=lambda *_: 768)
+
+    if override == 512:
+        [branch] = branches()
+        assert branch.deployment_mode == "agg"
+    else:
+        with pytest.raises(NoViableParallelConfig):
+            branches()
+
+
 @pytest.mark.parametrize("version", [None, "current"])
 def test_afd_multi_root_sdk_changes_between_trials(tmp_path, synthetic_alias_data, monkeypatch, version):
     from aisim.sweeper.search import Sweeper
@@ -5559,7 +5696,7 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
         if frozen_role == "both":
             assert runner.run(aliased).metrics["completed_requests"] == 8
         else:
-            with pytest.raises(ValueError, match="cluster_shared.*concrete backend_version"):
+            with pytest.raises(ValueError, match="split replay requires one concrete backend_version"):
                 _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
     finally:
         runner.close()
@@ -7025,19 +7162,19 @@ def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data
             unused.rename(tmp_path / "retired")
         try:
             deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+            timing = getattr(deployment, f"{role}_engine_args")["timing_model"]["config"]
+            assert timing["systems_paths"] == spec["config"]["systems_paths"]
+            assert timing["backend_version"] == spec["config"]["backend_version"]
+            runner = EngineReplayRunnerFactory().create(0)
+            try:
+                replay = runner.run(
+                    ReplaySpec(deployment, config.workload.model_dump(mode="json"), config.goal.model_dump(mode="json"))
+                )
+            finally:
+                runner.close()
         finally:
             if snapshot_peer and inherit:
                 (tmp_path / "retired").rename(unused)
-        timing = getattr(deployment, f"{role}_engine_args")["timing_model"]["config"]
-        assert timing["systems_paths"] == spec["config"]["systems_paths"]
-        assert timing["backend_version"] == spec["config"]["backend_version"]
-        runner = EngineReplayRunnerFactory().create(0)
-        try:
-            replay = runner.run(
-                ReplaySpec(deployment, config.workload.model_dump(mode="json"), config.goal.model_dump(mode="json"))
-            )
-        finally:
-            runner.close()
         assert replay.metrics["completed_requests"] == 8
         for metric in ("mean_ttft_ms", "mean_tpot_ms"):
             assert replay.metrics[metric] == pytest.approx(candidate.metrics[metric])
@@ -7477,17 +7614,11 @@ def test_default_ignores_unrelated_null_slot(tmp_path, synthetic_gemma_alias_dat
     assert _replay(prediction).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
-@pytest.mark.parametrize(("legacy", "reservation_mib"), [(False, 0), (True, 0), (False, 340)])
-def test_external_fp8_capacity_matches_deployment(tmp_path, synthetic_gemma_alias_data, role, legacy, reservation_mib):
+def _external_fp8_gemma(tmp_path, measured, role, legacy, reservation_mib=0):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from aisim.sweeper.deploy import build_backend_deployment
-    from aisim.sweeper.search import Sweeper
-
     raw, _ = _gemma_decode_request(tmp_path, "unknown", synthetic_observations=True)
-    measured = synthetic_gemma_alias_data
     for path in (measured / f"data/{_SYSTEM}/attention/vllm/0.32.0").glob("*_attention_perf.parquet"):
         table = pq.read_table(path).to_pydict()
         table["kv_cache_dtype"] = ["fp8"] * len(table["latency"])
@@ -7504,6 +7635,59 @@ def test_external_fp8_capacity_matches_deployment(tmp_path, synthetic_gemma_alia
         timing["kv_cache_dtype"] = "fp8"
     else:
         timing["kvcache_quant_mode"] = "fp8"
+    return model, timing
+
+
+@pytest.mark.parametrize("blocks", [None, 1024])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_saved_external_fp8_transfer_matches_scoring(tmp_path, synthetic_gemma_alias_data, blocks, legacy):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.replay import ReplaySpec
+    from aisim.sweeper.search import Sweeper
+
+    model, timing = _external_fp8_gemma(tmp_path, synthetic_gemma_alias_data, "prefill", legacy)
+    config = _external_sdk_search(
+        timing,
+        model_name=model,
+        systems_paths=[str(synthetic_gemma_alias_data)],
+        context_length=512,
+        prefill_num_gpu_blocks=blocks,
+        kv_transfer_bytes_per_token="auto",
+        kv_transfer_bandwidth=1.0,
+        workload={"isl": 384, "osl": 16, "request_count": 8, "concurrency": 4},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    saved = json.loads(json.dumps(candidate.config))
+    deployment = build_backend_deployment(saved, backend_version=saved["backend_version"])
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        replay = runner.run(
+            ReplaySpec(
+                deployment,
+                config.workload.model_dump(mode="json"),
+                config.goal.model_dump(mode="json"),
+                concurrency=saved["concurrency"],
+            )
+        )
+    finally:
+        runner.close()
+    assert replay.metrics["completed_requests"] == 8
+    assert replay.metrics["mean_ttft_ms"] == pytest.approx(candidate.metrics["mean_ttft_ms"])
+    # Two layers, K and V, eight heads, 128 dimensions and one FP8 byte.
+    for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+        assert args["kv_transfer_bytes_per_token"] == 4096
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize(("legacy", "reservation_mib"), [(False, 0), (True, 0), (False, 340)])
+def test_external_fp8_capacity_matches_deployment(tmp_path, synthetic_gemma_alias_data, role, legacy, reservation_mib):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.search import Sweeper
+
+    measured = synthetic_gemma_alias_data
+    model, timing = _external_fp8_gemma(tmp_path, measured, role, legacy, reservation_mib)
     fields = {
         "model_name": model,
         "context_length": 2048 if reservation_mib else 512,
@@ -8321,6 +8505,71 @@ def test_resolver_refreshes_fleet_dependent_backward_fill(tmp_path, synthetic_al
     assert warm.config == fresh.config
     assert warm.config["systems_paths"] == [str(synthetic_alias_data)]
     assert _resolved_aggregate_replay(warm).metrics["completed_requests"] == 8
+
+
+def _hide_newer_fleet_drop(patch, root, backend, local_version, newer_version):
+    import os
+
+    other = yaml.safe_load((root / f"{_SYSTEM}.yaml").read_text())
+    other["data_dir"] = "data/other-sku"
+    (root / "other-sku.yaml").write_text(yaml.safe_dump(other))
+    sibling = root / f"data/other-sku/gemm/{backend}/{newer_version}"
+    shutil.copytree(root / f"data/{_SYSTEM}/gemm/{backend}/{local_version}", sibling)
+    listdir = os.listdir
+
+    def hidden(path):
+        if Path(path) == sibling:
+            raise PermissionError(str(path))
+        return listdir(path)
+
+    patch.setattr(os, "listdir", hidden)
+
+
+def test_next_resolver_retries_after_incomplete_fleet_scan(synthetic_alias_data, monkeypatch):
+    root = synthetic_alias_data
+    for family in ("gemm", "attention"):
+        local = root / f"data/{_SYSTEM}/{family}/vllm/0.32.0"
+        shutil.copytree(local, local.with_name("0.34.0"))
+
+    space, sample = _ordinary_aggregate_sample([root])
+    space.backend_version = "next"
+    resolver = ForwardPassEstimatorResolver(space)
+    with monkeypatch.context() as patch:
+        _hide_newer_fleet_drop(patch, root, "vllm", "0.34.0", "0.36.0")
+        assert resolver.resolve_candidate(sample)["agg"].backend_version == "0.34.0"
+
+    # Nothing on the requested SKU changed. Recovery of the sibling alone
+    # must make this resolver agree with a fresh selection and native replay.
+    warm = resolver.resolve_candidate(sample)["agg"]
+    fresh = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    assert warm.backend_version == fresh.backend_version == "0.36.0"
+    assert _resolved_aggregate_replay(warm).metrics["completed_requests"] == 8
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("the admitted next selection should be reused")
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(unexpected_probe))
+    assert resolver.resolve_candidate(sample)["agg"].config == warm.config
+
+
+def test_direct_afd_next_retries_after_incomplete_fleet_scan(tmp_path, synthetic_alias_data, monkeypatch):
+    raw, _, root = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    raw["engine"].update(backend_version="current", systems_paths=[str(root)])
+    worker["timing"]["systems_paths"] = [str(root)]
+    [candidate] = _planner_run(raw).selected_candidates
+    space = _space(raw)
+    space.backend_version = "next"
+    resolver = ForwardPassEstimatorResolver(space)
+
+    def release(resolver):
+        sample = deepcopy(candidate.config)
+        return resolver.resolve_afd_version(sample, resolver.resolve_candidate(sample))
+
+    with monkeypatch.context() as patch:
+        _hide_newer_fleet_drop(patch, root, "sglang", "0.5.23", "0.5.25")
+        assert release(resolver) == "0.5.23"
+    assert release(resolver) == release(ForwardPassEstimatorResolver(space)) == "0.5.25"
 
 
 @pytest.mark.parametrize("include_fallback", [False, True])
@@ -9229,7 +9478,7 @@ def test_split_replay_resolves_both_roles_without_offload(tmp_path, synthetic_al
     shutil.copytree(synthetic_alias_data / "data", Path(other) / "data")
     deployment.prefill_engine_args["timing_model"]["config"]["systems_paths"] = [other]
     if version != "0.32.0":
-        with pytest.raises(ValueError, match="concrete backend_version"):
+        with pytest.raises(ValueError, match=r"split replay requires one concrete backend_version.*0\.30\.0.*0\.32\.0"):
             _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
     else:
         runner = EngineReplayRunnerFactory().create(0)

@@ -15,6 +15,7 @@ from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
+from contextvars import ContextVar
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from threading import Lock
 from typing import ClassVar, NamedTuple, Optional
@@ -661,6 +662,11 @@ def _scan_fleet_next(
     return candidates[max(set(candidates), key=_version_sort_tuple)] if candidates else None
 
 
+# A partial fleet scan can return a usable release without pinning it.
+# Notify only the selection in progress, leaving unrelated warm caches alone.
+_provisional_next: ContextVar[object | None] = ContextVar("aisim_provisional_next", default=None)
+
+
 class _FleetNextCache:
     """Explicit next requests pin a release. Backward-fill probes only read existing pins."""
 
@@ -728,6 +734,8 @@ class _FleetNextCache:
             if not observation.complete:
                 # A transient read failure can hide a newer drop. Return what was
                 # visible without pinning this provisional answer or admitting a literal.
+                if key not in entries:
+                    _provisional_next.set(object())
                 return entries.get(key, value)
             if dirless_version is not None and not (admit_next and dirless_version == value):
                 # A non-admitting literal probe also needs a fresh cached
@@ -2215,6 +2223,9 @@ def _copy_database_with_dirless_eligibility(database: PerfDatabase, eligible: bo
     changed = bool(getattr(database, "dirless_next_load", False)) != eligible
     if changed:
         for name in list(vars(template)):
+            if name == "_missing_exact_data":
+                # Keep the source identity when dropping materialized tables.
+                continue
             if name.endswith("_data") or name in {
                 "_table_view_probe_spec",
                 "_source_reports_materialized",

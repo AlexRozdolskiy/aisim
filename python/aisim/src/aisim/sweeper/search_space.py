@@ -874,7 +874,8 @@ def _companion_capacity_check(
     @cache
     def fits(role, shape):
         tokens, sequences, fraction, _ = _role_runtime(best, backend, role)
-        minimum = (space.context_length if role == "agg" else getattr(space, f"{role}_context_length")) or max_seq_len
+        minimum = None if role == "agg" else getattr(space, f"{role}_context_length")
+        minimum = minimum or max_seq_len or space.context_length
         if minimum is None:
             minimum = get_model_config_from_model_path(space.model_name).get("context")
             if minimum is None:

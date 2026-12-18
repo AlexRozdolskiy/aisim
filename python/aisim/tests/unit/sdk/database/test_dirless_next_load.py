@@ -880,18 +880,29 @@ def _settle_directory_timestamps(monkeypatch):
 
 
 @pytest.mark.parametrize("configured", [False, True])
-@pytest.mark.parametrize(("eligible", "warm_operation"), [(True, False), (True, True), (False, True)])
-def test_exact_publication_rebuilds_lookup_state(systems_root, configured, eligible, warm_operation):
+@pytest.mark.parametrize(
+    ("initial", "warm_operation"), [("next", False), ("next", True), ("estimate", True), ("override", True)]
+)
+def test_exact_publication_rebuilds_lookup_state(systems_root, configured, initial, warm_operation):
     from aisim_core.sdk.common import GEMMQuantMode
     from aisim_core.sdk.engine_table_view import fetch_attention_lane_density, fetch_table_view
     from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
     from aisim_core.sdk.operations.gemm import GEMM
 
     lookup = pdb.get_database_view if configured else pdb.get_database
-    if not eligible:
+    if initial == "estimate":
         # The requested release is neither measured locally nor the fleet's next.
         _write_gemm(Path(systems_root), _ALPHA, "1.2.0")
-    kwargs = dict(systems_paths=systems_root, allow_missing_data=not eligible, allow_unlisted_version=not eligible)
+    elif initial == "override":
+        # Changing next to an authored slot creates a copy with different
+        # eligibility, still using the same pre-publication measurements.
+        assert lookup(_BETA, "vllm", "next", systems_paths=systems_root).dirless_next_load
+        policy = {"overrides": {_BETA: {"vllm": {"current": "1.1.0"}}}}
+        (Path(systems_root) / "query_versions.yaml").write_text(yaml.safe_dump(policy))
+    eligible = initial == "next"
+    kwargs = dict(
+        systems_paths=systems_root, allow_missing_data=not eligible, allow_unlisted_version=initial == "estimate"
+    )
     old = lookup(_BETA, "vllm", "1.1.0", **kwargs)
     assert getattr(old, "dirless_next_load", False) is eligible
     if warm_operation:
@@ -937,6 +948,7 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, eligi
     assert after[GEMMQuantMode.bfloat16][16][16][16]["latency"] == pytest.approx(0.3)
     assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
     assert GEMM.supported_quant_modes(new) == {GEMMQuantMode.bfloat16, GEMMQuantMode.fp8}
+    assert set(new.supported_quant_mode["gemm"]) == {"bfloat16", "fp8"}
     assert resolved_lane_order_for_op(new, attention, override="triton")[0] == "vllm_triton_attn"
     assert fetch_attention_lane_density(old, attention) == {}
     assert old._table_view_probe_spec == memo
