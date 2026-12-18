@@ -3923,10 +3923,12 @@ impl NixlIdentity {
                 ));
             }
         }
-        if let Some(tp) = tp
+        if let Some((p, d)) = prefill_tp
+            .zip(decode_tp)
+            .filter(|_| tp.is_some() || factors != (1, 1))
             && let Some(field) = layout::anonymous_layout_mismatch(
                 [self, decode],
-                tp as usize,
+                [p as usize, d as usize],
                 layouts,
                 push,
                 version,
@@ -3935,6 +3937,11 @@ impl NixlIdentity {
             )
         {
             return Some((field, "prefill workers".into(), "decode workers".into()));
+        }
+        if factors != (1, 1) {
+            // The roster solver above uses rank groups for unequal TP. A
+            // one-to-one worker pairing below would impose the wrong routes.
+            return None;
         }
         for p in &self.rosters {
             for d in &decode.rosters {
@@ -7173,6 +7180,67 @@ mod tests {
         let wide = identity(2, vec![worker(0, 0, &[a]), worker(1, 1, &[b])]);
         assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
         assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
+    }
+
+    #[test]
+    fn cross_tp_places_complete_anonymous_rosters_on_compatible_routes() {
+        let roster = |tp, workers: Vec<Worker>| NixlIdentity {
+            phase_width: Some(workers.len() as u64),
+            tp_size: Some(tp),
+            rosters: vec![workers.clone()],
+            workers,
+            ..Default::default()
+        };
+        let identity = |host_buffers: &[bool]| {
+            let workers = host_buffers
+                .iter()
+                .map(|&host| Worker {
+                    gpu_cache_layout: Layouts::named("LBNHC"),
+                    kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+                    host_buffer: Some(host),
+                    permit_permute: Some(host),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect();
+            roster(host_buffers.len() as u64, workers)
+        };
+        let narrow = identity(&[true, false]);
+        let balanced = identity(&[false, true, false, true]);
+        let unbalanced = identity(&[true, true, true, false]);
+        let mut narrow_dp2 = balanced.workers.clone();
+        narrow_dp2[1].tp_rank = Some(1);
+        let narrow_dp2 = roster(2, narrow_dp2);
+        let mut wide_dp1 = identity(&[false, false, true, true]).workers;
+        wide_dp1[2].tp_rank = Some(2);
+        wide_dp1[3].tp_rank = Some(3);
+        let wide_dp1 = roster(4, wide_dp1);
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let fits = |p: &NixlIdentity, d: &NixlIdentity| {
+                p.worker_mismatch(d, Some(mode), layout::ALL).is_none()
+            };
+            assert!(fits(&narrow, &balanced));
+            assert!(fits(&balanced, &narrow));
+            assert!(!fits(&narrow, &unbalanced));
+            assert!(!fits(&unbalanced, &narrow));
+            assert!(fits(&narrow_dp2, &wide_dp1));
+        }
+
+        let backend_roster = |names: &[&str]| {
+            roster(
+                names.len() as u64,
+                names
+                    .iter()
+                    .map(|name| Worker {
+                        backends: vec![(*name).to_owned()],
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        let narrow = backend_roster(&["a", "b"]);
+        let wide = backend_roster(&["a", "a", "a", "b"]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "attention_backend");
     }
 
     #[test]

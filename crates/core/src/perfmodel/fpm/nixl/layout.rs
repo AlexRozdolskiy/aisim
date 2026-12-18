@@ -640,7 +640,7 @@ fn place_observations(
     false
 }
 
-/// Every DP replica of rank i must route to every peer replica at that rank.
+/// Every worker must reach every peer in the corresponding TP route.
 fn roster_counts_fit(
     roles: &[RosterPlacement; 2],
     compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
@@ -701,36 +701,43 @@ fn roster_counts_fit(
     true
 }
 
-/// Check PP1 handoffs whose complete rosters lost some coordinates. A rank in
-/// each DP engine must route to that TP rank in every peer engine under one GPU order.
+/// Check PP1 handoffs whose complete rosters lost some coordinates. Each rank
+/// must reach every peer in its TP route under one GPU order per engine.
 pub(super) fn anonymous_layout_mismatch(
     roles: [&super::NixlIdentity; 2],
-    tp: usize,
+    tp: [usize; 2],
     layouts: u8,
     push: bool,
     version: Option<&str>,
     no_repack: bool,
     backend: &impl Fn(&Worker, &Worker) -> bool,
 ) -> Option<&'static str> {
-    if tp == 0
-        || roles.iter().any(|role| {
+    let narrow = tp[0].min(tp[1]);
+    if narrow == 0
+        || !tp[0].max(tp[1]).is_multiple_of(narrow)
+        || roles.iter().zip(tp).any(|(role, width)| {
             role.rosters.is_empty()
                 || role
                     .rosters
                     .iter()
-                    .any(|r| r.is_empty() || !r.len().is_multiple_of(tp))
+                    .any(|r| r.is_empty() || !r.len().is_multiple_of(width))
         })
     {
         return None;
     }
+    let factors = tp.map(|width| width / narrow);
+    let ranks_per_route = factors.map(|n| n as u64);
     let packed = roles
         .iter()
         .all(|role| role.workers.iter().any(has_packed_evidence));
-    if !packed
-        && !roles
+    let has_layout = roles
+        .iter()
+        .any(|role| role.workers.iter().any(Worker::has_layout));
+    let cross_tp_backend = factors != [1, 1]
+        && roles
             .iter()
-            .any(|role| role.workers.iter().any(Worker::has_layout))
-    {
+            .any(|role| role.workers.iter().any(|w| !w.backends.is_empty()));
+    if !packed && !has_layout && !cross_tp_backend {
         return None;
     }
     let mut supplemental = Vec::new();
@@ -757,33 +764,41 @@ pub(super) fn anonymous_layout_mismatch(
     supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8| {
         let (sender, receiver, orders) = if push { (d, p, (b, a)) } else { (p, d, (a, b)) };
-        (p.tp_rank.is_none() || d.tp_rank.is_none() || p.tp_rank == d.tp_rank)
+        p.tp_rank
+            .zip(d.tp_rank)
+            .is_none_or(|(p, d)| p / ranks_per_route[0] == d / ranks_per_route[1])
             && backend(p, d)
             && !packed_members_conflict(p, d, (a, b), push)
             && (receiver.use_mla == Some(true)
                 || worker_pair_routable(sender, receiver, orders, version, no_repack))
     };
     let assignment_fits = |roles: &[RosterPlacement; 2]| {
-        let Some(p) = roles[0].assigned(tp) else {
+        let Some(p) = roles[0].assigned(tp[0]) else {
             return false;
         };
-        let Some(d) = roles[1].assigned(tp) else {
+        let Some(d) = roles[1].assigned(tp[1]) else {
             return false;
         };
         place_observations(&mut [p, d], &supplemental, &|[p, d]| {
             if p.engines.iter().any(|source| {
                 d.engines.iter().any(|dest| {
-                    source.workers.iter().any(|(rank, w)| {
+                    source.workers.iter().any(|(&p_rank, w)| {
+                        let first = (p_rank / ranks_per_route[0]) * ranks_per_route[1];
                         dest.workers
-                            .get(rank)
-                            .is_some_and(|other| !backend(w, other))
+                            .range(first..first + ranks_per_route[1])
+                            .any(|(_, other)| !backend(w, other))
                     })
                 })
             }) {
                 return false;
             }
-            let (remote, local) = if push { (d, p) } else { (p, d) };
-            engines_routable(remote, local, (1, 1), version, no_repack, layouts, push)
+            let [p_ranks, d_ranks] = ranks_per_route;
+            let (remote, local, widths) = if push {
+                (d, p, (d_ranks, p_ranks))
+            } else {
+                (p, d, (p_ranks, d_ranks))
+            };
+            engines_routable(remote, local, widths, version, no_repack, layouts, push)
         })
     };
     let [prefill, decode] = roles;
@@ -791,10 +806,11 @@ pub(super) fn anonymous_layout_mismatch(
         super::roster::handoff_workers_fit(&decode.rosters, &|d| {
             place_rosters(
                 [
-                    RosterPlacement::new(p, &prefill.workers, tp, layouts),
-                    RosterPlacement::new(d, &decode.workers, tp, layouts),
+                    RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
+                    RosterPlacement::new(d, &decode.workers, tp[1], layouts),
                 ],
                 tp,
+                factors,
                 &compatible,
                 &assignment_fits,
             )
@@ -802,14 +818,17 @@ pub(super) fn anonymous_layout_mismatch(
     });
     (!fits).then_some(if packed {
         "packed MLA member pages"
-    } else {
+    } else if has_layout {
         "kv_cache_layout"
+    } else {
+        "attention_backend"
     })
 }
 
 fn place_rosters(
     mut roles: [RosterPlacement; 2],
-    tp: usize,
+    tp: [usize; 2],
+    factors: [usize; 2],
     compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
     assignment_fits: &impl Fn(&[RosterPlacement; 2]) -> bool,
 ) -> bool {
@@ -838,7 +857,7 @@ fn place_rosters(
         return false;
     }
 
-    // Visit the most constrained slots first. Peers at the same TP rank then
+    // Visit the most constrained slots first. Peers on the same TP route then
     // immediately constrain one another across every DP replica.
     let mut slots: Vec<_> = roles
         .iter()
@@ -847,9 +866,10 @@ fn place_rosters(
         .collect();
     slots.sort_by_cached_key(|&(side, s)| {
         let r = &roles[side];
+        let tp = tp[side];
         (
             (0..r.workers.len()).filter(|&i| r.allows(i, s, tp)).count(),
-            s % tp,
+            (s % tp) / factors[side],
             s / tp,
             side,
         )
@@ -862,13 +882,15 @@ fn place_rosters(
     let free_tp = roles
         .iter()
         .all(|r| r.observations.iter().all(|w| w.tp_rank.is_none()));
-    // A free TP column label is shared between the roles. Select a canonical
-    // ordering of the first prefill engine; every real placement has one such relabeling.
+    // A free TP route label is shared between the roles. Select a canonical
+    // ordering of the first narrow engine; every placement has one such relabeling.
+    let narrow_side = usize::from(tp[0] > tp[1]);
     let mut pending = vec![(0usize, None::<usize>, 0u8); slots.len()];
     let mut depth = 0;
     loop {
         let (side, slot) = slots[depth];
-        let dp = slot / tp;
+        let width = tp[side];
+        let dp = slot / width;
         let (next, last, prior_order) = &mut pending[depth];
         if let Some(previous) = roles[side].slots[slot].take() {
             roles[side].used[previous] = false;
@@ -880,16 +902,16 @@ fn place_rosters(
             let r = &roles[side];
             let w = &r.workers[index];
             if r.used[index]
-                || !r.allows(index, slot, tp)
+                || !r.allows(index, slot, width)
                 || last.is_some_and(|j| r.workers[j] == *w)
             {
                 continue;
             }
             *last = Some(index);
             if free_tp
-                && side == 0
+                && side == narrow_side
                 && dp == 0
-                && r.slots[..tp].iter().enumerate().any(|(rank, chosen)| {
+                && r.slots[..width].iter().enumerate().any(|(rank, chosen)| {
                     chosen.is_some_and(|j| {
                         (rank < slot && r.workers[j] > *w) || (rank > slot && r.workers[j] < *w)
                     })
@@ -899,23 +921,27 @@ fn place_rosters(
             }
             let old = r.orders[dp];
             let domain = old & possible_gpu(w);
-            let peer = &roles[1 - side];
+            let other_side = 1 - side;
+            let peer = &roles[other_side];
+            let route = (slot % width) / factors[side];
+            let peer_ranks = factors[other_side];
+            let start = route * peer_ranks;
             if peer
                 .slots
-                .iter()
-                .enumerate()
-                .skip(slot % tp)
-                .step_by(tp)
-                .any(|(s, assigned)| {
-                    assigned.is_some_and(|i| {
-                        let other = &peer.workers[i];
-                        let other_order = peer.orders[s / tp];
-                        if side == 0 {
-                            !compatible(w, other, domain, other_order)
-                        } else {
-                            !compatible(other, w, other_order, domain)
-                        }
-                    })
+                .chunks_exact(tp[other_side])
+                .zip(&peer.orders)
+                .any(|(engine, &other_order)| {
+                    engine[start..start + peer_ranks]
+                        .iter()
+                        .flatten()
+                        .any(|&i| {
+                            let other = &peer.workers[i];
+                            if side == 0 {
+                                !compatible(w, other, domain, other_order)
+                            } else {
+                                !compatible(other, w, other_order, domain)
+                            }
+                        })
                 })
             {
                 continue;

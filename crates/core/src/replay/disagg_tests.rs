@@ -2933,6 +2933,12 @@ fn grouped_cross_tp_rejects_incompatible_geometry() {
         );
     }
     prefill.rank.kv_cache_groups[0].block_size_tokens = 256;
+    decode.rank.kv_cache_groups[0].block_size_tokens = 256;
+    let push = plan(&prefill, &decode, true, true).unwrap();
+    let provenance = serde_json::to_value(push).unwrap();
+    assert_eq!(provenance["max_rank_pairs"], 2);
+    assert_eq!(provenance["decode_to_prefill_block_ratio"], 1);
+
     decode.rank.kv_cache_groups[0].block_size_tokens = 512;
     for (push, contiguous) in [(true, true), (false, false)] {
         assert!(plan(&prefill, &decode, push, contiguous).is_err());
