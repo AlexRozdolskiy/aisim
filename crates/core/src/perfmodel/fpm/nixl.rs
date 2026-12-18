@@ -8577,6 +8577,85 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_pull_keeps_phase_less_backends_with_two_complete_rosters() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            dp_rank: tp_rank.map(|_| 0),
+            backends: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        };
+        let complete = |tp, backends: &[&str]| {
+            let workers: Vec<_> = (0..tp).map(|rank| worker(Some(rank), backends)).collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, &["a", "b"]);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        let decode = |names: &[&str]| {
+            let mut role = complete(4, &["a", "c"]);
+            role.workers.push(worker(None, names));
+            role
+        };
+        assert!(prefill.mismatch(&decode(&["a", "b", "c"])).is_none());
+        assert_eq!(
+            prefill
+                .mismatch(&decode(&["b", "c"]))
+                .map(|result| result.0),
+            Some("attention_backend")
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_shares_gpu_order_with_unobserved_senders() {
+        let worker = |tp_rank, backend: &str, host, permute| Worker {
+            tp_rank,
+            backends: vec![backend.into()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut sender = worker(None, "a", false, false);
+        sender.gpu_cache_layout = None;
+        sender.kv_cache_layout = None;
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![sender],
+            ..Default::default()
+        };
+        let decode = |second_host, second_permute| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            workers: vec![
+                worker(Some(0), "a", true, true),
+                worker(Some(2), "b", second_host, second_permute),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode(true, true)).is_none());
+        assert_eq!(
+            prefill
+                .mismatch(&decode(false, false))
+                .map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
+    }
+
+    #[test]
     fn cross_tp_partial_pull_requires_one_gpu_order_per_engine() {
         let prefill = |orders: &[&str]| NixlIdentity {
             tp_size: Some(2),
@@ -8643,6 +8722,14 @@ mod tests {
         );
         unchecked.workers[1].gpu_cache_layout = Layouts::named("BLNHC");
         assert!(flexible.mismatch(&unchecked).is_none());
+
+        let mut partial = flexible;
+        partial.workers.pop();
+        assert!(partial.mismatch(&decode("BLNHC")).is_none());
+        assert_eq!(
+            partial.mismatch(&decode("BLHNC")).map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
     }
 
     #[test]
