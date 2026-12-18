@@ -2179,8 +2179,8 @@ class Sweeper:
                         key = _suggestion_cache_key(suggestion, cache_context)
                         # Queued trials may run after a callback edits their
                         # sources. Never label that score with the old inputs.
-                        if replay_identities.get(key) != _replay_score_identity(prepared_by_key[key]):
-                            replay_identities.pop(key, None)
+                        identity = replay_identities[key]
+                        cacheable = identity is not None and identity == _replay_score_identity(prepared_by_key[key])
                         duplicates = duplicates_by_key.get(key, [])
                         if outcome in ("failed", "infeasible", "resource_limited"):
                             if evaluation.reason_category in {
@@ -2198,7 +2198,8 @@ class Sweeper:
                             )
                             if preserve_ranked_observation:
                                 sampler.observe(suggestion, observe_metrics)
-                                replay_cache[key] = (dict(observe_metrics), "")
+                                if cacheable:
+                                    replay_cache[key] = (dict(observe_metrics), "")
                                 for duplicate in duplicates:
                                     sampler.observe(duplicate, observe_metrics)
                                 # A no-sample result still completed one unique
@@ -2206,7 +2207,7 @@ class Sweeper:
                                 unique_this_round += 1
                             else:
                                 sampler.observe_infeasible(suggestion, reason)
-                                if evaluation.reason_category in _CACHEABLE_FAILURES:
+                                if cacheable and evaluation.reason_category in _CACHEABLE_FAILURES:
                                     replay_cache[key] = (None, reason)
                                 for duplicate in duplicates:
                                     sampler.observe_infeasible(duplicate, reason)
@@ -2233,7 +2234,8 @@ class Sweeper:
                                 "must include both a candidate and observation metrics"
                             )
                         sampler.observe(suggestion, observe_metrics)
-                        replay_cache[key] = (dict(observe_metrics), "")
+                        if cacheable:
+                            replay_cache[key] = (dict(observe_metrics), "")
                         for duplicate in duplicates:
                             sampler.observe(duplicate, observe_metrics)
                             _cache_hits(1)

@@ -10612,7 +10612,9 @@ def test_direct_afd_split_validates_pool_release(tmp_path, synthetic_alias_data,
         assert execution["spec"]["engine"]["decode"]["rank"]["timing_model"]["config"]["backend_version"] == "0.5.23"
 
 
-def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize("strict_sla", [False, True])
+def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, synthetic_alias_data, strict_sla):
+    from aisim.sweeper.config import OptimizationGoal
     from aisim.sweeper.sampler import Suggestion
     from aisim.sweeper.search import Sweeper
 
@@ -10635,6 +10637,8 @@ def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, syntheti
         agg_max_num_batched_tokens=[4096, 8192],
         agg_max_num_seqs=[256],
     )
+    if strict_sla:
+        config.goal = OptimizationGoal(target="throughput", sla={"ttft_ms": 1500.0}, strict_sla=True)
     config.sweep.max_trials = 3
     config.sweep.max_rounds = 2
     config.sweep.candidates_per_round = 2
@@ -10665,8 +10669,8 @@ def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, syntheti
         def observe(self, *args):
             pass
 
-        def observe_infeasible(self, *args):
-            pytest.fail(str(args))
+        def observe_infeasible(self, suggestion, reason):
+            assert strict_sla and "strict aggregate SLA violation" in reason
 
     records = []
 
@@ -10678,5 +10682,7 @@ def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, syntheti
         config, top_n=None, on_candidate=on_candidate
     )
     assert result.counts.cache_hits == 0
+    assert result.counts.infeasible == int(strict_sla)
     assert len(records) == 3
     assert records[1].metrics["mean_ttft_ms"] > records[2].metrics["mean_ttft_ms"]
+    assert records[2].metrics["mean_ttft_ms"] == records[0].metrics["mean_ttft_ms"]
