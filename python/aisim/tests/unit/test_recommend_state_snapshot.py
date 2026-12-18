@@ -5198,6 +5198,8 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
         ("current", {}, {"backend_version": "current"}, False, False, False),
         ("current", {}, {"backend_version": None}, True, False, False),
         ("0.32.0", {"backend_version": "current"}, {"backend_version": "0.32.0"}, True, True, False),
+        ("0.32.0", {"backend_version": "current"}, {"backend_version": "0.32.0"}, False, True, False),
+        ("current", {"backend_version": "0.32.0"}, {"backend_version": "current"}, False, True, True),
         ("current", {}, {"backend_version": "current"}, False, False, True),
     ],
 )
@@ -5273,16 +5275,21 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
         sweep={"max_trials": 1, "seed": 42},
     )
     versions = []
+    capacity_roots = set()
     build = KVCacheEstimator.from_request
 
     def record(cls, model, system, backend, backend_version=None, **kwargs):
         versions.append(backend_version)
+        capacity_roots.add(tuple(kwargs["systems_path"]))
         return build(model, system, backend, backend_version=backend_version, **kwargs)
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(record))
     [branch] = enumerate_branches(config)
     assert len(branch.parallel_configs) == 1
     assert set(versions) == {"0.32.0"}
+    if not fixed_blocks:
+        # Each automatic pool is sized on the hardware that will serve it.
+        assert capacity_roots == {(policy,), tuple(roots)}
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     assert result.counts.feasible == 1, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates

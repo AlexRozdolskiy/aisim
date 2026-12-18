@@ -571,10 +571,7 @@ def _saved_capacity_version(search_space, role: str, backend: str) -> str | None
         ):
             return None
         saved = external[1]
-        timing = timing_model["config"]
-        roots = timing.get("systems_paths")
-        if roots is None:
-            roots = [timing["systems_path"]] if timing.get("systems_path") else search_space.systems_paths_for(role)
+        roots = search_space.systems_paths_for(role)
     if saved in ("current", "previous", "next"):
         from .state_snapshot import resolve_hardware_version_alias
 

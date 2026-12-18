@@ -945,6 +945,16 @@ class SearchSpace(BaseModel):
         snapshot = self._state_snapshots.get(role)
         if snapshot is not None and snapshot.packed_root is not None:
             return [snapshot.packed_root]
+        # Capacity enumeration must distinguish an external snapshot's
+        # requested roots from its companion's operation catalog.
+        if role in self._external_snapshot_versions:
+            model = getattr(self, f"{role}_timing_model") or {}
+            if model.get("type") == "external" and model.get("provider") == "aic":
+                timing = model["config"]
+                if timing.get("systems_paths") is not None:
+                    return timing["systems_paths"]
+                if timing.get("systems_path"):
+                    return [timing["systems_path"]]
         return self.role_estimator_controls.get(role, {}).get("systems_paths", self.systems_paths)
 
     def state_snapshot_role(self, role: str) -> Any:
@@ -1197,10 +1207,7 @@ class SearchSpace(BaseModel):
                 model = getattr(self, f"{role}_timing_model") or {}
                 if model.get("type") != "external" or model.get("provider") != "aic":
                     continue
-                timing = model["config"]
-                roots = timing.get("systems_paths")
-                if roots is None:
-                    roots = [timing["systems_path"]] if timing.get("systems_path") else self.systems_paths_for(role)
+                roots = self.systems_paths_for(role)
                 recorded = saved
                 if saved in ("current", "previous", "next"):
                     saved = resolve_hardware_version_alias(
