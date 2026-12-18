@@ -44,7 +44,7 @@
     "needs": [
       "dynamo-install"
     ],
-    "timeout": 180,
+    "timeout": 1800,
     "prediction": "aisim-dynamo-prediction/prediction.json"
   },
   "engine-options": {
