@@ -448,6 +448,7 @@ def _version_slots(
     include_next: bool = True,
     dirless_version: str | None = None,
     admit_next: bool = False,
+    discovery: bool = False,
 ) -> dict[str, str] | None:
     if systems_paths is None:
         systems_paths = get_systems_paths()
@@ -471,6 +472,10 @@ def _version_slots(
     # A null slot in another backend or hardware override is irrelevant.
     # A present policy for this target must still gate literal versions.
     if entry.get("current") is None:
+        if discovery and "current" in entry:
+            # The empty set disables this pair in the fleet listing. None
+            # would expose all measured versions as if no policy existed.
+            return {}
         raise InvalidVersionPolicyError(f"invalid version policy {policy[0]}: expected a current slot for {backend}")
     # Regular lookups require operation data. A snapshot supplies its own
     # timings, so the hardware YAML and version policy suffice.
@@ -1075,7 +1080,9 @@ def get_supported_databases(
             # With version slots active, the queryable surface is the slot set
             # (current / previous / derived next), not every declared directory —
             # directories outside the slots are fill sources, not versions.
-            slots = get_version_slots(system, backend, systems_paths=systems_paths)
+            slots = _version_slots(system, backend, systems_paths, discovery=True)
+            if slots == {}:
+                continue
             if slots is not None:
                 supported_dict[system][backend] = sorted(set(slots.values()), key=_version_sort_tuple)
             else:

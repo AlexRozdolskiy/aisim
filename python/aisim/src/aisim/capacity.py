@@ -103,10 +103,17 @@ def materialize_aic_num_gpu_blocks(
     lowered = dict(raw)
     timing = lowered.get("timing_model")
     timing_system_roots = None
+    graph_reservation = lowered.get("cuda_graph_reserved_bytes", 0)
     if isinstance(timing, dict) and timing.get("type") == "external" and timing.get("provider") == "aic":
         authored = timing.get("config")
         if not isinstance(authored, dict):
             raise ValueError("external AIC timing config must be a mapping")
+        # Replay keeps legacy AIC controls nested. Both spellings reserve
+        # the same rank-local memory even when no estimator is constructed.
+        if "cuda_graph_reserved_bytes" in authored:
+            if "cuda_graph_reserved_bytes" in lowered and authored["cuda_graph_reserved_bytes"] != graph_reservation:
+                raise ValueError("cuda_graph_reserved_bytes conflicts with canonical timing configuration")
+            graph_reservation = authored["cuda_graph_reserved_bytes"]
         timing_system_roots = authored.get("systems_paths")
         if not timing_system_roots and authored.get("systems_path") is not None:
             timing_system_roots = [authored["systems_path"]]
@@ -364,7 +371,7 @@ def materialize_aic_num_gpu_blocks(
             if lowered.get(f"aic_{name}") is not None
         },
         systems_path=capacity_systems_path,
-        cuda_graph_reserved_bytes=lowered.get("cuda_graph_reserved_bytes", 0),
+        cuda_graph_reserved_bytes=graph_reservation,
         **(
             {"fpm_profile": lowered["aic_fpm_profile"], "worker_type": lowered.get("worker_type", "aggregated")}
             if lowered.get("aic_fpm_profile") is not None

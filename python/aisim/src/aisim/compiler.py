@@ -778,22 +778,21 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role, workload, *, model_config):
+def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
     settings = worker.model_dump(mode="python", exclude_none=True)
     systems_paths = worker.timing.systems_paths if worker.timing is not None else None
     systems_paths = systems_paths or engine.systems_paths
-    facts = resolve_model_hardware(
-        engine.model, afd.a_system or engine.hardware, backend=engine.backend, systems_paths=systems_paths
-    )
     a_system, f_system = afd.a_system or engine.hardware, afd.f_system or engine.hardware
+    a_paths, f_paths = map(list, pool_roots) if pool_roots else (systems_paths, systems_paths)
+    facts = resolve_model_hardware(engine.model, a_system, backend=engine.backend, systems_paths=a_paths)
     pool_facts = [
+        facts,
         facts
-        if system == (afd.a_system or engine.hardware)
-        else resolve_model_hardware(engine.model, system, backend=engine.backend, systems_paths=systems_paths)
-        for system in (a_system, f_system)
+        if a_system == f_system and a_paths == f_paths
+        else resolve_model_hardware(engine.model, f_system, backend=engine.backend, systems_paths=f_paths),
     ]
     topology = AFDTopology.from_mapping(
         {
@@ -919,7 +918,7 @@ def _roles_with_afd_deployment(engine, *, workload):
         ForwardPassEstimatorResolutionError,
         afd_pool_requests,
         alias_policy_revision,
-        resolve_afd_backend_version,
+        resolve_afd_selection,
         resolve_systems_paths,
     )
 
@@ -948,7 +947,7 @@ def _roles_with_afd_deployment(engine, *, workload):
             )
             # With one root there is no selection ambiguity. Keep version
             # preflight ahead of model loading and pool construction.
-            if len(roots) <= 1 or engine.backend_version not in (None, "current", "previous", "next"):
+            if len(roots) <= 1:
                 systems.update(
                     (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
                 )
@@ -1015,12 +1014,22 @@ def _roles_with_afd_deployment(engine, *, workload):
             if snapshot_version is None:
                 paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
                 systems.add((worker.hardware or engine.hardware, paths))
-    version, roots_by_role = resolve_afd_backend_version(
+    version, roots_by_role, pool_roots = resolve_afd_selection(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
     if revisions != tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots):
         raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD roles; retry the request")
-    for role, roots in zip(prepared_afd, roots_by_role, strict=True):
+    for index, (role, roots) in enumerate(zip(prepared_afd, roots_by_role, strict=True)):
+        # A literal export can reorder roots. Resolve geometry from the same
+        # source as each pool's operation tables, even for a repeated SKU.
+        prepared_afd[role] = _afd_role(
+            engine,
+            getattr(engine.workers, role),
+            role,
+            workload,
+            model_config=model_config,
+            pool_roots=pool_roots[2 * index : 2 * index + 2],
+        )
         prepared_afd[role][1]["estimator"]["systems_paths"] = list(roots)
     if snapshot_version is not None and version != snapshot_version:
         raise ValueError(

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -72,7 +73,7 @@ def _per_rank_capacity_tokens(
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
     policy_revision: AliasPolicyRevision | None = None,
     systems_generation: int = 0,
-    hardware_revision: tuple[tuple[int, ...] | None, ...] = (),
+    hardware_revision: tuple[bytes | None, ...] = (),
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -98,6 +99,10 @@ def _per_rank_capacity_tokens(
         # Enumeration must distinguish a rejected build from an estimated
         # capacity. A selected trial still has the historical KV outcome.
         raise InfeasibleKVCapacity(str(exc)) from exc
+    # Check inside the cached call so a racing edit cannot publish a
+    # capacity belonging to a different hardware description.
+    if hardware_revision and hardware_revision != _hardware_revision(hardware_sku, systems_paths):
+        raise InfeasibleKVCapacity("hardware changed while sizing KV capacity; retry the request")
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
@@ -106,14 +111,13 @@ def _per_rank_capacity_tokens(
     return tokens
 
 
-def _hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[tuple[int, ...] | None, ...]:
+def _hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | None, ...]:
     """Invalidate memory estimates after in-place or atomic hardware YAML edits."""
-    from aisim_core.sdk.perf_database import _file_revision
-
     revisions = []
     for root in roots:
         try:
-            revisions.append(_file_revision(Path(root) / f"{hardware}.yaml"))
+            data = (Path(root) / f"{hardware}.yaml").read_bytes()
+            revisions.append(hashlib.sha256(data).digest())
         except FileNotFoundError:
             revisions.append(None)
     return tuple(revisions)

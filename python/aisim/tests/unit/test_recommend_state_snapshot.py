@@ -2366,9 +2366,9 @@ def test_afd_rejects_matching_releases_from_different_policy_revisions(
     assert selected == [("a", "0.5.23"), ("f", "0.5.23")]
 
 
-@pytest.mark.parametrize("separate_sources", [False, True])
+@pytest.mark.parametrize(("separate_sources", "shadow_gpus"), [(False, 1), (True, 1), (True, 2)])
 def test_afd_preserves_both_pool_sources_or_rejects_literal_reordering(
-    tmp_path, synthetic_alias_data, separate_sources
+    tmp_path, synthetic_alias_data, separate_sources, shadow_gpus
 ):
     raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     other_system = "review_h200"
@@ -2379,8 +2379,12 @@ def test_afd_preserves_both_pool_sources_or_rejects_literal_reordering(
     other = tmp_path / "other-pool-root"
     shutil.copytree(timing, other)
     if separate_sources:
-        # Reversing the roots preserves both selections when the second root
-        # has no matching literal for the first hardware system.
+        # The attention pool reads from timing. The other root has a hardware
+        # spec for that SKU but no matching tables for its selected release.
+        path = other / f"{_SYSTEM}.yaml"
+        shadow = yaml.safe_load(path.read_text())
+        shadow["node"]["num_gpus_per_node"] = shadow_gpus
+        path.write_text(yaml.safe_dump(shadow))
         for path in (other / f"data/{_SYSTEM}").glob("*/sglang/0.5.23"):
             path.rename(path.with_name("0.5.25"))
     for root, default, override in ((timing, "0.5.23", "0.5.21"), (other, "0.5.21", "0.5.23")):
@@ -4722,10 +4726,45 @@ def test_mixed_ordinary_aggregate_sizes_selected_release(tmp_path, synthetic_gem
     assert results[0] == results[1]
 
 
+def test_capacity_cache_rejects_hardware_change_during_sizing(tmp_path, monkeypatch):
+    from aisim.sweeper import kv_load
+
+    path = tmp_path / f"{_SYSTEM}.yaml"
+    path.write_text("80")
+    roots = (str(tmp_path),)
+    revision = kv_load._hardware_revision(_SYSTEM, roots)
+
+    def capacity():
+        return kv_load._per_rank_capacity_tokens(
+            kv_load.ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1),
+            model_name=_MODEL,
+            hardware_sku=_SYSTEM,
+            backend="vllm",
+            backend_version="0.32.0",
+            systems_paths=roots,
+            hardware_revision=revision,
+            max_num_tokens=512,
+            max_batch_size=1,
+            memory_fraction=0.9,
+            nextn=0,
+        )
+
+    def replace_before_estimate(*args, **kwargs):
+        path.write_text("90")
+        return int(path.read_text())
+
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", replace_before_estimate)
+    with pytest.raises(ValueError, match="hardware changed while sizing"):
+        capacity()
+    path.write_text("80")
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", lambda *args, **kwargs: int(path.read_text()))
+    assert capacity() == 80
+
+
 @pytest.mark.parametrize("initial_measurements", [False, True])
 @pytest.mark.parametrize("hardware_only_edit", [False, True])
 def test_resolved_literal_capacity_refreshes_with_systems_generation(
-    tmp_path, synthetic_gemma_alias_data, initial_measurements, hardware_only_edit
+    tmp_path, synthetic_gemma_alias_data, initial_measurements, hardware_only_edit, monkeypatch
 ):
     from aisim.recommend import _candidate_prediction
     from aisim.sweeper.search import Sweeper
@@ -4774,6 +4813,14 @@ def test_resolved_literal_capacity_refreshes_with_systems_generation(
         show_progress=False,
         prediction_config_factory=lambda sample, spec: _candidate_prediction(cfg, sample, spec, adapter_sections={}),
     )
+    if hardware_only_edit:
+        # Simulate an in-place rewrite under a coarse filesystem clock.
+        path = hardware / f"{_SYSTEM}.yaml"
+        original = perf_database._file_revision
+        stamp = original(path)
+        monkeypatch.setattr(
+            perf_database, "_file_revision", lambda file: stamp if Path(file) == path else original(file)
+        )
     capacities = []
     for refresh in (False, True):
         if refresh:
@@ -6013,7 +6060,7 @@ def test_unavailable_split_keeps_capacity_roots_per_ordinary_role(tmp_path, synt
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("surface", ["predict", "sdk"])
+@pytest.mark.parametrize("surface", ["predict", "sdk", "external", "external_offline"])
 @pytest.mark.parametrize("requested", [None, "current"])
 @pytest.mark.parametrize("swap_pools", [False, True], ids=["companion_only", "swap"])
 def test_afd_policy_revision_includes_ordinary_companion(
@@ -6034,12 +6081,27 @@ def test_afd_policy_revision_includes_ordinary_companion(
         "systems_paths": [str(hardware), str(timing)],
     }
     engine["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware), str(pools)]
-    if surface == "sdk":
+    if surface != "predict":
         for name in ("n_a_nodes", "n_f_nodes"):
             engine["workers"]["decode"]["afd"].pop(name)
         [candidate] = _planner_run(raw).selected_candidates
-        resolver = ForwardPassEstimatorResolver(_space(raw))
+        space = _space(raw)
         sample = deepcopy(candidate.config)
+        if surface.startswith("external"):
+            # The external worker owns its policy independently of the
+            # deployment root and of the role-control spelling.
+            fields = space.model_dump()
+            fields["role_estimator_controls"].pop("prefill")
+            config = _external_op_config(
+                [str(timing)], model=engine["model"], backend="sglang", backend_version=requested, kv_block_size=1
+            )
+            fields["prefill_timing_model"] = {"type": "external", "provider": "aic", "config": config}
+            if surface == "external_offline":
+                fields["systems_paths"] = None
+                _switch_to_empty_cache(tmp_path, monkeypatch)
+            space = SearchSpace.model_validate(fields)
+            sample["prefill_timing_model"] = space.prefill_timing_model
+        resolver = ForwardPassEstimatorResolver(space)
     else:
         engine["workers"]["prefill"]["parallelism"].pop("preset")
         prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
@@ -6064,6 +6126,18 @@ def test_afd_policy_revision_includes_ordinary_companion(
             if swap_pools:
                 publish(pools, "0.5.23")
         return model
+
+    if surface.startswith("external"):
+        # Mutate between resolver phases. The prefill's release has already
+        # been validated, so comparing the two selected literals is too late.
+        resolved = resolver.resolve_candidate(sample)
+        assert resolved["prefill"].backend_version == "0.5.23"
+        publish(timing, "0.5.25")
+        if swap_pools:
+            publish(pools, "0.5.23")
+        with pytest.raises(ValueError, match="policy changed while resolving AFD"):
+            resolver.resolve_afd_version(sample, resolved)
+        return
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(promote_after_companion))
     with pytest.raises(ValueError, match="policy changed while resolving AFD"):
@@ -6357,6 +6431,16 @@ def test_repair_external_alias_uses_selected_root(tmp_path, synthetic_alias_data
         assert any("conflicts with requested" in (record.reason or "") for record in result.candidates)
 
 
+def _legacy_external_config(config):
+    timing = dict(config)
+    timing["model_path"] = timing.pop("model")
+    timing["systems_path"] = timing.pop("systems_paths")[0]
+    timing.update(tp_size=1, pp_size=1, attention_dp_size=1)
+    timing.pop("worker_type")
+    timing.pop("estimation_mode")
+    return timing
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     "memory",
@@ -6371,11 +6455,7 @@ def test_repair_external_replay_config_adaptation(synthetic_alias_data, legacy, 
 
     timing = _external_op_config([str(synthetic_alias_data)], **memory)
     if legacy:
-        timing["model_path"] = timing.pop("model")
-        timing["systems_path"] = timing.pop("systems_paths")[0]
-        timing.update(tp_size=1, pp_size=1, attention_dp_size=1)
-        timing.pop("worker_type")
-        timing.pop("estimation_mode")
+        timing = _legacy_external_config(timing)
     config = _external_sdk_search(timing, systems_paths=[str(synthetic_alias_data)])
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     [candidate] = result.selected_candidates
@@ -6908,9 +6988,11 @@ def test_external_literal_capacity_uses_selected_root(tmp_path, synthetic_alias_
     assert candidate.metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("reservation_mib", [340, 353])
+@pytest.mark.parametrize(("reservation_mib", "legacy"), [(340, False), (340, True), (353, False)])
 @pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
-def test_external_cuda_graph_reservation_bounds_capacity(tmp_path, synthetic_gemma_alias_data, role, reservation_mib):
+def test_external_cuda_graph_reservation_bounds_capacity(
+    tmp_path, synthetic_gemma_alias_data, role, reservation_mib, legacy
+):
     from aisim.sweeper.deploy import build_backend_deployment
     from aisim.sweeper.model_hw import NoViableParallelConfig
     from aisim.sweeper.search import Sweeper
@@ -6924,6 +7006,8 @@ def test_external_cuda_graph_reservation_bounds_capacity(tmp_path, synthetic_gem
         worker_type="aggregated" if role == "agg" else role,
         cuda_graph_reserved_bytes=reservation_mib << 20,
     )
+    if legacy:
+        timing = _legacy_external_config(timing)
     fields = {
         "model_name": model,
         "context_length": 512,
@@ -7046,8 +7130,9 @@ def test_afd_fitted_companion_without_operation_data(tmp_path, synthetic_alias_d
 
 
 @pytest.mark.parametrize("decode_version", ["0.35.0", "0.32.0"])
+@pytest.mark.parametrize("fixed_blocks", [False, True])
 def test_conflicting_external_releases_do_not_consume_branch_budget(
-    tmp_path, synthetic_gemma_alias_data, decode_version
+    tmp_path, synthetic_gemma_alias_data, decode_version, fixed_blocks
 ):
     from aisim.sweeper.search import Sweeper
     from aisim.sweeper.search_space import enumerate_branches
@@ -7065,13 +7150,28 @@ def test_conflicting_external_releases_do_not_consume_branch_budget(
             other / f"data/{system}/{family}/vllm/{decode_version}",
         )
     (other / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {decode_version}}}}}\n")
+    if fixed_blocks:
+        # Both workers can read their releases from one directory. Neither
+        # needs memory estimation, but their releases must still agree.
+        shutil.copy(Path(ordinary) / f"{_SYSTEM}.yaml", other)
+        shutil.copytree(Path(ordinary) / f"data/{_SYSTEM}", other / f"data/{_SYSTEM}")
+        (other / "query_versions.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "defaults": {"vllm": {"current": "0.32.0"}},
+                    "overrides": {system: {"vllm": {"current": decode_version}}},
+                }
+            )
+        )
+        ordinary = str(other)
     engine = raw["engine"]
     engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[ordinary])
     workers = engine["workers"]
     workers["aggregated"] = deepcopy(workers["prefill"])
     for role in ("prefill", "decode"):
         workers[role]["timing"] = {}
-        workers[role]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+        if not fixed_blocks:
+            workers[role]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
     expected = {"agg", "disagg"} if decode_version == "0.32.0" else {"agg"}
     raw["optimizer"].update(max_trials=len(expected), seed=42)
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
@@ -7093,3 +7193,38 @@ def test_conflicting_external_releases_do_not_consume_branch_budget(
         assert [c.config["deployment_mode"] for c in result.candidates] == ["agg"]
     assert result.counts.feasible == len(expected)
     assert all(c.metrics["completed_requests"] == 8 for c in result.candidates)
+
+
+@pytest.mark.parametrize("requested", [None, "current"])
+@pytest.mark.parametrize("surface", ["predict", "recommend"])
+def test_default_ignores_unrelated_null_slot(tmp_path, synthetic_gemma_alias_data, requested, surface):
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    # Prefill's private root also has measurements for a disabled pair.
+    own = synthetic_gemma_alias_data
+    spec = yaml.safe_load((own / f"{_SYSTEM}.yaml").read_text())
+    spec["data_dir"] = "data/b200_sxm"
+    (own / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    shutil.copytree(own / f"data/{_SYSTEM}/gemm/vllm/0.32.0", own / "data/b200_sxm/gemm/sglang/0.5.23")
+    (own / "query_versions.yaml").write_text(
+        "defaults: {vllm: {current: 0.32.0}}\noverrides: {b200_sxm: {sglang: {current: null}}}\n"
+    )
+    with pytest.raises(ValueError, match="current.*sglang"):
+        resolve_query_version("b200_sxm", "sglang", "current", systems_paths=[str(own)])
+    engine = raw["engine"]
+    engine["systems_paths"] = [ordinary]
+    if requested is None:
+        engine.pop("backend_version", None)
+    else:
+        engine["backend_version"] = requested
+    workers = engine["workers"]
+    workers["prefill"]["timing"] = {"systems_paths": [str(own)]}
+    workers["decode"]["timing"] = {}
+    if surface == "predict":
+        for worker in workers.values():
+            worker["parallelism"].pop("preset", None)
+        prediction = {"engine": engine, "traffic": raw["traffic"]}
+    else:
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        prediction = candidate.prediction_config
+    assert _replay(prediction).metrics["completed_requests"] == 8

@@ -892,7 +892,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     )
 
 
-def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_capacity_resolver, *, mode="disagg"):
+def _filter_ordinary_peer_capacity(
+    space, backend, max_seq_len, configs, fixed_capacity_resolver, *, mode="disagg", check_capacity=True
+):
     """Resolve the ordinary peer before these pairs consume a branch or trial."""
     from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError
 
@@ -961,6 +963,9 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                         conflicts.add(conflict)
                     illegal_shapes.add(shapes)
                     continue
+                if not check_capacity:
+                    kept.add(config)
+                    continue
                 version = (
                     next(iter(versions))
                     if versions
@@ -990,6 +995,9 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                 continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
+            if not check_capacity:
+                kept.add(config)
+                continue
             if companion_fits is None:
                 companion_fits = _companion_capacity_check(
                     space, backend, max_seq_len, ordinary, fixed_capacity_resolver, mode=mode
@@ -1331,8 +1339,11 @@ def _heterogeneous_disagg_configs(
             for decode in per_role["decode"]
             if minimum <= prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
         ]
-    if deferred_peer and configs:
-        configs = _filter_ordinary_peer_capacity(search_space, backend, max_seq_len, configs, fixed_capacity_resolver)
+    # Fixed KV pools can skip memory sizing, but not release agreement.
+    if configs and (deferred_peer or _has_external_data_timing(search_space, role_hardware)):
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=deferred_peer
+        )
     if not configs:
         raise NoViableParallelConfig(
             f"heterogeneous P/D roles have no legal pair within gpu_budget={search_space.gpu_budget}"

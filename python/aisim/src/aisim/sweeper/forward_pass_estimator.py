@@ -141,10 +141,22 @@ def resolve_afd_backend_version(
     *,
     pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
 ) -> tuple[str, tuple[tuple[str, ...], ...]]:
-    """Pin one version across the actual A/F and ordinary role data roots."""
-    if requested is not None and requested not in {"current", "previous", "next"}:
-        # Each pool's canonical constructor validates literal availability.
-        return requested, ()
+    """Return the common version and the root order for each exported role."""
+    version, roots, _ = resolve_afd_selection(backend, requested, systems, pool_requests=pool_requests)
+    return version, roots
+
+
+def resolve_afd_selection(
+    backend: str,
+    requested: str | None,
+    systems: tuple[tuple[str, tuple[str, ...]], ...],
+    *,
+    pool_requests: tuple[ForwardPassPerfModelConfig, ...] = (),
+) -> tuple[str, tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
+    """Pin one release and retain both the role order and each pool's actual source."""
+    literal = requested not in (None, "current", "previous", "next")
+    if literal and not pool_requests:
+        return requested, (), ()
     from aisim_core.sdk.perf_database import resolve_query_version
 
     from .kv_estimate import resolve_backend_version
@@ -152,12 +164,16 @@ def resolve_afd_backend_version(
     # Pool probes read policies independently. Matching releases do not
     # describe a valid deployment if the policy changed between probes.
     revisions = _afd_policy_revisions(requested, systems, pool_requests)
-    versions = {
-        resolve_query_version(system, backend, requested, systems_paths=list(roots))
-        if requested is not None
-        else resolve_backend_version(system, backend, systems_paths=list(roots))
-        for system, roots in systems
-    }
+    versions = (
+        {requested}
+        if literal
+        else {
+            resolve_query_version(system, backend, requested, systems_paths=list(roots))
+            if requested is not None
+            else resolve_backend_version(system, backend, systems_paths=list(roots))
+            for system, roots in systems
+        }
+    )
     selected_roots = []
     for request in pool_requests:
         model = RustForwardPassPerfModel.best_available(request)
@@ -206,7 +222,7 @@ def resolve_afd_backend_version(
                     "specify one common timing.systems_paths root" + (f": {failure}" if failure is not None else "")
                 ) from failure
         role_roots.append(a_roots)
-    return version, tuple(role_roots)
+    return version, tuple(role_roots), tuple(selected_roots)
 
 
 def afd_pool_requests(
@@ -709,7 +725,11 @@ class ForwardPassEstimatorResolver:
         if roles and sample.get("afd_roles") and requested in (None, "current", "previous", "next"):
             roots = [
                 resolve_systems_paths(
+                    # A packed snapshot uses the requested policy, while an
+                    # external AIC companion can supply its own data roots.
                     space.role_estimator_controls.get(role, {}).get("systems_paths", space.systems_paths)
+                    if space.state_snapshot_role(role) is not None
+                    else space.systems_paths_for(role)
                 )
                 for role in roles
             ]
