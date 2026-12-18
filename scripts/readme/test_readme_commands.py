@@ -3,11 +3,13 @@
 
 import json
 import os
+import shlex
 import time
 
 import psutil
 import pytest
 
+from scripts.readme import check_readme_commands as harness
 from scripts.readme.check_readme_commands import ROOT, assert_outputs, read_blocks, run_shell
 
 
@@ -19,6 +21,39 @@ def test_every_readme_command_is_registered():
         read_blocks(readme + "\n```bash\nunregistered\n```\n", manifest)
     with pytest.raises(ValueError, match="Manifest drift"):
         read_blocks(readme, {**manifest, "stale": {}})
+
+
+@pytest.mark.parametrize("prefetch_returncode", [0, 1])
+def test_dynamo_prefetch_runs_in_installed_environment(monkeypatch, tmp_path, prefetch_returncode):
+    workspace = tmp_path / "workspace"
+    output = tmp_path / "results"
+    manifest = {
+        "dynamo-install": {"profiles": ["dynamo"], "needs": [], "timeout": 1800},
+        "dynamo-predict": {"profiles": ["dynamo"], "needs": ["dynamo-install"], "timeout": 180},
+    }
+    commands = {"dynamo-install": "install", "dynamo-predict": "predict"}
+    calls = []
+
+    def run(command, cwd, env, log, timeout):
+        calls.append((command, log.name, timeout))
+        assert cwd == workspace
+        assert env["PATH"].split(os.pathsep)[0] == str(workspace / ".venv/bin")
+        return (prefetch_returncode if log.name == "dynamo-prefetch.log" else 0), False
+
+    monkeypatch.setattr(harness.venv, "create", lambda *args, **kwargs: None)
+    monkeypatch.setattr(harness, "run_shell", run)
+    report = harness.run_profile("dynamo", workspace, output, commands, manifest)
+
+    assert calls[0] == ("install", "dynamo-install.log", 1800)
+    assert calls[1][1:] == ("dynamo-prefetch.log", 1800)
+    assert shlex.split(calls[1][0]) == ["python3", "-I", str(ROOT / "scripts/performance/prefetch_op_latency.py")]
+    statuses = [row["status"] for row in report["checks"]]
+    if prefetch_returncode:
+        assert len(calls) == 2
+        assert statuses == ["failed", "blocked"]
+    else:
+        assert calls[2:] == [("predict", "dynamo-predict.log", 180)]
+        assert statuses == ["passed", "passed"]
 
 
 def test_no_requests_is_failure_even_with_valid_json(tmp_path):
