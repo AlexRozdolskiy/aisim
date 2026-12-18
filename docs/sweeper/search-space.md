@@ -104,7 +104,9 @@ For example, 8 lanes per rank gives 16 total lanes on 2 attention ranks and
 `agentic_lanes_per_rank`, `agentic_lane_ranks`, and `agentic_lanes` under
 `config` in `recommendation.json` and in `config_json` in `recommendation.csv`.
 The saved prediction YAML records both lane counts under `traffic.load`.
-`predict` uses the resolved total in `agentic_lanes`.
+`predict` uses the resolved total in `agentic_lanes` as the concurrency limit.
+In a finite replay without snapshots, any lanes beyond the number of plays
+stay idle. The saved count still records the configured limit.
 
 <a id="presets-and-default-ranges"></a>
 

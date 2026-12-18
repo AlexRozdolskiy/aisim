@@ -232,6 +232,8 @@ def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
 @pytest.mark.parametrize(
     "domain,error",
     [
+        ({}, "exactly one of load_choices or load_range"),
+        ({"load_choices": [1, 2], "load_range": [1, 2]}, "exactly one of load_choices or load_range"),
         ({"load_choices": [0, 2]}, "positive integers"),
         ({"load_range": [0, 2]}, "positive integers"),
         ({"load_choices": [float("inf")]}, "positive integers"),

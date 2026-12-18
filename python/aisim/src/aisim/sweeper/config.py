@@ -551,6 +551,8 @@ class Workload(BaseModel):
         if self.load_search_field == "agentic_lanes":
             if self.agentic_lanes is None or not self.load_integer:
                 raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+            if (self.load_choices is None) == (self.load_range is None):
+                raise ValueError("agentic_lanes load search requires exactly one of load_choices or load_range")
             self._validate_load_domain()
             for domain in (self.load_choices, self.load_range):
                 if domain is not None and any(not 1 <= value < math.inf or value != int(value) for value in domain):
