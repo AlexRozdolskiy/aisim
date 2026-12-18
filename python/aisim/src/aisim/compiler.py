@@ -942,9 +942,18 @@ def _roles_with_afd_deployment(engine, *, workload):
             roots = resolve_systems_paths(
                 (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
             )
-            # With one root there is no selection ambiguity. Keep version
-            # preflight ahead of model loading and pool construction.
-            if len(roots) <= 1:
+            effective_roots = resolve_systems_paths(
+                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths,
+                dataset_config={
+                    "model": engine.model,
+                    "system": worker.afd.a_system or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": engine.backend_version,
+                },
+            )
+            # Only an unpinned single root can bypass canonical pool selection.
+            # An operation-data pin owns the source even with one authored root.
+            if len(roots) <= 1 and effective_roots == roots:
                 systems.update(
                     (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
                 )

@@ -1741,9 +1741,18 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
                 raise NoViableParallelConfig(f"{role} AFD pool has no tensor parallel size within the requested bounds")
         return enumerate_afd_topologies(replace(layout, a_tp_size_candidates=choices))
 
-    if not paths or len(paths) < 2:
-        return single_layout(config)
-    roots = resolve_systems_paths(paths)
+    roots_by_system = {
+        system: resolve_systems_paths(
+            paths,
+            dataset_config={
+                "model": space.model_name,
+                "system": system,
+                "backend": "sglang",
+                "backend_version": space.requested_backend_version("sglang"),
+            },
+        )
+        for system in dict.fromkeys(systems)
+    }
 
     @cache
     def system_spec(system, pool):
@@ -1752,7 +1761,7 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
 
     def widths(system):
         sizes = set()
-        for root in roots:
+        for root in roots_by_system[system]:
             try:
                 spec = system_spec(system, (root,))
             except OSError:
@@ -1778,9 +1787,15 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
         attention_backend=space.attention_backend,
     )
     version = space.requested_backend_version("sglang")
+    attention_heads = validate_afd_model(space.model_name)["n"]
 
     @cache
     def selected_layout(tp, width, ep):
+        # The real A-pool constructor uses these query heads at attention TP.
+        # Reject incompatible speculative choices before a later fallback can
+        # obscure that refusal with an unrelated alias error.
+        if attention_heads % tp:
+            return None
         requests = afd_pool_requests(
             model=space.model_name,
             hardware=space.hardware_sku,

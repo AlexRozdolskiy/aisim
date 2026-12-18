@@ -7662,7 +7662,10 @@ def _aggregate_afd(raw):
 
 
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
-def test_afd_dataset_selection_survives_export_and_pin_changes(tmp_path, synthetic_alias_data, monkeypatch, requested):
+@pytest.mark.parametrize("paths", ["single", "multiple", "different_policy"])
+def test_afd_dataset_selection_survives_export_and_pin_changes(
+    tmp_path, synthetic_alias_data, monkeypatch, requested, paths
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -7690,10 +7693,22 @@ def test_afd_dataset_selection_survives_export_and_pin_changes(tmp_path, synthet
     table["latency"] = [10 * value for value in table["latency"]]
     pq.write_table(pa.table(table), gemm)
     _build(timing, second)
+    if paths != "multiple":
+        worker["timing"]["systems_paths"] = [str(timing)]
+    if paths == "different_policy":
+        (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21, previous: 0.5.23}}\n")
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
     monkeypatch.delenv("AISIM_DATASET", raising=False)
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(first))
     [candidate] = _planner_run(raw).selected_candidates
+    # Predict from authored roots must use the same pin as Recommend and its
+    # export, even when local tables or their alias policy have since changed.
+    prediction = deepcopy(candidate.prediction_config)
+    prediction["engine"]["backend_version"] = requested
+    prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = worker["timing"]["systems_paths"]
+    direct = _replay(prediction)
+    assert direct.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
+    assert direct.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
     sample = deepcopy(candidate.config)
     resolver = ForwardPassEstimatorResolver(_space(raw))
 
@@ -7988,3 +8003,218 @@ def _widen_afd_fixture(raw, timing):
         ),
         custom,
     )
+
+
+@pytest.mark.parametrize("requested", ["current", "0.5.23"])
+def test_afd_real_incompatible_tp_keeps_viable_sibling(tmp_path, synthetic_alias_data, requested):
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    model = Path(raw["engine"]["model"])
+    config = json.loads((model / "config.json").read_text())
+    config.update(num_attention_heads=2, num_key_value_heads=2, head_dim=4)
+    (model / "config.json").write_text(json.dumps(config))
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(spec))
+    worker["timing"]["systems_paths"] = [str(timing), str(hardware)]
+    worker["afd"].update(a_batch_size=18, num_microbatches=3, tp_a=1)
+    raw["engine"]["backend_version"] = requested
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    # Prove that the production constructor, rather than a mocked readiness
+    # result, rejects this shape on the measured root.
+    with pytest.raises(ValueError, match="num_heads 2 should be divisible by tp_size 8"):
+        RustForwardPassPerfModel.best_available(
+            ForwardPassPerfModelConfig(
+                model=str(model),
+                system=_SYSTEM,
+                backend="sglang",
+                backend_version="0.5.23",
+                worker_type="aggregated",
+                tp=8,
+                afd_pool_role="a",
+                afd_routing_location="a",
+                estimation_mode="op_level",
+                systems_paths=(str(timing),),
+            )
+        )
+    result = _planner_run(raw)
+    assert result.selected_candidates, [candidate.reason for candidate in result.candidates]
+    [control] = result.selected_candidates
+    worker["afd"]["tp_a"] = {"choices": [1, 8]}
+    result = _planner_run(raw)
+    assert result.selected_candidates, [candidate.reason for candidate in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["afd_roles"]["aggregated"]["a_tp_size"] == 1
+    assert candidate.metrics["completed_requests"] == control.metrics["completed_requests"] == 8
+    assert candidate.metrics["mean_tpot_ms"] == control.metrics["mean_tpot_ms"]
+    # A malformed policy on the selected root must still fail, not disappear
+    # behind topology pruning.
+    (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: current}}\n")
+    with pytest.raises((ValueError, RuntimeError), match="invalid.*(version policy|current slot)"):
+        _planner_run(raw)
+
+
+@pytest.mark.parametrize("source", ["sdk_defaults", "pin"])
+def test_afd_layouts_use_effective_roots(tmp_path, synthetic_alias_data, monkeypatch, source):
+    from aisim.recommend import _candidate_prediction
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk import perf_database
+    from tests.unit.data.test_op_publish import _build
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    path = timing / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["node"]["num_gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(spec))
+    worker["afd"].update(tp_a=2, a_batch_size=18, num_microbatches=3)
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 16
+    raw["engine"]["backend_version"] = "current"
+    if source == "sdk_defaults":
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", perf_database._SYSTEMS_PATHS)
+        perf_database.set_systems_paths([str(hardware), str(timing)])
+        worker["timing"].pop("systems_paths")
+        raw["engine"].pop("systems_paths")
+    else:
+        shutil.copy(synthetic_alias_data / "perf_data_reuse_manifest.yaml", timing)
+        (timing / "query_versions.yaml").write_text(
+            "schema_version: 1\ndefaults: {sglang: {current: 0.5.23, previous: 0.5.21}}\noverrides: {}\n"
+        )
+        published = tmp_path / "layout-publish"
+        _build(timing, published)
+        spec["node"]["num_gpus_per_node"] = 2
+        path.write_text(yaml.safe_dump(spec))
+        worker["timing"]["systems_paths"] = [str(hardware), str(timing)]
+        monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    # Exercise the in-process SDK that owns set_systems_paths. The supervised
+    # public entry point starts a separate interpreter with its own defaults.
+    public = CoreRecommendationConfig.model_validate(raw)
+    config = recommendation_to_sweeper(public)
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(),
+        show_progress=False,
+        prediction_config_factory=lambda sample, spec: _candidate_prediction(public, sample, spec, adapter_sections={}),
+    ).run(config)
+    assert result.selected_candidates, [candidate.reason for candidate in result.candidates]
+    [candidate] = result.selected_candidates
+    topology = candidate.config["afd_roles"]["aggregated"]
+    assert topology["gpus_per_node"] == topology["f_gpus_per_node"] == 8
+    assert candidate.metrics["completed_requests"] == 8
+    if source == "sdk_defaults":
+        perf_database.set_systems_paths(None)
+    assert _replay(candidate.prediction_config).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+
+
+def _ordinary_aggregate_sample(roots):
+    space = SearchSpace(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version="0.32.0",
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        systems_paths=[str(root) for root in roots],
+        estimation_mode="op_level",
+    )
+    sample = dict(
+        deployment_mode="agg",
+        backend="vllm",
+        hardware_sku=_SYSTEM,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        moe_tp=1,
+        moe_ep=1,
+        agg_block_size=_BLOCK,
+    )
+    return space, sample
+
+
+def _resolved_aggregate_replay(spec):
+    raw = _request(None)
+    raw["engine"].update(
+        model=_MODEL,
+        backend="vllm",
+        backend_version=spec.backend_version,
+        systems_paths=spec.config["systems_paths"],
+    )
+    raw["engine"]["workers"]["aggregated"].update(
+        parallelism={name: value for name, value in _DECODE_SHAPE.items() if name != "preset"},
+        timing={"estimation_mode": "op_level"},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+    )
+    return _replay({"engine": raw["engine"], "traffic": raw["traffic"]})
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_literal_resolver_refreshes_root_admission(tmp_path, synthetic_alias_data, admitted):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    first = tmp_path / "first-literal"
+    shutil.copytree(synthetic_alias_data, first)
+    gemm = first / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet"
+    data = pq.read_table(gemm).to_pydict()
+    data["latency"] = [10 * value for value in data["latency"]]
+    pq.write_table(pa.table(data), gemm)
+    policy = first / "query_versions.yaml"
+
+    def admit(value):
+        policy.write_text(f"defaults: {{vllm: {{current: {'0.32.0' if value else '0.34.0'}}}}}\n")
+
+    space, sample = _ordinary_aggregate_sample([first, synthetic_alias_data])
+    resolver = ForwardPassEstimatorResolver(space)
+    admit(admitted)
+    before = resolver.resolve_candidate(sample)["agg"]
+    assert before.config["systems_paths"] == [str(first if admitted else synthetic_alias_data)]
+    initial = _resolved_aggregate_replay(before)
+    admit(not admitted)
+    fresh = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    warm = resolver.resolve_candidate(sample)["agg"]
+    assert warm.config == fresh.config
+    assert warm.config["systems_paths"] == [str(synthetic_alias_data if admitted else first)]
+    changed = _resolved_aggregate_replay(warm)
+    assert initial.metrics["completed_requests"] == changed.metrics["completed_requests"] == 8
+    assert (changed.metrics["mean_tpot_ms"] < initial.metrics["mean_tpot_ms"]) == admitted
+
+
+@pytest.mark.parametrize("requested", ["current", "0.32.0"])
+def test_resolver_refreshes_fleet_dependent_backward_fill(tmp_path, synthetic_alias_data, requested, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    first = tmp_path / "backward-fill"
+    shutil.copytree(synthetic_alias_data, first)
+    for family in ("gemm", "attention"):
+        shutil.rmtree(first / f"data/{_SYSTEM}/{family}/vllm/0.32.0")
+    space, sample = _ordinary_aggregate_sample([first, synthetic_alias_data])
+    space.backend_version = requested
+    resolver = ForwardPassEstimatorResolver(space)
+    scan = perf_database._scan_fleet_next
+    scans = []
+
+    def counted(*args, **kwargs):
+        scans.append(args)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(perf_database, "_scan_fleet_next", counted)
+    before = resolver.resolve_candidate(sample)["agg"]
+    assert before.config["systems_paths"] == [str(first)]
+    count = len(scans)
+    for _ in range(10):
+        assert resolver.resolve_candidate(sample)["agg"].config == before.config
+    assert len(scans) == count  # Warm shapes reuse observed fleet dependencies.
+    other = yaml.safe_load((first / f"{_SYSTEM}.yaml").read_text())
+    other["data_dir"] = "data/other-sku"
+    (first / "other-sku.yaml").write_text(yaml.safe_dump(other))
+    folder = first / "data/other-sku/gemm/vllm/0.34.0"
+    folder.mkdir(parents=True)
+    shutil.copy(synthetic_alias_data / f"data/{_SYSTEM}/gemm/vllm/0.32.0/gemm_perf.parquet", folder)
+    fresh = ForwardPassEstimatorResolver(space).resolve_candidate(sample)["agg"]
+    warm = resolver.resolve_candidate(sample)["agg"]
+    assert warm.config == fresh.config
+    assert warm.config["systems_paths"] == [str(synthetic_alias_data)]
+    assert _resolved_aggregate_replay(warm).metrics["completed_requests"] == 8

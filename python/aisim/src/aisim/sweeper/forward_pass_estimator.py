@@ -98,9 +98,7 @@ AliasPolicyRevision = tuple[tuple[tuple[str, tuple[int, ...]] | None, ...], int]
 
 
 def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...]) -> AliasPolicyRevision | None:
-    """Bind cached aliases to policy edits and explicit measurement-fleet refreshes."""
-    if version not in (None, "current", "previous", "next"):
-        return None
+    """Bind cached selection and literal admission to each root's policy."""
     from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION, VersionPolicyError, _version_policy_revision
 
     # Core tries roots individually, each with its own policy. A higher root
@@ -390,23 +388,44 @@ class ForwardPassEstimatorResolver:
         dataset = _dataset_revision(request)
         if hardware is None or dataset is None:
             return None
-        if len(roots) < 2 or (request.estimator_config or {}).get("state_snapshot") is not None:
+        if (request.estimator_config or {}).get("state_snapshot") is not None:
             return dataset
 
         from aisim_core.sdk.perf_database import (
             _FleetObservation,
             _iter_backend_version_dirs,
             _read_system_spec_from_paths,
+            _version_slots,
         )
 
-        key = request.system, request.backend, tuple(roots)
+        def admission_revision(dirless):
+            # A directory-less current can cease to be advertised next after
+            # a different SKU receives newer measurements. Reuse the SDK's
+            # observed fleet cache instead of scanning the fleet per shape.
+            return tuple(
+                version
+                == (_version_slots(request.system, request.backend, [root], dirless_version=version) or {}).get("next")
+                for root, version in dirless
+            )
+
+        key = (
+            request.system,
+            request.backend,
+            request.backend_version,
+            tuple(roots),
+            alias_policy_revision(request.backend_version, roots),
+        )
         prior = self._measurements.get(key)
         if prior is not None and prior[0] == hardware and prior[1].unchanged():
-            return dataset, prior[2]
+            try:
+                return dataset, prior[2], admission_revision(prior[3])
+            except (OSError, ValueError, TypeError):
+                return None
 
         # Observe the directories Core searches, including absent data roots.
         # Reuse the fleet probe's same-tick and symlink checks across shapes.
         observation = _FleetObservation()
+        dirless = []
         try:
             for root in roots:
                 spec = _read_system_spec_from_paths((root,), request.system)
@@ -414,20 +433,33 @@ class ForwardPassEstimatorResolver:
                     continue
                 data = os.path.join(root, spec.get("data_dir", ""))
                 observation.observe(data)
-                for _, path in _iter_backend_version_dirs(data, request.backend, observe=observation.observe):
+                versions = set()
+                for version, path in _iter_backend_version_dirs(data, request.backend, observe=observation.observe):
+                    versions.add(version)
                     observation.observe(path)
                     for name in os.listdir(path):
                         entry = os.path.join(path, name)
                         if os.path.islink(entry):
                             observation.observe(entry)
+                slots = _version_slots(request.system, request.backend, [root], include_next=False)
+                version = request.backend_version or "current"
+                if version == "next":
+                    from aisim_core.sdk.perf_database import resolve_query_version
+
+                    version = resolve_query_version(request.system, request.backend, version, systems_paths=[root])
+                else:
+                    version = (slots or {}).get(version, version)
+                if slots and version not in versions:
+                    dirless.append((root, version))
+            admission = admission_revision(dirless)
         except (OSError, ValueError, TypeError):
             # Only Core can decide whether an unreadable fallback is required.
             return None
         if not observation.complete:
             return None
         token = object()
-        self._measurements[key] = hardware, observation, token
-        return dataset, token
+        self._measurements[key] = hardware, observation, token, dirless
+        return dataset, token, admission
 
     def _pool_source_revisions(self, pools, hardware):
         if hardware is None:
@@ -455,10 +487,20 @@ class ForwardPassEstimatorResolver:
                     (settings.get("timing") or {}).get("systems_paths") or space.systems_paths
                 )
                 if len(roots) <= 1:
-                    systems.update(
-                        (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
+                    effective_roots = resolve_systems_paths(
+                        (settings.get("timing") or {}).get("systems_paths") or space.systems_paths,
+                        dataset_config={
+                            "model": sample["model_name"],
+                            "system": topology.get("a_system") or sample["hardware_sku"],
+                            "backend": backend,
+                            "backend_version": requested,
+                        },
                     )
-                    continue
+                    if effective_roots == roots:
+                        systems.update(
+                            (topology.get(name) or sample["hardware_sku"], roots) for name in ("a_system", "f_system")
+                        )
+                        continue
                 from aisim.afd_config import afd_worker_timing
 
                 pool_roles.append(role)
