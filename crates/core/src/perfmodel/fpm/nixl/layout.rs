@@ -1133,9 +1133,11 @@ pub(super) fn anonymous_layout_mismatch(
         let width = tp[side] as u64;
         let multiple_dp =
             observed_dp_count(roles[side].phase_width, width).is_some_and(|dp| dp > 1);
-        let has_wire = packed_rule
-            .is_some_and(|rule| !worker.backends.is_empty() && worker.selected_names_known(rule));
-        (registration_observed(worker) || has_wire)
+        let has_wire_evidence = packed_rule.is_some_and(|rule| {
+            !worker.backends.is_empty()
+                && (worker.selected_names_known(rule) || worker.physical_selection().is_some())
+        });
+        (registration_observed(worker) || has_wire_evidence)
             && (worker.tp_rank.is_none()
                 && worker
                     .observed_tp_route(width, ranks_per_route[side])

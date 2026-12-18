@@ -8398,7 +8398,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_tp_packed_push_checks_unranked_declared_wires() {
+    fn cross_tp_packed_push_checks_unranked_backend_evidence() {
         let worker = |rank, layout: Option<&str>, names: &[&str]| Worker {
             tp_rank: rank,
             backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
@@ -8439,6 +8439,21 @@ mod tests {
             assert!(prefill.mismatch(&decode(&["A"], true)).is_none());
             assert!(prefill.mismatch(&decode(&["A", "B"], true)).is_some());
             assert!(prefill.mismatch(&decode(&["A", "B"], false)).is_none());
+            let physical = |name, minimum_observed| {
+                let mut role = decode(&[name], true);
+                let worker = &mut role.workers[2];
+                worker.backend_name_source = Some(BackendNameSource::StaticContext);
+                worker.first_backend_names = None;
+                worker.backend_selected_names = Some(backend_names::SelectedNames {
+                    minimum_observed,
+                    maximum_unobserved: 1,
+                    class_bounds: None,
+                });
+                role
+            };
+            assert!(prefill.mismatch(&physical("A", 1)).is_none());
+            assert!(prefill.mismatch(&physical("B", 0)).is_none());
+            assert!(prefill.mismatch(&physical("B", 1)).is_some());
         }
         let mut wide = prefill(true);
         wide.tp_size = Some(8);
