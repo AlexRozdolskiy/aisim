@@ -3540,8 +3540,7 @@ TRTLLM_TIMING_BOUNDARY = "trtllm_pyexecutor_completion_interval"
 _NATIVE_SCHEMAS_BY_BACKEND = {
     "vllm": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
     "trtllm": frozenset({FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
-    # The SGLang producer writes latency-only rank artifacts (sglang_native_fpm.py, "schema_version": 2).
-    "sglang": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION}),
+    "sglang": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
 }
 _TRTLLM_SETTINGS = {
     "enable_iter_perf_stats": True,

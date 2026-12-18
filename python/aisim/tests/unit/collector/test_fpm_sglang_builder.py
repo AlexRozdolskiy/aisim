@@ -131,6 +131,7 @@ SGLANG_FLAGS = {
     "--chunked-prefill-size",
     "--max-prefill-tokens",
     "--max-running-requests",
+    "--disable-cuda-graph",
 }
 # What the launcher refuses when it is switched on or is not 1 (sglbench_launcher.py ``_RESOLVED_CHECKS``; the
 # overlap schedule is refused from the recorder headers, sglbench_driver.py), with SGLang's aliases.
@@ -1176,7 +1177,7 @@ def test_every_row_of_the_table_in_one_command():
         command
         == (
             f"{LAUNCHER} --model-path 1 --served-model-name 1 --tp-size 2 --ep-size 2 --attn-dp-size 2"
-            " --kv-cache-dtype auto --mem-fraction-static 1 --benchmark-mode decode"
+            " --kv-cache-dtype auto --disable-cuda-graph --mem-fraction-static 1 --benchmark-mode decode"
             " --benchmark-warmup-iterations 1 --benchmark-points-file 1"
             " --benchmark-output-path 1 --dump-config-to 1 --prefill-max-new-token-samples 1"
             " --prefill-max-kv-read-token-samples 1 --prefix-max-batch-size-samples 1"

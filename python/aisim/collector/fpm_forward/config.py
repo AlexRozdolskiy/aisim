@@ -828,9 +828,8 @@ class FPMCollectionOptions:
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
-        # On unless it is switched off, except for SGLang: its launcher has no power window, so an SGLang
-        # plan measures no power. Asking for it is carried as True from here, so that planner.py
-        # (_require_sglang_launcher_inputs) can refuse the request by name.
+        # SGLang power is opt-in. The planner requires eager mode, an explicit points file,
+        # SGLang 0.5.23, and a dense TP2/DP1 plan. Other backends default to power on.
         if getattr(args, "backend", None) == "sglang":
             measure_power = measure_power is True
         else:
@@ -1014,7 +1013,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         "--fpm-measure-power",
@@ -1023,8 +1025,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(

@@ -97,6 +97,7 @@ TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1
 _POWER_POLICIES = {
     "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
     "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
+    "sglang": "sglbench_single_sample_power_window_v1",
 }
 
 
@@ -508,6 +509,8 @@ def aggregate_cell(
     )
     # Only a validated schema-3 collection selects the power policy (P4).
     powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
+    if plan.backend == "sglang" and not powered and getattr(plan.options, "measure_power", False):
+        raise ValueError(f"{cell.cell_id} did not write schema-3 artifacts for its SGLang power plan")
     if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")

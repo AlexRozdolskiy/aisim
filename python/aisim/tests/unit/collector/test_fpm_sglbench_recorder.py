@@ -945,6 +945,92 @@ def test_extend_batch_line(world):
     assert world.lines_of("fault") == []
 
 
+@pytest.mark.parametrize("leader", [True, False])
+def test_power_recorder_samples_only_leader_boundaries(world, monkeypatch, leader):
+    monkeypatch.setenv(recorder.ENV_POWER, "1")
+    monkeypatch.setattr(recorder, "_power_gpu_uuid", lambda: "GPU-a" if leader else "GPU-b")
+    reads = []
+
+    def read_energy():
+        reads.append(len(reads) + 1)
+        return [{"gpu_uuid": uuid, "energy_mj": 100 * reads[-1]} for uuid in ("GPU-a", "GPU-b")]
+
+    monkeypatch.setattr(recorder, "_power_energy_reader", lambda: read_energy)
+    scheduler = _scheduler(world, overrides={"recv_from_tokenizer": object() if leader else None})
+
+    def step(*rids):
+        batch = _extend_batch()
+        batch.reqs = [FakeRequest(rid) for rid in rids]
+        result = scheduler.run_batch(batch)
+        assert scheduler.process_batch_result(batch, result) is world.stock_process_return
+
+    step("latency-a", "latency-b")
+    step("pw-prefill-run-a", "pw-prefill-other-b")
+    step("pw-decode-run-a", "pw-decode-run-b")
+    for _ in range(3):
+        step("pw-prefill-run-a", "pw-prefill-run-b")
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+    assert len(reads) == int(leader)
+    world.clock._now += 2.0
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+
+    (header,) = world.lines_of("header")
+    assert header["format"] == 4
+    assert header["power_mode"] is True
+    assert header["gpu_uuid"] == ("GPU-a" if leader else "GPU-b")
+    assert world.lines_of("fault") == []
+    assert len(world.lines_of("batch")) == 9
+    if leader:
+        opened, closed = world.lines_of("power")
+        assert (opened["event"], opened["forward_iter"]) == ("open", 6)
+        assert (closed["event"], closed["forward_iter"]) == ("close", 8)
+        assert opened["run"] == closed["run"] == "pw-prefill-run"
+        assert closed["t0"] - opened["t1"] >= 2.0
+        assert reads == [1, 2]
+    else:
+        assert world.lines_of("power") == []
+
+
+@pytest.mark.parametrize(("step_seconds", "closing_step"), [(0.125, 19), (0.25, 13)])
+def test_decode_power_window_waits_for_time_and_step_count(monkeypatch, step_seconds, closing_step):
+    current_time = 0.0
+    monkeypatch.setattr(recorder, "time", types.SimpleNamespace(monotonic=lambda: current_time))
+    monkeypatch.setattr(recorder, "_power_energy_reader", lambda: list)
+    window = recorder._PowerWindow()
+    events = []
+    for step in range(1, 21):
+        current_time = step * step_seconds
+        event = window.observe(mode="DECODE", rids=["pw-decode-run-a"], forward_iter=step, out_ts=current_time)
+        if event is not None:
+            events.append((event["event"], event["forward_iter"]))
+
+    assert events == [("open", 3), ("close", closing_step)]
+
+
+def test_power_init_failure_keeps_batch_evidence_and_stock_result(world, monkeypatch):
+    monkeypatch.setenv(recorder.ENV_POWER, "1")
+    monkeypatch.setattr(recorder, "_power_gpu_uuid", lambda: "GPU-a")
+
+    def unavailable():
+        raise RuntimeError("NVML unavailable")
+
+    monkeypatch.setattr(recorder, "_power_energy_reader", unavailable)
+    scheduler = _scheduler(world)
+    for _ in range(4):
+        batch = _extend_batch()
+        batch.reqs = [FakeRequest("pw-prefill-run-a"), FakeRequest("pw-prefill-run-b")]
+        result = scheduler.run_batch(batch)
+        assert scheduler.process_batch_result(batch, result) is world.stock_process_return
+
+    assert len(world.lines_of("batch")) == 4
+    assert world.lines_of("fault") == []
+    (event,) = world.lines_of("power")
+    assert event["event"] == "open"
+    assert event["error"] == "nvml_error"
+    assert "NVML unavailable" in event["detail"]
+
+
 def test_an_idle_batch_of_a_rank_without_work_gets_a_line_without_request_ids_and_no_fault(world):
     # FAKE of a scheduler process under DP attention: rank 1 of two, with an input blocker. SGLang gives a rank
     # that has nothing to run an idle batch in every step in which another rank runs one.

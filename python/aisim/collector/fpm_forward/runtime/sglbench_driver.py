@@ -206,6 +206,7 @@ import sglbench_grid as grid
 # in its docstring. The end-to-end tests of tests/unit/collector/test_fpm_sglbench_launcher.py run this driver on
 # the logs of the real recorder, and one of them compares the version list with the one of sglbench_compat.py.
 RECORD_FORMAT = 3
+POWER_RECORD_FORMAT = 4
 RECORDER_CLASS_NAME = "SglbenchRecorderScheduler"
 LOG_FILE_PREFIX = "sched-"
 LOG_FILE_SUFFIX = ".jsonl"
@@ -457,6 +458,7 @@ class RunSettings:
     # The number of attention-DP ranks: SGLang's resolved ``attn_dp_size``, 1 without DP attention. Above 1
     # every stage is a balanced call, every check runs per rank and one rank file is written per rank.
     dp_size: int = 1
+    measure_power: bool = False
 
 
 def _require_setting_int(name: str, value: object, minimum: int) -> None:
@@ -516,7 +518,7 @@ def ordinary_token_range(size: int, excluded: Iterable[int]) -> tuple[int, int]:
 
 
 class RecorderLogs:
-    """Incremental reader of one recorder directory (record format 3).
+    """Incremental reader of one recorder directory (record format 3 or 4).
 
     The directory holds one file per scheduler process, ``sched-<pid>.jsonl``: one JSON object per line, the
     header first, then one line per batch, and a fault line for every recorder step that raised. ``poll``
@@ -543,6 +545,7 @@ class RecorderLogs:
         self.headers: dict[str, dict] = {}
         self.faults: list[dict] = []
         self._batches: dict[str, list[dict]] = {}
+        self._power_events: dict[str, list[dict]] = {}
         self._offsets: dict[str, int] = {}
         self._partial: dict[str, bytes] = {}
         self._lines: dict[str, int] = {}
@@ -562,6 +565,10 @@ class RecorderLogs:
         """The kept batch lines of one file, oldest first. The list grows with every poll; do not change it."""
         return self._batches.setdefault(name, [])
 
+    def power_events(self, name: str) -> list[dict]:
+        """Power boundary lines retained since the last forget()."""
+        return self._power_events.setdefault(name, [])
+
     def forget(self) -> None:
         """Drop the batch lines read so far, so that a long run does not hold every line of it in memory.
 
@@ -569,6 +576,8 @@ class RecorderLogs:
         """
         for lines in self._batches.values():
             lines.clear()
+        for events in self._power_events.values():
+            events.clear()
 
     def _read(self, name: str) -> None:
         offset = self._offsets.get(name, 0)
@@ -611,6 +620,12 @@ class RecorderLogs:
                 self._take_batch(name, number, record)
             else:
                 self._reader_fault(name, number, "a batch line in a file without a header")
+        elif kind == "power":
+            header = self.headers.get(name, {})
+            if header.get("format") == POWER_RECORD_FORMAT and header.get("leader") is True:
+                self.power_events(name).append(record)
+            else:
+                self._reader_fault(name, number, "power line without a format 4 leader header")
         else:
             self._reader_fault(name, number, f"unknown line type {kind!r}")
 
@@ -1030,8 +1045,16 @@ class BenchmarkRun:
             raise _Failure(f"{REASON_HEADER}: {len(headers)} recorder headers, expected {expected}: {list(headers)}")
         leaders = []
         for name, header in headers.items():
-            if not _is_int(header.get("format")) or header["format"] != RECORD_FORMAT:
-                raise _Failure(f"{REASON_HEADER}: {name}: format {header.get('format')!r}, expected {RECORD_FORMAT}")
+            expected_format = POWER_RECORD_FORMAT if self.settings.measure_power else RECORD_FORMAT
+            if not _is_int(header.get("format")) or header["format"] != expected_format:
+                raise _Failure(f"{REASON_HEADER}: {name}: format {header.get('format')!r}, expected {expected_format}")
+            if self.settings.measure_power and (
+                header.get("power_mode") is not True
+                or header.get("enable_overlap") is not True
+                or header.get("prefill_graph_sizes") != []
+                or header.get("decode_graph_sizes") != []
+            ):
+                raise _Failure(f"{REASON_HEADER}: SGLang power requires eager mode with overlap on ({name})")
             # SGLang logs a class replacement that failed and builds the stock scheduler
             # (srt/plugins/hook_registry.py ``HookRegistry.apply_hooks``), and a plugin that registers later
             # displaces the recorder. The class name in the header is the only sign of either.
@@ -1254,7 +1277,7 @@ class BenchmarkRun:
     # ------------------------------------------------------------------ content
 
     def _first_token_need(self) -> dict[str, int]:
-        """First tokens the whole run takes from the token range, by what takes them.
+        """First tokens reserved for the run's latency calls, by what takes them.
 
         The content plan gives every slot sequence and every zero-cached prompt a first token of its own and
         never gives one back (sglbench_content.py, "First-token capacity"). A slot is taken by a prefill
@@ -1262,6 +1285,7 @@ class BenchmarkRun:
         zero-cached prompt is taken by each request of the warm and of the measured shot of a prefill point
         without cached tokens, by the warm-up and by each free prompt of the self-test. The reserve covers the
         re-stage of the largest such prefill point: two more prompts for each of its requests.
+        Optional power shots may use surplus capacity only, preserving this budget and its re-stage reserve.
 
         In a text run the count is an upper bound. A prefill request of one new token and no cached tokens
         takes no first token there: its one token is text. A later zero-cached prompt passes over a first
@@ -1339,7 +1363,8 @@ class BenchmarkRun:
                 f"[{token_low}, {token_high}) holds {size} ids"
             )
         self._first_tokens = need
-        # What is left for re-stages of zero-cached points beyond the one the reserve covers.
+        # Capacity beyond the planned latency calls, including the re-stage reserve.
+        # Optional power shots may spend only the surplus over that reserve.
         self._spare_first_tokens = size - need["total"] + need["restage_reserve"]
         if self._text_pool is None:
             return content.ContentPlan(self.settings.content_seed, token_low, token_high)
@@ -2091,12 +2116,100 @@ class BenchmarkRun:
             except _CacheMiss as error:
                 miss = error
                 continue
+            power = None
+            if self.settings.measure_power:
+                power, diagnostics = self._measure_power(engine, point, record, samples[0][0])
+                if diagnostics:
+                    samples[0][1]["sglbench_power_window"] = diagnostics
             rank_fpms = {
-                rank: artifact.build_fpm(record, rank, wall_time, extra=extra)
+                rank: artifact.build_fpm(record, rank, wall_time, extra=extra, power=power)
                 for rank, (wall_time, extra) in enumerate(samples)
             }
             return artifact.build_measurement(record, rank_fpms)
         raise _Failure(f"{REASON_CACHE}: {miss}")
+
+    def _measure_power(self, engine, point, record, latency):
+        decode = point.phase == grid.DECODE
+        expected = (0, 8192) if decode else (2048, 0)
+        if point.batch_size != 4 or (point.new_tokens, point.cached_tokens) != expected:
+            return artifact.unavailable_power("unsupported_power_point"), {}
+        run = f"pw-{point.phase}-{self._run_tag}{point.benchmark_id}"
+        leader = self._leaders[0]
+        repeats = min(2000, math.ceil(2.5 / latency))
+        self._require_no_fault()
+        self._refuse_late_batches()
+        self._checked = None
+        self.logs.forget()
+
+        def generate(prompts, tag, outputs):
+            rids = [f"{tag}-{i}" for i in range(len(prompts))]
+            try:
+                responses = engine.generate(prompts, rids, outputs)
+            except Exception as error:
+                raise _Failure(f"{REASON_ENGINE_CALL}: {type(error).__name__}: {error}") from error
+            self._check_responses(rids, prompts, outputs, responses)
+            self.logs.poll()
+            return responses
+
+        outputs = None
+        try:
+            if decode:
+                # Use the same k-3 real-KV seed and repeat it, then output more tokens on
+                # the same four requests. Recompute the planned cache hit from the page size.
+                prompts = [self._plan.decode_prompt(0, slot, point.cached_tokens) for slot in range(4)]
+                generate(prompts, f"seed-{run}", 1)
+                outputs = 8 + max(10, repeats)
+                responses = generate(prompts, run, outputs)
+                cached = grid.expected_cached_tokens(grid.DECODE, point.cached_tokens, self._limits.page_size)
+                if any(response["cached_tokens"] != cached for response in responses):
+                    return artifact.unavailable_power("decode_cache_mismatch"), {}
+            else:
+                # The leader opens its window after the third result. Budget the
+                # measurement intervals in addition to those three opening shots.
+                for shot in range(min(2000, repeats + 3)):
+                    # Power is optional. Spend only the surplus over the whole-run
+                    # latency budget, keeping the re-stage reserve available too.
+                    reserve = self._first_tokens["restage_reserve"]
+                    if (
+                        self._spare_first_tokens - reserve < point.batch_size
+                        or self._plan.remaining_zero_cached(0) < point.batch_size
+                    ):
+                        return artifact.unavailable_power("token_range_too_small"), {}
+                    self._spare_first_tokens -= point.batch_size
+                    prompts = [self._plan.prefill_prompt(0, slot, 0, point.new_tokens) for slot in range(4)]
+                    generate(prompts, f"{run}-{shot}", 1)
+                    if any(
+                        line.get("event") == "close" or line.get("error") for line in self.logs.power_events(leader)
+                    ):
+                        break
+
+            events = self.logs.power_events(leader)
+            closed = next((event for event in events if event.get("event") == "close"), None)
+            if closed is not None:
+                # A leader can send its response before a follower flushes the same step.
+                deadline = self._clock() + self.settings.log_wait_seconds
+                while (
+                    any(
+                        not (lines := self.logs.batches(name)) or lines[-1]["forward_iter"] < closed["forward_iter"]
+                        for name in self._followers
+                    )
+                    and self._clock() < deadline
+                ):
+                    self._sleep(POLL_SECONDS)
+                    self.logs.poll()
+            return artifact.power_window(
+                record,
+                events,
+                self.logs.headers,
+                {name: self.logs.batches(name) for name in self.logs.headers},
+                leader,
+                run,
+                decode_outputs=outputs,
+            )
+        except _Failure as error:
+            return artifact.unavailable_power("power_engine_call"), {"error": str(error)}
+        finally:
+            self.logs.forget()
 
     def _prefill_attempt(
         self, engine: object, point: grid.Point, record: dict, attempt: int
@@ -2416,7 +2529,7 @@ class BenchmarkRun:
             "timing_metric": "scheduler_wall_time",
             "timing_clock": "process_local_monotonic",
             "staging": STAGING_ONE_BATCH_CALL if self._dp_size == 1 else STAGING_BALANCED_BATCH_CALL,
-            "recorder_format": RECORD_FORMAT,
+            "recorder_format": POWER_RECORD_FORMAT if self.settings.measure_power else RECORD_FORMAT,
             "scheduler_processes": len(self.logs.headers),
             "limits": None if limits is None else limits.as_dict(),
             "page_size": None if limits is None else limits.page_size,
@@ -2473,6 +2586,7 @@ class BenchmarkRun:
             grid_digest=grid.grid_digest([]) if built is None else built.digest,
             expected_points=self._expected_points(),
             measurements=self._measurements,
+            measure_power=self.settings.measure_power,
             benchmark_elapsed_seconds=self._elapsed() if elapsed is None else elapsed,
             config=config,
             producer=producer,

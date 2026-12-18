@@ -82,10 +82,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import json
 import math
 import os
 import secrets
+import statistics
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -96,6 +98,7 @@ from typing import Any
 # The only envelope version both checkers accept. The tests start the gate with
 # aisim.fpm_contract.FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, which the pod cannot import.
 SCHEMA_VERSION = 2
+POWER_SCHEMA_VERSION = 3
 
 STATUS_COMPLETE = "complete"
 STATUS_PARTIAL = "partial"
@@ -223,8 +226,6 @@ FORBIDDEN_TOP_LEVEL_KEYS = (
 
 # The four fpm keys this module owns, and two evidence keys that measurement_evidence.py reads with the vLLM
 # layout ("benchmark_measurement" raises when no measurement_protocol is present). Callers may not supply them.
-# "power" is refused with them: this producer measures none, and the validator rejects the key in an artifact
-# of this schema (native_artifact.py, ``_validate_fpm``).
 _FPM_CORE_KEYS = ("counter_id", "dp_rank", "wall_time", "scheduled_requests")
 _FPM_RESERVED_EVIDENCE_KEYS = ("benchmark_measurement", "benchmark_sample", "power")
 
@@ -548,7 +549,12 @@ def decode_wall_time(raw_step_seconds: Any) -> float:
 
 
 def build_fpm(
-    point: dict[str, Any], dp_rank: int, wall_time: float, extra: dict[str, Any] | None = None
+    point: dict[str, Any],
+    dp_rank: int,
+    wall_time: float,
+    extra: dict[str, Any] | None = None,
+    *,
+    power: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One forward-pass record: what one rank ran for one point, and how long it took.
 
@@ -583,6 +589,9 @@ def build_fpm(
         if refused:
             raise ValueError(f"extra may not contain the fpm keys {refused}")
         fpm.update(copy.deepcopy(extra))
+    if power is not None:
+        _require_json(power, "power")
+        fpm["power"] = copy.deepcopy(power)
     # The steps first: a NaN among them is then reported as a bad step time, not as a value JSON cannot hold.
     _check_decode_steps(point, fpm, f"benchmark_id={point['benchmark_id']} rank={dp_rank}")
     if extra is not None:
@@ -645,10 +654,148 @@ def _check_fpm(point: dict[str, Any], dp_rank: int, fpm: Any) -> None:
     _require_wall_time(fpm["wall_time"], f"{label}: fpm wall_time")
     if fpm["scheduled_requests"] != scheduled_requests(point):
         raise ValueError(f"{label}: fpm scheduled_requests do not match the point: {fpm['scheduled_requests']!r}")
-    refused = [key for key in _FPM_RESERVED_EVIDENCE_KEYS if key in fpm]
+    refused = [key for key in _FPM_RESERVED_EVIDENCE_KEYS if key != "power" and key in fpm]
     if refused:
         raise ValueError(f"{label}: fpm may not contain {refused}")
     _check_decode_steps(point, fpm, label)
+
+
+def unavailable_power(reason: str) -> dict[str, Any]:
+    return {
+        "status": "unavailable",
+        "unavailable_reason": reason,
+        "window_s": None,
+        "window_iterations": None,
+        "kv_drift_tokens": None,
+        "step_wall_times_s": None,
+        "gpu_energy": [],
+    }
+
+
+def _window_steps(lines, first, last):
+    return [line for line in lines if first <= line["forward_iter"] <= last]
+
+
+def _counter_values(event):
+    gpus = event.get("gpus", [])
+    values = {entry["gpu_uuid"]: entry["energy_mj"] for entry in gpus}
+    return values if len(values) == len(gpus) else {}
+
+
+def power_window(point, events, headers, batches, leader, run, *, decode_outputs=None):
+    """Qualify the two raw boundaries against every TP process's batch log.
+
+    Use only process-local time differences. Scheduler results can be processed
+    after the next launch under overlap; the raw timestamps remain available
+    for the pilot to quantify that boundary effect.
+    """
+    events = [event for event in events if event.get("run") == run]
+    if any(event.get("error") for event in events):
+        return unavailable_power("nvml_error"), {}
+    if [event.get("event") for event in events] != ["open", "close"]:
+        return unavailable_power("window_short"), {}
+    opened, closed = events
+    first, last = opened["forward_iter"], closed["forward_iter"]
+    window = closed["t0"] - opened["t0"]
+    boundaries = (opened["t0"], opened["t1"], closed["t0"], closed["t1"])
+    if not all(math.isfinite(stamp) for stamp in boundaries) or tuple(sorted(boundaries)) != boundaries:
+        return unavailable_power("latency_evidence_invalid"), {}
+    if closed["t0"] - opened["t1"] < 2.0 or first >= last:
+        return unavailable_power("window_short"), {}
+    if sorted(header["ranks"]["attn_tp_rank"] for header in headers.values()) != [0, 1]:
+        return unavailable_power("rank_steps_mismatch"), {}
+    uuids = [header.get("gpu_uuid") for header in headers.values()]
+    before, after = _counter_values(opened), _counter_values(closed)
+    if (
+        len(uuids) != 2
+        or any(not isinstance(uuid, str) or not uuid for uuid in uuids)
+        or len(set(uuids)) != 2
+        or before.keys() != after.keys()
+        or before.keys() != set(uuids)
+    ):
+        return unavailable_power("gpu_mapping_unavailable"), {}
+    energy = []
+    for uuid, start in before.items():
+        end = after[uuid]
+        if type(start) is not int or type(end) is not int or start < 0 or end == start:
+            return unavailable_power("nvml_error"), {}
+        if end < start:
+            return unavailable_power("counter_reset"), {}
+        energy.append({"gpu_uuid": uuid, "energy_wms": end - start})
+
+    decode = point["point_type"] == DECODE
+    lead = _window_steps(batches[leader], first, last)
+    if [line["forward_iter"] for line in lead] != list(range(first, last + 1)):
+        return unavailable_power("rank_steps_mismatch"), {}
+    if opened["t0"] < lead[0]["out_ts"] or closed["t0"] < lead[-1]["out_ts"]:
+        return unavailable_power("latency_evidence_invalid"), {}
+    batch_size = point["batch_size"]
+    expected_ids = [line["rids"] for line in lead]
+    expected_mode = "DECODE" if decode else "EXTEND"
+    if decode:
+        # The engine validated the output length and absence of retractions.
+        # A single call gives the starting KV coordinate for consecutive steps.
+        decodes = [line for line in batches[leader] if line["mode"] == "DECODE"]
+        indices = {line["forward_iter"]: i for i, line in enumerate(decodes)}
+        if (
+            len(decodes) != decode_outputs - 1
+            or first not in indices
+            or abs(indices[first] - 3) > 8
+            or any(ids != expected_ids[0] for ids in expected_ids)
+        ):
+            return unavailable_power("shape_changed"), {}
+
+    rank_times = {}
+    for name in headers:
+        lines = _window_steps(batches[name], first, last)
+        if [(line["forward_iter"], line["rids"]) for line in lines] != list(
+            zip(range(first, last + 1), expected_ids, strict=True)
+        ):
+            return unavailable_power("rank_steps_mismatch"), {}
+        if any(
+            line["mode"] != expected_mode
+            or len(line["rids"]) != batch_size
+            or len(set(line["rids"])) != batch_size
+            or not all(rid.startswith(run + "-") for rid in line["rids"])
+            for line in lines
+        ):
+            return unavailable_power("shape_changed"), {}
+        if not decode:
+            fresh = point["total_prefill_tokens"]
+            if any(line["prefix_lens"] != [0] * batch_size for line in lines):
+                return unavailable_power("prefill_cache_mismatch"), {}
+            if any(
+                line["extend_num_tokens"] != fresh or line["extend_lens"] != [fresh // batch_size] * batch_size
+                for line in lines
+            ):
+                return unavailable_power("shape_changed"), {}
+        times = [new["out_ts"] - old["out_ts"] for old, new in itertools.pairwise(lines)]
+        if not all(line["copy_done"] for line in lines) or any(not math.isfinite(t) or t <= 0 for t in times):
+            return unavailable_power("latency_evidence_invalid"), {}
+        if decode:
+            # Same first/last-five gate as native_artifact._decode_latency_gate,
+            # also applied here to the follower clock that the schema-3 block cannot hold.
+            if len(times) < 10:
+                return unavailable_power("latency_evidence_insufficient"), {}
+            initial, final = statistics.median(times[:5]), statistics.median(times[-5:])
+            drift, bound = abs(final - initial), 0.1 * initial
+            if drift > bound and not math.isclose(drift, bound, rel_tol=1e-9):
+                return unavailable_power("latency_drift"), {}
+        rank_times[name] = times
+
+    idle = sum(
+        max(0, min(new["launch_ts"], closed["t0"]) - max(old["out_ts"], opened["t0"]))
+        for old, new in itertools.pairwise(lead)
+    )
+    return {
+        "status": "measured",
+        "unavailable_reason": None,
+        "window_s": window,
+        "window_iterations": last - first,
+        "kv_drift_tokens": batch_size * (last - first) if decode else 0,
+        "step_wall_times_s": rank_times[leader],
+        "gpu_energy": energy,
+    }, {"idle_s": idle, "idle_fraction": idle / window, "run": run, "step_wall_times_by_scheduler": rank_times}
 
 
 def build_measurement(point: dict[str, Any], rank_fpms: dict[int, dict[str, Any]]) -> dict[str, Any]:
@@ -752,6 +899,7 @@ def build_rank_artifact(
     stop_reason: str | None = None,
     failure: dict[str, Any] | None = None,
     kvwarm_dataset: dict[str, Any] | None = None,
+    measure_power: bool = False,
 ) -> dict[str, Any]:
     """Build the artifact of one attention-DP rank.
 
@@ -915,6 +1063,8 @@ def build_rank_artifact(
     for measurement in measured:
         point = copy.deepcopy(measurement["point"])
         fpms = {rank: copy.deepcopy(measurement["rank_fpms"][rank]) for rank in range(dp_size)}
+        if any(("power" in fpm) != measure_power for fpm in fpms.values()):
+            raise ValueError("every FPM row must match the run's power schema")
         # A row holds this rank's own fpm only: the validator and the gate both require exactly that.
         results.append({"point": point, "kv_seed_regime": measurement["kv_seed_regime"], "fpms": [fpms[dp_rank]]})
         # A group holds every rank's fpm, equal to the fpm in that rank's own file, and the group's time is
@@ -945,7 +1095,7 @@ def build_rank_artifact(
         )
 
     artifact: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": POWER_SCHEMA_VERSION if measure_power else SCHEMA_VERSION,
         "artifact_type": "rank",
         "status": status,
         "valid": status == STATUS_COMPLETE,
@@ -1169,8 +1319,11 @@ def _check_rank_set(rank_payloads: list[Any]) -> tuple[int, list[int]]:
         label = f"rank_payloads[{position}]"
         if not isinstance(payload, dict):
             raise TypeError(f"{label} must be a dict, got {type(payload).__name__}")
-        if payload.get("artifact_type") != "rank" or payload.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError(f"{label} is not a schema-{SCHEMA_VERSION} rank artifact")
+        if payload.get("artifact_type") != "rank" or payload.get("schema_version") not in (
+            SCHEMA_VERSION,
+            POWER_SCHEMA_VERSION,
+        ):
+            raise ValueError(f"{label} is not a supported rank artifact")
         if payload.get("status") not in (STATUS_COMPLETE, STATUS_PARTIAL, STATUS_FAILED):
             raise ValueError(f"{label} has unknown status {payload.get('status')!r}")
         refused = [key for key in FORBIDDEN_TOP_LEVEL_KEYS if key in payload]
@@ -1200,6 +1353,7 @@ def _check_rank_set(rank_payloads: list[Any]) -> tuple[int, list[int]]:
     if ranks != list(range(ranks[0], ranks[0] + len(ranks))):
         raise ValueError(f"rank artifacts must be passed in consecutive ascending rank order, got ranks {ranks}")
     shared = (
+        ("schema_version", lambda payload: payload["schema_version"]),
         ("run_id", lambda payload: payload.get("run_id")),
         ("grid_digest", lambda payload: payload.get("grid_digest")),
         ("config.mode", lambda payload: payload["config"].get("mode")),

@@ -416,7 +416,8 @@ is a worker flag, not an `aisim predict` or `onboard init` option.
 | Setting | CUDA graphs | `torch.compile` |
 |---|---|---|
 | Worker `--enforce-eager` | Disabled; eager execution. | Disabled. |
-| Collector `--fpm-enforce-eager` | Disabled; emits worker `--enforce-eager`. | Disabled. |
+| Collector `--fpm-enforce-eager` for vLLM | Disabled via worker `--enforce-eager`. | Disabled. |
+| Collector `--fpm-enforce-eager` with SGLang power collection | Disabled via `--disable-cuda-graph`. | Unchanged by this flag. |
 | Onboarding `--cudagraph-mode NONE` / worker `cudagraph_mode=NONE` | Disabled. | Unchanged; may remain enabled. |
 
 See [vLLM's compilation guide](https://docs.vllm.ai/en/stable/design/debug_vllm_compile/)

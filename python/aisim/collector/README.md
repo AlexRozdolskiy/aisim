@@ -378,8 +378,9 @@ with no Dynamo worker and no etcd. The launcher builds SGLang's engine in its
 own process, plans the points from the limits and CUDA graph sizes that engine
 reports, and writes the rank and merged artifacts of the same result schema as
 the vLLM producer. Staging, the in-pod gate, validation and publication are
-therefore the ones described above, and the rows are published with
-`backend: sglang` under the same measurement policy.
+therefore the ones described above. Rows are published with `backend: sglang`.
+Latency-only rows use schema 7 with `dynamo_native_single_sample_v1`.
+Opt-in power rows use schema 8 with `sglbench_single_sample_power_window_v1`.
 
 Scope of the decode rows. An SGLang table predicts an engine that captures
 the decode graph sizes SGLang chooses by itself, with graph padding on. That
@@ -422,8 +423,7 @@ An SGLang plan must give:
 It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
 `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-cudagraph-mode`,
 `--fpm-cudagraph-capture-sizes`, `--fpm-max-cudagraph-capture-size`,
-`--fpm-enforce-eager`, `--fpm-decoder-replay`, `--fpm-measure-power`, or an
-explicit backend identity
+`--fpm-decoder-replay`, or an explicit backend identity
 (`--fpm-moe-backend`, `--fpm-attention-backend`, `--fpm-enable-wideep true`,
 `--fpm-enable-eplb true`). Planning also refuses a model with an FPM execution
 identity (DeepSeek V4.1, GLM-5.3-Flash) and, for an MoE model, every cell
@@ -431,14 +431,16 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
-An SGLang plan measures no power. The launcher has no power window, so
-`--fpm-measure-power` is off by default for this backend, where it is on by
-default for vLLM, and is refused when it is given. The rows of an SGLang table
-therefore carry no `power_w`, as those of a vLLM campaign collected with
-`--no-fpm-measure-power`, the saved plan holds no `measure_power`, and the
-table is published with metadata schema 7. The option is refused and not
-ignored so that a saved plan never names a measurement its rows do not hold.
-`--no-fpm-measure-power` is accepted and changes nothing.
+SGLang power collection is opt-in. The initial pilot path requires SGLang
+0.5.23, dense TP2/DP1, overlap scheduling, and
+`--fpm-enforce-eager` with an explicit points manifest. Use
+`--fpm-measure-power` for batch-4 prefill with 8,192 new tokens and no
+cached prefix, or batch-4 decode at 32,768 total KV-read tokens. The
+collector records latency first, then runs a separate power window and
+checks both TP logs. Power-enabled runs publish schema 8 and leave power
+null for points without qualifying evidence. Use a separate destination
+from schema-7 latency tables. SGLang latency-only plans use the runtime's
+CUDA graph policy.
 
 With the default benchmark timeout of 10,800 seconds, SGLang can start points
 for 10,200 seconds, measured from launcher startup. A point started just before
@@ -584,8 +586,8 @@ serving deployment, and the last two apply to DEP cells only
   (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not consult
   that pin for any backend.
 - Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan
-  measures the GPU power of each point by default. An SGLang plan measures
-  none, and the option that asks for it is refused.
+  measures power by default. SGLang measures it only with
+  `--fpm-measure-power` on the supported 0.5.23 eager TP2/DP1 points.
 - KV cache of a `bfloat16` cell (`sglang_fpm_builder.py`). A cell whose
   KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
   generated serving deployment does, where the vLLM render of the same cell

@@ -674,6 +674,49 @@ def _trtllm_fixture(tmp_path, *, bundle=None, run_id="run", grid_digest="grid", 
     return plan, cell, cell_dir
 
 
+def test_sglang_power_fixture_publishes_schema_eight(tmp_path):
+    points = [_point("prefill", 1, total_kv=0), _point("prefill", 2, total_kv=0)]
+    points[0]["total_prefill_tokens"] = 8192
+    plan, cell, cell_dir = _write_cell(
+        tmp_path,
+        phase="prefill",
+        tp=2,
+        points=points,
+        powers={
+            1: {0: _power([("GPU-a", 600_000), ("GPU-b", 640_000)], window_s=2.0)},
+            2: {0: _unavailable("rank_steps_mismatch")},
+        },
+    )
+    cell = replace(cell, topology=replace(cell.topology, moe_tp=2, moe_ep=1))
+    plan.cells = (cell,)
+    plan.backend = "sglang"
+    plan.capability.is_moe = False
+    plan.runtime_backend_version = "0.5.23"
+    provenance_path = next((cell_dir / "raw").glob("*/collector-provenance.json"))
+    provenance = json.loads(provenance_path.read_text())
+    provenance["runtime"] = {"backend": "sglang", "backend_version": "0.5.23"}
+    provenance_path.write_text(json.dumps(provenance))
+
+    def add_sglang_producer(payload):
+        payload["producer"] = {
+            "sglang_version": "0.5.23",
+            "kv_cache_dtype": "fp8_e4m3",
+            "kv_cache_stored_dtype": "torch.float8_e4m3fn",
+            "tp_size": 2,
+            "attn_dp_size": 1,
+            "moe": None,
+        }
+
+    _edit_ranks(cell_dir, add_sglang_producer)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    parquet, metadata, _ = write_formal_database(plan, rows, systems_root=tmp_path / "systems")
+    commit = validate_formal_database_commit(parquet, metadata, plan)
+    assert commit["schema_version"] == 8
+    assert commit["measurement_policy"] == "sglbench_single_sample_power_window_v1"
+    by_tokens = {row["total_prefill_tokens"]: row["power_w"] for row in pq.read_table(parquet).to_pylist()}
+    assert by_tokens == {8192: 310.0, 257: None}
+
+
 def test_trtllm_power_fixture_publishes_schema_eight(tmp_path):
     plan, cell, cell_dir = _trtllm_fixture(tmp_path)
     rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")

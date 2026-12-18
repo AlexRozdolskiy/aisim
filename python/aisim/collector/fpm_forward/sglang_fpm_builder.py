@@ -317,8 +317,8 @@ _DROPPED = _Row()
 _DROPPED_SWITCH = _Row(takes_value=False)
 
 # Every flag the vLLM command of a cell may hold. A flag that is not here refuses the cell, so a new flag of
-# the runner or of the Generator is never passed to SGLang unseen; --enforce-eager and --compilation-config
-# are refused that way, because the launcher has nothing to answer them with.
+# the runner or of the Generator is never passed to SGLang unseen. The builder has no translation for
+# --compilation-config.
 #
 # Deviation note (mixed chunk and the decode graph sizes are SGLang's defaults).
 # What differs: AISim's generated SGLang serving deployment passes --enable-mixed-chunk and its own
@@ -424,6 +424,7 @@ _TRANSLATION: dict[str, _Row] = {
     # and --enable-eplb refuse the cell like any unknown flag.
     _EXPERT_PARALLEL_SWITCH: _Row(writes=("--ep-size",), takes_value=False, value_of=_TENSOR_PARALLEL_FLAG),
     "--kv-cache-dtype": _Row(writes=("--kv-cache-dtype",), value=_kv_cache_dtype),
+    "--enforce-eager": _Row(writes=("--disable-cuda-graph",), takes_value=False),
     # The same pair as the Generator's (backend_config_mapping.yaml, ``kv_cache_free_gpu_memory_fraction``).
     # The number is passed as it is. In SGLang it is the share of the memory that the weights and the KV pool
     # get (``fields/schedule.py``).
@@ -494,6 +495,8 @@ def _translate_command(tokens: list[str]) -> list[str]:
             if joined:
                 raise _refused(f"{flag} takes no value, got {value!r}")
             given[flag] = None
+            if row.writes and row.value_of is None:
+                written[flag] = list(row.writes)
             continue
         if not joined:
             if position == len(tokens) or tokens[position].startswith("--"):
@@ -658,7 +661,14 @@ def _require_known_array_lines(lines: list[str], command_line: int) -> None:
             )
 
 
-def _sglang_run_script(run_script: str, *, is_moe: bool, bound_content: bool = False) -> str:
+def _sglang_run_script(
+    run_script: str,
+    *,
+    is_moe: bool,
+    bound_content: bool = False,
+    measure_power: bool = False,
+    enforce_eager: bool = False,
+) -> str:
     """``run.sh`` with the command translated and inherited content selection cleared before plan exports.
 
     ``is_moe`` says whether the model of the plan has expert layers; the content variable is tested with it.
@@ -710,7 +720,12 @@ def _sglang_run_script(run_script: str, *, is_moe: bool, bound_content: bool = F
     content_words = re.findall(rf"^export {_CONTENT_VARIABLE}=(.*)$", run_script, flags=re.MULTILINE)
     if content_words and not bound_content:
         _check_content_word(_shell_word(content_words[-1]), FPM_RUN_SCRIPT_FILENAME, is_moe=is_moe)
-    lines[found[0]] = f"{_COMMAND_LINE_START}{shlex.join(_translate_command(tokens))})"
+    command = _translate_command(tokens)
+    if enforce_eager and "--disable-cuda-graph" not in command:
+        command.append("--disable-cuda-graph")
+    if measure_power:
+        command.append("--benchmark-measure-power")
+    lines[found[0]] = f"{_COMMAND_LINE_START}{shlex.join(command)})"
     # The empty default leaves selection to the model, without reading an image's inherited value.
     # Keep the shebang first and apply this before the exports of the hashed deployment inputs.
     if bound_content:
@@ -749,9 +764,12 @@ def render_cell(
     plan's hash is kept, so the labels of the resource Pod carry the hash of the SGLang plan.
     """
     bound_content = _check_overrides(plan, cell, generator_overrides)
-    artifacts = render_vllm_cell(
-        dataclasses.replace(plan, backend="vllm"), cell, cell_dir, generator_overrides, smoke=smoke
+    # The template also adds the Dynamo power flag and its image preflight.
+    # SGLang owns its own flag and never requests either Dynamo mechanism.
+    template_plan = dataclasses.replace(
+        plan, backend="vllm", options=dataclasses.replace(plan.options, measure_power=False)
     )
+    artifacts = render_vllm_cell(template_plan, cell, cell_dir, generator_overrides, smoke=smoke)
     run_path = cell_dir / FPM_RUN_SCRIPT_FILENAME
     manifest_path = cell_dir / FPM_MANIFEST_FILENAME
     runtime_env_path = cell_dir / _RUNTIME_ENV_FILENAME
@@ -763,7 +781,13 @@ def render_cell(
     generator_wait = gate_wait_seconds(env_script)
     gate_wait = generator_wait + _FINAL_POINT_CALLS[cell.workload_kind] * _STAGE_BUDGET_SECONDS
     env_script = _GATE_WAIT_EXPORT.sub(f"export FPM_WAIT_TIMEOUT_SECONDS={gate_wait}", env_script)
-    run_script = _sglang_run_script(run_path.read_text(), is_moe=plan.capability.is_moe, bound_content=bound_content)
+    run_script = _sglang_run_script(
+        run_path.read_text(),
+        is_moe=plan.capability.is_moe,
+        bound_content=bound_content,
+        measure_power=plan.options.measure_power and not smoke,
+        enforce_eager=plan.options.enforce_eager,
+    )
     manifest = _without_working_dir(manifest_path.read_text())
     runtime_env = runtime_env_path.read_text()
     if not runtime_env.endswith("\n"):

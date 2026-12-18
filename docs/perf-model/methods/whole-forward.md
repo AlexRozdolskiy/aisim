@@ -630,8 +630,8 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM self-benchmark tables and to the
-pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+Schema 8 adds measured GPU power to vLLM and SGLang self-benchmark tables
+and to the pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
 that supplies operation energy. Where V1 publishes that power, and where it
 does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 
@@ -644,9 +644,10 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   | `backend` | `measurement_policy` |
   |---|---|
   | `vllm` | `dynamo_native_single_sample_power_window_v1` |
+  | `sglang` | `sglbench_single_sample_power_window_v1` |
   | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
 
-  A schema-8 pair with any other backend, or with the other backend's policy,
+  A schema-8 pair with any other backend, or with another backend's policy,
   is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
 - Every row must also declare the sidecar's `measurement_policy`; missing,
   null, legacy, unknown or another backend's row policies are rejected. One
@@ -679,7 +680,9 @@ validation does not establish predictor support or measured serving accuracy.
 
 ### Measurement method
 
-The latency sample is unchanged: one synchronized iteration defines
+#### Dynamo vLLM self-benchmark
+
+One synchronized iteration defines
 `latency_ms`. Power comes from a separate window that follows it:
 
 1. Dynamo repeats the same point in synchronized iterations until the measured
@@ -712,9 +715,23 @@ window unavailable, for example `nvml_error`, `nvml_permission`,
 sliding-window and Mamba KV-warmup shadow layouts always report power
 unavailable (`kvwarm_shadow_headroom`). The DeepSeek-V4.1 real-KV and
 GLM-5.3-Flash prefix-seed adapters stay on their pinned runtime without the
-window, and the SGLang native-FPM client writes no power. Collection details
-and the opt-out are in the
+window. Collection details and the opt-out are in the
 [onboarding guide](../fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+#### SGLang self-benchmark
+
+On the opt-in SGLang 0.5.23 eager TP2 pilot points, the leader scheduler
+reads both GPUs' cumulative NVML energy at the opening and closing results
+in its tagged batch stream. The window spans at least two seconds and the
+collector verifies the ordered batches on both TP ranks. Prefill uses fresh
+prompts with no cached prefix. Decode repeats grow real KV on the same
+requests. Each rank must record at least ten intervals and pass the latency
+stability gate. With
+overlap enabled, a boundary read can occur after the next batch has already
+launched. Qualified rows use the same per-GPU `power_w` calculation. The
+latency sample precedes the power window and remains available if the window
+cannot be qualified. The separate SGLang native-FPM client writes latency
+only.
 
 ### From rows to operation energy
 

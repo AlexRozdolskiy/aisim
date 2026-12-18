@@ -31,6 +31,7 @@ SNAPSHOT_ID = "aisim-commit-aaaaaaaa"
 MEASUREMENT_POLICY_ID = "aisim-fpm/forward-pass-measurement-v1/max-rank-v3"
 POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+SGLANG_POWER_MEASUREMENT_POLICY = "sglbench_single_sample_power_window_v1"
 
 
 def _sha256(path: Path) -> str:
@@ -51,15 +52,17 @@ def _build_dataset(
     include_fpm: bool = True,
     dp: int = 1,
     tp: int = 1,
+    parallel_strategy: str = "single",
     dcp: int | None = None,
     framework: str = "vllm",
     fpm_schema_version: int = 6,
     selector_extensions: dict | None = None,
     power_policy: str | None = None,
 ) -> HfDataset:
-    power_policy = power_policy or (
-        TRTLLM_POWER_MEASUREMENT_POLICY if framework == "trtllm" else POWER_MEASUREMENT_POLICY
-    )
+    power_policy = power_policy or {
+        "sglang": SGLANG_POWER_MEASUREMENT_POLICY,
+        "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
+    }.get(framework, POWER_MEASUREMENT_POLICY)
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -107,7 +110,7 @@ def _build_dataset(
             "backend_version": "1.0",
             "weight_quantization": "bfloat16",
             "kv_cache_dtype": "bfloat16",
-            "parallel_strategy": "single",
+            "parallel_strategy": parallel_strategy,
             "tp": tp,
             "pp": 1,
             "dp": dp,
@@ -198,7 +201,7 @@ def _build_dataset(
         "framework": framework,
         "framework_version": "1.0",
         "parallelism": "single",
-        "parallel_strategy": "single",
+        "parallel_strategy": parallel_strategy,
         "tp": tp,
         "pp": 1,
         "dp": dp,
@@ -338,6 +341,48 @@ def test_dcp_identity_preserves_legacy_and_explicit_values(tmp_path, dcp):
     dataset = _build_dataset(tmp_path, protocol_id=None, files=[], tp=8, dcp=dcp)
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert case.configuration.worker_config_record.config.parallelism.decode_context_parallel_size == (dcp or 1)
+
+
+@pytest.mark.parametrize(
+    ("framework", "strategy", "kind"),
+    [
+        ("sglang", "tp", "dense"),
+        ("sglang", "pure_tp", "moe"),
+        ("sglang", "single", "moe"),
+        ("vllm", "tp", "dense"),
+        ("trtllm", "tp", "dense"),
+    ],
+)
+def test_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, framework, strategy, kind):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        framework=framework,
+        fpm_schema_version=8,
+        tp=2,
+        parallel_strategy=strategy,
+    )
+    case = dataset.measurement_case(CONFIGURATION_PATH)
+    worker = case.configuration.worker_config_record.config
+    assert worker.model.kind == kind
+    assert worker.parallelism.tensor_parallel_size == 2
+    assert worker.aic_engine_config == {
+        "schema_version": 1,
+        "model_name": "Org/Model",
+        "system_name": "h100_sxm",
+        "backend": framework,
+        "backend_version": "1.0",
+        "tp_size": 2,
+        "pp_size": 1,
+        "attention_dp_size": 1,
+        "moe_tp_size": 2,
+        "moe_ep_size": 1,
+        "cp_size": 1,
+        "weight_dtype": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "extra": {"parallel_strategy": strategy},
+    }
 
 
 @pytest.mark.parametrize("source", ["selector", "parquet"])
@@ -1511,14 +1556,6 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_rejects_non_vllm_power_artifacts(tmp_path):
-    dataset = _build_dataset(
-        tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework="sglang"
-    )
-    with pytest.raises(DataError, match="schema 8 requires the power policy"):
-        dataset.measurement_case(CONFIGURATION_PATH)
-
-
 @pytest.mark.parametrize("backend", ["missing", None, "sglang"])
 def test_schema_eight_requires_vllm_sidecar_backend(tmp_path, backend):
     dataset = _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8)
@@ -1546,14 +1583,18 @@ def test_schema_eight_rejects_mismatched_selector_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
+@pytest.mark.parametrize(
+    ("framework", "policy"),
+    [("trtllm", TRTLLM_POWER_MEASUREMENT_POLICY), ("sglang", SGLANG_POWER_MEASUREMENT_POLICY)],
+)
+def test_schema_eight_accepts_the_backend_power_policy(tmp_path, framework, policy):
     dataset = _build_dataset(
         tmp_path,
         protocol_id="forward-pass-record-v1",
         files=[],
         fpm_schema_version=8,
-        framework="trtllm",
-        selector_extensions={"measurement_policy": TRTLLM_POWER_MEASUREMENT_POLICY},
+        framework=framework,
+        selector_extensions={"measurement_policy": policy},
     )
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert [artifact.row_count for artifact in case.fpm_artifacts] == [1]
@@ -1562,6 +1603,7 @@ def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
 _CROSSED_POWER_POLICIES = [
     ("vllm", TRTLLM_POWER_MEASUREMENT_POLICY),
     ("trtllm", POWER_MEASUREMENT_POLICY),
+    ("sglang", POWER_MEASUREMENT_POLICY),
 ]
 
 

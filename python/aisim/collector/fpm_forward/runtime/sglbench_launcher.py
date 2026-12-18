@@ -726,6 +726,7 @@ class _Options:
     # Set when the points file or the dataset file (a local one, or the cached file of a URL) is one of the
     # result files of the run. Nothing is deleted or written then.
     input_problem: str | None = None
+    measure_power: bool = False
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -749,6 +750,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="required: prefill, decode or agg (the prefill points, then the decode points)",
     )
+    parser.add_argument("--benchmark-measure-power", action="store_true")
     parser.add_argument("--benchmark-points-file", default=None, help="points manifest; replaces the generated grid")
     parser.add_argument(
         POINTS_SOURCE_FLAG,
@@ -1064,6 +1066,7 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
         rejection=problems[0] if problems else None,
         output_problem=output_problem,
         input_problem=input_problem,
+        measure_power=flags.benchmark_measure_power,
     )
 
 
@@ -2405,6 +2408,7 @@ def main(argv: list[str] | None = None) -> int:
         max_queued_requests=None,
         config=_config_block(options),
         producer=producer,
+        measure_power=options.measure_power,
         # What the operator asked for by name. Without that word the model decides, once its config was read.
         content_source=(
             content.CONTENT_TEXT_CHAINS if options.prefill_content == TEXT_CONTENT else content.CONTENT_SEEDED_IDS
@@ -2432,6 +2436,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise _rejected(options.rejection)
             os.makedirs(recorder_dir)
             os.environ[recorder.ENV_RECORDER_DIR] = recorder_dir
+            if options.measure_power:
+                os.environ[recorder.ENV_POWER] = "1"
+            else:
+                os.environ.pop(recorder.ENV_POWER, None)
             _say(f"run {run_id}: mode {options.mode}, output {options.output_path}, recorder logs in {recorder_dir}")
 
             server_args, view, experts = _start_up_checks(options.sglang_argv, os.environ, producer)
@@ -2446,6 +2454,13 @@ def main(argv: list[str] | None = None) -> int:
             settings = dataclasses.replace(settings, **_resolved_settings(view, producer))
             # From here on the run has one rank file for every attention-DP rank.
             run = new_run(settings)
+            if options.measure_power and (
+                producer["sglang_version"] != "0.5.23"
+                or settings.expected_scheduler_processes != 2
+                or settings.dp_size != 1
+                or experts
+            ):
+                raise _rejected("SGLang power requires v0.5.23, dense TP2/DP1")
             if settings.dp_size > 1:
                 _switch_on_input_blocker(view, os.environ, producer)
                 _say(

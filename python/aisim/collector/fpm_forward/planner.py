@@ -475,7 +475,10 @@ def _backend_policies(
         expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
         expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
-        expected_markers["config.engine_args.enforce_eager"] = "True"
+        eager_marker = (
+            "config.server_args.disable_cuda_graph" if backend == "sglang" else "config.engine_args.enforce_eager"
+        )
+        expected_markers[eager_marker] = "True"
     if moe != "auto":
         extra_cli_args += ["--kernel-config", json.dumps({"moe_backend": moe})]
         expected_markers["config.engine_args.kernel_config.moe_backend"] = moe
@@ -1214,27 +1217,14 @@ def _require_sglang_launcher_inputs(
         ("--fpm-cudagraph-mode", options.cudagraph_mode is not None),
         ("--fpm-cudagraph-capture-sizes", options.cudagraph_capture_sizes is not None),
         ("--fpm-max-cudagraph-capture-size", options.max_cudagraph_capture_size is not None),
-        ("--fpm-enforce-eager", options.enforce_eager),
         ("--fpm-decoder-replay", options.decoder_replay),
     ):
         if given:
             raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
-    # Deviation note (no power window).
-    # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-    # --benchmark-power-window-s). The launcher has no power window, so an SGLang plan measures none: the
-    # option is off by default for this backend (config.py, FPMCollectionOptions.from_args) and refused here
-    # when it is given.
-    # Direction of the error: none in a table. The rows of an SGLang table carry no power, as those of a vLLM
-    # campaign that was collected with --no-fpm-measure-power.
-    # Why refused and not ignored: a plan that held measure_power would say its rows carry power when they
-    # carry none. Refusing keeps the saved plan true to the rows, and the default command needs no option.
-    # How to retire it: give the launcher a power window that writes the power block the host validates
-    # (native_artifact.py, _validate_power), and drop this refusal. The default stays off.
-    if options.measure_power:
-        raise ValueError(
-            "--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-            "SGLang plan measures no power and its rows carry no power_w; leave the option out"
-        )
+    if options.enforce_eager and not options.measure_power:
+        raise ValueError("SGLang FPM eager collection is supported only with --fpm-measure-power")
+    if options.measure_power and (not options.enforce_eager or options.benchmark_points_json is None):
+        raise ValueError("SGLang FPM power requires --fpm-enforce-eager and an explicit points file")
     if options.benchmark_points_json is not None:
         # A points file is read here as the launcher reads it in the pod, and held against the one rule of the
         # launcher's grid that needs no engine: every request of a point is the same, so the totals of a point
@@ -1448,7 +1438,7 @@ def build_collection_plan(
     # Eager timing and the shared text corpus belong to DeepSeek V4.1 alone. GLM-5.3-Flash also has an execution
     # identity, but its producer requires the runtime's CUDA graph policy and seeds its own tokens.
     eager_required = capability.architecture == "DeepseekV41ForCausalLM"
-    if options.enforce_eager and not eager_required:
+    if options.enforce_eager and not eager_required and backend != "sglang":
         raise ValueError("explicit eager FPM collection is currently qualified only for DeepSeek V4.1")
     # The producer contract of these two models hangs on the execution identity, which comes from the architectures
     # field of config.json. Without it the identity is the legacy one, and the reader would skip the contract.
@@ -1469,7 +1459,17 @@ def build_collection_plan(
         allow_pure_tp=capability.allow_pure_tp,
     )
     if backend == "sglang":
+        if options.measure_power and (
+            runtime_backend_version != "0.5.23"
+            or capability.is_moe
+            or any(topology.total_gpus != 2 or topology.tp != 2 for topology in candidate_topologies)
+        ):
+            raise ValueError("SGLang FPM power requires v0.5.23 and dense TP2/DP1")
         _require_sglang_launcher_cells(is_moe=capability.is_moe, execution=execution, topologies=candidate_topologies)
+        if options.measure_power:
+            # Dense SGLang uses TP alone at runtime. The native SDK still
+            # requires the model-parallel widths in the profile key to agree.
+            candidate_topologies = tuple(replace(topology, moe_tp=topology.tp) for topology in candidate_topologies)
     policy_architecture = (
         "KimiK31ForConditionalGeneration"
         if (capability.model_config.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]

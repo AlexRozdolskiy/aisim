@@ -131,12 +131,12 @@ defines coverage and the 0.9 publication gate.
 | --- | --- |
 | `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay and unified prediction and recommendation publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
 | `fpm_interpolation`, SOL or direct method, schema-8 vLLM self-benchmark table: AIC-compatible static, aggregated and disaggregated paths without EPD | Numeric watts at coverage of at least 0.9. Checked by synthetic contract tests only; not yet qualified against measured power. |
-| Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. Mixed-step watts remain unqualified pending measured validation. |
+| Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. This includes qualified SGLang 0.5.23 eager dense TP2/DP1 rows with `sglbench_single_sample_power_window_v1`. The H200 pilot verified collection and readback on staged SGLang sources before later recorder fixes, including the ten-interval minimum. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation`, `estimate_forward_pass_time_ms()` iteration queries | Latency only. |
 | `fpm_interpolation` language-model workers under EPD | Withheld: the row would mix op-level encoder and FPM energy. See [withheld paths](power.md#withheld-or-unsupported). |
 | Non-speculative schema-8 `fpm_interpolation`, FPM components of an aggregate mixed step | Measured prefill energy and marginal decode energy with per-component coverage. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation` with a draft scheme, speculative Option 1 or Option 2, or a multimodal `text_only` model | Withheld or latency-only. |
-| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM or native-CUDA tables | Latency-only; `power_w` is `null`. |
+| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM metrics client or native-CUDA tables | Latency-only; `power_w` is `null`. |
 | `fpm_regression`, `fpm_learned` | Latency-only. |
 
 Within a schema-8 table, decode points with short context per request, and

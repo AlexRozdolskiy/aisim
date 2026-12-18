@@ -1245,7 +1245,7 @@ MERGE_BUGS = {
         lambda ranks: ranks[1]["results"][0]["fpms"][0].update(dp_rank=0),
         r"a result row holds the fpm of rank 0",
     ),
-    "merged-passed-as-rank": (lambda ranks: ranks[0].update(artifact_type="merged"), r"not a schema-2 rank artifact"),
+    "merged-passed-as-rank": (lambda ranks: ranks[0].update(artifact_type="merged"), r"not a supported rank artifact"),
     "unknown-status": (lambda ranks: [rank.update(status="running") for rank in ranks], r"unknown status 'running'"),
     "worker-probe-advertised": (
         lambda ranks: ranks[0].update(worker_probe_path="/results/probe.json"),
@@ -1722,3 +1722,81 @@ def test_whatever_ends_a_run_its_artifact_keeps_the_callers_blocks_and_the_rows_
             }
             assert payload["coverage"]["completed_points"] == done
             assert payload["dp"] == {"size": dp, "rank": rank}
+
+
+@pytest.mark.parametrize(
+    ("issue", "reason"),
+    [
+        ("none", None),
+        ("follower_missing", "rank_steps_mismatch"),
+        ("follower_wrong_requests", "rank_steps_mismatch"),
+        ("follower_drift", "latency_drift"),
+        ("follower_no_copy", "latency_evidence_invalid"),
+        ("gpu_mapping", "gpu_mapping_unavailable"),
+        ("counter_reset", "counter_reset"),
+        ("short", "window_short"),
+        ("nvml", "nvml_error"),
+    ],
+)
+def test_sglbench_decode_power_requires_evidence_from_every_tp_rank(issue, reason):
+    run = "pw-decode-run"
+    rids = [f"{run}-{slot}" for slot in range(4)]
+    point = {"point_type": "decode", "batch_size": 4}
+    headers = {
+        "leader": {"gpu_uuid": "GPU-a", "ranks": {"attn_tp_rank": 0}},
+        "follower": {"gpu_uuid": "GPU-b", "ranks": {"attn_tp_rank": 1}},
+    }
+    batches = {
+        name: [
+            {
+                "forward_iter": i,
+                "mode": "DECODE",
+                "rids": rids[:],
+                "copy_done": True,
+                "out_ts": 0.25 * i,
+                "launch_ts": 0.25 * i - 0.1,
+            }
+            for i in range(1, 17)
+        ]
+        for name in headers
+    }
+
+    def boundary(event, step, energy):
+        return {
+            "event": event,
+            "run": run,
+            "forward_iter": step,
+            "t0": 0.25 * step,
+            "t1": 0.25 * step + 0.0001,
+            "gpus": [{"gpu_uuid": uuid, "energy_mj": energy} for uuid in ("GPU-a", "GPU-b")],
+        }
+
+    events = [boundary("open", 3, 1500), boundary("close", 13, 751500)]
+    if issue == "follower_missing":
+        batches["follower"].pop(7)
+    if issue == "follower_wrong_requests":
+        batches["follower"][7]["rids"][-1] = "foreign"
+    if issue == "follower_drift":
+        for offset, line in enumerate(batches["follower"][8:], 1):
+            line["out_ts"] += offset * 0.1
+    if issue == "follower_no_copy":
+        batches["follower"][7]["copy_done"] = False
+    if issue == "gpu_mapping":
+        headers["follower"]["gpu_uuid"] = "GPU-c"
+    if issue == "counter_reset":
+        events[-1]["gpus"][1]["energy_mj"] = 1000
+    if issue == "short":
+        events[-1].update(t0=2.0, t1=2.0001)
+    if issue == "nvml":
+        events[-1]["error"] = "nvml_error"
+
+    power, diagnostics = artifact.power_window(point, events, headers, batches, "leader", run, decode_outputs=17)
+    assert power["unavailable_reason"] == reason
+    if reason is None:
+        assert power["window_iterations"] == 10
+        assert power["kv_drift_tokens"] == 40
+        assert power["window_s"] == 2.5
+        assert sum(entry["energy_wms"] for entry in power["gpu_energy"]) == 1500000
+        assert len(diagnostics["step_wall_times_by_scheduler"]["follower"]) == 10
+    else:
+        assert power == artifact.unavailable_power(reason)

@@ -31,6 +31,12 @@ What it does
     A recorder that cannot open its log leaves a working scheduler and no header. A reader must refuse a run
     in which a scheduler process has no header, and must fail a run on any fault line.
 
+Power recorder format 4
+    With AISIM_SGLBENCH_POWER=1, each header adds power_mode and its local GPU UUID. Only the leader writes
+    power lines. A line identifies the tagged run, the opening or closing step, and the local monotonic times
+    around its NVML read. It carries cumulative energy in mJ per GPU or a read error. Batch lines keep their
+    existing format.
+
 Log format 3
     Directory: the value of ``AISIM_SGLBENCH_RECORDER_DIR``, which the launcher creates for each run. One file
     per scheduler process, ``sched-<pid>.jsonl``, created new (an existing file is never appended to), UTF-8,
@@ -206,11 +212,17 @@ import os
 import sys
 import time
 
-# The one environment variable this module reads. The launcher sets it before it builds the engine, and the
-# scheduler processes inherit it.
+# Scheduler processes inherit the recorder settings before the engine is built.
 ENV_RECORDER_DIR = "AISIM_SGLBENCH_RECORDER_DIR"
+ENV_POWER = "AISIM_SGLBENCH_POWER"
 
 RECORD_FORMAT = 3
+POWER_RECORD_FORMAT = 4
+# The standalone runtime bundle has no dependency on aisim.fpm_contract.
+_POWER_MIN_WINDOW_S = 2.0  # FPM_POWER_MIN_WINDOW_S in the host contract.
+_POWER_MIN_DECODE_INTERVALS = 10  # FPM_POWER_LATENCY_GATE_MIN_STEPS in the host contract.
+_POWER_OPEN_STEP = 3
+_POWER_BATCH_MODES = {"prefill": "EXTEND", "decode": "DECODE"}
 
 # The name of the subclass. A reader compares the header's "class" with it. It is the only sign that the hook
 # was applied: SGLang logs a hook that failed to apply and builds the stock class instead
@@ -554,6 +566,115 @@ def _header(scheduler) -> dict:
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _power_gpu_uuid() -> str:
+    import torch
+
+    # SGLang binds the model runner's CUDA device in the scheduler process.
+    return _cuda_gpu_uuid(torch.cuda, torch.cuda.current_device())
+
+
+def _cuda_gpu_uuid(cuda, device: int) -> str:
+    value = getattr(cuda.get_device_properties(device), "uuid", None)
+    if not value:
+        raise RuntimeError(f"CUDA device {device} has no UUID")
+    uuid = str(value)
+    return uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+
+
+def _power_energy_reader():
+    import pynvml
+    import torch
+
+    # The pilot gives one worker exactly two visible devices. The artifact
+    # must compare these UUIDs against the UUID reported by each TP rank.
+    if torch.cuda.device_count() != 2:
+        raise RuntimeError("SGLang power recording requires exactly two visible CUDA devices")
+    uuids = [_cuda_gpu_uuid(torch.cuda, device) for device in range(2)]
+    pynvml.nvmlInit()
+    try:
+        handles = {uuid: pynvml.nvmlDeviceGetHandleByUUID(uuid) for uuid in uuids}
+    except Exception:
+        pynvml.nvmlShutdown()
+        raise
+
+    def read_energy():
+        return [
+            {"gpu_uuid": uuid, "energy_mj": pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)}
+            for uuid, handle in handles.items()
+        ]
+
+    # Like the log file, the handles belong to the scheduler process.
+    return read_energy
+
+
+class _PowerWindow:
+    def __init__(self):
+        self.run = None
+        self.steps = 0
+        self.opened_at = None
+        self.closed = False
+        self.read_energy = None
+
+    def observe(self, *, mode: str, rids: list[str], forward_iter: int, out_ts: float) -> dict | None:
+        # Request IDs use pw-<phase>-<run>-<request>, with no hyphens in the run token.
+        if not rids or not rids[0].startswith("pw-"):
+            return None
+        parts = rids[0].split("-", 3)
+        if len(parts) != 4 or not parts[2] or _POWER_BATCH_MODES.get(parts[1]) != mode:
+            return None
+        run = "-".join(parts[:3])
+        if any(not rid.startswith(run + "-") for rid in rids):
+            return None
+        if self.run != run:
+            self.run = run
+            self.steps = 0
+            self.opened_at = None
+            self.closed = False
+        if self.closed:
+            return None
+
+        self.steps += 1
+        if self.steps == _POWER_OPEN_STEP:
+            event = "open"
+        elif (
+            self.opened_at is not None
+            and out_ts - self.opened_at >= _POWER_MIN_WINDOW_S
+            and (mode != "DECODE" or self.steps - _POWER_OPEN_STEP >= _POWER_MIN_DECODE_INTERVALS)
+        ):
+            event = "close"
+        else:
+            return None
+
+        # Deviation from eager TP2 serving with overlap enabled.
+        # The leader synchronously reads both counters before stock result processing. Initialization
+        # and handle lookup on the first read also delay the scheduler, even though t0 excludes them.
+        # Either delay can shift the launch timing and change the mix of work and idle time in the window.
+        # The H200 pilot recorded the read intervals and compared both modes (AISIM-2519). Their
+        # contribution to serving throughput is uncertain because the pilot used one fixed-order pair.
+        # Retire this intervention once an off-thread sampler can match the same verified GPU windows.
+        record = {"type": "power", "event": event, "run": run, "forward_iter": forward_iter}
+        record["t0"] = time.monotonic()
+        try:
+            if self.read_energy is None:
+                self.read_energy = _power_energy_reader()
+                record["t0"] = time.monotonic()
+            record["gpus"] = self.read_energy()
+        except Exception as error:
+            record["error"] = "nvml_error"
+            record["detail"] = _describe(error)
+            self.closed = True
+        finally:
+            record["t1"] = time.monotonic()
+        if "error" not in record:
+            if event == "open":
+                # Start the minimum-duration test at the end of the opening
+                # read, so setup and counter-read time cannot fill the window.
+                self.opened_at = record["t1"]
+            else:
+                self.closed = True
+        return record
+
+
 class _RecorderLog:
     """The log file of one scheduler process, and the run_batch return times that wait for their batch line.
 
@@ -570,6 +691,11 @@ class _RecorderLog:
         self._seq = 0
         self._run_return: dict[int, float] = {}
         header = _header(scheduler)
+        self._power_window = None
+        if os.environ.get(ENV_POWER) == "1":
+            header.update(format=POWER_RECORD_FORMAT, power_mode=True, gpu_uuid=_guarded(_power_gpu_uuid))
+            if header["leader"] is True:
+                self._power_window = _PowerWindow()
         path = os.path.join(directory, f"{LOG_FILE_PREFIX}{os.getpid()}{LOG_FILE_SUFFIX}")
         # Mode "x": the file must be new. Process ids repeat, and a second header after the lines of another
         # process would break the rule that the header is the first line. The directory is not created here:
@@ -666,6 +792,9 @@ class _RecorderLog:
         for kind in set(map(type, rids)):
             if not issubclass(kind, str):
                 raise TypeError(f"a request id of the batch is a {kind.__name__}, not a str")
+        power = None
+        if self._power_window is not None and copy_done is not None:
+            power = self._power_window.observe(mode=mode, rids=rids, forward_iter=forward_iter, out_ts=out_ts)
         if mode == "EXTEND":
             # ScheduleBatch.prepare_for_extend sets all three: the tokens this extend batch computes, and per
             # request the cached and the computed tokens. ScheduleBatch.prepare_for_decode leaves them as they
@@ -723,6 +852,8 @@ class _RecorderLog:
         # the same number.
         self._seq = seq
         self._write(text)
+        if power is not None:
+            self._write(json.dumps(power, separators=(",", ":"), allow_nan=False))
 
 
 def _report_no_log(error: BaseException) -> None:

@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pyarrow.parquet as pq
 import pytest
 from collector.fpm_forward import cli, planner, runner, slurm
 from collector.fpm_forward.config import FPMCollectionOptions
@@ -455,7 +456,6 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
             {"fpm_worker_type": "aggregated", "fpm_max_cudagraph_capture_size": 8},
             "^--fpm-max-cudagraph-capture-size is a vLLM",
         ),
-        ({"fpm_enforce_eager": True}, "^--fpm-enforce-eager is a vLLM engine setting"),
         ({"fpm_decoder_replay": True}, "^--fpm-decoder-replay is a vLLM engine setting"),
     ],
     ids=[
@@ -464,7 +464,6 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
         "cudagraph-mode",
         "capture-sizes",
         "max-capture-size",
-        "enforce-eager",
         "decoder-replay",
     ],
 )
@@ -491,7 +490,7 @@ def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured
 
 
-def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_path):
+def test_sglang_power_is_opt_in_and_requires_eager_explicit_points(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
     # No power in the plan, so no power window in a cell and the plan identity of a plan without the option.
     assert plan.options.measure_power is False
@@ -502,10 +501,118 @@ def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_pat
 
     _refused(
         tmp_path,
-        "^--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-        "SGLang plan measures no power and its rows carry no power_w; leave the option out$",
+        "^SGLang FPM eager collection is supported only with --fpm-measure-power$",
+        options=_options(fpm_enforce_eager=True),
+    )
+    _refused(
+        tmp_path,
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file$",
         options=_options(fpm_measure_power=True),
     )
+
+
+def test_sglang_plans_renders_and_aggregates_the_eager_tp2_power_points(tmp_path):
+    points = tmp_path / "power-points.json"
+    points.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "prefill": [{"batch_size": 4, "total_prefill_tokens": 8192, "total_kv_read_tokens": 0}],
+                "decode": [{"batch_size": 4, "total_kv_read_tokens": 32768}],
+            }
+        )
+    )
+    options = _options(
+        fpm_gpu_counts=[2], fpm_measure_power=True, fpm_enforce_eager=True, fpm_benchmark_points_file=str(points)
+    )
+    overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
+    inputs = _plan_inputs(tmp_path, options=options, generator_overrides=overrides)
+    with pytest.raises(ValueError, match=r"SGLang FPM power requires v0\.5\.23 and dense TP2/DP1"):
+        build_collection_plan(**{**inputs, "options": dataclasses.replace(options, gpu_counts=(1,))})
+
+    plan = build_collection_plan(**inputs)
+    assert plan.options.measure_power
+    assert all(cell.topology.moe_tp == cell.topology.tp for cell in plan.cells)
+    assert {(cell.workload_kind, cell.topology.tp) for cell in plan.cells} == {("prefill", 2), ("decode", 2)}
+
+    graph_options = dataclasses.replace(options, measure_power=False, enforce_eager=False)
+    graph_plan = build_collection_plan(**{**inputs, "options": graph_options})
+    assert {cell.cell_id for cell in plan.cells}.isdisjoint(cell.cell_id for cell in graph_plan.cells)
+
+    for cell in plan.cells:
+        artifacts = runner._render_cell(plan, cell, tmp_path / cell.cell_id, overrides)
+        command = artifacts["run.sh"]
+        assert "--benchmark-measure-power" in command
+        assert "--disable-cuda-graph" in command
+        assert "--benchmark-power-window-s" not in command
+        assert "FPM_POWER_WINDOW_REQUIRED" not in command
+
+    prefill = next(cell for cell in plan.cells if cell.workload_kind == "prefill")
+    cell_dir = tmp_path / prefill.cell_id
+    pod = _pod(cell_dir, prefill)
+    provenance_path = pod / "collector-provenance.json"
+    provenance = json.loads(provenance_path.read_text())
+    provenance["plan_sha256"] = plan.sha256
+    provenance_path.write_text(json.dumps(provenance))
+    point = {
+        "point_type": "prefill",
+        "benchmark_id": 1,
+        "batch_size": 4,
+        "total_prefill_tokens": 8192,
+        "total_kv_read_tokens": 0,
+        "sample_reasons": ["explicit"],
+    }
+    fpm = artifact.build_fpm(
+        point,
+        0,
+        0.3,
+        power={
+            "status": "measured",
+            "unavailable_reason": None,
+            "window_s": 2.0,
+            "window_iterations": 6,
+            "kv_drift_tokens": 0,
+            "step_wall_times_s": [0.3] * 6,
+            "gpu_energy": [
+                {"gpu_uuid": "GPU-a", "energy_wms": 600_000},
+                {"gpu_uuid": "GPU-b", "energy_wms": 640_000},
+            ],
+        },
+    )
+    config = {"points_source": "manifest"}
+    producer = {
+        **LAUNCHER_PRODUCER,
+        **POD_KV_CACHE[prefill.kv_cache_dtype],
+        "points_file": {"name": points.name, "sha256": plan.options.benchmark_points_sha256},
+        "tp_size": 2,
+        "attn_dp_size": 1,
+        "moe": None,
+    }
+    (payload,) = _rank_artifacts(
+        "prefill",
+        [point],
+        measure_power=True,
+        measurements=[artifact.build_measurement(point, {0: fpm})],
+        config=config,
+        producer=producer,
+    )
+    benchmark_path = str(pod / "benchmark.json")
+    artifact.atomic_write_json(benchmark_path, payload)
+    resolved = pod / "resolved-config-sglang.json"
+    resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": True}}}))
+
+    (row,) = aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
+    assert row["power_w"] == 310.0
+
+    (latency_only,) = _rank_artifacts("prefill", [point], config=config, producer=producer)
+    artifact.atomic_write_json(benchmark_path, latency_only)
+    with pytest.raises(ValueError, match="did not write schema-3 artifacts for its SGLang power plan"):
+        aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
+    artifact.atomic_write_json(benchmark_path, payload)
+
+    resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": False}}}))
+    with pytest.raises(ValueError, match=r"backend marker mismatch.*config\.server_args\.disable_cuda_graph"):
+        aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
 
 
 def test_a_moe_plan_with_the_tep_preset_is_frozen_with_a_single_and_a_tep_cell(tmp_path):
@@ -1219,6 +1326,8 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
         (line,) = [line for line in run_script.splitlines() if line.startswith("engine_command=(")]
         commands[pod.cell.cell_id] = shlex.split(line[len("engine_command=(") : -1])
         assert commands[pod.cell.cell_id][:2] == ["python3", "/tmp/fpm-bench/sglbench_launcher.py"]
+        assert "--disable-cuda-graph" not in commands[pod.cell.cell_id]
+        assert "--benchmark-measure-power" not in commands[pod.cell.cell_id]
         assert pod.staged == [*STAGED_FOR_EVERY_CELL, *SGLBENCH_FILES]
     # The files of both pods were validated as SGLang files and published under the data label of the plan.
     checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
@@ -1236,6 +1345,8 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
     metadata = json.loads((table / "fpm_forward_perf.metadata.json").read_text())
     assert (metadata["backend"], metadata["backend_version"]) == ("sglang", "0.5.23")
     assert metadata["row_count"] == len(_points("prefill")) + len(_points("decode"))
+    assert metadata["schema_version"] == 7
+    assert "power_w" not in pq.read_schema(table / "fpm_forward_perf.parquet").names
 
     # A resume reads the files of both cells again, with no cluster work: it recovers the attempt whose record
     # says it was interrupted and refreshes the record of the passed one.
