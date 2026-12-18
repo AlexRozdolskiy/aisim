@@ -844,7 +844,8 @@ def _settle_directory_timestamps(monkeypatch):
 @pytest.mark.parametrize("warm_operation", [False, True])
 def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_operation):
     from aisim_core.sdk.common import GEMMQuantMode
-    from aisim_core.sdk.engine_table_view import fetch_table_view
+    from aisim_core.sdk.engine_table_view import fetch_attention_lane_density, fetch_table_view
+    from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
     from aisim_core.sdk.operations.gemm import GEMM
 
     lookup = pdb.get_database_view if configured else pdb.get_database
@@ -854,6 +855,8 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_
         assert GEMM.supported_quant_modes(old) == {GEMMQuantMode.bfloat16}
     before = fetch_table_view(old, "_gemm_data")
     memo = old._table_view_probe_spec
+    attention = "_context_attention_data"
+    assert fetch_attention_lane_density(old, attention) == {}
 
     _write_gemm(Path(systems_root), _BETA, "1.1.0")
     table = Path(systems_root) / f"data/{_BETA}/gemm/vllm/1.1.0/gemm_perf.parquet"
@@ -862,12 +865,36 @@ def test_exact_publication_rebuilds_lookup_state(systems_root, configured, warm_
         row["latency"] *= 3
     rows.append({**rows[0], "gemm_dtype": "fp8", "latency": 0.7})
     pq.write_table(pa.Table.from_pylist(rows), table)
+    # Only the newly published version supports an explicit Triton lane.
+    exact = Path(systems_root) / f"data/{_BETA}/attention/vllm/1.1.0"
+    exact.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "batch_size": [1],
+                "isl": [128],
+                "num_heads": [8],
+                "num_key_value_heads": [8],
+                "head_dim": [128],
+                "attn_dtype": ["bfloat16"],
+                "kv_cache_dtype": ["bfloat16"],
+                "kernel_source": ["vllm_triton_attn"],
+                "latency": [1.0],
+            }
+        ),
+        exact / "context_attention_perf.parquet",
+    )
+    (exact / "collection_meta.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "tables": {"context_attention_perf": {"status": "complete"}}})
+    )
     new = lookup(_BETA, "vllm", "1.1.0", systems_paths=systems_root)
     assert not new.dirless_next_load
     after = fetch_table_view(new, "_gemm_data")
     assert after[GEMMQuantMode.bfloat16][16][16][16]["latency"] == pytest.approx(0.3)
     assert before[GEMMQuantMode.bfloat16][16][16][16]["latency"] == 0.1
     assert GEMM.supported_quant_modes(new) == {GEMMQuantMode.bfloat16, GEMMQuantMode.fp8}
+    assert resolved_lane_order_for_op(new, attention, override="triton")[0] == "vllm_triton_attn"
+    assert fetch_attention_lane_density(old, attention) == {}
     assert old._table_view_probe_spec == memo
     assert fetch_table_view(old, "_gemm_data") == before
     if warm_operation:

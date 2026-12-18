@@ -53,7 +53,7 @@ class KVLoadResolution:
 
 # A snapshot companion and ordinary timing can request the same literal.
 # Never reuse the former's estimate to skip the latter's version gate.
-@lru_cache(maxsize=None, typed=True)
+@lru_cache(maxsize=4096, typed=True)
 def _per_rank_capacity_tokens(
     shape: ParallelShape,
     *,

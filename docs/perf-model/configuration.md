@@ -179,7 +179,11 @@ dataset); an explicit `default` entry selects that default root.
 The resolved paths are shared by preflight, construction and capacity estimation.
 Concrete directories, including a resolved default root, remain pinned through
 replay and recommendation export; later environment or cache settings do not
-replace them. Keep roots omitted to request configured discovery on a new run.
+replace them. This includes an active `default` used for a fitted worker's
+hardware. Export raises `MissingDataError` if that root is unavailable offline.
+Cache the default dataset first or specify a local hardware directory in the
+worker's `systems_paths`. An overridden engine default is unused and need not
+be cached. Keep roots omitted to request configured discovery on a new run.
 Selection occurs
 at construction; queries do not silently switch estimators on a data-domain error.
 

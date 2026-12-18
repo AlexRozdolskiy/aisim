@@ -2171,7 +2171,11 @@ def _copy_database_with_dirless_eligibility(database: PerfDatabase, eligible: bo
     changed = bool(getattr(database, "dirless_next_load", False)) != eligible
     if changed:
         for name in list(vars(template)):
-            if name.endswith("_data") or name in {"_table_view_probe_spec", "_source_reports_materialized"}:
+            if name.endswith("_data") or name in {
+                "_table_view_probe_spec",
+                "_source_reports_materialized",
+                "_attention_lane_density_cache",
+            }:
                 delattr(template, name)
         template.data_provenance = {}
         template._fallback_warned = set()

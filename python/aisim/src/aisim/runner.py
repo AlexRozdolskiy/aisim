@@ -922,12 +922,10 @@ def _materialize_engine_execution_spec(
         decode = _materialize_deployment_role(
             deployment, spec, raw_decode, "decode", memory_diagnostics, shared_versions
         )
-        # Standalone frozen peers can share an alias offline. A forest and a
-        # resolved peer cannot join one pool under two different layout IDs.
-        if shared_versions and len(shared_versions) > 1 and deployment.backend_version in shared_versions:
-            raise ValueError(
-                "cluster_shared host_offload with mixed frozen and resolved roles requires a concrete backend_version"
-            )
+        # Frozen peers can share one alias offline. A shared pool cannot
+        # combine that alias with a release or two distinct releases.
+        if shared_versions and len(shared_versions) > 1:
+            raise ValueError("cluster_shared host_offload requires one concrete backend_version for all resolved roles")
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1780,7 +1778,16 @@ def _materialize_engine_role(
                 identity.get("estimation_mode") == "fpm_learned"
                 and ((identity.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
             )
-            if saved_snapshot_config(identity.get("estimator_config")) or (frozen and roots):
+            saved = saved_snapshot_config(identity.get("estimator_config"))
+            if (
+                num_gpu_blocks_is_explicit
+                and saved.get("backend_version") == UNKNOWN_IDENTITY
+                and identity.get("backend_version") == UNKNOWN_IDENTITY
+            ):
+                # No version-dependent sizing on this worker. Keep the
+                # snapshot identity unknown and let its peer resolve the alias.
+                return value
+            if saved or (frozen and roots):
                 return resolve_hardware_version_alias(
                     value,
                     system=system if identity.get("system") in (None, UNKNOWN_IDENTITY) else identity["system"],

@@ -1032,6 +1032,23 @@ def _goal(config: CoreRecommendationConfig) -> dict[str, Any]:
     return payload
 
 
+def _export_systems_paths(paths: list[str]) -> list[str]:
+    """Pin active hardware roots so replay cannot silently select a different default."""
+    from aisim_core.data.ensure import MissingDataError
+
+    try:
+        return list(resolve_systems_paths(paths))
+    except MissingDataError as exc:
+        if "default" not in paths:
+            raise
+        raise MissingDataError(
+            "Cannot export the active default systems root. Cache the default dataset "
+            "or specify a local systems_paths directory for this worker. " + str(exc),
+            selection=exc.selection,
+            source=exc.source,
+        ) from exc
+
+
 def _candidate_prediction(
     source: CoreRecommendationConfig,
     sample: dict[str, Any],
@@ -1167,7 +1184,7 @@ def _candidate_prediction(
                 configured = (raw_worker.get("timing") or {}).get("systems_paths")
                 uses_engine_roots = not configured
                 if configured:
-                    timing["systems_paths"] = list(resolve_systems_paths(configured))
+                    timing["systems_paths"] = _export_systems_paths(configured)
             elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
@@ -1192,7 +1209,7 @@ def _candidate_prediction(
         # Fixed and fitted workers can still need hardware for capacity. Pin an explicit default
         # only when a worker uses it. Overridden roots may be unavailable on an offline host.
         if uses_engine_roots and deployment.encoder is None and "default" in (engine.get("systems_paths") or ()):
-            engine["systems_paths"] = list(resolve_systems_paths(engine["systems_paths"]))
+            engine["systems_paths"] = _export_systems_paths(engine["systems_paths"])
         kv_cache = {
             "block_size": block_size,
             "prefix_caching": sample[f"{role}_enable_prefix_caching"],

@@ -134,6 +134,32 @@ def hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | No
     return tuple(revisions)
 
 
+def _dataset_revision(request: ForwardPassPerfModelConfig) -> tuple | None:
+    """Identify the pin applied by best_available after request normalization."""
+    from aisim_core.data.ensure import pin_from_environment
+    from aisim_core.data.fetch import _FULL_SHA, DATASET_INDEX_PATH
+    from aisim_core.sdk.rust_engine_step import _FPM_ESTIMATION_MODES, _names_systems_paths
+
+    if (request.estimator_config or {}).get("state_snapshot") is not None:
+        return ()  # The snapshot restores its own inputs.
+    pin = pin_from_environment()
+    if pin is None or (
+        pin.saved_source and (request.estimation_mode in _FPM_ESTIMATION_MODES or _names_systems_paths(request))
+    ):
+        return ()
+    if pin.local_root is None:
+        # A branch or tag is not a commit. Let Core resolve it on each call.
+        return (pin,) if _FULL_SHA.fullmatch(pin.revision or "") else None
+    # The dataset index records the category digests, including the version policy.
+    # Read only this small file, including when a root is republished in place.
+    try:
+        root = pin.local_root.resolve()
+        index = (root / DATASET_INDEX_PATH).read_bytes()
+    except OSError:
+        return None  # Preserve the dataset loader's own diagnostics.
+    return pin, root, hashlib.sha256(index).digest()
+
+
 def _pool_hardware_revisions(pool_requests):
     return tuple(
         hardware_revision(request.system, resolve_systems_paths(request.systems_paths)) for request in pool_requests
@@ -337,7 +363,7 @@ class ForwardPassEstimatorResolver:
 
         validate_snapshot_aliases(search_space)
         self._search_space = search_space
-        self._resolved: dict[tuple[str, tuple[bytes | None, ...]], ForwardPassEstimatorSpec] = {}
+        self._resolved: dict[tuple, ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
         self._afd_candidate_policy: tuple | None = None
 
@@ -660,8 +686,13 @@ class ForwardPassEstimatorResolver:
             roots = request_payload.get("systems_paths") or []
             revision = alias_policy_revision(request.backend_version, roots)
             hardware = hardware_revision(request.system, roots)
-            cache_key = (json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True), hardware)
-            cached = self._resolved.get(cache_key)
+            dataset = _dataset_revision(request)
+            cache_key = (
+                json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True),
+                hardware,
+                dataset,
+            )
+            cached = self._resolved.get(cache_key) if dataset is not None else None
             if cached is not None:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
@@ -745,7 +776,8 @@ class ForwardPassEstimatorResolver:
         )
         if hardware != hardware_revision(request.system, roots):
             raise ForwardPassEstimatorResolutionError("hardware changed during estimator selection; retry the request")
-        self._resolved[cache_key] = deepcopy(spec)
+        if dataset is not None and dataset == _dataset_revision(request):
+            self._resolved[cache_key] = deepcopy(spec)
         return spec
 
     def resolve_candidate(self, sample: dict[str, Any]) -> dict[str, ForwardPassEstimatorSpec]:

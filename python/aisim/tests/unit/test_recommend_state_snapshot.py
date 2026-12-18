@@ -3400,6 +3400,66 @@ def synthetic_alias_data(native_dataset, tmp_path, monkeypatch):  # noqa: F811
     return systems
 
 
+def test_reused_resolver_tracks_dataset_pin(tmp_path, synthetic_alias_data, monkeypatch):
+    from tests.unit.data.test_op_publish import _build
+
+    first = tmp_path / "alias-published"
+    second = tmp_path / "second-published"
+    for family in ("gemm", "attention"):
+        source = synthetic_alias_data / f"data/{_SYSTEM}/{family}/vllm/0.32.0"
+        shutil.copytree(source, source.with_name("0.35.0"))
+    (synthetic_alias_data / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: 0.35.0, previous: 0.32.0}}\noverrides: {}\n"
+    )
+    _build(synthetic_alias_data, second)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(first))
+    space = SearchSpace(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        backend=["vllm"],
+        backend_version="current",
+        deployment_mode=["agg"],
+        gpu_budget=1,
+    )
+    resolver = ForwardPassEstimatorResolver(space)
+    sample = dict(
+        deployment_mode="agg",
+        backend="vllm",
+        hardware_sku=_SYSTEM,
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        moe_tp=1,
+        moe_ep=1,
+        agg_block_size=_BLOCK,
+    )
+    native = RustForwardPassPerfModel.best_available
+    calls = []
+
+    def counted(request):
+        calls.append(request)
+        return native(request)
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(counted))
+    original = resolver.resolve_candidate(sample)["agg"]
+    assert original.backend_version == "0.32.0"
+    assert resolver.resolve_candidate(sample)["agg"] == original
+    assert len(calls) == 1
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(second))
+    updated = resolver.resolve_candidate(sample)["agg"]
+    assert updated.backend_version == "0.35.0"
+    assert updated.config["systems_paths"] != original.config["systems_paths"]
+    assert resolver.resolve_candidate(sample)["agg"] == updated
+    assert len(calls) == 2
+    # Republishing at the same path changes the revision, not the pin spelling.
+    second.rename(tmp_path / "previous-publication")
+    shutil.copytree(first, second)
+    assert resolver.resolve_candidate(sample)["agg"].backend_version == "0.32.0"
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("mutate", ["hardware", "policy", "later_policy", "unused", "fleet"])
 def test_reused_resolver_checks_sample_and_peer(tmp_path, mutate, request):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
@@ -3871,6 +3931,18 @@ def test_ordinary_peer_supplies_transfer_release_for_unknown_snapshot(
         assert deployment.backend_version == "0.32.0"
         # At 0.32.0: two layers x K and V x eight KV heads x 128 x BF16.
         assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
+        if requested == "current" and missing_policy and not two_roots:
+            # A direct caller can preserve the deployment alias. Only the
+            # ordinary worker needs that release for an explicitly sized pair.
+            from dataclasses import replace
+
+            spec = prediction_to_replay_spec(prediction)
+            spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version=requested))
+            runner = EngineReplayRunnerFactory().create(0)
+            try:
+                assert runner.run(spec).metrics["completed_requests"] == 8
+            finally:
+                runner.close()
         replay = _replay(prediction)
         assert replay.metrics["completed_requests"] == 8
         timings.append(replay.metrics["mean_ttft_ms"])
@@ -4598,6 +4670,15 @@ def test_mixed_fixed_aggregate_exports_capacity_directory(tmp_path, monkeypatch,
     _switch_to_empty_cache(tmp_path, monkeypatch)
     assert prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["num_gpu_blocks"] == blocks
     assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+def test_fitted_export_reports_missing_offline_default(tmp_path, monkeypatch):
+    from aisim.recommend import _export_systems_paths
+    from aisim_core.data.ensure import MissingDataError
+
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    with pytest.raises(MissingDataError, match="Cannot export.*default.*local systems_paths"):
+        _export_systems_paths(["default"])
 
 
 @pytest.mark.parametrize("roots", ["engine", "worker", "unused"])
@@ -5380,7 +5461,7 @@ def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_dat
         recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
 
 
-@pytest.mark.parametrize("frozen_role", ["prefill", "decode", "both"])
+@pytest.mark.parametrize("frozen_role", ["prefill", "decode", "both", "neither"])
 def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias_data, monkeypatch, frozen_role):
     from dataclasses import replace
 
@@ -5416,6 +5497,12 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
         for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
             args["timing_model"]["config"]["backend_version"] = "current"
         aliased = replace(spec, backend_deployment=replace(deployment, backend_version="current"))
+        if frozen_role == "neither":
+            _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+            args = deployment.prefill_engine_args["timing_model"]["config"]
+            other = _hardware_policy(tmp_path, "0.30.0")
+            shutil.copytree(Path(synthetic_alias_data) / "data", Path(other) / "data")
+            args["systems_paths"] = [other]
         if frozen_role == "both":
             assert runner.run(aliased).metrics["completed_requests"] == 8
         else:
