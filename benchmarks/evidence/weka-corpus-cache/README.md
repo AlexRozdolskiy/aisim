@@ -14,14 +14,13 @@ wave cause the scheduler to start a new pool for the next wave.
 
 Each figure is the median of three runs. Each run completed six candidates.
 The two variants produced the same normalized reports for each lane count.
+The [raw JSONL output](runs.jsonl) contains both records from each of the 12
+runs. The [SHA-256 manifest](SHA256SUMS) pins the output and the benchmark script.
 
-| Trace | Baseline candidates/s | Candidate candidates/s | Speedup | Baseline wall time | Candidate wall time |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 32 plays | 0.385 | 0.697 | 1.81× | 15.57 s | 8.61 s |
-
-For 32 plays, baseline wall time ranged from 15.40 to 16.24 seconds.
-Candidate wall time ranged from 8.50 to 8.79 seconds. Median peak process-tree
-RSS was 666.8 MiB on the baseline and 665.7 MiB with the patch.
+| Trace | Baseline candidates/s | Candidate candidates/s | Speedup | Baseline wall time, median (range) | Candidate wall time, median (range) | Peak RSS, baseline / candidate medians |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 plays | 0.401 | 0.745 | 1.86× | 14.95 s (14.77–15.00) | 8.05 s (8.03–8.05) | 663.9 / 659.4 MiB |
+| 200 plays | 0.091 | 0.238 | 2.62× | 66.26 s (65.62–67.12) | 25.25 s (25.19–25.59) | 1,067.3 / 1,068.6 MiB |
 
 Each baseline run scanned the corpus six times in the coordinator and six times
 across its workers. With the patch, the coordinator scanned once and the
@@ -29,9 +28,9 @@ workers reused its counters.
 
 ## Setup
 
-- Baseline: `4636a8890fbcb5619afd63cdc543f67afc3b2c5b`. The candidate changes
-  the Python resource guard and scheduler. Both use the same release build of
-  the baseline native extension and the same Python 3.12.3 dependencies. The
+- The baseline is `4636a8890fbcb5619afd63cdc543f67afc3b2c5b`. The candidate is
+  `41b3446901d84e6d968e6779199b1c011f4ff2d4`. Both use the same release build
+  of the baseline native extension and the same Python 3.12.3 dependencies. The
   extension SHA-256 is `8e755f3e4a766fe6e7762d0890fc82faf4153d1ef2b1cee5056e9f36fab9e85a`.
 - Host: two physical cores on an Intel Core i9-10980XE, one logical CPU per core.
   Each runtime uses one thread. The supervisor sets a 12 GB host limit and
@@ -63,10 +62,11 @@ including requests from child agents. Set the selector count to 200 for the larg
 
 Build the baseline release extension and use it in both source trees. Set
 `TREE`, `LABEL`, `TRACE`, `CPU_PAIR`, `PYTHON`, and `MEASURE` to the checkout,
-variant label, trace file, two CPU IDs, Python executable, and path to
-[`measure.py`](measure.py). Use absolute paths. Alternate baseline and candidate
-order across pairs. Local tests overlapped part of the 32-play benchmark.
-The measured ranges include that background activity.
+variant label, trace file, two CPU IDs, Python executable, and script path.
+Use absolute paths. The recorded runs used `CPU_PAIR=4,5`, labels `baseline`
+and `candidate`, and files `agentx-32.jsonl` and `agentx-200.jsonl`.
+For each trace, run baseline first in pairs one and three. Run candidate first
+in pair two. [Benchmark script](measure.py).
 
 ```sh
 PYTHONPATH="$TREE/python/aisim/src" taskset -c "$CPU_PAIR" \
@@ -77,3 +77,7 @@ The script reports the number of corpus scans and the SHA-256 of each replay
 report. It removes host wall time and the two rates that use it. It also
 normalizes the checkout path. Make sure that each candidate report hash and
 completed request count match across the two variants.
+The supervisor emits both records after it confirms three uninterrupted waves
+of two workers. If the scheduler interrupts a wave or changes the widths,
+the script rejects the run. To make sure that the files match the manifest,
+use `sha256sum -c SHA256SUMS` in this directory.

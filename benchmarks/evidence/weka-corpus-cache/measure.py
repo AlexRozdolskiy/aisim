@@ -10,7 +10,11 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+LANE_COUNTS = (4, 6, 8, 10, 12, 14)
+WAVE_WIDTH = 2
 
 
 def evaluate(spec):
@@ -35,7 +39,7 @@ def evaluate(spec):
     }
 
 
-def replay(trace, checkout, variant):
+def replay(trace, checkout, variant, result_path):
     import yaml
 
     from aisim import _runtime, resources
@@ -59,11 +63,11 @@ def replay(trace, checkout, variant):
     worker["kv_cache"]["state_cache"] = {}
     config["traffic"]["source"]["paths"] = [str(trace.resolve())]
     specs = []
-    for lanes in (4, 6, 8, 10, 12, 14):
+    for lanes in LANE_COUNTS:
         config["traffic"]["load"]["agentic_lanes"] = lanes
         specs.append(prediction_to_replay_spec(CorePredictionConfig.model_validate(config)))
     engine = EngineReplayRunnerFactory(determinism="canonical_v1", trace_graph_cache=True)
-    factory = resources.GuardedRunnerFactory(engine, "engine", ResourceConfig(memory_limit_gb=12, cpu_limit=2))
+    factory = resources.GuardedRunnerFactory(engine, "engine", ResourceConfig(memory_limit_gb=12, cpu_limit=WAVE_WIDTH))
     opts = ReplayOutputRequirements(include_raw_report=True)
     pool = WavePool()
     with patch.object(resources.ijson, "parse", wraps=resources.ijson.parse) as parse:
@@ -75,7 +79,7 @@ def replay(trace, checkout, variant):
                     factory=factory,
                     initializer=partial(_init_worker, output_requirements=opts),
                     evaluate=evaluate,
-                    workers=2,
+                    workers=WAVE_WIDTH,
                     timeout=120,
                     pool_state=pool,
                 )
@@ -83,35 +87,66 @@ def replay(trace, checkout, variant):
         finally:
             pool.close()
         elapsed = time.perf_counter() - start
+    result = {
+        "trace": trace.name,
+        "checkout": variant,
+        "wall_s": elapsed,
+        "coordinator_scans": parse.call_count,
+        "native_sha256": hashlib.sha256(Path(_runtime.__file__).read_bytes()).hexdigest(),
+        "results": [results[i] for i in range(len(specs))],
+    }
+    result_path.write_text(json.dumps(result))
+
+
+def require_uninterrupted_waves(events_path):
+    if not events_path.is_file():
+        raise RuntimeError("Benchmark produced no wave events")
+    widths = []
+    with events_path.open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event["event"] == "wave_interrupted":
+                raise RuntimeError(f"Benchmark wave interrupted: {event['value']['reason']}")
+            if event["event"] == "wave_admitted":
+                widths.append(event["value"]["workers"])
+    expected = [min(WAVE_WIDTH, len(LANE_COUNTS) - start) for start in range(0, len(LANE_COUNTS), WAVE_WIDTH)]
+    if widths != expected:
+        raise RuntimeError(f"Expected benchmark wave widths {expected}, got {widths}")
+    return widths
+
+
+def supervise(args):
+    from aisim.config.common import ResourceConfig
+    from aisim.supervision import run_process
+
+    with TemporaryDirectory(prefix="aisim-weka-benchmark-") as directory:
+        events_path = Path(directory) / "events.jsonl"
+        result_path = Path(directory) / "result.json"
+        outcome = run_process(
+            [sys.executable, __file__, "worker", *args, str(result_path)],
+            policy=ResourceConfig(memory_limit_gb=12, cpu_limit=WAVE_WIDTH),
+            timeout=480,
+            events_output=str(events_path),
+        )
+        if outcome["status"] != "completed":
+            raise RuntimeError(outcome)
+        if outcome.get("partial_evidence_truncated"):
+            raise RuntimeError("Benchmark wave evidence was truncated")
+        widths = require_uninterrupted_waves(events_path)
+        print(result_path.read_text())
     print(
         json.dumps(
             {
-                "trace": trace.name,
-                "checkout": variant,
-                "wall_s": elapsed,
-                "coordinator_scans": parse.call_count,
-                "native_sha256": hashlib.sha256(Path(_runtime.__file__).read_bytes()).hexdigest(),
-                "results": [results[i] for i in range(len(specs))],
+                "supervisor": outcome["status"],
+                "peak_observed_rss_bytes": outcome["peak_observed_rss_bytes"],
+                "wave_widths": widths,
             }
-        ),
-        flush=True,
+        )
     )
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "worker":
-        replay(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), sys.argv[4])
+        replay(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), sys.argv[4], Path(sys.argv[5]))
     else:
-        from aisim.config.common import ResourceConfig
-        from aisim.supervision import run_process
-
-        outcome = run_process(
-            [sys.executable, __file__, "worker", *sys.argv[2:]],
-            policy=ResourceConfig(memory_limit_gb=12, cpu_limit=2),
-            timeout=480,
-        )
-        if outcome["status"] != "completed":
-            raise RuntimeError(outcome)
-        print(
-            json.dumps({"supervisor": outcome["status"], "peak_observed_rss_bytes": outcome["peak_observed_rss_bytes"]})
-        )
+        supervise(sys.argv[2:])
