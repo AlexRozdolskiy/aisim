@@ -939,7 +939,7 @@ _COMPOSE_OFFLINE = default_systems._compose
 
 
 @pytest.mark.parametrize("version", ["current", "1.0"])
-@pytest.mark.parametrize("paths", ["omitted", "token", "legacy", "legacy_empty"])
+@pytest.mark.parametrize("paths", ["omitted", "token", "legacy", "legacy_empty", "pinned_token", "pinned_legacy"])
 def test_external_timing_selects_offline_dataset_before_default(replay_dataset, monkeypatch, paths, version):
     from aisim.runner import EngineReplayRunnerFactory
     from aisim.sweeper.config import SmartSearchConfig
@@ -947,12 +947,14 @@ def test_external_timing_selects_offline_dataset_before_default(replay_dataset, 
 
     published, _, config = replay_dataset
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    monkeypatch.setenv("AISIM_DATA_LOCAL" if paths == "omitted" else "AISIM_OP_LATENCY_LOCAL", str(published))
+    general_pin = paths == "omitted" or paths.startswith("pinned_")
+    monkeypatch.setenv("AISIM_DATA_LOCAL" if general_pin else "AISIM_OP_LATENCY_LOCAL", str(published))
+    paths = paths.removeprefix("pinned_")
 
     def no_default(*args, **kwargs):
         pytest.fail("external timing must use the selected offline dataset")
 
-    if paths == "omitted":
+    if general_pin:
         monkeypatch.setattr(default_systems, "_compose", no_default)
     else:
         monkeypatch.setattr(default_systems, "_compose", _COMPOSE_OFFLINE)

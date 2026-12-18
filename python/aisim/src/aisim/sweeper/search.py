@@ -731,15 +731,32 @@ def _materialize_one(
         # or runtime settings can differ from the enumeration preflight.
         mode = sample["deployment_mode"]
         active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+
+        # FPM profiles validate scheduler limits against the selected
+        # shape's recorded envelope during load and engine preparation.
+        def capacity_knobs(role):
+            yield "gpu_memory_utilization"
+            yield "block_size"
+            if (
+                space.fpm_profile is None
+                and getattr(space, f"{role}_num_gpu_blocks") is None
+                and (
+                    role in forward_pass_estimators
+                    or (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+                )
+            ):
+                yield "max_num_batched_tokens"
+                yield "max_num_seqs"
+
         if any(
             ("aggregated" if role == "agg" else role) not in space.afd_roles
             and (
                 _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
                 or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
-                or f"{role}_block_size" in space.engine_integer_log_ranges
                 or any(
-                    isinstance(choices := getattr(space, f"{role}_{knob}"), list) and len(choices) > 1
-                    for knob in ("gpu_memory_utilization", "block_size")
+                    f"{role}_{knob}" in space.engine_integer_log_ranges
+                    or (isinstance(choices := getattr(space, f"{role}_{knob}"), list) and len(choices) > 1)
+                    for knob in capacity_knobs(role)
                 )
             )
             for role in active_roles

@@ -487,7 +487,9 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
 
 
-def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
+def _role_runtime(
+    search_space, backend: str, role: str, *, for_capacity: bool = False
+) -> tuple[int, int, float, int | None]:
     token_name = f"{role}_max_num_batched_tokens"
     sequence_name = f"{role}_max_num_seqs"
     tokens = getattr(search_space, token_name)
@@ -515,9 +517,19 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
         recorded = _recorded_kv_blocks(config, {"block_size": 1})
         if recorded is not None:
             fixed_tokens = _block_capacity(recorded, sizes)
+
+    # Keep a shape if any scheduler reservation can fit. The trial
+    # pins both limits before repeating the whole-block capacity check.
+    minimum = for_capacity and search_space.fpm_profile is None
+
+    def limit(name, values):
+        if bounds := search_space.engine_integer_log_ranges.get(name):
+            return int(bounds[0 if minimum else 1])
+        return int(min(values) if minimum else max(values))
+
     return (
-        int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
-        int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
+        limit(token_name, tokens),
+        limit(sequence_name, sequences),
         search_space.engine_float_ranges.get(
             f"{role}_gpu_memory_utilization",
             [0, max(default_memory if value is None else float(value) for value in memory_values)],
@@ -528,7 +540,7 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
 
 def _runtime_by_role(search_space, backend: str, mode: str) -> dict[str, tuple[int, int, float, int | None]]:
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
-    return {role: _role_runtime(search_space, backend, role) for role in roles}
+    return {role: _role_runtime(search_space, backend, role, for_capacity=True) for role in roles}
 
 
 def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[str, int] | None:
@@ -544,13 +556,10 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
-def _has_external_release(search_space, roles) -> bool:
-    """A worker can request a release even with no search-level version."""
+def _has_external_operation_timing(search_space, roles) -> bool:
+    """External timing selects its own release, including its root's default."""
     return any(
-        (timing := search_space.external_operation_config(role)) is not None
-        and timing.get("backend_version") not in (None, "", "unknown")
-        for role in roles
-        if role not in search_space.afd_roles
+        search_space.external_operation_config(role) is not None for role in roles if role not in search_space.afd_roles
     )
 
 
@@ -559,7 +568,7 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     requested = search_space.requested_backend_version(backend)
     if requested is None:
         roles = ("agg",) if role == "agg" else ("prefill", "decode")
-        if not _has_external_release(search_space, roles):
+        if not _has_external_operation_timing(search_space, roles):
             return False
     elif requested not in ("current", "previous", "next"):
         return False
@@ -795,9 +804,17 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     requested = space.requested_backend_version(backend)
     for role in ordinary:
         options_by_role[role] = set()
-        for root in resolve_systems_paths(space.systems_paths_for(role)):
+        timing = space.external_operation_config(role) or {}
+        version = timing.get("backend_version") or requested
+        for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
             # An unused root without this SKU cannot supply timing or capacity.
             if not (Path(root) / f"{space.hardware_sku_for(role)}.yaml").is_file():
+                continue
+            if not isinstance(version, str) or version in ("", "unknown"):
+                options_by_role[role].add((None, (root,)))
+                continue
+            if version not in ("previous", "current", "next"):
+                options_by_role[role].add((version, (root,)))
                 continue
             try:
                 slots = get_version_slots(
@@ -805,15 +822,12 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                     backend,
                     [root],
                     snapshot_backed=True,
-                    include_next=requested == "next",
+                    include_next=version == "next",
                 )
             except VersionPolicyError:
                 options_by_role[role].add((None, (root,)))
                 continue
-            if not slots or requested not in slots:
-                options_by_role[role].add((None, (root,)))
-                continue
-            options_by_role[role].add((slots[requested], (root,)))
+            options_by_role[role].add(((slots or {}).get(version), (root,)))
     options = set().union(*options_by_role.values())
     best = _selected_capacity_space(space, {}, requested, backend=backend)
 
@@ -880,7 +894,7 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
     selection = {"deployment_mode": mode, "backend": backend}
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     for role in roles:
-        tokens, sequences, _, _ = _role_runtime(space, backend, role)
+        tokens, sequences, _, _ = _role_runtime(space, backend, role, for_capacity=True)
         selection[f"{role}_max_num_batched_tokens"] = tokens
         selection[f"{role}_max_num_seqs"] = sequences
         blocks = getattr(space, f"{role}_block_size")
@@ -993,12 +1007,11 @@ def _heterogeneous_disagg_configs(
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
     deferred_peer = any(_defer_capacity_to_ordinary_peer(search_space, role, backend) for role in ("prefill", "decode"))
-    # A fixed peer has no release requirement. When ordinary external
-    # timing already names the release, two unrelated catalog defaults
-    # must not rule it out before the estimator can be resolved.
+    # A fixed peer has no timing release requirement. Compare the
+    # estimator's actual release after resolving external timing.
     if (
         backend_version is None
-        and not _has_external_release(search_space, role_hardware)
+        and not _has_external_operation_timing(search_space, role_hardware)
         and (
             role_hardware["prefill"] != role_hardware["decode"]
             or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -1216,7 +1229,7 @@ def _heterogeneous_disagg_configs(
                 backend_version=capacity_version,
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
-                role_runtime={"agg": _role_runtime(search_space, backend, role)},
+                role_runtime={"agg": _role_runtime(search_space, backend, role, for_capacity=True)},
                 role_block_sizes={"agg": _capacity_block_sizes(search_space, role, backend)},
                 **(
                     {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
@@ -1613,7 +1626,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         gpu_budget=space.gpu_budget,
         min_gpu_budget=None,
         max_seq_len=max_seq_len,
-        role_runtime={"agg": _role_runtime(space, backend, role)},
+        role_runtime={"agg": _role_runtime(space, backend, role, for_capacity=True)},
         role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
         fixed_capacity_resolver=fixed_capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},

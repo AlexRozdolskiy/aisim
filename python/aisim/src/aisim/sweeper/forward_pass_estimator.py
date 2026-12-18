@@ -483,7 +483,13 @@ class ForwardPassEstimatorResolver:
                     config, "aggregated" if role == "agg" else role
                 )
                 if named_roots is not None:
-                    normalized["systems_paths"] = named_roots
+                    # normalize_config expands explicit tokens, so select an
+                    # operation-data pin before that validation, as in sizing.
+                    normalized["systems_paths"] = resolve_systems_paths(
+                        list(named_roots),
+                        require_directories=state_snapshot_reference(config) is None,
+                        dataset_config=normalized,
+                    )
                 return ForwardPassPerfModelConfig(**normalized)
             except (TypeError, ValueError) as exc:
                 raise ForwardPassEstimatorResolutionError(f"invalid {role} external AIC timing config: {exc}") from exc

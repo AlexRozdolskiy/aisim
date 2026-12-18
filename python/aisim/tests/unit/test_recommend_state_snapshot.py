@@ -2207,10 +2207,14 @@ def test_afd_alias_compares_each_selected_pool_root(tmp_path, synthetic_alias_da
 
 
 @pytest.mark.parametrize("first_mode", ["aggregated", "disaggregated"])
-def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(tmp_path, synthetic_alias_data, first_mode):
+@pytest.mark.parametrize("saved", ["0.5.21", "current"])
+def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(
+    tmp_path, synthetic_alias_data, first_mode, saved
+):
     from aisim.sweeper.search_space import enumerate_branches
 
-    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version=saved)
+    (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.21, previous: 0.5.23}}\n")
     # Both releases can price the ordinary decode worker. Its omitted default
     # is 0.5.23, whereas the prefill snapshot pins ordinary P/D to 0.5.21.
     for family in ("gemm", "attention", "moe"):
@@ -2246,6 +2250,8 @@ def test_mixed_afd_omission_uses_snapshot_version_only_for_ordinary_branch(tmp_p
     for mode, release in (("agg", "0.5.23"), ("disagg", "0.5.21")):
         candidate = candidates[mode]
         assert candidate.config["backend_version"] == release
+        if mode == "disagg":
+            assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["backend_version"] == saved
         replay = _replay(candidate.prediction_config)
         assert replay.metrics["completed_requests"] == 8
         assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
@@ -5788,6 +5794,43 @@ def test_unavailable_split_checks_ordinary_capacity_before_trial_budget(
             assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("version", ["current", "0.32.0"])
+@pytest.mark.parametrize("search_pin", [False, True])
+@pytest.mark.parametrize("fits", [False, True])
+def test_unavailable_external_worker_capacity_filters_split(
+    tmp_path, synthetic_gemma_alias_data, version, search_pin, fits
+):
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    engine = raw["engine"]
+    engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[ordinary])
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    workers["decode"]["timing"] = {}
+    workers["decode"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08 if fits else 0.03002}
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    fields = config.search_space.model_dump()
+    fields["backend_version"] = version if search_pin else None
+    fields["role_estimator_controls"].pop("decode", None)
+    timing = _external_op_config([str(hardware)], model=engine["model"], worker_type="decode", backend_version=version)
+    fields["decode_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+    config.search_space = SearchSpace.model_validate(fields)
+    modes = {b.deployment_mode for b in enumerate_branches(config)}
+    # The unavailable estimator cannot claim the one-trial budget when its
+    # own release can hold only 304 of the required 512 tokens.
+    if not fits:
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["deployment_mode"] == "agg"
+        assert candidate.metrics["completed_requests"] == 8
+    assert modes == ({"agg", "disagg"} if fits else {"agg"})
+
+
 @pytest.mark.parametrize("release,blocks", [("0.32.0", 19), ("0.26.0", 269)])
 @pytest.mark.parametrize(("snapshot_role", "transfer"), [("prefill", False), ("decode", False), ("prefill", True)])
 @pytest.mark.parametrize("saved_alias", [False, True])
@@ -6050,7 +6093,7 @@ def test_deferred_explicit_pool_honors_sdk_capacity_resolver(tmp_path, synthetic
     assert result.selected_candidates[0].config["deployment_mode"] == "agg"
 
 
-@pytest.mark.parametrize("domain", ["choices", "range", "blocks"])
+@pytest.mark.parametrize("domain", ["choices", "range", "blocks", "scheduler", "scheduler_range"])
 @pytest.mark.parametrize("fits", [False, True])
 def test_aggregate_rechecks_sampled_capacity(tmp_path, synthetic_gemma_alias_data, domain, fits):
     from aisim.sweeper.search import Sweeper, make_branch_sampler
@@ -6064,6 +6107,16 @@ def test_aggregate_rechecks_sampled_capacity(tmp_path, synthetic_gemma_alias_dat
     worker["kv_cache"] = {"block_size": 64, "capacity": {"memory_fraction": {"choices": [0.03002, 0.08]}}}
     if domain == "range":
         worker["kv_cache"]["capacity"]["memory_fraction"] = {"range": {"min": 0.03002, "max": 0.08}}
+    if domain in ("scheduler", "scheduler_range"):
+        # At 8192 tokens the reservation leaves 308 raw tokens, only 256
+        # usable with 64-token blocks. The 4096-token candidate still fits.
+        key, choice = "agg_max_num_batched_tokens", 4096 if fits else 8192
+        worker["kv_cache"]["capacity"]["memory_fraction"] = 0.03002
+        worker["scheduler"]["max_batched_tokens"] = (
+            {"choices": [4096, 8192]}
+            if domain == "scheduler"
+            else {"range": {"min": 4096, "max": 8192, "scale": "log"}}
+        )
     if domain == "blocks":
         key, choice = "agg_block_size", 64 if fits else 16
         worker["kv_cache"] = {"block_size": {"choices": [16, 64]}, "capacity": {"type": "fixed", "blocks": 5}}
@@ -6700,3 +6753,23 @@ def test_single_root_external_aggregate_honors_timing_release(tmp_path, syntheti
         (c.config.get("backend_version"), c.config.get("agg_kv_capacity_tokens"), c.metrics["completed_requests"])
         for c in result.selected_candidates
     ]
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("blocks", [None, 1024])
+@pytest.mark.parametrize("pin", [None, "current"])
+def test_external_worker_selects_own_default_with_fixed_peer(tmp_path, synthetic_alias_data, role, blocks, pin):
+    from aisim.sweeper.search import Sweeper
+
+    first, second = _replay_roots(tmp_path, synthetic_alias_data)
+    timing = _external_op_config([second], worker_type=role)
+    if pin is None:
+        timing.pop("backend_version")
+    config = _external_sdk_search(
+        timing, role=role, systems_paths=[first], backend_version=None, **{f"{role}_num_gpu_blocks": blocks}
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["backend_version"] == "0.34.0"

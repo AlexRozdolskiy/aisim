@@ -123,11 +123,6 @@ def _engine_args_payload(
         if sample.get("aic_nextn") or sample.get("speculation") is not None:
             raise ValueError("decode_radix_cache is incompatible with speculative decoding for SGLang decode")
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
-    paths = sample_systems_paths(sample, role)
-    if paths is not None and sample.get(f"{role}_timing_model") is not None:
-        from .forward_pass_estimator import resolve_systems_paths
-
-        payload["systems_path"] = list(resolve_systems_paths(paths))
     if role in ("agg", "prefill") and backend == "sglang":
         # Ahead of the capacity materialization below, which deducts the tower and cache.
         payload.update(_native_vl_engine_args(sample, role))
@@ -175,9 +170,24 @@ def _engine_args_payload(
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         timing = payload["timing_model"]
-        if timing.get("type") == "external" and timing.get("provider") == "aic":
+        external_aic = timing.get("type") == "external" and timing.get("provider") == "aic"
+        snapshot = external_aic and state_snapshot_reference(timing.get("config")) is not None
+        if (
+            external_aic
+            and not snapshot
+            and forward_pass_estimator is not None
+            and forward_pass_estimator.performance_data_root
+        ):
+            # Capacity and replay share the selected root. Expanding the
+            # authored default again could load an unrelated offline dataset.
+            payload["systems_path"] = [str(forward_pass_estimator.performance_data_root)]
+        elif (paths := sample_systems_paths(sample, role)) is not None:
+            from .forward_pass_estimator import resolve_systems_paths
+
+            payload["systems_path"] = list(resolve_systems_paths(paths))
+        if external_aic:
             config = timing.get("config")
-            if state_snapshot_reference(config) is not None:
+            if snapshot:
                 # Keep the restoration identity separate from the deployment
                 # release, including a saved unknown version beside an AFD pool.
                 config = dict(config)
@@ -192,7 +202,7 @@ def _engine_args_payload(
                 # alias. Preserve replay-only memory fields and legacy names.
                 config = dict(config)
                 config.pop("systems_path", None)
-                config["systems_paths"] = [str(forward_pass_estimator.performance_data_root)]
+                config["systems_paths"] = payload["systems_path"]
                 config["backend_version"] = forward_pass_estimator.backend_version
                 payload["timing_model"] = {**timing, "config": config}
         if sample.get(f"{role}_num_gpu_blocks") is None:

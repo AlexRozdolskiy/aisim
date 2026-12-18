@@ -293,7 +293,8 @@ already queued in the same round still run. This guarantees the smallest counts 
 small budget, but does not prove global optimality across all scheduler/workload combinations.
 
 Bayesian duplicates reuse cached measurements and still consume the suggestion budget.
-Deterministic KV-capacity, SLA and load-constraint failures are also cached. Random search
+GPU-budget, SLA and load-constraint failures are also cached. KV capacity is checked again
+because a new timing selection can change the available memory. Random search
 interleaves host-resource and timeout retries with new configurations within the same trial
 budget, including continuous domains. Single-slot asks alternate between pending retries and
 new configurations so neither starves; unexpected runtime failures are not cached. The CLI folds selected

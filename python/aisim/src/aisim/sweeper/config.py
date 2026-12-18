@@ -1269,8 +1269,20 @@ class SearchSpace(BaseModel):
             # Snapshot validation already requires all known releases to agree.
             # An inactive AFD worker must not remove this ordinary branch's pin;
             # an active pool still probes its own omitted default independently.
-            for snapshot in self._state_snapshots.values():
+            from .state_snapshot import resolve_hardware_version_alias
+
+            for role, snapshot in self._state_snapshots.items():
                 version = snapshot.identity["backend_version"]
+                if version in ("current", "previous", "next"):
+                    # Resolve on the snapshot owner. Its peer can have a
+                    # different default for the same saved spelling.
+                    version = resolve_hardware_version_alias(
+                        version,
+                        system=self.hardware_sku_for(role),
+                        backend=snapshot.identity["backend"],
+                        roots=self.role_estimator_controls[role].get("systems_paths", self.systems_paths),
+                        role=role,
+                    )
                 if version != "unknown":
                     return self.model_copy(update={"backend_version": version})
         return self
