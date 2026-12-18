@@ -5150,6 +5150,48 @@ def test_mixed_snapshot_spellings_compare_worker_releases(
     assert direct.metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("drift", [None, "prefill", "decode"])
+def test_snapshot_policies_agree_after_estimator_resolution(tmp_path, synthetic_alias_data, monkeypatch, drift):
+    raw = _planner_request(None)
+    engine = raw["engine"]
+    engine.update(backend="vllm", backend_version="current")
+    policies = {}
+    for role in ("prefill", "decode"):
+        folder = tmp_path / role
+        folder.mkdir()
+        root = str(shutil.copytree(synthetic_alias_data, folder / "policy"))
+        policies[role] = Path(root) / "query_versions.yaml"
+        model = _planner(role, kinds=(role,), system=_SYSTEM, backend_version="current", synthetic_observations=True)
+        snapshot = _moved(model, folder, role, include_perf_db=False)
+        engine["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [root], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    from aisim.sweeper.search import Sweeper
+
+    calls = []
+    actual = ForwardPassEstimatorResolver.resolve_candidate
+
+    def resolve(resolver, sample):
+        calls.append(1)
+        result = actual(resolver, sample)
+        if drift:
+            policies[drift].write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+        return result
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "resolve_candidate", resolve)
+    cfg = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(cfg)
+    assert calls == [1]
+
+    if drift:
+        assert not result.selected_candidates
+        [record] = result.candidates
+        assert record.reason_category.value == "candidate_materialization", record.reason
+    else:
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+
+
 def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_data):
     raw = _planner_request(None)
     engine = raw["engine"]
@@ -5164,9 +5206,8 @@ def test_saved_alias_compares_each_snapshot_policy(tmp_path, synthetic_alias_dat
             parallelism=deepcopy(_DECODE_SHAPE),
             timing={"systems_paths": [root], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
         )
-    result = _planner_run(raw)
-    assert not result.selected_candidates
-    assert any("inconsistent backend versions" in (record.reason or "") for record in result.candidates)
+    with pytest.raises(ValueError, match="disagree on engine-wide settings"):
+        recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
 
 
 @pytest.mark.parametrize("frozen_role", ["prefill", "decode", "both"])
@@ -6009,6 +6050,67 @@ def test_deferred_explicit_pool_honors_sdk_capacity_resolver(tmp_path, synthetic
     assert result.selected_candidates[0].config["deployment_mode"] == "agg"
 
 
+@pytest.mark.parametrize("domain", ["choices", "range", "blocks"])
+@pytest.mark.parametrize("fits", [False, True])
+def test_aggregate_rechecks_sampled_capacity(tmp_path, synthetic_gemma_alias_data, domain, fits):
+    from aisim.sweeper.search import Sweeper, make_branch_sampler
+
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    worker = engine["workers"]["decode"]
+    worker["timing"] = {}
+    choice = 0.08 if fits else 0.03002
+    key = "agg_gpu_memory_utilization"
+    worker["kv_cache"] = {"block_size": 64, "capacity": {"memory_fraction": {"choices": [0.03002, 0.08]}}}
+    if domain == "range":
+        worker["kv_cache"]["capacity"]["memory_fraction"] = {"range": {"min": 0.03002, "max": 0.08}}
+    if domain == "blocks":
+        key, choice = "agg_block_size", 64 if fits else 16
+        worker["kv_cache"] = {"block_size": {"choices": [16, 64]}, "capacity": {"type": "fixed", "blocks": 5}}
+    engine.update(
+        mode="aggregated",
+        systems_paths=[ordinary],
+        backend_version="current",
+        context_length=300,
+        workers={"aggregated": worker},
+    )
+    raw["traffic"]["source"].update(input_tokens=270, output_tokens=16)
+    raw["optimizer"].update(max_trials=1, seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+
+    class Sampler:
+        def __init__(self, *args, **kwargs):
+            self.delegate = make_branch_sampler(*args, **kwargs)
+
+        def suggest(self, n):
+            [selected] = self.delegate.suggest(1)
+            # Compare the same sampled value at a range endpoint and in a discrete list.
+            selected.selection[key] = choice
+            return [selected]
+
+        def observe(self, *args):
+            pass
+
+        def observe_infeasible(self, *args):
+            pass
+
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), sampler_factory=Sampler, show_progress=False).run(
+        config
+    )
+    item = result.selected_candidates[0] if result.selected_candidates else None
+    assert result.counts.evaluated == 1
+    if fits:
+        assert result.counts.feasible == 1
+        assert result.selected_candidates[0].metrics["completed_requests"] == 8
+    else:
+        assert result.counts.infeasible == 1, (
+            result.counts,
+            item.config.get(key) if item else None,
+            item.metrics.get("completed_requests") if item else None,
+        )
+        assert result.candidates[0].reason_category.value == "kv_capacity"
+
+
 def test_trial_recheck_keeps_sdk_capacity_resolver(tmp_path, synthetic_gemma_alias_data, monkeypatch):
     from aisim.sweeper.search import Sweeper
 
@@ -6398,3 +6500,40 @@ def test_repair_external_native_snapshot_uses_authored_alias_policy(tmp_path, sy
     [candidate] = result.selected_candidates
     assert candidate.config["backend_version"] == "0.32.0"
     assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("saved", ["unknown", "0.5.23", "0.5.21"])
+@pytest.mark.parametrize("omit", ["before", "after", "explicit"])
+def test_external_afd_replay_preserves_snapshot_version(tmp_path, synthetic_alias_data, saved, omit):
+    from aisim.sweeper.search import Sweeper
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version=saved)
+    (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
+    engine = raw["engine"]
+    engine["systems_paths"] = [str(timing)]
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    prefill = engine["workers"]["prefill"]
+    path = prefill["timing"]["estimator_config"]["state_snapshot"]["path"]
+    prefill["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    identity = _snapshot_config(Path(path))
+    identity["systems_paths"] = [str(timing)]
+    if omit == "before":
+        identity.pop("backend_version")
+    changed = config.search_space.model_dump()
+    changed["prefill_timing_model"] = {"type": "external", "provider": "aic", "config": identity}
+    config.search_space = SearchSpace.model_validate(changed)
+    if omit == "after":
+        config.search_space.prefill_timing_model["config"].pop("backend_version")
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    reasons = [c.reason for c in result.candidates]
+    if saved == "0.5.21":
+        assert result.counts.feasible == 0, reasons
+    else:
+        assert result.counts.feasible == 1, reasons
+        [candidate] = result.selected_candidates
+        assert candidate.config["backend_version"] == "0.5.23"
+        assert candidate.metrics["completed_requests"] == 8

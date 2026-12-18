@@ -408,7 +408,7 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
                 if slots.get("current") is None:
                     raise ValueError(f"expected a current slot for {backend}")
                 for name, version in slots.items():
-                    if version is not None and not version.strip():
+                    if version is not None and version.strip() in {"", "current", "previous", "next"}:
                         raise ValueError(f"invalid {name} slot for {backend}")
         return doc
     except ValueError as exc:
@@ -530,13 +530,17 @@ class _MeasuredDrop(NamedTuple):
     system_path: str
     revision: tuple[int, ...]
     version_path: str
+    hardware_digest: str
 
     def still_measured(self) -> bool:
         try:
-            return _stat_revision(os.stat(self.system_path)) == self.revision and _database_version_dir_has_perf_files(
-                self.version_path
-            )
-        except OSError:
+            with open(self.system_path) as source:
+                if _stat_revision(os.fstat(source.fileno())) != self.revision:
+                    return False
+                if _hardware_digest(source.read()) != self.hardware_digest:
+                    return False
+            return _database_version_dir_has_perf_files(self.version_path)
+        except (OSError, UnicodeError):
             return False
 
 
@@ -576,15 +580,19 @@ class _FleetObservation(dict):
                     continue
                 if observed is None or _stat_revision(info) != observed[0]:
                     return False
-                entries = observed[1]
-                if entries is not None:
-                    # Compare once more even if the first warm lookup arrives
-                    # after the tick. A same-tick edit may have gone unseen.
-                    if tuple(sorted(os.listdir(path))) != entries:
+                evidence = observed[1]
+                if evidence is not None:
+                    # Compare once more after the timestamp tick, including a
+                    # same-size YAML rewrite that selects another data root.
+                    if isinstance(evidence, str):
+                        with open(path) as source:
+                            if _hardware_digest(source.read()) != evidence:
+                                return False
+                    elif tuple(sorted(os.listdir(path))) != evidence:
                         return False
                     if now - max(info.st_mtime_ns, info.st_ctime_ns) > self._DIRECTORY_SETTLE_NS:
                         self[path] = (observed[0], None)
-        except OSError:
+        except (OSError, UnicodeError):
             return False
         return True
 
@@ -619,10 +627,13 @@ def _scan_fleet_next(
                 continue
             try:
                 system_path = os.path.join(systems_root, entry)
-                observe(system_path)
                 with open(system_path) as f:
                     revision = _stat_revision(os.fstat(f.fileno()))
-                    system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
+                    source = f.read()
+                digest = _hardware_digest(source)
+                if observation is not None:
+                    observation[system_path] = (revision, digest)
+                system_spec = yaml.load(source, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
                 observe(data_dir)
                 if not os.path.isdir(data_dir):
@@ -632,7 +643,7 @@ def _scan_fleet_next(
                         continue
                     observe(version_path)
                     if _database_version_dir_has_perf_files(version_path, observe=observe):
-                        candidates[version] = _MeasuredDrop(version, system_path, revision, version_path)
+                        candidates[version] = _MeasuredDrop(version, system_path, revision, version_path, digest)
             except Exception as e:
                 if observation is not None:
                     observation.complete = False

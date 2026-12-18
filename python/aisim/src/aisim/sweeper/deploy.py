@@ -177,15 +177,15 @@ def _engine_args_payload(
         timing = payload["timing_model"]
         if timing.get("type") == "external" and timing.get("provider") == "aic":
             config = timing.get("config")
-            if (
-                state_snapshot_reference(config) is not None
-                and not config.get("systems_paths")
-                and not config.get("systems_path")
-                and payload.get("systems_path")
-            ):
-                # Empty snapshot roots inherit the deployment's explicit roots.
-                # Keep them for alias validation after the flat args are stripped.
-                payload["timing_model"] = {**timing, "config": {**config, "systems_paths": payload["systems_path"]}}
+            if state_snapshot_reference(config) is not None:
+                # Keep the restoration identity separate from the deployment
+                # release, including a saved unknown version beside an AFD pool.
+                config = dict(config)
+                if config.get("backend_version") is None and forward_pass_estimator is not None:
+                    config["backend_version"] = forward_pass_estimator.backend_version
+                if not config.get("systems_paths") and not config.get("systems_path") and payload.get("systems_path"):
+                    config["systems_paths"] = payload["systems_path"]
+                payload["timing_model"] = {**timing, "config": config}
         if sample.get(f"{role}_num_gpu_blocks") is None:
             # Use the estimator selected for this deployment, even when the
             # serialized sample carries a different or absent estimator map.

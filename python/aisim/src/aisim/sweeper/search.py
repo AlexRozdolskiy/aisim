@@ -654,6 +654,8 @@ def _materialize_one(
                 for role, spec in forward_pass_estimators.items()
                 if spec.backend_version != "unknown"
             ]
+            if len(set(known_versions)) > 1:
+                raise ValueError(f"inconsistent backend versions across resolved workers: {known_versions}")
             backend_version = (
                 known_versions[0]
                 if known_versions
@@ -724,9 +726,10 @@ def _materialize_one(
             and (
                 _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
                 or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
-                or (
-                    isinstance(memory_choices := getattr(space, f"{role}_gpu_memory_utilization"), list)
-                    and len(memory_choices) > 1
+                or f"{role}_block_size" in space.engine_integer_log_ranges
+                or any(
+                    isinstance(choices := getattr(space, f"{role}_{knob}"), list) and len(choices) > 1
+                    for knob in ("gpu_memory_utilization", "block_size")
                 )
             )
             for role in active_roles

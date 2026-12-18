@@ -790,7 +790,11 @@ def _agreed_snapshot_version(
     if (
         len(known) > 1
         or (current is not None and known - {current})
-        or (current is None and known & set(_VERSION_ALIASES))
+        # Identical aliases can name different releases under per-role policies.
+        or (
+            known.intersection(_VERSION_ALIASES)
+            and (current is None or sum(v != UNKNOWN for v in versions.values()) > 1)
+        )
     ):
         # This runs before field validation. The singular SDK path always
         # names a directory, whereas a plural "default" selects the dataset.

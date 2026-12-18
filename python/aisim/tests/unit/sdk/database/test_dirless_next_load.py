@@ -684,6 +684,68 @@ def test_current_as_next_negative_probe_is_fresh(systems_root, monkeypatch, addi
     assert len(scans) == 3
 
 
+@pytest.mark.parametrize("slot", ["current", "previous"])
+@pytest.mark.parametrize("alias", ["current", "previous", "next", "0.32.0"])
+def test_authored_slots_require_literal_versions(systems_root, alias, slot):
+    slots = {"current": "1.0.0", "previous": None, slot: alias}
+    (Path(systems_root) / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": slots}}))
+    if alias == "0.32.0":
+        assert pdb.get_version_slots(_BETA, "vllm", systems_root)[slot] == alias
+    else:
+        with pytest.raises(pdb.InvalidVersionPolicyError):
+            pdb.get_version_slots(_BETA, "vllm", systems_root)
+
+
+@pytest.mark.parametrize("measured_first", [False, True])
+@pytest.mark.parametrize("coarse", [False, True])
+def test_fleet_probe_detects_hardware_data_root_change(systems_root, monkeypatch, measured_first, coarse):
+    import os
+
+    root = Path(systems_root)
+    alpha, beta = root / f"{_ALPHA}.yaml", root / f"{_BETA}.yaml"
+
+    def point(path, suffix):
+        spec = yaml.safe_load(path.read_text())
+        spec["data_dir"] = f"data/{suffix}"
+        path.write_text(yaml.safe_dump(spec))
+
+    _write_gemm(root, "a", "1.0.0")
+    _write_gemm(root, "b", "1.1.0")
+    _write_gemm(root, "c", "0.9.0")
+    point(beta, "c")
+    point(alpha, "b" if measured_first else "a")
+    if coarse:
+        # Emulate a filesystem whose timestamps cannot distinguish one
+        # same-inode, same-size hardware YAML rewrite within a clock tick.
+        ident = alpha.stat()
+
+        def coarse_lookup(original):
+            def lookup(*args, **kwargs):
+                info = original(*args, **kwargs)
+                if (info.st_dev, info.st_ino, info.st_size) == (ident.st_dev, ident.st_ino, ident.st_size):
+                    return ident
+                return info
+
+            return lookup
+
+        monkeypatch.setattr(os, "stat", coarse_lookup(os.stat))
+        monkeypatch.setattr(os, "fstat", coarse_lookup(os.fstat))
+
+    def eligible(paths=systems_root):
+        db = pdb.get_database(_BETA, "vllm", "current", systems_paths=paths, allow_missing_data=True)
+        return bool(getattr(db, "dirless_next_load", False))
+
+    before = eligible()
+    point(alpha, "a" if measured_first else "b")
+    if not coarse:
+        stat = alpha.stat()
+        os.utime(alpha, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    warm = eligible()
+    cold = eligible(str(shutil.copytree(root, root.parent / "cold")))
+    assert before is not measured_first and cold is measured_first
+    assert warm == cold, (before, warm, cold)
+
+
 def test_hardware_data_directory_refreshes_operation_support(systems_root):
     from aisim_core.sdk import engine
     from aisim_core.sdk.common import GEMMQuantMode

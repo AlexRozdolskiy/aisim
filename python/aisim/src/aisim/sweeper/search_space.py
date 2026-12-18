@@ -715,6 +715,7 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
                     "config": {**timing["config"], "systems_paths": list(roots)},
                 }
     ranges = dict(space.engine_integer_log_ranges)
+    float_ranges = dict(space.engine_float_ranges)
     backend = sample["backend"] if sample is not None else backend or space.backend[0]
     for role in ("agg", "prefill", "decode"):
         for knob in ("max_num_batched_tokens", "max_num_seqs", "gpu_memory_utilization", "block_size"):
@@ -744,7 +745,9 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
             if value is not None:
                 updates[name] = [value] if isinstance(values, list) else value
                 ranges.pop(name, None)
+                float_ranges.pop(name, None)
     updates["engine_integer_log_ranges"] = ranges
+    updates["engine_float_ranges"] = float_ranges
     return space.model_copy(update=updates)
 
 
