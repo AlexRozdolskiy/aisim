@@ -9639,7 +9639,8 @@ def test_saved_matching_alias_validates_policy_at_startup(tmp_path, synthetic_al
 
 
 @pytest.mark.parametrize("frozen", [False, True])
-def test_prefill_automatic_capacity_with_hardware_only_snapshot(tmp_path, synthetic_gemma_alias_data, frozen):
+@pytest.mark.parametrize("load", ["concurrency", "kv_capacity_fraction"])
+def test_prefill_automatic_capacity_with_hardware_only_snapshot(tmp_path, synthetic_gemma_alias_data, frozen, load):
     release = "0.32.0" if frozen else "0.26.0"
     raw, hardware = _gemma_decode_request(tmp_path, release if frozen else "unknown", synthetic_observations=True)
     engine = raw["engine"]
@@ -9663,6 +9664,8 @@ def test_prefill_automatic_capacity_with_hardware_only_snapshot(tmp_path, synthe
     for worker in prediction["engine"]["workers"].values():
         worker["parallelism"].pop("preset", None)
     assert _replay(prediction).metrics["completed_requests"] == 8
+    if load == "kv_capacity_fraction":
+        raw["traffic"]["load"] = {"type": load, "fraction": 0.01}
     if not frozen:
         engine["mode"] = {"choices": ["aggregated", "disaggregated"]}
         workers["aggregated"] = deepcopy(prefill)
@@ -10228,7 +10231,8 @@ def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_al
 
 
 @pytest.mark.parametrize("change", ["unchanged", "release", "hardware"])
-def test_repeated_suggestion_rechecks_scalar_capacity(tmp_path, synthetic_gemma_alias_data, change):
+@pytest.mark.parametrize("timing", ["op_level", "fixed", "polynomial"])
+def test_repeated_suggestion_rechecks_scalar_capacity(tmp_path, synthetic_gemma_alias_data, change, timing):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.model_hw import NoViableParallelConfig
     from aisim.sweeper.result import ReasonCategory
@@ -10259,6 +10263,10 @@ def test_repeated_suggestion_rechecks_scalar_capacity(tmp_path, synthetic_gemma_
         workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 4},
         sweep={"max_trials": 2, "seed": 42},
     )
+    if timing != "op_level":
+        config.search_space.agg_timing_model = (
+            {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {"type": "polynomial"}
+        )
 
     def after_first():
         if change == "release":
@@ -10380,3 +10388,295 @@ def test_predict_saved_source_stages_each_afd_hardware(tmp_path, synthetic_alias
     explicit_pin = _replay(prediction)
     assert saved_source.metrics["completed_requests"] == explicit_pin.metrics["completed_requests"] == 8
     assert saved_source.metrics["mean_tpot_ms"] == explicit_pin.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize("consumer", ["predict", "recommend", "direct"])
+def test_identity_bound_forest_keeps_alias_and_selected_transfer(tmp_path, synthetic_gemma_alias_data, consumer):
+    from dataclasses import replace
+
+    raw, hardware = _gemma_decode_request(tmp_path, "0.32.0", synthetic_observations=True)
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512)
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.26.0}}\n")
+    engine["workers"]["prefill"]["timing"] = {
+        "estimation_mode": "op_level",
+        "systems_paths": [str(hardware), str(synthetic_gemma_alias_data)],
+    }
+    engine["workers"]["decode"]["timing"] = {
+        **_frozen_role_controls(tmp_path, "decode"),
+        "systems_paths": [str(synthetic_gemma_alias_data)],
+    }
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 0.05}
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    # Bind the synthetic forest to its authored canonical identity, including
+    # current. Core rejects a literal rewrite even if its policy is equivalent.
+    initial = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    identity = deepcopy(initial.backend_deployment.decode_engine_args["timing_model"]["config"])
+    identity["backend_version"] = "current"
+    for field in (
+        "estimator_config",
+        "estimation_mode",
+        "fallback_policy",
+        "systems_paths",
+        "database_mode",
+        "transfer_policy",
+        "strict_provenance",
+    ):
+        identity.pop(field, None)
+    path = tmp_path / "decode.json"
+    artifact = json.loads(path.read_text())
+    artifact["metadata"]["identity"] = identity
+    path.write_text(json.dumps(artifact))
+    if consumer == "recommend":
+        for worker in engine["workers"].values():
+            worker["parallelism"]["preset"] = False
+        [candidate] = _planner_run(raw).selected_candidates
+        assert candidate.prediction_config["engine"]["backend_version"] == "current"
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(candidate.prediction_config))
+    else:
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    assert spec.backend_deployment.backend_version == "0.32.0"
+    assert spec.backend_deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == "current"
+    # Independent cache geometry: 2 layers * K/V * 8 heads * 128 * BF16.
+    assert spec.backend_deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 8192
+    if consumer == "direct":
+        spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="current"))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        replayed = runner.run(spec)
+        control = replace(
+            spec,
+            backend_deployment=replace(
+                spec.backend_deployment,
+                backend_version="0.32.0",
+                prefill_engine_args={
+                    **spec.backend_deployment.prefill_engine_args,
+                    "kv_transfer_bytes_per_token": 8192,
+                },
+            ),
+        )
+        assert replayed.metrics["mean_ttft_ms"] == runner.run(control).metrics["mean_ttft_ms"]
+        assert replayed.metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+    # A forest policy must still agree with the actual ordinary timing source.
+    (synthetic_gemma_alias_data / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.26.0}}\n")
+    with pytest.raises(ValueError, match="different backend versions"):
+        # Keep ordinary timing on 0.32 while the forest's policy moves to 0.26.
+        ordinary = tmp_path / "ordinary"
+        shutil.copytree(synthetic_gemma_alias_data, ordinary)
+        (ordinary / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+        prediction["engine"]["workers"]["prefill"]["timing"]["systems_paths"] = [str(ordinary)]
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_direct_fixed_peer_sizes_at_snapshot_release(tmp_path, synthetic_gemma_alias_data, timing):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware = _gemma_decode_request(tmp_path, "0.32.0", synthetic_observations=True)
+    engine = raw["engine"]
+    engine.update(backend_version="0.32.0", context_length=512)
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    args = spec.backend_deployment.prefill_engine_args
+    args.pop("num_gpu_blocks")
+    args.update(
+        aic_backend="vllm",
+        aic_system=_SYSTEM,
+        aic_model_path=engine["model"],
+        aic_backend_version="current",
+        systems_path=_hardware_policy(tmp_path, "0.26.0"),
+        gpu_memory_utilization=0.03002,
+        max_num_batched_tokens=8192,
+        max_num_seqs=256,
+    )
+    if timing == "polynomial":
+        args["timing_model"] = {"type": "polynomial"}
+    aliased = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version="current"))
+    materialized = _materialize_engine_execution_spec(aliased, trace_block_size=_BLOCK, record_per_request=False)
+    assert materialized["spec"]["engine"]["prefill"]["rank"]["num_gpu_blocks"] == 19
+    # Preserve the peer's hardware. The snapshot root has a different policy.
+    assert (hardware / "query_versions.yaml").is_file()
+
+
+@pytest.mark.parametrize("requested", [None, "current"])
+def test_packed_snapshot_with_afd_needs_only_policy_offline(tmp_path, synthetic_alias_data, monkeypatch, requested):
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    # Replace the synthetic regression with a packed, calibrated op snapshot.
+    model = _calibrate(
+        _native(
+            "prefill",
+            model=engine["model"],
+            backend="sglang",
+            backend_version="0.5.23",
+            systems_paths=[str(timing)],
+            kv_block_size=1,
+        ),
+        "prefill",
+    )
+    path = _moved(model, tmp_path, "packed-prefill", include_perf_db=True)
+    engine["workers"]["prefill"]["timing"] = {
+        "estimation_mode": "op_level",
+        "fallback_policy": "deny",
+        "estimator_config": {"state_snapshot": {"path": str(path)}},
+    }
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
+    engine.pop("systems_paths", None)
+    if requested is None:
+        engine.pop("backend_version", None)
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert candidate.metrics["completed_requests"] == 8
+
+
+def test_default_policy_stays_with_composed_tables_after_retarget(tmp_path, synthetic_gemma_alias_data, monkeypatch):
+    from aisim_core.data import default_systems as ds
+    from tests.unit.data.test_op_publish import _build
+
+    root = synthetic_gemma_alias_data
+    policy = root / "query_versions.yaml"
+    publications = []
+    for release in ("0.26.0", "0.32.0"):
+        policy.write_text(
+            f"schema_version: 1\ndefaults: {{vllm: {{current: {release}, previous: null}}}}\noverrides: {{}}\n"
+        )
+        publication = tmp_path / f"publication-{release}"
+        _build(root, publication)
+        publications.append(publication)
+    selected = tmp_path / "selected"
+    selected.symlink_to(publications[0], target_is_directory=True)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(selected))
+    ds.clear_default_systems_cache()
+    ds.default_systems_path()
+    selected.unlink()
+    selected.symlink_to(publications[1], target_is_directory=True)
+    raw, _ = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=8192, kv_transfer={"bandwidth_gb_per_second": 0.05})
+    engine.pop("systems_paths", None)
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    omitted = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    engine["systems_paths"] = ["default"]
+    explicit = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    assert omitted.backend_deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 2048
+    assert explicit.backend_deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 2048
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_direct_afd_split_validates_pool_release(tmp_path, synthetic_alias_data, conflict):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    engine["backend_version"] = "0.5.23"
+    engine["workers"]["prefill"]["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    engine["workers"]["prefill"]["parallelism"].pop("preset", None)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    if conflict:
+        for family in ("gemm", "attention", "moe"):
+            parent = timing / f"data/{_SYSTEM}/{family}/sglang"
+            shutil.copytree(parent / "0.5.23", parent / "0.5.25")
+        (timing / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.25, previous: 0.5.23}}\n")
+    metadata = deepcopy(spec.backend_deployment.performance_model_metadata)
+    metadata["decode"]["estimator"]["systems_paths"] = [str(timing)]
+    aliased = replace(
+        spec,
+        backend_deployment=replace(
+            spec.backend_deployment, backend_version="current", performance_model_metadata=metadata
+        ),
+    )
+    if conflict:
+        with pytest.raises(ValueError, match="split replay requires one concrete backend_version"):
+            _materialize_engine_execution_spec(aliased, trace_block_size=1, record_per_request=False)
+    else:
+        execution = _materialize_engine_execution_spec(aliased, trace_block_size=1, record_per_request=False)
+        assert execution["spec"]["engine"]["decode"]["rank"]["timing_model"]["config"]["backend_version"] == "0.5.23"
+
+
+def test_queued_replay_score_is_not_cached_under_old_hardware(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.sampler import Suggestion
+    from aisim.sweeper.search import Sweeper
+
+    root = synthetic_alias_data
+    hardware = root / f"{_SYSTEM}.yaml"
+    original = hardware.read_text()
+    edited = yaml.safe_load(original)
+    shutil.copytree(root / edited["data_dir"], root / "slower")
+    _slow_gemm(root / "slower/gemm/vllm/0.32.0/gemm_perf.parquet", 5)
+    edited["data_dir"] = "slower"
+    config = _external_sdk_search(
+        _external_op_config([str(root)], worker_type="aggregated"),
+        role="agg",
+        systems_paths=[str(root)],
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        parallel_configs=[{"tp": 1}],
+        agg_num_gpu_blocks=1024,
+        agg_block_size=_BLOCK,
+        agg_max_num_batched_tokens=[4096, 8192],
+        agg_max_num_seqs=[256],
+    )
+    config.sweep.max_trials = 3
+    config.sweep.max_rounds = 2
+    config.sweep.candidates_per_round = 2
+    config.sweep.parallel_evals = 1
+    config.sweep.max_eval_seconds = None
+
+    class Sampler:
+        def __init__(self, branch, *args, **kwargs):
+            self.branch = branch
+            self.round = 0
+
+        def suggest(self, count):
+            self.round += 1
+            return [
+                Suggestion(
+                    selection={
+                        "deployment_mode": "agg",
+                        "backend": "vllm",
+                        "agg_max_num_batched_tokens": tokens,
+                        "agg_max_num_seqs": 256,
+                    },
+                    parallel_config=self.branch.parallel_configs[0],
+                    handle=None,
+                )
+                for tokens in ([8192, 4096] if self.round == 1 else [4096])
+            ]
+
+        def observe(self, *args):
+            pass
+
+        def observe_infeasible(self, *args):
+            pytest.fail(str(args))
+
+    records = []
+
+    def on_candidate(record):
+        records.append(record)
+        hardware.write_text(yaml.safe_dump(edited) if len(records) == 1 else original)
+
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), sampler_factory=Sampler, show_progress=False).run(
+        config, top_n=None, on_candidate=on_candidate
+    )
+    assert result.counts.cache_hits == 0
+    assert len(records) == 3
+    assert records[1].metrics["mean_ttft_ms"] > records[2].metrics["mean_ttft_ms"]

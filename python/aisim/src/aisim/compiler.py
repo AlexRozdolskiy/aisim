@@ -240,10 +240,8 @@ def _pin_estimator_version_aliases(
                     roots=worker.timing.systems_paths or engine.systems_paths,
                     role=role,
                 )
-                # Standalone frozen estimators can echo an alias. Replay
-                # needs the concrete release for automatic memory sizing.
-                if not state_snapshot_reference(config):
-                    resolved = {**resolved, "backend_version": version}
+                # Frozen artifacts bind this spelling into their identity.
+                # Only the deployment and sizing use the concrete release.
             versions.add(version)
         else:
             unversioned.append(role)
@@ -2024,8 +2022,8 @@ def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredict
 def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredictionConfig | None = None) -> str | None:
     """Use the validated release for shared transfer and both workers' caches.
 
-    Sizing runs before estimator construction. A fixed or unversioned peer
-    cannot choose a different release. Keep the alias on the engine so ordinary
+    Resolve timing sources before sizing. A fixed or unversioned peer cannot
+    choose a different release. Keep the alias on the engine so ordinary
     estimators still resolve it independently and conflicts are rejected.
     """
     requested = engine.backend_version
@@ -2050,8 +2048,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
 
     fitted = {}
     memory_only_peer = False
-    ordinary = None
-    ordinary_role = None
+    ordinary = []
     roles = ("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode")
     for role in roles:
         worker = getattr(engine.workers, role)
@@ -2064,17 +2061,14 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         if saved_snapshot_config(controls if controls is not None else engine.estimator_config):
             fitted[role] = worker
         else:
-            ordinary = worker
-            ordinary_role = role
-    if not fitted and not memory_only_peer:
-        return requested
-    if ordinary is not None:
+            ordinary.append((role, worker))
+    for ordinary_role, worker in ordinary:
         from aisim_core.sdk import RustForwardPassPerfModel
 
         # Core tries each root independently. A combined policy lookup can
         # choose a release from a hardware-only root that timing skips.
         model = RustForwardPassPerfModel.best_available(
-            _worker_timing_config(engine, ordinary, ordinary_role, vision=vision if ordinary_role != "decode" else None)
+            _worker_timing_config(engine, worker, ordinary_role, vision=vision if ordinary_role != "decode" else None)
         )
         try:
             diagnostics = model.diagnostics()
@@ -2088,13 +2082,19 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
             # that worker before a memory-only peer consumes the release.
             selected = resolve_hardware_version_alias(
                 selected,
-                system=ordinary.hardware or engine.hardware,
+                system=worker.hardware or engine.hardware,
                 backend=engine.backend,
-                roots=ordinary.timing.systems_paths or engine.systems_paths,
+                roots=worker.timing.systems_paths or engine.systems_paths,
                 role=ordinary_role,
             )
         if selected != UNKNOWN_IDENTITY:
-            return selected
+            versions.add(selected)
+    if len(versions) > 1:
+        raise ValueError(
+            f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
+        )
+    if versions:
+        return versions.pop()
     geometry_roles = dict(fitted)
     if not fitted and memory_only_peer:
         # Fixed timing has no release identity. Resolve only workers whose

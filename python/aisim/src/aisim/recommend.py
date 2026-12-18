@@ -34,7 +34,7 @@ from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
 from .sweeper.result import SweepResult
-from .sweeper.state_snapshot import packed_systems_root, state_snapshot_reference
+from .sweeper.state_snapshot import is_frozen_forest, packed_systems_root, state_snapshot_reference
 
 # Estimators fitted to forward-pass telemetry, which read no performance data.
 _FITTED_MODES = frozenset({"fpm_regression", "fpm_learned"})
@@ -1078,6 +1078,17 @@ def _candidate_prediction(
     if sample.get("aic_nextn"):
         engine["nextn"] = sample["aic_nextn"]
     raw_engine = source.engine.model_dump(mode="python", exclude_none=True)
+    forest_aliases = {
+        estimator.backend_version
+        for estimator in deployment.forward_pass_estimators.values()
+        if is_frozen_forest(estimator.config) and estimator.backend_version in {"current", "previous", "next"}
+    }
+    if forest_aliases:
+        if len(forest_aliases) != 1:
+            raise ValueError("cannot export frozen forests with different backend-version aliases")
+        # The artifact binds this spelling. Predict resolves and validates
+        # the deployment release separately before sizing or replay.
+        engine["backend_version"] = forest_aliases.pop()
     if deployment.forward_pass_estimators or deployment.has_afd:
         for name in (
             "database_mode",

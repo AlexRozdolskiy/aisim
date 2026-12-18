@@ -804,6 +804,10 @@ def _materialize_one(
                     and forward_pass_estimators[role].performance_data_root
                     and sample.get(f"{role}_num_gpu_blocks") is None
                 )
+                or (
+                    sample.get(f"{role}_num_gpu_blocks") is None
+                    and (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+                )
                 or _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
                 or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
                 or any(
@@ -2173,6 +2177,10 @@ class Sweeper:
                         outcome = evaluation.outcome
                         reason = evaluation.reason
                         key = _suggestion_cache_key(suggestion, cache_context)
+                        # Queued trials may run after a callback edits their
+                        # sources. Never label that score with the old inputs.
+                        if replay_identities.get(key) != _replay_score_identity(prepared_by_key[key]):
+                            replay_identities.pop(key, None)
                         duplicates = duplicates_by_key.get(key, [])
                         if outcome in ("failed", "infeasible", "resource_limited"):
                             if evaluation.reason_category in {

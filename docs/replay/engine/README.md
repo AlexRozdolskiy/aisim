@@ -138,7 +138,7 @@ Field tables on these pages use the following columns:
 | `engine.model` | Required | fixed | Hugging Face ID or local model directory. |
 | `engine.hardware` | Required | `auto` allowed | System identifier, such as `h200_sxm`. `auto` is recommendation-only and resolves from `optimization.hardware`. |
 | `engine.backend` | `vllm` | `{choices: [vllm, sglang]}` | `vllm`, `sglang`, or `trtllm`. Selects both the scheduler semantics and the performance data. |
-| `engine.backend_version` | `current` without an FPM profile | fixed | Selects performance data. Without an FPM profile, use a queryable alias or its version for the hardware and backend. An FPM profile requires the literal version of a matching deployment. A grouped cache with prefix caching enabled or with prefill and decode ranks requires `0.31.0`, `0.32.0` or `0.33.0`. Replay passes this release to the rank as `vllm_version` for its prefix and transfer rules. See [backend versions](#backend-versions) and [grouped caches](kv-cache.md#other-cache-modes). |
+| `engine.backend_version` | `current` without an FPM profile | fixed | Selects performance data. Without an FPM profile, use a queryable alias or its version for the hardware and backend. Frozen learned artifacts retain an identity-bound alias in timing and recommendation exports; deployment checks and memory sizing use its resolved release. An FPM profile requires the literal version of a matching deployment. A grouped cache with prefix caching enabled or with prefill and decode ranks requires `0.31.0`, `0.32.0` or `0.33.0`. Replay passes this release to the rank as `vllm_version` for its prefix and transfer rules. See [backend versions](#backend-versions) and [grouped caches](kv-cache.md#other-cache-modes). |
 | `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. For ordinary workers, `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. For fixed synthetic AFD traffic, omission reserves the workload length while retaining the model ceiling and default prefill budget; explicit `max` applies the finite model window to both scheduling and reservation. See [AFD memory and capacity](analytical.md#memory-and-capacity). |
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
@@ -601,6 +601,13 @@ Versions outside these slots, including some support-matrix `PASS` rows, are
 rejected with an error listing the accepted versions. Set
 `engine.backend_version: current` or use a version in that list.
 See [the support-matrix version boundary](../../perf-model/support-matrix.md#versions-the-cli-accepts).
+
+A frozen learned artifact can bind its exact alias spelling into its canonical
+identity. Timing and exported recommendation configurations preserve that alias;
+each prediction resolves it again for deployment agreement, GPU capacity and KV
+transfer sizing. Every timing-bearing role, including both AFD pools, must agree
+on the concrete release. Fixed and polynomial peers use that shared release for
+automatic capacity while retaining their own hardware configuration.
 
 When checking estimator readiness, `predict` reports the path to a broken
 `query_versions.yaml` policy. Malformed YAML or an invalid slot definition

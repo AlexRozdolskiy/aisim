@@ -281,6 +281,23 @@ def materialize_aic_num_gpu_blocks(
     capacity_version = lowered.get("aic_backend_version")
     if capacity_version is None:
         capacity_version = lowered.get("backend_version")
+    from .sweeper.state_snapshot import is_frozen_forest, resolve_hardware_version_alias
+
+    if (
+        capacity_version in ("current", "previous", "next")
+        and isinstance(timing, dict)
+        and is_frozen_forest(timing.get("config") or {})
+    ):
+        # Frozen timing keeps its identity-bound alias. Capacity only needs
+        # the concrete policy release, including on hardware-only roots.
+        capacity_version = resolve_hardware_version_alias(
+            capacity_version,
+            system=lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+            backend=backend,
+            roots=timing_system_roots
+            or ([capacity_systems_path] if isinstance(capacity_systems_path, str) else capacity_systems_path),
+            role=lowered.get("worker_type", "aggregated"),
+        )
     if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         from aisim_core.sdk.perf_database import get_version_slots
 

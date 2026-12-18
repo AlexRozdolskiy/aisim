@@ -14,7 +14,7 @@ from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_
 from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
 from .sample import sample_capacity_version, sample_systems_paths
-from .state_snapshot import is_frozen_forest, state_snapshot_reference
+from .state_snapshot import state_snapshot_reference
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
@@ -254,16 +254,7 @@ def _engine_args_payload(
             payload.pop(name, None)
     if forward_pass_estimator is not None and sample.get(f"{role}_timing_model") is None:
         config = omit_inactive_moe_controls(forward_pass_estimator.config)
-        # A frozen forest may report an alias even after the deployment
-        # has selected a concrete release for automatic capacity. Preserve
-        # spelling only for snapshots that must restore their saved identity.
-        if (
-            config.get("backend_version") in {"current", "previous", "next"}
-            and is_frozen_forest(config)
-            and state_snapshot_reference(config) is None
-            and backend_version not in (None, "unknown", "current", "previous", "next")
-        ):
-            config = {**config, "backend_version": backend_version}
+        # Timing retains the artifact's identity; sizing uses backend_version.
         payload["timing_model"] = {
             "type": "external",
             "provider": "aic",

@@ -889,10 +889,42 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
-        return _materialize_afd_engine_role(deployment, spec, role)
+        worker = _materialize_afd_engine_role(deployment, spec, role)
+        if shared_versions is not None:
+            from .sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_selection
+
+            timing = worker["rank"]["timing_model"]["config"]
+            pools = afd_pool_requests(
+                model=timing["model"],
+                backend=deployment.backend,
+                version=deployment.backend_version,
+                topology=raw["afd"],
+                hardware=deployment.performance_model_metadata[role].get("hardware"),
+                quant=timing["quant"],
+                estimator=timing["estimator"],
+                nextn=worker["rank"].get("aic_nextn", 0),
+                attention_backend=timing.get("attention_backend"),
+                moe_kernel_source=timing.get("moe_kernel_source"),
+            )
+            version, roots, _ = resolve_afd_selection(
+                deployment.backend, deployment.backend_version, (), pool_requests=pools
+            )
+            timing["backend_version"] = version
+            timing["estimator"] = {**timing["estimator"], "systems_paths": list(roots[0])}
+            shared_versions[role] = version
+        return worker
+    version = deployment.backend_version
+    if shared_versions and (raw.get("timing_model") or {}).get("type") in ("fixed", "polynomial"):
+        versions = set(shared_versions.values()) - {None}
+        if len(versions) == 1:
+            version = next(iter(versions))
+            raw = dict(raw)
+            for name in ("aic_backend_version", "backend_version"):
+                if raw.get(name) in {"current", "previous", "next"}:
+                    raw[name] = version
     return _materialize_engine_role(
         deployment.backend,
-        deployment.backend_version,
+        version,
         deployment.parallel_config,
         raw,
         role,
@@ -952,12 +984,16 @@ def _materialize_engine_execution_spec(
                 or system != _standalone_forest_system(raw_decode, deployment.backend_version)
             ):
                 shared_versions = {}
-        prefill = _materialize_deployment_role(
-            deployment, spec, raw_prefill, "prefill", memory_diagnostics, shared_versions
-        )
-        decode = _materialize_deployment_role(
-            deployment, spec, raw_decode, "decode", memory_diagnostics, shared_versions
-        )
+        # Timing-bearing peers establish the release before a fixed worker
+        # estimates capacity from its own hardware and that shared release.
+        roles = [("prefill", raw_prefill), ("decode", raw_decode)]
+        if shared_versions is not None:
+            roles.sort(key=lambda item: (item[1].get("timing_model") or {}).get("type") in ("fixed", "polynomial"))
+        workers = {
+            role: _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions)
+            for role, raw in roles
+        }
+        prefill, decode = workers["prefill"], workers["decode"]
         if shared_versions:
             versions = set(shared_versions.values()) - {None}
             if len(versions) > 1:
@@ -1879,9 +1915,9 @@ def _materialize_engine_role(
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
             from .sweeper.state_snapshot import saved_snapshot_config
 
-            restore_alias = (
-                timing_backend_version in {"current", "previous", "next"}
-                and saved_snapshot_config(timing_config.get("estimator_config")).get("backend_version")
+            restore_alias = timing_backend_version in {"current", "previous", "next"} and (
+                is_frozen_forest(timing_config)
+                or saved_snapshot_config(timing_config.get("estimator_config")).get("backend_version")
                 == timing_backend_version
             )
             restoration_version = timing_backend_version

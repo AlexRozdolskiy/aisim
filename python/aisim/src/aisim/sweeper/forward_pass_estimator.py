@@ -69,6 +69,9 @@ def policy_systems_paths(configured: list[str] | None, alias: str) -> tuple[str,
         roots = _resolve_forward_pass_systems_paths((), resolve_default=False)
         if roots:
             return tuple(roots)
+        composed = resolved_default_systems_path()
+        if composed is not None:
+            return (composed,)
         policy = configured_policy_systems_path()
         if policy is not None:
             return (policy, str(PACKAGED_SYSTEMS_DIR))
@@ -987,13 +990,18 @@ class ForwardPassEstimatorResolver:
         requested = space.requested_backend_version(sample["backend"])
         if roles and sample.get("afd_roles") and requested in (None, "current", "previous", "next"):
             roots = [
-                resolve_systems_paths(
-                    # A packed snapshot uses the requested policy, while an
-                    # external AIC companion can supply its own data roots.
-                    space.role_estimator_controls.get(role, {}).get("systems_paths", space.systems_paths)
-                    if space.state_snapshot_role(role) is not None
-                    else space.systems_paths_for(role)
+                (
+                    policy_systems_paths(
+                        # A packed snapshot uses the requested policy, while an
+                        # external AIC companion can supply its own data roots.
+                        space.role_estimator_controls.get(role, {}).get("systems_paths", space.systems_paths),
+                        requested,
+                    )
+                    if requested is not None
+                    else ()
                 )
+                if space.state_snapshot_role(role) is not None
+                else resolve_systems_paths(space.systems_paths_for(role))
                 for role in roles
             ]
             roots.extend(
