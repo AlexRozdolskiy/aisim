@@ -45,6 +45,10 @@ METADATA_FILE = "fpm_forward_perf.metadata.json"
 
 ROLE_LIBRARY = "fpm-library"
 ROLE_METADATA = "fpm-library-metadata"
+ROLE_PROVENANCE = "fpm-provenance"
+# JSON artifacts that carry measured samples (per-population timings, raw launch records) and may therefore
+# exceed the size limit for structured documents. Dataset validation still parses and scans them whole.
+LARGE_JSON_ROLES = frozenset({ROLE_METADATA, ROLE_PROVENANCE})
 NATIVE_MEDIAN_POLICIES = {
     "vllm_native_fpm_prefix_seed_median_v1": (
         "vllm",

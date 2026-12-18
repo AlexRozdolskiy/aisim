@@ -53,6 +53,7 @@ from aisim_core.data.e2e import (
 )
 from aisim_core.data.eval import load_record, record_paths
 from aisim_core.data.hygiene import (
+    CandidatePolicy,
     DuplicateJsonKeyError,
     Finding,
     _unique_json_keys,
@@ -305,9 +306,14 @@ def scan_value(value: Any, policy: RedactionPolicy, path: str, where: str, *, _k
     return out
 
 
-def scan_json_file(path: Path, policy: RedactionPolicy, rel: str, where: str) -> list[Finding]:
-    """Scan a JSON file with the shared bounded, strict parser; ambiguous JSON raises ``ValueError``."""
-    return scan_value(json_sidecar_value(bounded_json_bytes(path)), policy, rel, where)
+def scan_json_file(
+    path: Path, policy: RedactionPolicy, rel: str, where: str, *, limit: int | None = None
+) -> list[Finding]:
+    """Scan a JSON file with the shared bounded, strict parser; ambiguous JSON raises ``ValueError``.
+
+    ``limit`` widens the size bound for a declared FPM payload artifact. The scan itself is the same.
+    """
+    return scan_value(json_sidecar_value(bounded_json_bytes(path, limit)), policy, rel, where)
 
 
 def scan_yaml(data: bytes, policy: RedactionPolicy, path: str, where: str) -> list[Finding]:
@@ -373,7 +379,7 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
-    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
+    from aisim_core.data.fpm_library import LARGE_JSON_ROLES, LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
 
     primary = None
     primary_table = None
@@ -454,7 +460,10 @@ def _check_manifest(
                 continue
             out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
-            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar"))
+            # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
+            large = manifest.category == "fpm" and artifact.role in LARGE_JSON_ROLES
+            limit = CandidatePolicy().max_payload_json_bytes if large else None
+            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar", limit=limit))
         elif artifact.format == "yaml":
             data = path.read_bytes()
             out.extend(scan_yaml(data, policy, artifact.path, "YAML sidecar"))

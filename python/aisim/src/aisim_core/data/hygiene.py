@@ -57,6 +57,9 @@ class CandidatePolicy:
     max_total_bytes: int = 512 * 1024 * 1024
     max_file_bytes: int = 256 * 1024 * 1024
     max_json_bytes: int = 4 * 1024 * 1024
+    # A declared FPM sidecar or provenance artifact holds measured samples, so it gets a wider limit.
+    # The tree validator applies it only after a verified manifest names the file, and still parses it whole.
+    max_payload_json_bytes: int = 128 * 1024 * 1024
     allowed_roots: tuple[str, ...] = ("data/", "catalog/")
     allowed_suffixes: frozenset[str] = frozenset({".parquet", ".json"})
     max_path_length: int = 240
@@ -206,9 +209,14 @@ def check_content(policy: CandidatePolicy, file: CandidateFile, head: bytes, tai
     return out
 
 
-def bounded_json_bytes(path: Path) -> bytes:
-    """Read structured JSON within the shared limit, including files exempt from blob limits."""
-    limit = CandidatePolicy().max_json_bytes
+def bounded_json_bytes(path: Path, limit: int | None = None) -> bytes:
+    """Read structured JSON within the shared limit, including files exempt from blob limits.
+
+    ``limit`` replaces the shared limit for a file that a caller has already classified, such as a declared
+    FPM payload artifact.
+    """
+    if limit is None:
+        limit = CandidatePolicy().max_json_bytes
     with path.open("rb") as handle:
         data = handle.read(limit + 1)
     if len(data) > limit:

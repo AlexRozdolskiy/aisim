@@ -61,6 +61,16 @@ To add a public endpoint, add a host and path pattern to `_PUBLIC_ENDPOINT_PATTE
 Escape dots in the hostname. Test the public URL and a similar URL that must stay blocked.
 Increment `VALIDATOR_VERSION` in [mirror.py](mirror.py) when the policy changes.
 
+## JSON and YAML size limits
+
+The tree validator parses every JSON and YAML file whole. Each file must stay within 4 MiB (`max_json_bytes` in [hygiene.py](hygiene.py)).
+A larger file stops validation before any index is read.
+
+One exception covers measured samples that an FPM entry stores as JSON.
+A file under `data/fpm/` may reach 128 MiB (`max_payload_json_bytes`) when a verified FPM manifest declares it as a JSON artifact with the role `fpm-library-metadata` or `fpm-provenance`.
+The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
+Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
+
 ## Integrity and observation versions
 
 Moved FPM catalogs declare `data/fpm` as the category root. Embedded legacy `data/<rest>` keys resolve to

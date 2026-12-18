@@ -24,6 +24,13 @@ and ``.gitattributes``. Each must be UTF-8 text of at most 4 MiB, pass content
 checks and, in the public profile, pass disclosure scanning. Candidate hygiene
 does not permit contributors to change these repository files.
 
+JSON and YAML are parsed whole, so each file must fit ``max_json_bytes`` (4 MiB).
+One exception covers measured samples stored as JSON: a file under ``data/fpm/``
+that a verified FPM manifest declares with a role in ``LARGE_JSON_ROLES`` may
+reach ``max_payload_json_bytes``. It gets the same integrity, strict-parse and
+disclosure checks as a small file. Indexes, manifests and every other document
+keep the 4 MiB limit.
+
 ``aisim-infx-cache`` is a separate private cache that is never promoted
 (:data:`NEVER_PROMOTED`). It uses the same E2E layout, so it can be validated with
 ``repo=INFX_CACHE_REPO``.
@@ -39,6 +46,7 @@ CLI: ``python -m aisim_core.data.mirror validate --root DIR [--repo ID]
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import re
@@ -57,6 +65,8 @@ from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, _write, build_ca
 from aisim_core.data.e2e import SNAPSHOT_SCHEMA, load_e2e, read_snapshot, verify_snapshot_members
 from aisim_core.data.eval import TIER_RANK, load_record, record_dir, record_paths
 from aisim_core.data.evidence import EVIDENCE_ROOT, check_evidence
+from aisim_core.data.fpm_layout import PHYSICAL_PREFIX
+from aisim_core.data.fpm_library import LARGE_JSON_ROLES
 from aisim_core.data.hygiene import (
     CandidateFile,
     CandidatePolicy,
@@ -69,7 +79,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "12"
+VALIDATOR_VERSION = "13"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -245,7 +255,13 @@ def _check_manifest_any(root: Path, rel: str, category: str):
     return manifest
 
 
-def _check_indexes(root: Path, report: TreeReport, declared: set[str], eligible: set[str]) -> dict[str, Manifest]:
+def _check_indexes(
+    root: Path,
+    report: TreeReport,
+    declared: set[str],
+    eligible: set[str],
+    oversized: frozenset[str] = frozenset(),
+) -> dict[str, Manifest]:
     index_rel = f"{CATALOG_DIR}/dataset.json"
     if not (root / index_rel).is_file():
         report.add("dataset-index-missing", "catalog/dataset.json is missing", index_rel)
@@ -289,6 +305,8 @@ def _check_indexes(root: Path, report: TreeReport, declared: set[str], eligible:
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
+                if path in oversized:  # the manifest loaders read the whole file
+                    raise ValueError("manifest exceeds the structured-content size limit")
                 _verify(root, entry.manifest)
                 manifest = _check_manifest_any(root, path, category)
                 if (manifest.category, manifest.configuration_id, manifest.identity, manifest.purpose) != (
@@ -509,21 +527,49 @@ def validate_tree(
         return report
     # Preflight before index/system loaders and catalog rebuilding consume structured data.
     # Evidence blobs are exempt, but their manifests use bounded_json_bytes.
+    limits = CandidatePolicy()
     oversized = [
         file
         for file in listing
-        if Path(file.path).suffix.lower() in (".json", ".yaml") and file.size > CandidatePolicy().max_json_bytes
+        if Path(file.path).suffix.lower() in (".json", ".yaml") and file.size > limits.max_json_bytes
     ]
-    for file in oversized:
+    # JSON in the FPM area may be a declared sidecar or provenance artifact with the wider payload limit. Only a
+    # verified manifest can say so, so these files wait for the indexes, which never parse them as documents.
+    pending = frozenset(
+        file.path
+        for file in oversized
+        if file.path.startswith(PHYSICAL_PREFIX)
+        and file.path.lower().endswith(".json")
+        and file.size <= limits.max_payload_json_bytes
+    )
+    blocking = [file for file in oversized if file.path not in pending]
+    for file in blocking:
         kind = Path(file.path).suffix.lower()[1:]
         report.add(f"{kind}-too-large", f"{kind.upper()} exceeds the structured-content size limit", file.path)
-    if oversized:
+    if blocking:
         return report
 
     declared: set[str] = set()
     eligible = {f.path for f in listing if not check_listing(_tree_policy(()), [f])}
-    manifests = _check_indexes(root, report, declared, eligible)
+    manifests = _check_indexes(root, report, declared, eligible, pending)
     report.manifests = manifests
+    large_json = pending & {
+        artifact.path
+        for manifest in manifests.values()
+        if manifest.category == "fpm"
+        for artifact in manifest.artifacts
+        if artifact.format == "json" and artifact.role in LARGE_JSON_ROLES
+    }
+    # Second half of the preflight: any other oversized JSON stops validation, as it did before the indexes loaded.
+    undeclared = sorted(pending - large_json)
+    for path in undeclared:
+        report.add(
+            "json-too-large",
+            "JSON exceeds the structured-content size limit and is not a declared FPM sidecar or provenance artifact",
+            path,
+        )
+    if undeclared:
+        return report
     system_files = _check_system_bundles(root, report)
     declared.update(system_files)
     yaml_sidecars = {
@@ -553,11 +599,14 @@ def validate_tree(
     for finding in check_listing(_tree_policy(()), listing):
         report.findings.append(finding)
     skip = report_paths_with_errors(report, "path-", "symlink")
+    tree_policy = _tree_policy(())
+    payload_policy = dataclasses.replace(tree_policy, max_json_bytes=limits.max_payload_json_bytes)
     for f in listing:
         if f.is_symlink or f.path in skip:
             continue
         try:
-            data = (root / f.path).read_bytes() if f.size <= 4 * 1024 * 1024 else None
+            whole = f.size <= limits.max_json_bytes or f.path in large_json
+            data = (root / f.path).read_bytes() if whole else None
             head = data if data is not None else (root / f.path).open("rb").read(16)
             tail = data[-4:] if data is not None else b""
             if data is None and f.path.lower().endswith(".parquet"):
@@ -567,7 +616,7 @@ def validate_tree(
         except OSError as exc:
             report.add("content-unreadable", str(exc).splitlines()[0], f.path)
             continue
-        report.findings.extend(check_content(_tree_policy(()), f, head, tail))
+        report.findings.extend(check_content(payload_policy if f.path in large_json else tree_policy, f, head, tail))
     for f in listing:
         if f.path.lower().endswith(".gz") and f.path not in gz_declared:
             report.add("undeclared-archive", "gzip file is not a declared provenance artifact", f.path)
