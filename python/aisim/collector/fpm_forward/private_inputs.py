@@ -154,7 +154,8 @@ def _keyed_redactions(text, name, value, *, quote_json_scalars):
     # Validated controls are ASCII tokens. Retained shell commands may quote them.
     forms = {value, value.lower()}
     delimiter = r"[\s,;}\])|&<>]"
-    end = rf"""(?=$|{delimiter}|\\[nrt]|\\?["'](?=$|{delimiter}|\\[nrt]))"""
+    # Shell commands embedded in JSON can end with several nested closing quotes.
+    end = rf"""(?=(?:\\?["'])*(?:$|{delimiter}|\\[nrt]))"""
     # A truncated record can end after the complete value but before its closing quote.
     line_end = r"(?=[\r\n]|\Z)"
     literal = _literal_alternatives(forms | {f"$'{form}'" for form in forms})

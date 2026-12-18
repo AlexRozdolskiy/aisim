@@ -45,6 +45,18 @@ def test_bash_control_assignment_masks_quoted_export_and_ansi_c_assignment():
             r'{"command":"export VLLM_USE_FASTOKENS=\"1\" && run"}',
             r'{"command":"export VLLM_USE_FASTOKENS=\"<redacted>\" && run"}',
         ),
+        (
+            """{"command":"bash -c 'export VLLM_USE_FASTOKENS=1'"}""",
+            """{"command":"bash -c 'export VLLM_USE_FASTOKENS=<redacted>'"}""",
+        ),
+        (
+            r"""{"command":"bash -c 'export VLLM_USE_FASTOKENS=\"1\"'"}""",
+            r"""{"command":"bash -c 'export VLLM_USE_FASTOKENS=\"<redacted>\"'"}""",
+        ),
+        (
+            """{"command":"bash -c 'export VLLM_USE_FASTOKENS=1''2'"}""",
+            """{"command":"bash -c 'export VLLM_USE_FASTOKENS=1''2'"}""",
+        ),
         ('export VLLM_USE_FASTOKENS=1"1"', 'export VLLM_USE_FASTOKENS=1"1"'),
     ],
 )
