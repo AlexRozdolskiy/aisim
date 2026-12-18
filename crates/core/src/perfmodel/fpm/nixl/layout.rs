@@ -301,7 +301,38 @@ pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
 struct Engine {
     workers: BTreeMap<u64, Worker>,
     layouts: u8,
-    observed_ranks_only: bool,
+    route_observation: Option<(u64, Box<Worker>)>,
+}
+
+impl Engine {
+    fn routed_workers(&self, ranks: u64) -> impl Iterator<Item = (u64, &Worker)> {
+        self.workers
+            .iter()
+            .map(move |(&rank, worker)| (rank / ranks, worker))
+            .chain(
+                self.route_observation
+                    .iter()
+                    .map(|(route, worker)| (*route, worker.as_ref())),
+            )
+    }
+
+    fn route_workers(&self, route: u64, ranks: u64) -> impl Iterator<Item = &Worker> {
+        route
+            .checked_mul(ranks)
+            .into_iter()
+            .flat_map(move |start| {
+                self.workers
+                    .range(start..=start.saturating_add(ranks - 1))
+                    .map(|(_, worker)| worker)
+            })
+            .chain(
+                self.route_observation
+                    .iter()
+                    .filter_map(move |(observed_route, worker)| {
+                        (*observed_route == route).then_some(worker.as_ref())
+                    }),
+            )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -348,12 +379,10 @@ impl Deployment {
     }
 
     fn route_workers(&self, route: u64, ranks: u64) -> impl Iterator<Item = (&Worker, u8)> {
-        let start = route * ranks;
         self.engines.iter().flat_map(move |engine| {
             engine
-                .workers
-                .range(start..start + ranks)
-                .map(|(_, worker)| (worker, engine.layouts))
+                .route_workers(route, ranks)
+                .map(|worker| (worker, engine.layouts))
         })
     }
 }
@@ -371,9 +400,13 @@ pub(super) fn engines_routable(
     push: bool,
 ) -> bool {
     if ![prefill, decode].iter().any(|r| {
-        r.engines
-            .iter()
-            .any(|e| e.layouts != ALL || e.workers.values().any(Worker::has_layout))
+        r.engines.iter().any(|e| {
+            e.layouts != ALL
+                || e.workers.values().any(Worker::has_layout)
+                || e.route_observation
+                    .as_ref()
+                    .is_some_and(|(_, worker)| worker.has_layout())
+        })
     }) {
         return true;
     }
@@ -401,7 +434,7 @@ pub(super) fn engines_routable(
     let routes: BTreeSet<_> = engines
         .iter()
         .zip(factors.clone())
-        .flat_map(|(e, factor)| e.workers.keys().map(move |rank| rank / factor))
+        .flat_map(|(engine, factor)| engine.routed_workers(factor).map(|(route, _)| route))
         .collect();
     let unknown_worker = Worker::default();
     let mut domains = engines
@@ -417,16 +450,13 @@ pub(super) fn engines_routable(
             let mut workers = Vec::new();
             for (index, (engine, factor)) in engines.iter().zip(factors.clone()).enumerate() {
                 let offset = workers.len();
-                if let Some(first) = route.checked_mul(factor) {
-                    let last = first.saturating_add(factor - 1);
-                    workers.extend(
-                        engine
-                            .workers
-                            .range(first..=last)
-                            .map(|(_, worker)| (index, worker)),
-                    );
-                }
-                if !engine.observed_ranks_only && ((workers.len() - offset) as u64) < factor {
+                workers.extend(
+                    engine
+                        .route_workers(route, factor)
+                        .map(|worker| (index, worker)),
+                );
+                if engine.route_observation.is_none() && ((workers.len() - offset) as u64) < factor
+                {
                     workers.push((index, &unknown_worker));
                 }
             }
@@ -741,6 +771,8 @@ pub(super) fn anonymous_layout_mismatch(
     {
         return None;
     }
+    let factors = tp.map(|width| width / narrow);
+    let ranks_per_route = factors.map(|n| n as u64);
     let fixed_deployments = std::array::from_fn::<_, 2, _>(|side| {
         if !fixed[side] {
             return Deployment::default();
@@ -748,23 +780,23 @@ pub(super) fn anonymous_layout_mismatch(
         let role = roles[side];
         let width = tp[side] as u64;
         let mut deployment = role.engines.clone();
-        // A worker whose DP coordinate was lost still has a known TP route.
-        // Its layout cannot constrain unobserved ranks in an unspecified engine.
-        if role.phase_width != Some(width) {
-            deployment
-                .engines
-                .extend(role.workers.iter().filter_map(|worker| {
-                    if worker.dp_rank.is_some() {
-                        return None;
-                    }
-                    let rank = worker.observed_tp_rank(width)?;
-                    Some(Engine {
-                        workers: BTreeMap::from([(rank, worker.clone())]),
-                        layouts: possible_gpu(worker),
-                        observed_ranks_only: true,
-                    })
-                }));
-        }
+        // A worker with missing coordinates can still constrain a known route.
+        deployment
+            .engines
+            .extend(role.workers.iter().filter_map(|worker| {
+                let dp_known = worker.dp_rank.is_some()
+                    || role.tp_size == role.phase_width && role.tp_size.is_some();
+                let tp_known = worker.tp_rank.is_some() || role.tp_size == Some(1);
+                if dp_known && tp_known {
+                    return None;
+                }
+                let route = worker.observed_tp_route(width, ranks_per_route[side])?;
+                Some(Engine {
+                    layouts: possible_gpu(worker),
+                    route_observation: Some((route, Box::new(worker.clone()))),
+                    ..Default::default()
+                })
+            }));
         deployment
     });
     if fixed
@@ -774,8 +806,6 @@ pub(super) fn anonymous_layout_mismatch(
     {
         return None;
     }
-    let factors = tp.map(|width| width / narrow);
-    let ranks_per_route = factors.map(|n| n as u64);
     let layouts_fit = |p: &Deployment, d: &Deployment| {
         let [p_ranks, d_ranks] = ranks_per_route;
         let (remote, local, widths) = if push {
@@ -788,12 +818,12 @@ pub(super) fn anonymous_layout_mismatch(
     if fixed == [true, true] {
         // The caller already checks registered engines and backends for known routes.
         let [p, d] = &fixed_deployments;
-        let added_ranks = p
+        let added_observations = p
             .engines
             .iter()
             .chain(&d.engines)
-            .any(|e| e.observed_ranks_only);
-        return (added_ranks && !layouts_fit(p, d)).then_some("kv_cache_layout");
+            .any(|e| e.route_observation.is_some());
+        return (added_observations && !layouts_fit(p, d)).then_some("kv_cache_layout");
     }
     let packed = roles
         .iter()
@@ -902,26 +932,20 @@ pub(super) fn anonymous_layout_mismatch(
             .into_iter()
             .zip(ranks_per_route)
             .flat_map(|(role, factor)| {
-                role.engines.iter().flat_map(move |engine| {
-                    engine
-                        .workers
-                        .iter()
-                        .map(move |(&rank, worker)| (rank / factor, worker))
-                })
+                role.engines
+                    .iter()
+                    .flat_map(move |engine| engine.routed_workers(factor))
             });
         backend
             .handshake
             .is_none_or(|check| super::roster::routed_backends_fit(workers, check))
-            && p.engines.iter().all(|source| {
-                d.engines.iter().all(|dest| {
-                    source.workers.iter().all(|(&p_rank, w)| {
-                        let first = (p_rank / ranks_per_route[0]) * ranks_per_route[1];
-                        dest.workers
-                            .range(first..first + ranks_per_route[1])
-                            .all(|(_, other)| (backend.pair_fits)(w, other))
-                    })
+            && p.engines
+                .iter()
+                .flat_map(|source| source.routed_workers(ranks_per_route[0]))
+                .all(|(route, worker)| {
+                    d.route_workers(route, ranks_per_route[1])
+                        .all(|(other, _)| (backend.pair_fits)(worker, other))
                 })
-            })
     };
     let assignment_fits = |placements: &[RosterPlacement; 2], check_backend: bool| {
         let deployment = |side: usize| {

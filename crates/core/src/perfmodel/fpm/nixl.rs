@@ -962,6 +962,12 @@ impl Worker {
             .filter(|&rank| rank < width)
     }
 
+    fn observed_tp_route(&self, width: u64, ranks_per_route: u64) -> Option<u64> {
+        self.observed_tp_rank(width)
+            .map(|rank| rank / ranks_per_route)
+            .or((self.tp_rank.is_none() && width == ranks_per_route).then_some(0))
+    }
+
     fn coordinate(&self, single_dp: bool) -> Option<(bool, u64, u64)> {
         let decode = match self.phase.as_deref()? {
             "prefill" => false,
@@ -3942,8 +3948,8 @@ impl NixlIdentity {
             .into_iter()
             .flat_map(|(workers, tp, factor)| {
                 workers.iter().filter_map(move |worker| {
-                    let rank = worker.observed_tp_rank(tp?)?;
-                    Some((rank / factor, worker))
+                    let route = worker.observed_tp_route(tp?, factor)?;
+                    Some((route, worker))
                 })
             });
             !roster::routed_backends_fit(workers, check)
@@ -7559,6 +7565,20 @@ mod tests {
             narrow.mismatch(&partial(a, b)).unwrap().0,
             "kv_cache_layout"
         );
+        let unranked = |second| {
+            let mut wide = partial(a, second);
+            wide.workers[1].tp_rank = None;
+            wide
+        };
+        assert!(narrow.mismatch(&unranked(a)).is_none());
+        assert_eq!(narrow.mismatch(&unranked(b)).unwrap().0, "kv_cache_layout");
+        let mut no_tp_coordinates = unranked(b);
+        no_tp_coordinates.phase_width = Some(2);
+        no_tp_coordinates.workers[0].tp_rank = None;
+        assert_eq!(
+            narrow.mismatch(&no_tp_coordinates).unwrap().0,
+            "kv_cache_layout"
+        );
         let narrow = identity(1, vec![worker(0, 0, &["LBHNC"])]);
         let mut repacked = partial("LBHNC", "LBNHC");
         repacked.workers[1].permit_permute = Some(true);
@@ -7833,6 +7853,19 @@ mod tests {
             identity.rosters.clear();
             identity
         };
+        let unranked = |identity| {
+            let mut identity = fixed(identity);
+            identity.workers[1].tp_rank = None;
+            identity
+        };
+        let partial_narrow = fixed(roster(narrow.workers.clone()));
+        assert!(compare(&partial_narrow, &unranked(common)).is_none());
+        assert_eq!(
+            compare(&partial_narrow, &unranked(roster(mixed.workers.clone())))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
         assert_eq!(
             compare(&fixed(narrow), &fixed(mixed)).unwrap().0,
             "attention_backend"
