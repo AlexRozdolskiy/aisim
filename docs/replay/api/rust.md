@@ -237,6 +237,8 @@ Downstream `ReplayTelemetrySnapshot` struct literals must include
 when rebuilding a capture sample.
 Downstream `ReplayReport` struct literals must include `telemetry: None` when
 capture is absent, or preserve the field when rebuilding a captured report.
+Set `kv_transfer_provenance` to `None` when the report has no grouped cross-TP
+plan. Preserve this field when rebuilding a report.
 
 ## Errors and stability
 

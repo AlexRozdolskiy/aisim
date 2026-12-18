@@ -370,8 +370,9 @@ for both roles.
 
 ## Limitations
 
-- The transfer is a single request-level event. Per-layer streaming and KV
-  layout conversion between different TP shapes are not modeled.
+- Transfer timing applies to the whole request. Linear caches use their configured
+  byte width without a layout conversion model. Grouped caches follow the
+  [cross-TP pairing rules](#grouped-cross-tp).
 - Links are per rank. Ranks that share a NIC or a switch uplink do not
   contend beyond their own links.
 - vLLM P/D can be combined with G2 host offload; see
