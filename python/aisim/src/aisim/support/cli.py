@@ -513,6 +513,8 @@ def _guided_request(args: argparse.Namespace, *, skip_topology: bool = False) ->
     print("Onboard a model for FPM simulation on a target hardware platform.")
     selection = "one or more" if getattr(args, "output_dir", None) is not None else "one"
     print(f"Select {selection} TP, DEP, TEP or TDEP worker configurations and review collection limits for vLLM.")
+    print("For TDEP, set --tensor-parallel and --attention-data-parallel above 1.")
+    print("Set --moe-expert-parallel to their product. Automatic suggestions cover TP, DEP and TEP.")
     print("AISim launches benchmark workers during collection; you do not need to start an HTTP server.")
     print("An existing vLLM launch configuration is optional evidence for reviewing these settings.")
     print("Enter accepts a displayed default. Ctrl-C cancels without saving. Supplied options skip their prompts.")

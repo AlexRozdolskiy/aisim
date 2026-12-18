@@ -402,6 +402,14 @@ def _refused(tmp_path: Path, message: str, **overrides) -> None:
         build_collection_plan(**_plan_inputs(tmp_path, **overrides))
 
 
+def test_sglang_collection_rejects_the_tdep_preset(tmp_path):
+    options = _options(
+        fpm_max_gpus=4, fpm_gpu_counts=[4], fpm_parallel_presets=["tdep"], fpm_tp_sizes=[2], fpm_dp_sizes=[2]
+    )
+    with pytest.raises(ValueError, match="attention TP inside a DP rank is not built"):
+        build_collection_plan(**_moe_plan_inputs(tmp_path, options=options))
+
+
 def test_an_sglang_plan_must_name_a_tested_release_and_a_data_label(tmp_path):
     _refused(
         tmp_path,

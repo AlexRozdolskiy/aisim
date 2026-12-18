@@ -217,6 +217,12 @@ python3 -m collector.fpm_forward \
   --plan-only
 ```
 
+For a vLLM MoE model, select `--fpm-parallel-presets tdep` to combine attention
+TP and DP. Set both `--fpm-tp-sizes` and `--fpm-dp-sizes`. In each TDEP cell,
+TP and DP exceed one and expert parallelism spans `TP * DP` GPUs. For TP2 × DP4, add
+`--fpm-gpu-counts 8 --fpm-parallel-presets tdep --fpm-tp-sizes 2 --fpm-dp-sizes 4`
+to the plan command above. The default `auto` preset excludes TDEP.
+
 For profile-based FPM collection, the profile's `backend_version` is the dataset
 identity label. It may be a custom string such as `my-vllm-patch-3` and need not
 match the installed vLLM package version. The collector retains the actual
@@ -897,7 +903,8 @@ attention ([DEP cells](#dep-cells)). The default preset `auto` plans a pure
 TP, a TEP and a DEP cell for every GPU count above 1, as it does for vLLM.
 `--fpm-parallel-presets pure_tp`, `tep` or `dep` plans one of the three, and
 several presets can be given. A plan of one GPU only holds the one-GPU cell
-under `auto`, `pure_tp`, `tep` and `dep` alike.
+under `auto`, `pure_tp`, `tep` and `dep` alike. The `tdep` preset is available
+only for vLLM collection.
 
 Pure TP was added to the SGLang plan on 2026-11-23, after TEP and DEP. `auto`
 planned 3, 5 and 7 cells per phase for `--fpm-max-gpus` 2, 4 and 8 before,
