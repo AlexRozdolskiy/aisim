@@ -235,7 +235,7 @@ def workload_bounds(config: Any) -> dict[str, Any]:
             "trace_paths": source["paths"],
             "trace_format": source["format"],
             "trace_block_size": source.get("block_size"),
-            "agentic_lanes": load.get("agentic_lanes", 1),
+            "agentic_lanes": _upper(load.get("agentic_lanes"), 1),
             **{key: load[key] for key in ("agentic_snapshot", "agentic_warmup", "agentic_profile") if key in load},
         }
     session = source["type"] == "synthetic-session"

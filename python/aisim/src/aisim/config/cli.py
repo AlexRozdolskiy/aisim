@@ -151,6 +151,8 @@ class CoreRecommendationConfig(StrictModel):
                 value = load.concurrency
             elif load.type == "trace_timestamps":
                 value = 1.0 if load.speedup is None else load.speedup
+                if load.agentic_lanes is not None and not isinstance(load.agentic_lanes, int):
+                    raise ValueError("min_gpus requires a fixed absolute traffic load")
             else:
                 value = load.requests_per_second if isinstance(source, SyntheticSource) else load.sessions_per_second
             if type(value) not in (int, float):

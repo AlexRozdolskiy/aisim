@@ -2803,6 +2803,119 @@ def test_vllm_disaggregated_pcp_plus_dcp_prefill_pairs_with_a_dividing_decode_dc
     assert spec.parallel_config["decode_dcp"] == 8
 
 
+@pytest.mark.parametrize(
+    "domain,sampled",
+    [
+        ({"choices": [4, 8]}, 8),
+        ({"range": {"min": 2, "max": 8, "step": 2}}, 6),
+        ({"range": {"min": 2, "max": 8, "scale": "log"}}, 5.2),
+        ({"range": {"min": 8, "max": 8, "step": 1}}, None),
+    ],
+    ids=["choices", "range", "log-range", "singleton-range"],
+)
+def test_recommend_materializes_agentic_lane_load(domain, sampled):
+    from aisim.resources import workload_bounds
+    from aisim.sweeper.search import _materialize_one
+
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                **_engine(),
+                "backend": "vllm",
+                "backend_version": "0.19.0",
+                "context_length": 1024,
+                "mode": "aggregated",
+                "workers": {
+                    "aggregated": {
+                        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 2048}},
+                        "timing": {"type": "polynomial"},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+                "load": {"type": "trace_timestamps", "agentic_lanes": domain, "agentic_snapshot": {"seed": 42}},
+            },
+            "optimization": {"target": "throughput", "constraints": {"max_candidate_gpus": 2}},
+        }
+    )
+    smart = recommendation_to_sweeper(config)
+    assert workload_bounds(config)["agentic_lanes"] == 8
+    selection = {
+        "deployment_mode": "agg",
+        "backend": "vllm",
+        "agg_max_num_batched_tokens": 8192,
+        "agg_max_num_seqs": 256,
+    }
+    if sampled is not None:
+        assert smart.workload.load_search_field == "agentic_lanes"
+        assert smart.workload.load_integer
+        selection["traffic_load"] = sampled
+    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=2)
+
+    candidate, error = _materialize_one(
+        selection,
+        parallel,
+        config=smart,
+        goal=smart.goal,
+        providers={},
+        provider_plans={},
+        runner_factory=EngineReplayRunnerFactory(),
+        prediction_config_factory=lambda sample, spec: _candidate_prediction(config, sample, spec, adapter_sections={}),
+    )
+
+    assert error is None, error
+    expected = 8 if sampled is None else round(sampled)
+    assert candidate.sample["agentic_lanes"] == expected
+    assert candidate.replay_spec.workload["agentic_lanes"] == expected
+    assert CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load.agentic_lanes == expected
+
+
+@pytest.mark.parametrize(
+    "extra_load,extra_config,error",
+    [
+        ({"speedup": {"choices": [1, 2]}}, {}, "cannot search both"),
+        (
+            {
+                "agentic_snapshot": {
+                    "seed": 42,
+                    "initial_selections": [{"source_play_id": "a", "t_star_ms": 0}],
+                    "corpus_cursor": 1,
+                }
+            },
+            {},
+            "initial_selections requires a fixed agentic_lanes count",
+        ),
+        (
+            {},
+            {"optimization": {"target": "min_gpus"}, "evaluation": {"sla": {"ttft_ms": 100}}},
+            "min_gpus requires a fixed absolute traffic load",
+        ),
+    ],
+)
+def test_agentic_lane_domains_require_compatible_recommendation_load(extra_load, extra_config, error):
+    raw = {
+        "engine": _engine() | {"mode": "aggregated"},
+        "optimization": {},
+        "traffic": {
+            "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+            "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [2, 4]}} | extra_load,
+        },
+    }
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(raw | extra_config)
+
+
+@pytest.mark.parametrize("lanes", [{"choices": [2, 4]}, {"range": {"min": 2, "max": 4, "step": 1}}])
+def test_prediction_rejects_agentic_lane_search(lanes):
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+        "load": {"type": "trace_timestamps", "agentic_lanes": lanes},
+    }
+    with pytest.raises(ValidationError, match="agentic_lanes"):
+        CorePredictionConfig.model_validate({"engine": _engine(), "traffic": traffic})
+
+
 @pytest.mark.parametrize("seed", [0, 42, 2**64 - 1])
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("imported", [False, True])

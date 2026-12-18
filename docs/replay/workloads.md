@@ -72,7 +72,7 @@ the current SA convention.
 | `traffic.load.seed` | `42` | `x` | `-` | Nonnegative; `poisson` only. |
 | `traffic.load.fraction` | `null` | `-` | `-` | Positive finite number; `kv_capacity_fraction` only and may exceed `1`. |
 | `traffic.load.speedup` | `1` | `-` | `-` | Positive; trace timestamp load only. |
-| `traffic.load.agentic_lanes` | `null` | `x` | `-` | Positive integer; `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay only. |
+| `traffic.load.agentic_lanes` | `null` | `-` | `-` | Positive integer for `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay. `recommend` also accepts [lane domains](#agentic-lanes). |
 | `traffic.load.agentic_snapshot` | `null` (unset) | `x` | `-` | Optional object with required unsigned 64-bit `seed` (`0` through `2^64 - 1`). Requires `traffic.load.type: trace_timestamps` and positive `agentic_lanes`; supported formats are `weka`, `agentic_mooncake`, and agentic `dynamo`. Unset preserves turn-zero execution. See [snapshot](#agentic-snapshot). |
 | `traffic.load.agentic_snapshot.initial_selections` | unset | `x` | `-` | Exact initial `{source_play_id, t_star_ms}` selections in lane order, one per lane, in the loaded graph's clock (Weka: per-play relative milliseconds). Requires `corpus_cursor`. Unset retains the original seed-based sampler. |
 | `traffic.load.agentic_snapshot.corpus_cursor` | unset | `x` | `-` | Unsigned 64-bit next sequential corpus draw, including any skipped initial draws. Requires `initial_selections` and must be at least the lane count. Recycled plays start at turn zero. |
@@ -498,6 +498,11 @@ also waits for its authored offset from the play start (or snapshot cut). With
 requests follow their dependency edges, with the snapshot exception below. A
 [continuous profile](#agentic-profile) drops that wait for requests that depend
 on other requests.
+
+In `recommend`, use `agentic_lanes: {choices: [32, 64, 128]}` to search lane counts.
+You can also use an integer [range](../sweeper/search-space.md#numeric-range).
+Each recommendation can search a single traffic load field, such as `agentic_lanes` or `speedup`.
+For imported snapshot selections or `min_gpus`, set `agentic_lanes` to a plain integer.
 
 <a id="agentic-snapshot"></a>
 

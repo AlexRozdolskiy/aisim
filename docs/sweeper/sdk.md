@@ -466,6 +466,14 @@ request-count contract, not byte-exact HTTP prompt parity; see the
 for `weka_client: agentx`, and `supports_weka_chat_template` for `weka_chat_template`; unsupported
 runners fail validation.
 
+### Agentic lane search
+
+Set `load_search_field: agentic_lanes` and `load_integer: true` on `Workload`.
+Supply a domain with `load_choices` or `load_range`. For a range, set
+`load_log_scale: true` to sample on a log scale. Set `agentic_lanes` to a
+positive value from the domain for validation before sampling.
+Each candidate's `ReplaySpec.workload.agentic_lanes` carries the sampled count.
+
 ## Validation (`Workload._validate_workload`)
 
 - **Trace workload** (`trace_path` set): must **not** set any synthetic field
