@@ -2907,30 +2907,106 @@ pub(super) fn partial_routed_backends_fit<'a>(
                 .entry(route)
                 .or_default()
                 .push(std::slice::from_ref(worker));
-        } else if route_count.is_some() && worker.tp_rank.is_none() {
-            unranked.push(std::slice::from_ref(worker));
+        } else if route_count.is_some()
+            && worker.tp_rank.is_none()
+            && worker.selected_names_known(rule)
+        {
+            unranked.push(worker);
         }
     }
     let fits = |rosters: &[&[Worker]]| {
         rosters.len() < 2
             || handoff_backends_fit_by_rank(rosters, 1, Some(layouts), rule, |_| Some(0))
     };
-    if !routes.values().all(|rosters| fits(rosters)) {
+    let Some(route_count) = route_count.filter(|_| !unranked.is_empty()) else {
+        return routes.values().all(|rosters| fits(rosters));
+    };
+    // This path is for checked Pull. Only complete first-backend evidence constrains a route.
+    debug_assert_eq!(layouts, super::layout::LAYER_FIRST);
+    let mut names = BTreeSet::new();
+    for worker in routes
+        .values()
+        .flatten()
+        .flat_map(|rows| rows.iter())
+        .chain(unranked.iter().copied())
+    {
+        if let Some(first) = &worker.first_backend_names {
+            names.extend(first.iter().map(String::as_str));
+        } else {
+            names.extend(worker.backends.iter().map(String::as_str));
+        }
+    }
+    let mut choices: Vec<Vec<_>> = routes
+        .values()
+        .map(|observations| {
+            names
+                .iter()
+                .copied()
+                .filter(|name| {
+                    observations
+                        .iter()
+                        .flat_map(|rows| rows.iter())
+                        .all(|worker| {
+                            !worker.selected_names_known(rule) || worker.could_be_first(name)
+                        })
+                })
+                .collect()
+        })
+        .collect();
+    if choices.iter().any(Vec::is_empty) {
         return false;
     }
-    // An unobserved route can admit any backend. Without a complete roster,
-    // an anonymous observation needs a possible route but does not reserve a slot.
-    if route_count != Some(routes.len() as u64) {
-        return true;
-    }
-    unranked.into_iter().all(|worker| {
-        routes.values_mut().any(|rosters| {
-            rosters.push(worker);
-            let fits = fits(rosters);
-            rosters.pop();
-            fits
+    let required: BTreeSet<Vec<_>> = unranked
+        .iter()
+        .map(|worker| {
+            names
+                .iter()
+                .copied()
+                .filter(|name| worker.could_be_first(name))
+                .collect()
         })
-    })
+        .collect();
+    if required.iter().filter(|names| names.len() == 1).count() as u64 > route_count {
+        return false;
+    }
+    // Each unobserved route can choose any name. Extra routes beyond the number
+    // of distinct observations cannot affect feasibility.
+    let missing = route_count
+        .saturating_sub(choices.len() as u64)
+        .min(required.len() as u64);
+    choices.resize_with(choices.len() + missing as usize, || {
+        names.iter().copied().collect()
+    });
+    joint_first_backends_fit(&mut choices, &required)
+}
+
+/// Pick one backend per route. Partial observations constrain that choice without reserving slots.
+fn joint_first_backends_fit(choices: &mut [Vec<&str>], required: &BTreeSet<Vec<&str>>) -> bool {
+    let Some(next) = required
+        .iter()
+        .filter(|names| {
+            !choices
+                .iter()
+                .any(|route| matches!(route.as_slice(), [name] if names.contains(name)))
+        })
+        .min_by_key(|names| names.len())
+    else {
+        return true;
+    };
+    for index in 0..choices.len() {
+        if choices[index].len() < 2 || choices[..index].contains(&choices[index]) {
+            continue;
+        }
+        let available = std::mem::take(&mut choices[index]);
+        for &name in available.iter().filter(|name| next.contains(name)) {
+            choices[index] = vec![name];
+            if joint_first_backends_fit(choices, required) {
+                return true;
+            }
+        }
+        choices[index] = available;
+    }
+    false
 }
 
 fn handoff_backends_fit_by_rank(

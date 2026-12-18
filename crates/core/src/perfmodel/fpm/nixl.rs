@@ -3881,6 +3881,11 @@ impl NixlIdentity {
         // Pull performs the full handshake on decode. Push performs it on prefill and does
         // not run Pull's receive-side cache permutation. Model Push with one common GPU layout.
         let (remote, local) = if push { (decode, self) } else { (self, decode) };
+        let (remote_tp, local_tp) = if push {
+            (d_size, p_size)
+        } else {
+            (p_size, d_size)
+        };
         let no_repack = push
             || local.hybrid_groups
                 && [self.disable_hma.as_deref(), decode.disable_hma.as_deref()]
@@ -3893,18 +3898,22 @@ impl NixlIdentity {
             }
         };
         if incompatible(&excludes)
-            || bound_tp.is_some_and(|tp| {
-                tp > 1
-                    && !layout::partial_receivers_fit(
-                        [
-                            (&remote.workers, remote.phase_width == Some(tp)),
-                            (&local.workers, local.phase_width == Some(tp)),
-                        ],
-                        version,
-                        no_repack,
-                        layouts,
-                    )
-            })
+            || (bound_tp.is_some_and(|tp| tp > 1) || factors != (1, 1))
+                && !layout::partial_receivers_fit(
+                    [
+                        (
+                            &remote.workers,
+                            remote_tp.is_some() && remote.phase_width == remote_tp,
+                        ),
+                        (
+                            &local.workers,
+                            local_tp.is_some() && local.phase_width == local_tp,
+                        ),
+                    ],
+                    version,
+                    no_repack,
+                    layouts,
+                )
         {
             return Some((
                 "kv_cache_layout",
@@ -7665,6 +7674,38 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_keeps_layouts_from_workers_without_coordinates() {
+        let worker = |phase: &str, layout: Option<&str>, use_mla| Worker {
+            phase: Some(phase.into()),
+            gpu_cache_layout: layout.and_then(Layouts::named),
+            host_buffer: Some(false),
+            use_mla: Some(use_mla),
+            ..Default::default()
+        };
+        let prefill = |second| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: vec![
+                worker("prefill", Some("BLHNC"), false),
+                worker("prefill", Some(second), false),
+            ],
+            ..Default::default()
+        };
+        let decode = |use_mla| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker("decode", None, use_mla)],
+            ..Default::default()
+        };
+        assert!(prefill("BLHNC").mismatch(&decode(false)).is_none());
+        assert!(prefill("BLNHC").mismatch(&decode(true)).is_none());
+        assert_eq!(
+            prefill("BLNHC").mismatch(&decode(false)).unwrap().0,
+            "kv_cache_layout"
+        );
+    }
+
+    #[test]
     fn cross_tp_places_complete_anonymous_rosters_on_compatible_routes() {
         let roster = |tp, workers: Vec<Worker>| NixlIdentity {
             phase_width: Some(workers.len() as u64),
@@ -7991,6 +8032,54 @@ mod tests {
                     layout::ALL
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_needs_one_joint_backend_assignment() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Default::default()
+        };
+        let prefill = |sets: &[&[&str]]| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: sets.iter().map(|names| worker(None, names)).collect(),
+            ..Default::default()
+        };
+        for ranks in [&[0, 2][..], &[0][..], &[][..]] {
+            let decode = NixlIdentity {
+                tp_size: Some(4),
+                phase_width: Some(4),
+                workers: ranks
+                    .iter()
+                    .map(|&rank| worker(Some(rank), &["A", "B", "C"]))
+                    .collect(),
+                ..Default::default()
+            };
+            let compare = |p: &NixlIdentity| {
+                p.worker_mismatch(&decode, Some(TransferMode::Pull), layout::ALL)
+            };
+            assert!(compare(&prefill(&[&["A"], &["B"], &["B", "C"]])).is_none());
+            assert_eq!(
+                compare(&prefill(&[&["A"], &["B"], &["C"]])).unwrap().0,
+                "attention_backend"
+            );
+        }
+        let pinned = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(Some(0), &["A"]), worker(Some(2), &["B", "C"])],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill(&[&["B"], &["C"]])
+                .worker_mismatch(&pinned, Some(TransferMode::Pull), layout::ALL)
+                .unwrap()
+                .0,
+            "attention_backend"
         );
     }
 

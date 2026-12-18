@@ -161,7 +161,7 @@ pub(super) fn routable(
 }
 
 /// A measured receiver must accept a registration from every sender engine even if
-/// its same-TP peer was omitted. The sender engine broadcasts its physical GPU order.
+/// its peer on that TP route was omitted. The sender engine broadcasts its physical GPU order.
 /// The missing peer can still choose its own buffer and host permutation.
 pub(super) fn partial_receivers_fit(
     roles: [(&[Worker], bool); 2],
