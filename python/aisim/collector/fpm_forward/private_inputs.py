@@ -105,39 +105,45 @@ def _ansi_c_interiors(value):
     return {"".join(octal), "".join(unicode_text)}
 
 
+def _literal_redactions(text, forms, offset=0):
+    for form in forms:
+        for match in re.finditer(re.escape(form), text):
+            yield offset + match.start(), offset + match.end(), "<redacted>"
+
+
+def _apply_redactions(text, redactions):
+    chunks = []
+    cursor = 0
+    for start, end, replacement in sorted(redactions, key=lambda edit: (edit[0], -edit[1])):
+        if start >= cursor:
+            chunks.extend((text[cursor:start], replacement))
+        cursor = max(cursor, end)
+    chunks.append(text[cursor:])
+    return "".join(chunks)
+
+
+def _ansi_c_redactions(text, values):
+    if "$'" not in text:
+        return
+    forms = {form for value in values if value for form in _ansi_c_interiors(value)}
+    if forms:
+        for match in re.finditer(r"\$'((?:\\.|[^'\\])*)('|\Z)", text, flags=re.DOTALL):
+            if match[1] in forms:
+                yield match.start(), match.end(), "<redacted>"
+            else:
+                yield from _literal_redactions(match[1], forms, offset=match.start(1))
+
+
 def redact_ansi_c_words(text, values):
     """Mask private substrings inside Bash's ANSI-C quotes without treating ordinary backslashes as escapes."""
-    if "$'" not in text:
-        return text
-    forms = {form for value in values if value for form in _ansi_c_interiors(value)}
-    if not forms:
-        return text
-    longest_first = sorted(forms, key=len, reverse=True)
-
-    def replace(match):
-        interior, closing_quote = match.groups()
-        if interior in forms:
-            return "<redacted>"
-        for form in longest_first:
-            interior = interior.replace(form, "<redacted>")
-        return "$'" + interior + closing_quote
-
-    return re.sub(r"\$'((?:\\.|[^'\\])*)('|\Z)", replace, text, flags=re.DOTALL)
+    return _apply_redactions(text, _ansi_c_redactions(text, values))
 
 
 def _literal_alternatives(forms):
     return "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
 
 
-def _replace_keyed_value(match):
-    prefix, quote = match["prefix"], match["quote"]
-    if not quote and re.search(r'"\s*:\s*$', prefix):
-        # Use a JSON string when the original value was an unquoted scalar.
-        quote = '"'
-    return f"{prefix}{quote}<redacted>{quote}"
-
-
-def _redact_keyed_value(text, name, value):
+def _keyed_redactions(text, name, value, *, quote_json_scalars):
     # Shell assignments, environment maps and flat {name, value} log entries.
     key = re.escape(name)
     env_key = rf"""(?<!\w)["']?{key}["']?\s*[:=]\s*"""
@@ -152,18 +158,29 @@ def _redact_keyed_value(text, name, value):
         forms.add(value.lower())
     delimiter = r"[\s,;}\])|&<>]"
     end = rf"""(?=$|{delimiter}|\\[nrt]|\\?["'](?=$|{delimiter}|\\[nrt]))"""
-    token = rf"""(?P<quote>\\?["']|)(?:{_literal_alternatives(forms)})(?P=quote){end}"""
-    text = re.sub(
-        rf"(?P<prefix>{env_key}|{name_field}{field_separator}{value_field}){token}", _replace_keyed_value, text
+    # A truncated record can end after the complete value but before its closing quote.
+    line_end = r"(?=[\r\n]|\Z)"
+    literal = _literal_alternatives(forms)
+    if ansi_c_forms:
+        truncated = _literal_alternatives(f"$'{form}" for form in ansi_c_forms)
+        literal = rf"{literal}|(?:{truncated}){line_end}"
+    token = rf"""(?P<quote>\\?["']|)(?P<token>{literal})(?:(?P=quote){end}|{line_end})"""
+    patterns = (
+        rf"(?P<prefix>{env_key}|{name_field}{field_separator}{value_field}){token}",
+        rf"(?P<prefix>{value_field}){token}(?={field_separator}{name_field})",
     )
-    text = re.sub(rf"(?P<prefix>{value_field}){token}(?={field_separator}{name_field})", _replace_keyed_value, text)
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            replacement = "<redacted>"
+            if quote_json_scalars and not match["quote"] and re.search(r'"\s*:\s*$', match["prefix"]):
+                # Use a JSON string when the original value was an unquoted scalar.
+                replacement = '"<redacted>"'
+            yield match.start("token"), match.end("token"), replacement
     # Bash xtrace can quote the entire assignment as one argument.
     assignment = _literal_alternatives(forms | ansi_c_forms)
-    return re.sub(
-        rf"""(?<!\w)(?P<prefix>\$?(?P<quote>["']){key}=)(?:{assignment})(?P=quote){end}""",
-        r"\g<prefix><redacted>\g<quote>",
-        text,
-    )
+    pattern = rf"""(?<!\w)\$?(?P<quote>["']){key}=(?P<token>{assignment})(?:(?P=quote){end}|{line_end})"""
+    for match in re.finditer(pattern, text):
+        yield match.start("token"), match.end("token"), "<redacted>"
 
 
 def redact(text, values):
@@ -171,14 +188,18 @@ def redact(text, values):
     if isinstance(values, dict):
         values = [value for name, value in values.items() if name not in keyed_values]
     values = diagnostic_text_values(values)
-    text = redact_ansi_c_words(text, values)
     forms = {form for value in values for form in diagnostic_value_forms(value)}
-    for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, "<redacted>")
-    for name, value in keyed_values.items():
-        if name in text:
-            text = _redact_keyed_value(text, name, value)
-    return text
+    quote_json_scalars = '"' not in forms
+    redactions = [
+        edit
+        for name, value in keyed_values.items()
+        if name in text
+        for edit in _keyed_redactions(text, name, value, quote_json_scalars=quote_json_scalars)
+    ]
+    # Match both classes against the original text so neither can hide the other's match.
+    redactions.extend(_ansi_c_redactions(text, values))
+    redactions.extend(_literal_redactions(text, forms))
+    return _apply_redactions(text, redactions)
 
 
 def is_native_result(path: Path) -> bool:
