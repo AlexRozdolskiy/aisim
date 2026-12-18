@@ -100,22 +100,26 @@ def sample_capacity_version(sample: dict[str, Any], role: str, version: str, pee
     if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
-        from .state_snapshot import state_snapshot_reference
+        from .state_snapshot import saved_snapshot_config, state_snapshot_reference
 
         other = "decode" if role == "prefill" else "prefill"
         peer_timing = sample.get(f"{other}_timing_model")
         if peer_timing is not None:
-            # Direct SDK timing carries the snapshot outside the resolved
-            # estimator map used by ordinary recommendation roles.
-            peer_config = (
-                peer_timing.get("config")
-                if isinstance(peer_timing, dict)
+            if not (
+                isinstance(peer_timing, dict)
                 and peer_timing.get("type") == "external"
                 and peer_timing.get("provider") == "aic"
-                else None
-            )
+            ):
+                return version
+            # Prefer the active snapshot's resolved release. A serialized
+            # sample can omit the estimator or carry a stale peer instead.
+            authored = peer_timing.get("config")
+            if state_snapshot_reference(authored) != state_snapshot_reference(peer_config):
+                peer_config = authored
         if peer_config and state_snapshot_reference(peer_config) is not None:
             saved = peer_config.get("backend_version")
+            if saved is None:
+                saved = saved_snapshot_config(peer_config.get("estimator_config")).get("backend_version")
             if saved in ("current", "previous", "next"):
                 # Candidate resolution already checked this deployment release
                 # against the snapshot's requested policy. Its config retains

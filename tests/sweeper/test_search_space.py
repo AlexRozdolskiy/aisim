@@ -1694,7 +1694,7 @@ def dp1_only_builder(monkeypatch):
     return cause
 
 
-@pytest.mark.parametrize("pins", ["automatic", "explicit", "all_refused"])
+@pytest.mark.parametrize("pins", ["automatic", "explicit", "all_refused", "different_alias"])
 def test_selected_release_capacity_keeps_automatic_shape_group(monkeypatch, tmp_path, dp1_only_builder, pins):
     from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
     from aisim.sweeper.replay import ForwardPassEstimatorSpec
@@ -1704,7 +1704,19 @@ def test_selected_release_capacity_keeps_automatic_shape_group(monkeypatch, tmp_
     root = tmp_path / "systems"
     root.mkdir()
     shutil.copy(PACKAGED_SYSTEMS_DIR / "gb300.yaml", root)
-    (root / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
+    current = "0.5.25" if pins == "different_alias" else "0.5.23"
+    (root / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: {current}}}}}\n")
+
+    from aisim.sweeper import kv_estimate
+
+    sized = []
+    estimate = kv_estimate.estimate_kv_cache
+
+    def record(*args, **kwargs):
+        sized.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_cache", record)
 
     def resolve(self, request, role, **kwargs):
         config = request.to_dict(resolve_systems_paths=False)
@@ -1772,11 +1784,15 @@ def test_selected_release_capacity_keeps_automatic_shape_group(monkeypatch, tmp_
         }
     )
     lowered = recommendation_to_sweeper(public)
-    if pins != "automatic":
+    if pins in ("explicit", "all_refused"):
         with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1"):
             enumerate_branches(lowered)
     else:
         (branch,) = enumerate_branches(lowered)
+        if pins == "different_alias":
+            # Final sizing must use the selected estimator's release, even if
+            # the companion hardware's own policy now names another version.
+            assert sized and sized[-1] == "0.5.23"
         assert branch.parallel_configs
         assert all(config.prefill.shape.dp == 1 for config in branch.parallel_configs)
 

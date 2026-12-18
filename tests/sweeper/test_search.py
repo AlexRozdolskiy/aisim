@@ -2217,3 +2217,45 @@ def test_min_gpus_applies_aiperf_constraints_only_when_strict(monkeypatch, stric
     else:
         assert [candidate.used_gpus for candidate in result.selected_candidates] == [1]
         assert not rejected
+
+
+@pytest.mark.parametrize("second_capacity", [128, 1024])
+def test_cached_score_rechecks_supplied_capacity(monkeypatch, second_capacity):
+    from aisim.sweeper.result import ReasonCategory
+
+    branch = _branch(_pc())
+    _stub(monkeypatch, branch)
+    monkeypatch.setattr(search_mod, "enumerate_branches", lambda *args, **kwargs: [branch])
+    config = _config(max_rounds=2, max_trials=2, candidates_per_round=1, max_eval_seconds=None)
+    config.search_space.context_length = 512
+    config.search_space.agg_gpu_memory_utilization = [0.8, 0.9]
+    make_selection = _selection
+    monkeypatch.setitem(
+        globals(),
+        "_selection",
+        lambda n: {**make_selection(n), "agg_gpu_memory_utilization": 0.8},
+    )
+    runner = _FakeRunner()
+    calls = []
+
+    def capacity(backend, role, shape):
+        assert role == "aggregated"
+        calls.append(shape)
+        return 1024 if not runner.calls else second_capacity
+
+    sampler = _FakeSampler(branch, "capacity")
+    result = Sweeper(
+        runner_factory=_FakeRunnerFactory(runner),
+        sampler_factory=lambda *args, **kwargs: sampler,
+        fixed_capacity_resolver=capacity,
+        show_progress=False,
+    ).run(config, top_n=None)
+    assert runner.calls == 1
+    assert len(sampler.scored) == 2
+    if second_capacity == 128:
+        assert sampler.scored[1][0] == "infeasible"
+        assert result.candidates[-1].reason_category == ReasonCategory.KV_CAPACITY
+    else:
+        assert sampler.scored[1] == sampler.scored[0]
+        assert result.counts.cache_hits == 1
+    assert len(calls) >= 2

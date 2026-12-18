@@ -51,6 +51,7 @@ class TestGEMMCacheStructure:
             stub_perf_db._hardware_identity,
             eligible,
             missing,
+            getattr(stub_perf_db, "_data_revision", ()),
         )
 
 

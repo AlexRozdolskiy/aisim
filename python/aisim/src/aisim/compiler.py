@@ -836,6 +836,8 @@ def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
     systems_paths = systems_paths or engine.systems_paths
     a_system, f_system = afd.a_system or engine.hardware, afd.f_system or engine.hardware
     a_paths, f_paths = map(list, pool_roots) if pool_roots else (systems_paths, systems_paths)
+    if pool_roots:
+        settings.setdefault("timing", {})["systems_paths"] = list(dict.fromkeys((*a_paths, *f_paths)))
     facts = resolve_model_hardware(engine.model, a_system, backend=engine.backend, systems_paths=a_paths)
     a_width = _afd_node_width(a_system, a_paths)
     f_width = a_width if a_system == f_system and a_paths == f_paths else _afd_node_width(f_system, f_paths)
@@ -944,10 +946,37 @@ def _roles_with_afd_deployment(engine, *, workload):
             return (timing.estimation_mode or engine.estimation_mode) not in {"fpm_regression", "fpm_learned"}
         return saved.get("backend_version") != UNKNOWN_IDENTITY
 
+    # A local operation pin supersedes even an explicit "default". Choose it
+    # before probing policies, reading hardware or assembling timing metadata.
+    from aisim_core.data.ensure import pin_from_environment
+
+    pin = pin_from_environment()
+    operation_pin = pin is not None and pin.categories == ("op-latency",)
+    afd_roots = {}
+    for role in roles:
+        worker = getattr(engine.workers, role)
+        if is_afd_worker(worker):
+            afd_roots[role] = resolve_systems_paths(
+                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths,
+                dataset_config={
+                    "model": engine.model,
+                    "system": worker.afd.a_system or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": engine.backend_version,
+                    **(
+                        {"enable_shared_layer": engine.enable_shared_layer}
+                        if engine.enable_shared_layer is not None
+                        else {}
+                    ),
+                },
+            )
+
     # Bind the entire selection, including the ordinary companion chosen
     # before the A/F probes. The pool resolver alone cannot detect that race.
     policy_roots = tuple(
-        resolve_systems_paths(
+        afd_roots[role]
+        if role in afd_roots
+        else resolve_systems_paths(
             (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
         )
         for role in roles
@@ -966,26 +995,8 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            roots = resolve_systems_paths(
-                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
-            )
-            effective_roots = resolve_systems_paths(
-                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths,
-                dataset_config={
-                    "model": engine.model,
-                    "system": worker.afd.a_system or engine.hardware,
-                    "backend": engine.backend,
-                    "backend_version": engine.backend_version,
-                    **(
-                        {"enable_shared_layer": engine.enable_shared_layer}
-                        if engine.enable_shared_layer is not None
-                        else {}
-                    ),
-                },
-            )
-            # Only an unpinned single root can bypass canonical pool selection.
-            # An operation-data pin owns the source even with one authored root.
-            if len(roots) <= 1 and effective_roots == roots:
+            roots = afd_roots[role]
+            if len(roots) <= 1 and not operation_pin:
                 # Even one implicit SDK root can change after compilation.
                 direct_roots[role] = roots
                 systems.update(
@@ -999,7 +1010,9 @@ def _roles_with_afd_deployment(engine, *, workload):
             width = afd.f_moe_ep_size
             if width is None:
                 width = afd.n_f_nodes * _afd_node_width(afd.f_system or engine.hardware, list(roots))
-            meta = _afd_timing(engine, worker.model_dump(mode="python", exclude_none=True))
+            settings = worker.model_dump(mode="python", exclude_none=True)
+            settings.setdefault("timing", {})["systems_paths"] = list(roots)
+            meta = _afd_timing(engine, settings)
             prepared_afd[role] = None
             pool_requests.extend(
                 afd_pool_requests(

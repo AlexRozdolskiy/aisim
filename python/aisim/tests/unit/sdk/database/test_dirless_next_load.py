@@ -1095,3 +1095,56 @@ def test_operation_revisions_live_only_as_long_as_their_views(systems_root):
     gc.collect()
     for cache in caches:
         assert {key for key in cache if key[0] == systems_root} == {current_key}
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_withdrawn_previous_data_retires_exact_lookup_state(systems_root, configured):
+    from aisim_core.sdk.common import DatabaseMode, GEMMQuantMode
+    from aisim_core.sdk.engine_table_view import fetch_table_view
+    from aisim_core.sdk.operations.gemm import GEMM
+
+    root = Path(systems_root)
+    (root / "query_versions.yaml").write_text("defaults: {vllm: {current: 1.0.0, previous: 0.9.0}}\n")
+    _write_gemm(root, _BETA, "0.9.0")
+
+    def lookup():
+        if configured:
+            return pdb.get_database_view(
+                _BETA,
+                "vllm",
+                "previous",
+                systems_paths=systems_root,
+                database_mode=DatabaseMode.SOL,
+                allow_missing_data=True,
+            )
+        view = pdb.get_database(
+            _BETA, "vllm", "previous", systems_paths=systems_root, shared_layer=False, allow_missing_data=True
+        )
+        view.set_default_database_mode(DatabaseMode.SOL)
+        return view
+
+    first = lookup()
+    assert GEMM.supported_quant_modes(first) == {GEMMQuantMode.bfloat16}
+    assert set(fetch_table_view(first, "_gemm_data")) == {GEMMQuantMode.bfloat16}
+    path = root / f"data/{_BETA}/gemm/vllm/0.9.0"
+    shutil.rmtree(path)
+
+    missing = lookup()
+    assert missing is not first
+    assert lookup() is missing
+    assert not GEMM.supported_quant_modes(missing)
+    assert fetch_table_view(missing, "_gemm_data") is None
+
+    _write_gemm(root, _BETA, "0.9.0")
+    table = path / "gemm_perf.parquet"
+    rows = pq.read_table(table).to_pylist()
+    for row in rows:
+        row["gemm_dtype"] = "fp8"
+    pq.write_table(pa.Table.from_pylist(rows), table)
+    restored = lookup()
+    assert restored is not missing
+    assert GEMM.supported_quant_modes(restored) == {GEMMQuantMode.fp8}
+    assert set(fetch_table_view(restored, "_gemm_data")) == {GEMMQuantMode.fp8}
+    assert GEMM.supported_quant_modes(first) == {GEMMQuantMode.bfloat16}
+    assert first.supported_quant_mode["gemm"] == ["bfloat16"]
+    assert not GEMM.supported_quant_modes(missing)

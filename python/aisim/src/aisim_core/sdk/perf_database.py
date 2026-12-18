@@ -2013,9 +2013,8 @@ def get_database(
             _version_dir_unusable_for_request(p, data_dir_abs, strict=effective_strict) for p in paths
         )
 
-        # A template owns its hardware definition and the presence of an
-        # exact source. Publication can replace estimate-only data without
-        # changing eligibility for directory-less next.
+        # Publication and withdrawal both change the underlying tables,
+        # independently of eligibility for directory-less next.
         has_exact = bool(paths) and not is_incomplete
         with _DATABASE_CACHE_LOCK:
             backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
@@ -2023,7 +2022,7 @@ def get_database(
             if cached is not None and (
                 getattr(cached, "system_spec", system_spec) != system_spec
                 or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
-                or (has_exact and getattr(cached, "_missing_exact_data", False))
+                or getattr(cached, "_missing_exact_data", False) != (not has_exact)
             ):
                 _retire_database_views(backend_cache.pop(version))
 
@@ -2046,6 +2045,9 @@ def get_database(
                         **extra_database_kwargs,
                     )
                     database.dirless_next_load = False
+                    # A withdrawn release can be republished at the same paths.
+                    # Preserve independent tables for holders of the old view.
+                    database._data_revision = tuple(_file_revision(p) for p in sorted(paths))
                     with _DATABASE_CACHE_LOCK:
                         databases_cache[cache_key][backend][version] = database
                     return database

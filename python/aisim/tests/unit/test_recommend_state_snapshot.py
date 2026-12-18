@@ -2036,11 +2036,10 @@ def test_mixed_afd_export_keeps_active_default(tmp_path, monkeypatch, source):
     assert replay.metrics["completed_requests"] == 8
     assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
     exported = candidate.prediction_config["engine"]
-    if source == "engine":
-        assert exported["systems_paths"] == [selected]
-    else:
-        assert exported["workers"]["decode"]["timing"]["systems_paths"] == [selected]
-        assert exported["systems_paths"] == ["default"]
+    # Only the AFD worker owns the selected root, including when it
+    # inherited the default token from the engine.
+    assert exported["workers"]["decode"]["timing"]["systems_paths"] == [selected]
+    assert exported["systems_paths"] == ["default"]
 
 
 def test_mixed_afd_compares_snapshot_release_with_decode_pools(tmp_path):
@@ -4714,7 +4713,9 @@ def test_sdk_frozen_roles_validate_alias_across_hardware(tmp_path, monkeypatch, 
     # standalone shortcut. Supply only default hardware-policy discovery.
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: root)
+    # Make the effective default policy visible to the slot-only lookup.
+    monkeypatch.setattr("aisim_core.data.default_systems.resolved_default_systems_path", lambda: root)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("unexpected default composition"))
     space = SearchSpace(
         model_name=_MODEL,
         hardware_sku=_SYSTEM,
@@ -7926,7 +7927,7 @@ def _aggregate_afd(raw):
 
 
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
-@pytest.mark.parametrize("paths", ["single", "multiple", "different_policy"])
+@pytest.mark.parametrize("paths", ["single", "multiple", "different_policy", "default"])
 def test_afd_dataset_selection_survives_export_and_pin_changes(
     tmp_path, synthetic_alias_data, monkeypatch, requested, paths
 ):
@@ -7970,6 +7971,11 @@ def test_afd_dataset_selection_survives_export_and_pin_changes(
     prediction = deepcopy(candidate.prediction_config)
     prediction["engine"]["backend_version"] = requested
     prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = worker["timing"]["systems_paths"]
+    if paths == "default":
+        # The complete local pin supplies the pools. The authored default
+        # would require a separate, unavailable dataset on this offline host.
+        prediction["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = ["default"]
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-default"))
     direct = _replay(prediction)
     assert direct.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
     assert direct.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
@@ -9868,3 +9874,179 @@ def test_predict_snapshot_retries_failed_file_metadata(tmp_path, synthetic_alias
         assert _replay(raw).metrics["completed_requests"] == 8
     with pytest.raises(ValueError, match=r"0\.34\.0.*0\.32\.0"):
         _replay(raw)
+
+
+@pytest.mark.parametrize("saved", ["0.32.0", "0.30.0"])
+def test_rootless_snapshot_policy_needs_no_measurements(tmp_path, synthetic_alias_data, monkeypatch, saved):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.state_snapshot import resolve_snapshot_version
+    from aisim_core.data.default_systems import resolved_default_systems_path
+    from aisim_core.sdk import perf_database
+
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    previous = perf_database.explicit_systems_paths()
+    perf_database.set_systems_paths(None)
+    try:
+        assert resolved_default_systems_path() is None
+
+        def check():
+            return resolve_snapshot_version("current", saved, system=_SYSTEM, backend="vllm", roots=None, role="agg")
+
+        if saved == "0.32.0":
+            assert check() == saved
+        else:
+            with pytest.raises(ValueError, match="0.30.0"):
+                check()
+        space = SmartSearchConfig(
+            search_space={
+                "model_name": _MODEL,
+                "hardware_sku": _SYSTEM,
+                "backend": ["vllm"],
+                "deployment_mode": ["agg"],
+                "gpu_budget": 1,
+            },
+            workload={"trace_path": "trace.json"},
+            sweep={"max_trials": 1},
+            goal={"target": "throughput"},
+        ).search_space
+        assert space.systems_paths is None or not space.systems_paths
+        resolver = ForwardPassEstimatorResolver(space)
+        sample = {"deployment_mode": "agg", "hardware_sku": _SYSTEM, "backend": "vllm"}
+        assert resolver.resolve_deployment_alias(sample, "current", roles=("agg",)) == "0.32.0"
+        assert resolved_default_systems_path() is None
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
+@pytest.mark.parametrize("policy_error", [False, True])
+def test_ordinary_fallback_respects_release_admission(tmp_path, synthetic_gemma_alias_data, monkeypatch, policy_error):
+    from types import SimpleNamespace
+
+    from aisim.sweeper import kv_estimate
+    from aisim.sweeper.parallel_enum import ParallelShape
+    from aisim.sweeper.search_space import _companion_capacity_check
+    from aisim_core.sdk.perf_database import InvalidVersionPolicyError, _CompanionRelease
+
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    aggregate = engine["workers"]["prefill"]
+    aggregate["kv_cache"]["capacity"] = {"memory_fraction": 0.03002}
+    aggregate["timing"] = {
+        "systems_paths": [str(hardware), ordinary],
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+    }
+    engine.update(
+        mode="aggregated",
+        workers={"aggregated": aggregate},
+        systems_paths=[ordinary],
+        backend_version="0.77.0" if not policy_error else "current",
+        context_length=512,
+    )
+    space = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw)).search_space
+    checked = []
+    estimate = kv_estimate.estimate_kv_tokens
+
+    def record(*args, **kwargs):
+        checked.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_tokens", record)
+    fits = _companion_capacity_check(space, "vllm", 512, ("agg",), None, mode="agg")
+    shape = SimpleNamespace(shape=ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1))
+    if policy_error:
+        for root in (hardware, Path(ordinary)):
+            (root / "query_versions.yaml").write_text("defaults: [")
+        with pytest.raises(InvalidVersionPolicyError):
+            fits(shape)
+    else:
+        assert fits(shape)
+        assert checked and all(v == "0.77.0" and not isinstance(v, _CompanionRelease) for v in checked)
+
+
+def _external_companion_config(tmp_path, roots, timing_version):
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    fitted = _planner(
+        "prefill",
+        kinds=("prefill",),
+        system=_SYSTEM,
+        backend_version="0.32.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        synthetic_observations=True,
+    )
+    timing = _snapshot_config(_moved(fitted, tmp_path, "prefill", include_perf_db=False))
+    timing["systems_paths"] = [_hardware_policy(tmp_path, "0.32.0")]
+    if timing_version == "omitted":
+        timing.pop("backend_version")
+    else:
+        timing["backend_version"] = timing_version
+    return _external_sdk_search(
+        timing,
+        systems_paths=[str(root) for root in roots],
+        backend_version="0.32.0",
+        decode_num_gpu_blocks=None,
+        workload={"isl": 128, "osl": 16, "request_count": 8, "kv_load_ratio": 0.001},
+    )
+
+
+@pytest.mark.parametrize("timing_version", ["omitted", None, "0.32.0"])
+def test_external_companion_capacity_restores_saved_release(tmp_path, synthetic_alias_data, timing_version):
+    from aisim.sweeper import build_backend_deployment
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+    from aisim.sweeper.search import Sweeper
+
+    root = synthetic_alias_data
+    (root / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.35.0, previous: 0.30.0}}\n")
+    config = _external_companion_config(tmp_path, [root], timing_version)
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.config["decode_kv_capacity_tokens"] > 0
+    # Rebuild with the original external timing and with or without live estimators.
+    saved = json.loads(json.dumps(candidate.config))
+    authored = saved["prefill_timing_model"]["config"]
+    if timing_version == "omitted":
+        authored.pop("backend_version", None)
+    else:
+        authored["backend_version"] = timing_version
+    measured = saved.pop("forward_pass_estimators")
+    estimators = {role: ForwardPassEstimatorSpec(**spec) for role, spec in measured.items()}
+    for live in (estimators, None):
+        deployment = build_backend_deployment(saved, backend_version="0.32.0", forward_pass_estimators=live)
+        assert deployment.decode_engine_args["num_gpu_blocks"] * _BLOCK == candidate.config["decode_kv_capacity_tokens"]
+
+
+def test_companion_kv_load_follows_newly_measured_root(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.kv_load import _per_rank_capacity_tokens
+    from aisim.sweeper.search import Sweeper
+
+    later = synthetic_alias_data
+    first = tmp_path / "first"
+    shutil.copytree(later, first, ignore=shutil.ignore_patterns("0.32.0"))
+    path = first / f"{_SYSTEM}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["gpu"]["mem_capacity"] //= 2
+    path.write_text(yaml.safe_dump(spec))
+    config = _external_companion_config(tmp_path, [first, later], "0.32.0")
+
+    def size():
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        return candidate.config["decode_kv_capacity_tokens"], candidate.config["concurrency"]
+
+    before = size()
+    for family in ("gemm", "attention"):
+        source = Path(f"data/{_SYSTEM}/{family}/vllm/0.32.0")
+        shutil.copytree(later / source, first / source)
+    warm = size()
+    _per_rank_capacity_tokens.cache_clear()
+    cold = size()
+    assert cold[0] < before[0] and cold[1] < before[1]
+    assert warm == cold

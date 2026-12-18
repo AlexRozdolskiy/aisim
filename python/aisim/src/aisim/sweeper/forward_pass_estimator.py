@@ -59,6 +59,21 @@ def resolve_systems_paths(
     return tuple(_resolve_forward_pass_systems_paths(tuple(configured or ()), require_directories=require_directories))
 
 
+def policy_systems_paths(configured: list[str] | None, alias: str) -> tuple[str, ...]:
+    """Read authored slots without fetching operation data for a rootless snapshot."""
+    if not configured and alias in ("current", "previous"):
+        from aisim_core.data.default_systems import resolved_default_systems_path
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+        roots = _resolve_forward_pass_systems_paths((), resolve_default=False)
+        # Default composition copies the packaged policy and hardware. Keep
+        # using the composed policy if it is already available in this process.
+        return tuple(roots) or (resolved_default_systems_path() or str(PACKAGED_SYSTEMS_DIR),)
+    # Explicit roots keep their precedence. Fleet-wide next needs measurements.
+    return resolve_systems_paths(configured)
+
+
 def request_systems_paths(configured: list[str] | None, *, require_directories: bool = True) -> tuple[str, ...]:
     """Request roots, preserving unset roots and an explicit ``default`` until dataset selection.
 
@@ -664,10 +679,11 @@ class ForwardPassEstimatorResolver:
             else:
                 # Read the requested policy, rather than a snapshot's packed roots.
                 controls = space.role_estimator_controls.get(role, {})
-                roots = resolve_systems_paths(
+                roots = policy_systems_paths(
                     space.systems_paths_for(role)
                     if sample.get(f"{role}_timing_model") is not None
-                    else controls.get("systems_paths", space.systems_paths)
+                    else controls.get("systems_paths", space.systems_paths),
+                    alias,
                 )
             slots = get_version_slots(
                 system, sample["backend"], list(roots), snapshot_backed=True, include_next=alias == "next"

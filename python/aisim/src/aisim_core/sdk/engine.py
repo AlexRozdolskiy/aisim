@@ -1208,6 +1208,7 @@ def build_database_probe_spec_json(
         "extra": {
             "hardware_identity": getattr(database, "_hardware_identity", ""),
             "missing_exact_data": str(bool(getattr(database, "_missing_exact_data", False))).lower(),
+            "data_revision": str(getattr(database, "_data_revision", ())),
         },
     }
     spec = {

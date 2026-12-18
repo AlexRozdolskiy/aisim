@@ -282,6 +282,7 @@ class OpShellKit:
             getattr(database, "_hardware_identity", None),
             bool(getattr(database, "dirless_next_load", False)),
             bool(getattr(database, "_missing_exact_data", False)),
+            getattr(database, "_data_revision", ()),
         )
         # Shallow database copies share this lease and retain their live tables.
         # A hardware refresh can collect obsolete revisions without invalidating

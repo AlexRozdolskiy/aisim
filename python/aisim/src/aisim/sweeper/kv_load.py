@@ -197,7 +197,13 @@ def _role_capacity_tokens(
 
         hardware = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
         revision = _hardware_revision(hardware, paths)
-        capacity = _per_rank_capacity_tokens if revision is not None else _per_rank_capacity_tokens.__wrapped__
+        # With multiple roots a new exact table can change the selected
+        # hardware even if neither the YAML nor the version policy changed.
+        capacity = (
+            _per_rank_capacity_tokens
+            if revision is not None and len(paths) <= 1
+            else _per_rank_capacity_tokens.__wrapped__
+        )
         per_rank_tokens = capacity(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),

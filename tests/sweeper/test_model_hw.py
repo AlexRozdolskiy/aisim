@@ -504,7 +504,9 @@ def test_pinned_roles_prepare_memory_only_for_authored_shapes(monkeypatch):
     assert seen == [p.shape for p in pinned]
 
 
-@pytest.mark.parametrize("capacity,lower,upper", [(308, 16, 64), (330, 16, 33), (1, 16, 64), (308, 64, 64)])
+@pytest.mark.parametrize(
+    "capacity,lower,upper", [(308, 16, 64), (330, 16, 33), (1, 16, 64), (0, 16, 64), (308, 64, 64)]
+)
 def test_automatic_page_range_matches_exhaustive_allocations(capacity, lower, upper):
     from aisim.sweeper.model_hw import _block_capacity
 

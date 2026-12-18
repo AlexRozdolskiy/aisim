@@ -857,6 +857,7 @@ def _companion_capacity_check(
             return None  # An indeterminate root cannot prove the shape infeasible.
 
     options_by_role = {}
+    peer_options = set()
     requested = space.requested_backend_version(backend)
     for role in ordinary:
         options_by_role[role] = set()
@@ -867,8 +868,12 @@ def _companion_capacity_check(
             # An unused root without this SKU cannot supply timing or capacity.
             if not (Path(root) / f"{hardware}.yaml").is_file():
                 continue
-            options_by_role[role].add((capacity_version(hardware, root, version), (root,)))
-    options = set().union(*options_by_role.values())
+            selected = capacity_version(hardware, root, version)
+            options_by_role[role].add((selected, (root,)))
+            # Only fixed/polynomial companions may size against the peer's
+            # resolved release. A bare literal has not passed slot admission.
+            admitted = selected if version in (None, "current", "previous", "next") else None
+            peer_options.add((_companion_capacity_version(selected, admitted), (root,)))
     best = _selected_capacity_space(space, {}, requested, backend=backend)
 
     @cache
@@ -888,7 +893,7 @@ def _companion_capacity_check(
         if blocks is not None:
             return blocks * _largest_block_size(space, role, backend) > minimum
         capacities = []
-        for version, roots in options_by_role[role] if role in ordinary else options:
+        for version, roots in options_by_role[role] if role in ordinary else peer_options:
             if version is None:
                 capacities.append(math.inf)
                 continue
@@ -898,7 +903,7 @@ def _companion_capacity_check(
                     model_name=space.model_name,
                     hardware_sku=space.hardware_sku_for(role),
                     backend=backend,
-                    backend_version=_companion_capacity_version(version, version),
+                    backend_version=version,
                     systems_paths=list(
                         roots if role in ordinary else resolve_systems_paths(space.systems_paths_for(role))
                     ),
@@ -907,6 +912,8 @@ def _companion_capacity_check(
                     memory_fraction=fraction,
                     **_engine_memory_kwargs(space, role),
                 )
+            except VersionPolicyError:
+                raise
             except IllegalParallelShape:
                 capacity = None  # This release definitively rejects the shape.
             except ValueError:

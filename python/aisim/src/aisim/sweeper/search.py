@@ -2059,7 +2059,9 @@ class Sweeper:
 
                         key = _suggestion_cache_key(suggestion, cache_context)
                         cached = replay_cache.get(key)
-                        if cached is not None:
+                        # A supplied capacity resolver can change between rounds.
+                        # Recheck feasibility before feeding a prior score back.
+                        if cached is not None and (cached[0] is None or self._fixed_capacity_resolver is None):
                             cached_metrics, cached_reason = cached
                             if cached_metrics is None:
                                 sampler.observe_infeasible(suggestion, cached_reason)
@@ -2114,6 +2116,14 @@ class Sweeper:
                             _cache_hits(len(duplicates))
                             continue
                         assert prepared is not None
+                        if key in replay_cache:
+                            cached_metrics, _ = replay_cache[key]
+                            assert cached_metrics is not None
+                            duplicates = duplicates_by_key.get(key, [])
+                            for repeated in (suggestion, *duplicates):
+                                sampler.observe(repeated, cached_metrics)
+                            _cache_hits(1 + len(duplicates))
+                            continue
                         todo.append((suggestion, prepared))
                         prepared_by_key[key] = prepared
 
