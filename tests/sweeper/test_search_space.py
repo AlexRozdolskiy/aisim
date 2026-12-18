@@ -1588,16 +1588,15 @@ def test_presets_skip_a_quantized_shard_for_its_backend_only(tiny_fp8_moe_model,
 @pytest.mark.parametrize("fpm_role", ["prefill", "decode"])
 @pytest.mark.parametrize("capacity_source", ["blocks", "resolver"])
 @pytest.mark.parametrize("systems_paths", [None, ["default"]])
+@pytest.mark.parametrize("estimation_mode", ["fpm_interpolation", "op_level"])
 def test_mixed_presets_select_the_catalog_as_without_presets(
-    monkeypatch, tmp_path, tiny_dense_model, pinned_role, fpm_role, capacity_source, systems_paths
+    monkeypatch, tmp_path, tiny_dense_model, pinned_role, fpm_role, capacity_source, systems_paths, estimation_mode
 ):
-    """The prefill role's timing selects the catalog of a shared-hardware P/D
-    search, whichever role carries the preset.
+    """Each role selects its source independently of which role carries a preset.
 
     The revision saved by ``aisim init`` is not cached; the release default is.
-    FPM-interpolation prefill timing or the literal ``default`` root reads the
-    release default. Otherwise the saved revision is required and nothing else
-    replaces it, although fixed pools need no measurement.
+    Fixed timing and FPM interpolation need no operation-data pin. Op-level
+    timing still requires the saved revision unless ``default`` is explicit.
     """
     from aisim_core.data import default_systems
     from aisim_core.data.config import InitConfig, save_config
@@ -1629,7 +1628,7 @@ def test_mixed_presets_select_the_catalog_as_without_presets(
     monkeypatch.setattr(default_systems, "_resolved", {})
     fixed_role = "decode" if fpm_role == "prefill" else "prefill"
     workers = {
-        fpm_role: {"timing": {"estimation_mode": "fpm_interpolation"}},
+        fpm_role: {"timing": {"estimation_mode": estimation_mode}},
         fixed_role: {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}},
     }
     for role, worker in workers.items():
@@ -1658,10 +1657,12 @@ def test_mixed_presets_select_the_catalog_as_without_presets(
     )
     lowered = recommendation_to_sweeper(public)
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
-    if fpm_role == "decode" and systems_paths is None:
+    if estimation_mode == "op_level" and systems_paths is None:
         with pytest.raises(MissingDataError, match="ai-dynamo/aisim-data"):
             enumerate_branches(lowered, **kwargs)
-        assert not composed
+        # The fixed peer may already have read its default hardware; the
+        # op-level worker still refuses the missing saved timing source.
+        assert set(composed) <= {default_systems.op_latency_pin()[1]}
         return
     (branch,) = enumerate_branches(lowered, **kwargs)
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)

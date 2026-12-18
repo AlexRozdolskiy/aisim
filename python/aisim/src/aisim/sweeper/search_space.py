@@ -486,19 +486,28 @@ def _engine_memory_kwargs(search_space, role="agg"):
     }
 
 
-def _estimator_root_kwargs(search_space, role, backend):
-    paths = search_space.hardware_paths_for(role)
-    from .forward_pass_estimator import resolve_systems_paths
+def _uses_worker_hardware(search_space, role):
     from .state_snapshot import state_snapshot_reference
 
     timing = getattr(search_space, f"{role}_timing_model") or {}
-    if (
-        timing.get("type") == "external"
-        and timing.get("provider") == "aic"
-        and state_snapshot_reference(timing.get("config")) is not None
-    ):
-        # Direct SDK snapshots carry their reference in timing, not role
-        # estimator controls. A dataset pin must not replace their hardware.
+    return (
+        search_space.state_snapshot_role(role) is not None
+        or timing.get("type") in ("fixed", "polynomial")
+        or (
+            timing.get("type") == "external"
+            and timing.get("provider") == "aic"
+            and state_snapshot_reference(timing.get("config")) is not None
+        )
+    )
+
+
+def _estimator_root_kwargs(search_space, role, backend):
+    paths = search_space.hardware_paths_for(role)
+    from .forward_pass_estimator import resolve_systems_paths
+
+    if _uses_worker_hardware(search_space, role):
+        # Memory-only workers and restored snapshots use their own hardware.
+        # Operation-data pins select timing sources, not these capacity roots.
         return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})
@@ -764,10 +773,8 @@ def _capacity_peer(space, role):
     if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         peer = "decode" if role == "prefill" else "prefill"
         peer_timing = getattr(space, f"{peer}_timing_model") or {}
-        if space.state_snapshot_role(peer) is not None or (
-            peer in space._external_snapshot_versions
-            and peer_timing.get("type") == "external"
-            and peer_timing.get("provider") == "aic"
+        if peer not in space.afd_roles and (
+            not peer_timing or (peer_timing.get("type") == "external" and peer_timing.get("provider") == "aic")
         ):
             return peer
     return None
@@ -1178,9 +1185,11 @@ def _heterogeneous_disagg_configs(
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
 
-    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.hardware_paths_for(
-        "prefill"
-    ) == search_space.hardware_paths_for("decode")
+    shared_roots = (
+        role_hardware["prefill"] == role_hardware["decode"]
+        and search_space.hardware_paths_for("prefill") == search_space.hardware_paths_for("decode")
+        and _uses_worker_hardware(search_space, "prefill") == _uses_worker_hardware(search_space, "decode")
+    )
 
     @cache
     def resolved_roots(role):
@@ -1331,7 +1340,7 @@ def _heterogeneous_disagg_configs(
 
             capacity_version = _companion_capacity_version(
                 capacity_version,
-                _saved_capacity_version(search_space, capacity_peer, backend),
+                _saved_capacity_version(search_space, capacity_peer, backend) or capacity_version,
             )
 
         blocks = getattr(search_space, f"{role}_num_gpu_blocks")

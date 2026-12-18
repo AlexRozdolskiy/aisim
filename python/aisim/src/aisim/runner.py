@@ -898,7 +898,11 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 model=timing["model"],
                 backend=deployment.backend,
                 version=deployment.backend_version,
-                topology=raw["afd"],
+                topology={
+                    **raw["afd"],
+                    "routing_location": worker["rank"]["afd"]["routing_location"],
+                    "f_moe_ep_size": worker["rank"]["afd"]["f_pool"]["f_moe_ep_size"],
+                },
                 hardware=deployment.performance_model_metadata[role].get("hardware"),
                 quant=timing["quant"],
                 estimator=timing["estimator"],

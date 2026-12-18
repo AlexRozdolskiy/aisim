@@ -48,6 +48,12 @@ sizing. Each ordinary timing estimator still checks its own version policy.
 Literal releases can size a checkpoint offline. FPM profile estimates require
 the profile's literal backend version.
 
+Fixed or polynomial timing sizes automatic KV pools from that worker's hardware
+roots, without substituting an operation-data pin. A release validated by an
+ordinary or frozen timing peer can size these pools even when the fixed worker
+has no timing tables for it. Recommendation rechecks automatic pools at each
+candidate's resolved release, including frozen estimators.
+
 When a fully windowed native cache stops growing with sequence length, a byte
 budget that holds the entire window gives capacity up to the checkpoint's
 declared context. This uses the same decoder-first context aliases as the

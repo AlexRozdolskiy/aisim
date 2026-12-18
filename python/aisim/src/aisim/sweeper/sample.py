@@ -95,7 +95,7 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
 
 
 def sample_capacity_version(sample: dict[str, Any], role: str, version: str, peer_config: dict[str, Any] | None) -> str:
-    """A fixed or polynomial peer shares a snapshot release only for memory."""
+    """A fixed or polynomial worker shares its validated peer release only for memory."""
     timing = sample.get(f"{role}_timing_model")
     if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
@@ -124,6 +124,11 @@ def sample_capacity_version(sample: dict[str, Any], role: str, version: str, pee
                 # Candidate resolution already checked this deployment release
                 # against the snapshot's requested policy. Its config retains
                 # the saved alias solely for restoration.
+                saved = version
+            return _companion_capacity_version(version, saved) or version
+        if peer_config:
+            saved = peer_config.get("backend_version")
+            if saved in ("current", "previous", "next"):
                 saved = version
             return _companion_capacity_version(version, saved) or version
     return version

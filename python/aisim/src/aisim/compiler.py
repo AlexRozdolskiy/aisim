@@ -928,6 +928,7 @@ def _roles_with_afd_deployment(engine, *, workload):
         ForwardPassEstimatorResolutionError,
         afd_pool_requests,
         alias_policy_revision,
+        policy_systems_paths,
         resolve_afd_selection,
         resolve_systems_paths,
     )
@@ -986,12 +987,22 @@ def _roles_with_afd_deployment(engine, *, workload):
 
     # Bind the entire selection, including the ordinary companion chosen
     # before the A/F probes. The pool resolver alone cannot detect that race.
+    def companion_policy_paths(worker):
+        paths = worker.timing.systems_paths or engine.systems_paths
+        if engine.backend_version is not None:
+            return policy_systems_paths(paths, engine.backend_version)
+        if worker.timing.type == "default":
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            controls = worker.timing.estimator_config
+            saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if saved:
+                version = saved.get("backend_version")
+                return policy_systems_paths(paths, version) if version in {"current", "previous", "next"} else ()
+        return resolve_systems_paths(paths)
+
     policy_roots = tuple(
-        afd_roots[role]
-        if role in afd_roots
-        else resolve_systems_paths(
-            (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths
-        )
+        afd_roots[role] if role in afd_roots else companion_policy_paths(worker)
         for role in roles
         if engine.backend_version in (None, "current", "previous", "next")
         for worker in (getattr(engine.workers, role),)
@@ -1003,6 +1014,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     snapshot_version = None
     companion_kind = "snapshot"
     prepared_afd = {}
+    companion_versions = {}
     direct_roots = {}
     pool_requests = []
     for role in roles:
@@ -1060,7 +1072,30 @@ def _roles_with_afd_deployment(engine, *, workload):
             ):
                 from aisim_core.sdk import RustForwardPassPerfModel
 
-                model = RustForwardPassPerfModel.best_available(_worker_timing_config(engine, worker, role))
+                from .sweeper.state_snapshot import is_frozen_forest, resolve_hardware_version_alias
+
+                config = _worker_timing_config(engine, worker, role)
+                if is_frozen_forest(config) and config["backend_version"] in {"current", "previous", "next"}:
+                    # A standalone forest can bind either the alias or its
+                    # literal release. Core validates the entire identity in
+                    # both cases; retain the spelling it actually accepts.
+                    literal = resolve_hardware_version_alias(
+                        config["backend_version"],
+                        system=worker.hardware or engine.hardware,
+                        backend=engine.backend,
+                        roots=worker.timing.systems_paths or engine.systems_paths,
+                        role=role,
+                    )
+                    try:
+                        model = RustForwardPassPerfModel.best_available({**config, "backend_version": literal})
+                    except ValueError as exc:
+                        if "learned artifact metadata.identity does not match resolved deployment identity" not in str(
+                            exc
+                        ):
+                            raise
+                        model = RustForwardPassPerfModel.best_available(config)
+                else:
+                    model = RustForwardPassPerfModel.best_available(config)
                 try:
                     diagnostics = model.diagnostics()
                 finally:
@@ -1068,7 +1103,8 @@ def _roles_with_afd_deployment(engine, *, workload):
                 if diagnostics["readiness"] != "ready":
                     raise ValueError(unready_estimator_message(diagnostics))
                 selected = diagnostics["provenance"]["config"]
-                if selected["backend_version"] != UNKNOWN_IDENTITY:
+                if selected["backend_version"] not in (None, UNKNOWN_IDENTITY):
+                    companion_versions[role] = selected["backend_version"]
                     snapshot_version = selected["backend_version"]
                     if snapshot_version in {"current", "previous", "next"}:
                         from .sweeper.state_snapshot import resolve_hardware_version_alias
@@ -1205,8 +1241,15 @@ def _roles_with_afd_deployment(engine, *, workload):
             _require_exclusive_context_parallelism(worker)
             prefix = "" if role == "aggregated" else f"{role}_"
             parallel.update(_parallel_mapping(worker, prefix=prefix))
-            metadata[role] = _worker_performance_model_metadata(engine, worker)
-            raw = _worker_engine_args(engine, worker, role, transfer_bytes_per_token=transfer_bytes)
+            timing_engine = (
+                engine.model_copy(update={"backend_version": companion_versions[role]})
+                if role in companion_versions
+                else engine
+            )
+            metadata[role] = _worker_performance_model_metadata(timing_engine, worker)
+            raw = _worker_engine_args(
+                timing_engine, worker, role, transfer_bytes_per_token=transfer_bytes, geometry_version=lambda: version
+            )
             counts[role] = worker.parallelism.replicas
         args["agg_engine_args" if role == "aggregated" else f"{role}_engine_args"] = raw
     return BackendDeploymentSpec(
@@ -1484,6 +1527,12 @@ def _worker_timing_config(
     # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
     dataset_pinned = pin_from_environment() is not None
     roots = timing.systems_paths or engine.systems_paths
+    if not roots and saved:
+        from .sweeper.state_snapshot import packed_systems_root
+
+        packed = packed_systems_root(estimator_config)
+        if packed is not None:
+            roots = [packed]
     explicit_default = any(path.strip().lower() == "default" for path in roots or ())
     fitted_companion = (
         has_afd(engine.workers)
@@ -1774,7 +1823,7 @@ def _worker_engine_args(
                                 roots=peer.timing.systems_paths or engine.systems_paths,
                                 role=peer_role,
                             )
-                        version = _companion_capacity_version(version, saved_version)
+                        version = _companion_capacity_version(version, saved_version or version)
                 payload["aic_backend_version"] = version
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
@@ -1971,7 +2020,7 @@ def _kv_geometry_controls(engine, worker) -> dict[str, str | None]:
 
 def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> str | None:
     """Validate a known snapshot release without requiring local operation tables."""
-    if engine.backend_version not in {None, "current", "previous", "next"} or worker.timing.type != "default":
+    if worker.timing.type != "default":
         return None
     from .sweeper.state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version, saved_snapshot_config
 

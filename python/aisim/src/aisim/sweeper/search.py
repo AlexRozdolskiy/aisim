@@ -799,11 +799,7 @@ def _materialize_one(
             and (
                 fixed_capacity_resolver is not None
                 # Even a single root can now select a different release or hardware.
-                or (
-                    role in forward_pass_estimators
-                    and forward_pass_estimators[role].performance_data_root
-                    and sample.get(f"{role}_num_gpu_blocks") is None
-                )
+                or (role in forward_pass_estimators and sample.get(f"{role}_num_gpu_blocks") is None)
                 or (
                     sample.get(f"{role}_num_gpu_blocks") is None
                     and (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
