@@ -979,15 +979,22 @@ impl ForwardPassPerfModelConfig {
         if let Some(location) = self.afd_routing_location {
             location.ensure_supported()?;
         }
-        if self.estimator_config.fpm_interpolation.collect_coverage
-            && (self.estimation_mode != EstimationMode::FpmInterpolation
-                || self.fallback_policy != ForwardPassFallbackPolicy::Deny
-                || self.estimator_config.fpm_interpolation.method
-                    != super::FpmInterpolationMethod::Direct)
-        {
-            return Err(invalid_config(
-                "collect_coverage requires estimation_mode='fpm_interpolation', method='direct', and fallback_policy='deny'",
-            ));
+        let interpolation = &self.estimator_config.fpm_interpolation;
+        let strict_direct = self.estimation_mode == EstimationMode::FpmInterpolation
+            && self.fallback_policy == ForwardPassFallbackPolicy::Deny
+            && interpolation.method == super::FpmInterpolationMethod::Direct;
+        for (option, enabled) in [
+            ("collect_coverage", interpolation.collect_coverage),
+            (
+                "batch_bracket_fallback",
+                interpolation.batch_bracket_fallback,
+            ),
+        ] {
+            if enabled && !strict_direct {
+                return Err(invalid_config(format!(
+                    "{option} requires estimation_mode='fpm_interpolation', method='direct', and fallback_policy='deny'"
+                )));
+            }
         }
         let unknown = self.unknown_identity_facts();
         if !unknown.is_empty() {
@@ -1883,8 +1890,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn coverage_controls_preserve_default_serialization_and_require_strict_direct() {
+    #[rstest::rstest]
+    #[case("collect_coverage")]
+    #[case("batch_bracket_fallback")]
+    fn direct_controls_preserve_default_serialization_and_reject_other_modes(#[case] option: &str) {
         let default = serde_json::to_value(EstimatorConfig::default()).unwrap();
         assert_eq!(
             default["fpm_interpolation"],
@@ -1892,7 +1901,7 @@ mod tests {
         );
         let cfg = config(serde_json::json!({
             "estimation_mode": "fpm_interpolation",
-            "estimator_config": {"fpm_interpolation": {"method": "direct", "collect_coverage": true}}
+            "estimator_config": {"fpm_interpolation": {"method": "direct", (option): true}}
         }));
         cfg.validate().unwrap();
         let reloaded: ForwardPassPerfModelConfig =
@@ -1905,13 +1914,7 @@ mod tests {
         ] {
             let mut invalid = cfg.clone();
             invalid.estimation_mode = mode;
-            assert!(
-                invalid
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("collect_coverage")
-            );
+            assert!(invalid.validate().unwrap_err().to_string().contains(option));
         }
         for method in [
             super::super::FpmInterpolationMethod::Auto,
@@ -1919,13 +1922,7 @@ mod tests {
         ] {
             let mut invalid = cfg.clone();
             invalid.estimator_config.fpm_interpolation.method = method;
-            assert!(
-                invalid
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("collect_coverage")
-            );
+            assert!(invalid.validate().unwrap_err().to_string().contains(option));
         }
         for fallback in [
             ForwardPassFallbackPolicy::Allow,
@@ -1933,13 +1930,7 @@ mod tests {
         ] {
             let mut invalid = cfg.clone();
             invalid.fallback_policy = fallback;
-            assert!(
-                invalid
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("collect_coverage")
-            );
+            assert!(invalid.validate().unwrap_err().to_string().contains(option));
         }
     }
 

@@ -25,19 +25,25 @@ pub struct FpmQueryCoverageCounts {
     pub measured: u64,
     pub interpolated: u64,
     pub unsupported: u64,
-    /// Of the interpolated lookups, the prefill lookups that blend two
-    /// measured batch counts (`batch_bracket_interpolation`). Human-readable
-    /// output omits it while zero, so that a snapshot without a bracket keeps
-    /// its earlier shape. Binary output always writes it.
+    /// Prefill lookups that use `batch_bracket_interpolation`. Human-readable
+    /// output omits it while zero. Binary output always writes it.
     #[serde(default)]
     pub batch_bracket: u64,
+    /// Prefill lookups that use `batch_bracket_fallback`. Human-readable
+    /// output omits it while zero. Binary output always writes it.
+    #[serde(default)]
+    pub batch_bracket_fallback: u64,
 }
 
 impl Serialize for FpmQueryCoverageCounts {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let bracket = self.batch_bracket != 0 || !serializer.is_human_readable();
-        let mut counts =
-            serializer.serialize_struct("FpmQueryCoverageCounts", 3 + usize::from(bracket))?;
+        let binary = !serializer.is_human_readable();
+        let bracket = self.batch_bracket != 0 || binary;
+        let fallback = self.batch_bracket_fallback != 0 || binary;
+        let mut counts = serializer.serialize_struct(
+            "FpmQueryCoverageCounts",
+            3 + usize::from(bracket) + usize::from(fallback),
+        )?;
         counts.serialize_field("measured", &self.measured)?;
         counts.serialize_field("interpolated", &self.interpolated)?;
         counts.serialize_field("unsupported", &self.unsupported)?;
@@ -45,6 +51,11 @@ impl Serialize for FpmQueryCoverageCounts {
             counts.serialize_field("batch_bracket", &self.batch_bracket)?;
         } else {
             counts.skip_field("batch_bracket")?;
+        }
+        if fallback {
+            counts.serialize_field("batch_bracket_fallback", &self.batch_bracket_fallback)?;
+        } else {
+            counts.skip_field("batch_bracket_fallback")?;
         }
         counts.end()
     }
@@ -109,6 +120,8 @@ pub(crate) enum DirectFpmResolution {
     Interpolated,
     /// An interpolation across measured batch counts.
     BatchBracket,
+    /// An interpolation that needed the optional batch search.
+    BatchBracketFallback,
 }
 
 impl FpmQueryCoverageCounts {
@@ -119,6 +132,10 @@ impl FpmQueryCoverageCounts {
             Ok(DirectFpmResolution::BatchBracket) => {
                 self.interpolated += 1;
                 self.batch_bracket += 1;
+            }
+            Ok(DirectFpmResolution::BatchBracketFallback) => {
+                self.interpolated += 1;
+                self.batch_bracket_fallback += 1;
             }
             Err(_) => self.unsupported += 1,
         }

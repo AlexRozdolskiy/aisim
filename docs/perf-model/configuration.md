@@ -431,6 +431,10 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.batch_bracket_fallback`: `false` (default). Search farther
+  for two covering prefill batch sizes if the normal lookup fails. This needs
+  explicit `estimation_mode: fpm_interpolation`, `method: direct`, and
+  `fallback_policy: deny`. Normalized configurations omit this option when false.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;

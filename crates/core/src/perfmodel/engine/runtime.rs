@@ -30,6 +30,7 @@ use crate::fpm::FpmExecutionBinding;
 use crate::memo::Memo;
 use crate::operators::RuntimeContext;
 use crate::operators::base::PerformanceResult;
+use crate::operators::fpm_forward::FpmInterpolation;
 use crate::operators::{FpmForwardOp, FpmPhase, Op};
 use crate::perf_database::PerfDatabase;
 use crate::perfmodel::afd::plan::AfdExecutionPlan;
@@ -2242,6 +2243,31 @@ impl Engine {
     /// Shared perf database handle.
     pub fn database(&self) -> &Arc<PerfDatabase> {
         &self.db
+    }
+
+    /// Apply the canonical direct-prefill option after loading the spec.
+    pub(crate) fn enable_fpm_batch_bracket_fallback(&mut self) {
+        fn visit(op: &mut Op) {
+            match op {
+                Op::FpmForward(op)
+                    if op.phase == FpmPhase::Prefill
+                        && op.interpolation == FpmInterpolation::Direct =>
+                {
+                    op.batch_bracket_fallback = true;
+                }
+                Op::TokenScale(op) => visit(&mut op.op),
+                Op::Overlap(op) => op.group_a.iter_mut().chain(&mut op.group_b).for_each(visit),
+                Op::Fallback(op) => {
+                    visit(&mut op.primary);
+                    op.fallback.iter_mut().for_each(visit);
+                }
+                _ => {}
+            }
+        }
+        self.context_ops
+            .iter_mut()
+            .chain(&mut self.generation_ops)
+            .for_each(visit);
     }
 
     pub(crate) fn afd_plan(&self) -> Option<&AfdExecutionPlan> {
@@ -5179,6 +5205,7 @@ pub(crate) mod tests {
             sol_ops: vec![k31],
             original_fmha_quant_mode: None,
             dcp_size: None,
+            batch_bracket_fallback: false,
         };
         assert!(Engine::op_requires_explicit_state_cache(&Op::FpmForward(
             fpm.clone()
@@ -9449,6 +9476,7 @@ pub(crate) mod tests {
             Op::FpmForward(FpmForwardOp {
                 interpolation: Default::default(),
                 dcp_size: None,
+                batch_bracket_fallback: false,
                 name: format!("fpm_forward_{}", phase.as_str()),
                 phase,
                 model_path: "org/model-a".to_string(),
@@ -9522,6 +9550,7 @@ pub(crate) mod tests {
         let fpm_op = Op::FpmForward(FpmForwardOp {
             interpolation: Default::default(),
             dcp_size: None,
+            batch_bracket_fallback: false,
             name: "fpm_forward_prefill".into(),
             phase: FpmPhase::Prefill,
             model_path: "org/model-a".into(),
@@ -10011,6 +10040,7 @@ pub(crate) mod tests {
             Op::FpmForward(FpmForwardOp {
                 interpolation: Default::default(),
                 dcp_size: None,
+                batch_bracket_fallback: false,
                 name: format!("fpm_forward_{}", phase.as_str()),
                 phase,
                 model_path: "org/model-a".to_string(),
@@ -10827,6 +10857,7 @@ pub(crate) mod tests {
             vec![Op::FpmForward(FpmForwardOp {
                 interpolation: Default::default(),
                 dcp_size: None,
+                batch_bracket_fallback: false,
                 name: "fpm_forward_prefill".into(),
                 phase: FpmPhase::Prefill,
                 model_path: "org/model-a".into(),
@@ -11148,6 +11179,7 @@ pub(crate) mod tests {
         let mut op = FpmForwardOp {
             interpolation: Default::default(),
             dcp_size: None,
+            batch_bracket_fallback: false,
             name: "fpm_forward_decode".into(),
             phase: FpmPhase::Decode,
             model_path: "org/model-a".into(),
@@ -11196,6 +11228,7 @@ pub(crate) mod tests {
             Op::FpmForward(FpmForwardOp {
                 interpolation: Default::default(),
                 dcp_size: None,
+                batch_bracket_fallback: false,
                 name: format!("fpm_forward_{}", phase.as_str()),
                 phase,
                 model_path: "org/model-a".to_string(),

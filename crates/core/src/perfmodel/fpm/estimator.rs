@@ -586,6 +586,10 @@ pub struct FpmInterpolationConfig {
     /// Requires explicit direct FPM with fallback denied.
     #[serde(skip_serializing_if = "is_false")]
     pub collect_coverage: bool,
+    /// Let direct prefill look for a measured batch bracket when the original
+    /// lookup cannot cover its tokens and KV.
+    #[serde(skip_serializing_if = "is_false")]
+    pub batch_bracket_fallback: bool,
     /// Match null profile identities only for these unspecified quant modes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unrecorded_quant_modes: Vec<UnrecordedFpmQuantMode>,

@@ -117,7 +117,7 @@ def batching_systems(evidence_systems):
 
 
 @pytest.fixture
-def bracket_systems(evidence_systems):
+def bracket_systems(evidence_systems, request):
     path = Path(evidence_systems) / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
     rows = pq.read_table(path).to_pylist()
     # Batch 4 repeats the batch-1 prefill grid 20 ms higher. Batch 2 has no
@@ -127,6 +127,16 @@ def bracket_systems(evidence_systems):
         for row in list(rows)
         if row["workload_kind"] == "prefill" and row["batch_size"] == 1 and row["total_prefill_tokens"] >= 4
     )
+    if getattr(request, "param", None) == "incomplete_batch_2":
+        # Batch 2 has one measured point above the replay's 8 new tokens.
+        rows.extend(
+            {**row, "batch_size": 2}
+            for row in list(rows)
+            if row["workload_kind"] == "prefill"
+            and row["batch_size"] == 1
+            and row["total_prefill_tokens"] == 12
+            and row["total_kv_read_tokens"] == 0
+        )
     # Replay caps capacity at the largest collected decode KV: a batch-1 row
     # at 8192 tokens admits two requests at once.
     rows.extend(
@@ -790,7 +800,15 @@ def test_prefill_batch_without_rows_brackets_measured_batches(profile, bracket_s
         model.estimate_forward_pass_time_ms(short)
 
 
-def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_systems, tmp_path):
+@pytest.mark.parametrize(
+    "bracket_systems, counter, resolution",
+    [
+        ("missing_batch_2", "batch_bracket", "batch_bracket_interpolation"),
+        ("incomplete_batch_2", "batch_bracket_fallback", "batch_bracket_fallback"),
+    ],
+    indirect=["bracket_systems"],
+)
+def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_systems, counter, resolution, tmp_path):
     import jsonschema
 
     from aisim.output import write_fpm_coverage
@@ -800,11 +818,16 @@ def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_syst
     # Two lanes start together, so both requests prefill in one pass.
     raw["traffic"]["load"]["concurrency"] = 2
     raw["traffic"]["stop"]["requests"] = 2
-    raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
+    interpolation = raw["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["fpm_interpolation"]
+    interpolation["collect_coverage"] = True
+    if counter == "batch_bracket_fallback":
+        interpolation["batch_bracket_fallback"] = True
+    config = CorePredictionConfig.model_validate(raw)
+    config = CorePredictionConfig.model_validate_json(config.model_dump_json())
     runner = EngineReplayRunnerFactory().create(0)
     try:
         report = runner.run(
-            prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)),
+            prediction_to_replay_spec(config),
             output_requirements=ReplayOutputRequirements(capture_performance_diagnostics=True),
         )
     finally:
@@ -813,10 +836,13 @@ def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_syst
     coverage = native["fpm_query_coverage"]
     # Both requests prefill together as batch 2, between measured batches 1 and 4.
     (role,) = coverage["roles"]
-    assert role["coverage"]["prefill"]["batch_bracket"] == 1
+    assert role["coverage"]["prefill"][counter] == 1
     queries = coverage["queries"]
-    assert queries["batch_bracket"] == 1
-    assert queries["batch_bracket"] <= queries["interpolated"]
+    assert queries[counter] == 1
+    assert queries[counter] <= queries["interpolated"]
+    other_counter = "batch_bracket" if counter == "batch_bracket_fallback" else "batch_bracket_fallback"
+    assert other_counter not in role["coverage"]["prefill"]
+    assert other_counter not in queries
     assert queries["measured"] + queries["interpolated"] == sum(
         role["coverage"]["queries"]["measured"] + role["coverage"]["queries"]["interpolated"]
         for role in coverage["roles"]
@@ -831,7 +857,7 @@ def test_replay_exports_batch_bracket_coverage_and_details(profile, bracket_syst
     )
     jsonschema.validate(details, schema)
     assert any(
-        query["resolution"] == "batch_bracket_interpolation"
+        query["resolution"] == resolution
         for phase in details["sections"]["source"]["phases"]
         for operation in phase["operations"]
         for record in operation.get("fpm_estimates", [])

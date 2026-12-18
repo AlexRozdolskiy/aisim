@@ -226,6 +226,7 @@ pub(super) fn direct_coverage_model(dir: &std::path::Path) -> ForwardPassPerfMod
             phase,
             model_path: "org/model-a".into(),
             dcp_size: None,
+            batch_bracket_fallback: false,
             match_identity: default_identity(4),
             original_fmha_quant_mode: None,
             weight_bytes: 0.0,

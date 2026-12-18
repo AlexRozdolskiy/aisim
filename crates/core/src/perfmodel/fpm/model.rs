@@ -1027,7 +1027,14 @@ impl ForwardPassPerfModel {
                     op_level_without_library.as_ref().unwrap_or(&candidate),
                     registration.as_ref().map(|r| r.source.as_str()),
                 ) {
-                    Ok((engine, root, fingerprint)) => {
+                    Ok((mut engine, root, fingerprint)) => {
+                        if candidate
+                            .estimator_config
+                            .fpm_interpolation
+                            .batch_bracket_fallback
+                        {
+                            engine.enable_fpm_batch_bracket_fallback();
+                        }
                         candidate.backend_version = Some(engine.database().version.clone());
                         candidate.database_mode = engine.database().database_mode;
                         candidate.transfer_policy =

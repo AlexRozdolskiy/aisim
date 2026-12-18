@@ -401,9 +401,17 @@ w = (b - b_lo) / (b_hi - b_lo)
 latency(b) = (1 - w) * latency(b_lo) + w * latency(b_hi)
 ```
 
-Each supporting measurement keeps its own weight times `1 - w` or `w`, so power blends with the same weights. For example, batch 3 between measured batches 2 and 4 takes `w = 0.5`. If the two sides give 31 ms and 41 ms, the result is 36 ms. The query fails when the cell has no measured batch count on one side, when either side cannot cover the tokens and KV, or when the query has fewer total tokens than `b_hi`, because batch `b_hi` cannot hold fewer tokens than sequences. A batch count that has rows never uses the bracket, even when those rows cannot cover the query. Detailed evidence reports `batch_bracket_interpolation`.
+Each supporting measurement keeps its own weight times `1 - w` or `w`, so power blends with the same weights. For example, batch 3 between measured batches 2 and 4 takes `w = 0.5`. If the two sides give 31 ms and 41 ms, the result is 36 ms. The query fails when the cell has no measured batch count on one side, when either side cannot cover the tokens and KV, or when the query has fewer total tokens than `b_hi`, because batch `b_hi` cannot hold fewer tokens than sequences. By default, a batch count with rows uses the same-batch lookup and fails if its rows cannot cover the query. Detailed evidence reports `batch_bracket_interpolation`.
 
 The blend assumes that latency is linear in batch at fixed total tokens and KV between two measured batch counts. Replay has not validated this against measured intermediate batch counts. It adds query coverage, not accuracy evidence.
+
+With `estimator_config.fpm_interpolation.batch_bracket_fallback: true`, direct
+prefill can retry a failed lookup with a two-sided measured bracket. This
+includes a measured batch whose own rows do not cover the query. The fallback
+searches outward for the nearest batch on each side that covers the same token
+and KV totals. The upper batch must fit within the total token count.
+The fallback reports `batch_bracket_fallback` in query evidence and as a
+subtotal of interpolated lookups in replay coverage.
 
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
@@ -465,9 +473,10 @@ and `FpmQueryPurpose`.
 
 A snapshot has cumulative `queries`, `prefill`, `decode` and
 `mixed_decode_baseline` counts, each with `measured`, `interpolated` and
-`unsupported`. `batch_bracket`, present only when nonzero, counts the
-interpolated lookups that used a
-[prefill batch bracket](#direct-prefill-batch-bracket). Classification comes from
+`unsupported`. `batch_bracket` counts lookups that used a regular
+[prefill batch bracket](#direct-prefill-batch-bracket). `batch_bracket_fallback`
+counts lookups that needed the optional search. Each lookup adds to at most one
+of these subtotals, and JSON omits each subtotal when zero. Classification comes from
 the native lookup that supplied or rejected the timing, including mixed-pass
 decode-floor lookups. Counts describe
 `native_lookup_resolutions`; they are not request or replay-iteration counts,

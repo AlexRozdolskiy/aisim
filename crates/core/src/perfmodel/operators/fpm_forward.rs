@@ -122,6 +122,10 @@ pub struct FpmForwardOp {
     /// Recorded DCP selects the measured cell and gates unmodeled SOL transfer.
     #[serde(default)]
     pub dcp_size: Option<u32>,
+    /// Set from the canonical configuration after compiling the engine.
+    /// Kept outside the EngineSpec wire format.
+    #[serde(skip)]
+    pub batch_bracket_fallback: bool,
 }
 
 fn default_verify_width() -> u32 {
@@ -627,9 +631,16 @@ impl FpmForwardOp {
                 "batch_size must be a positive integer",
             ));
         }
-        let (latency, resolution, support) = match self.direct_prefill_same_batch(cell, coords)? {
-            Some(found) => found,
-            None => self.direct_prefill_batch_bracket(cell, coords)?,
+        let strict = match self.direct_prefill_same_batch(cell, coords) {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => self.direct_prefill_batch_bracket(cell, coords),
+            Err(error) => Err(error),
+        };
+        let (latency, resolution, support) = match strict {
+            Err(error @ AicError::FpmQueryUnsupported(_)) if self.batch_bracket_fallback => self
+                .direct_prefill_covering_batch_bracket(cell, coords)?
+                .ok_or(error)?,
+            result => result?,
         };
         self.direct_result(cell, coords, latency, resolution, support, false)
     }
@@ -726,8 +737,11 @@ impl FpmForwardOp {
             .map(|(&(row_batch, _), _)| row_batch);
         let hi = cell
             .direct_prefill
-            .range((batch_key, u32::MAX)..)
-            .find(|((row_batch, _), _)| *row_batch > batch_key)
+            .range((
+                std::ops::Bound::Excluded((batch_key, u32::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
             .map(|(&(row_batch, _), _)| row_batch);
         let (Some(lo), Some(hi)) = (lo, hi) else {
             return Err(self.direct_coverage_err(
@@ -745,10 +759,7 @@ impl FpmForwardOp {
                 ),
             ));
         }
-        let weight = direct_weight(lo, hi, batch);
-        let mut latency = 0.0;
-        let mut support = Vec::new();
-        for (side, side_weight) in [(lo, 1.0 - weight), (hi, weight)] {
+        let lookup = |side| {
             let side_err = |reason: String| {
                 self.direct_coverage_err(
                     cell,
@@ -756,21 +767,68 @@ impl FpmForwardOp {
                     &format!("batch bracket side batch_size={side} is unsupported: {reason}"),
                 )
             };
-            let (side_ms, _, side_support) = self
-                .direct_prefill_same_batch(cell, &[side as f64, tokens, kv])
+            self.direct_prefill_same_batch(cell, &[side as f64, tokens, kv])
                 .map_err(|err| side_err(err.to_string()))?
-                .ok_or_else(|| side_err("the batch has no rows".into()))?;
-            latency += side_ms * side_weight;
-            support.extend(side_support.into_iter().map(|mut point| {
-                point.weight *= side_weight;
-                point
-            }));
-        }
+                .ok_or_else(|| side_err("the batch has no rows".into()))
+        };
+        let (latency, support) =
+            blend_direct_prefill_batches(batch, (lo, lookup(lo)?), (hi, lookup(hi)?));
         Ok((
             latency,
             FpmQueryResolution::BatchBracketInterpolation,
             support,
         ))
+    }
+
+    /// Search outward by batch count, skipping batches with no matching
+    /// token and KV coverage. Check the upper side first because it must fit
+    /// within the token count. Each successful side is evaluated only once.
+    fn direct_prefill_covering_batch_bracket(
+        &self,
+        cell: &FpmForwardCell,
+        coords: &[f64],
+    ) -> Result<Option<DirectSupport>, AicError> {
+        let hi = self.direct_prefill_covering_batch(cell, coords, |cursor| {
+            cell.direct_prefill
+                .range((
+                    std::ops::Bound::Excluded((cursor, u32::MAX)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map(|(&(side, _), _)| side)
+        })?;
+        let Some(hi) = hi else { return Ok(None) };
+        let lo = self.direct_prefill_covering_batch(cell, coords, |cursor| {
+            cell.direct_prefill
+                .range(..(cursor, 0))
+                .next_back()
+                .map(|(&(side, _), _)| side)
+        })?;
+        Ok(lo.map(|lo| {
+            let (latency, support) = blend_direct_prefill_batches(coords[0], lo, hi);
+            (latency, FpmQueryResolution::BatchBracketFallback, support)
+        }))
+    }
+
+    fn direct_prefill_covering_batch(
+        &self,
+        cell: &FpmForwardCell,
+        coords: &[f64],
+        mut next_batch: impl FnMut(u32) -> Option<u32>,
+    ) -> Result<Option<(u32, DirectSupport)>, AicError> {
+        let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
+        let mut cursor = batch as u32;
+        while let Some(side) = next_batch(cursor) {
+            if f64::from(side) > tokens {
+                break;
+            }
+            match self.direct_prefill_same_batch(cell, &[f64::from(side), tokens, kv]) {
+                Ok(Some(found)) => return Ok(Some((side, found))),
+                Ok(None) | Err(AicError::FpmQueryUnsupported(_)) => cursor = side,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     fn direct_prefill_kv_first(
@@ -854,6 +912,7 @@ impl FpmForwardOp {
         let coverage_resolution = match resolution {
             FpmQueryResolution::ExactLookup => DirectFpmResolution::Measured,
             FpmQueryResolution::BatchBracketInterpolation => DirectFpmResolution::BatchBracket,
+            FpmQueryResolution::BatchBracketFallback => DirectFpmResolution::BatchBracketFallback,
             FpmQueryResolution::WithinCurveInterpolation
             | FpmQueryResolution::CrossKvInterpolation
             | FpmQueryResolution::CrossBatchInterpolation
@@ -1227,6 +1286,26 @@ fn direct_lerp((lo, lo_ms): (u32, f64), (hi, hi_ms): (u32, f64), coordinate: f64
 /// the weighted measurements that support it.
 type DirectSupport = (f64, FpmQueryResolution, Vec<FpmMeasurementSupport>);
 
+fn blend_direct_prefill_batches(
+    batch: f64,
+    (lo, lo_result): (u32, DirectSupport),
+    (hi, hi_result): (u32, DirectSupport),
+) -> (f64, Vec<FpmMeasurementSupport>) {
+    let weight = direct_weight(lo, hi, batch);
+    let mut latency = 0.0;
+    let mut support = Vec::new();
+    for ((side_ms, _, side_support), side_weight) in
+        [(lo_result, 1.0 - weight), (hi_result, weight)]
+    {
+        latency += side_ms * side_weight;
+        support.extend(side_support.into_iter().map(|mut point| {
+            point.weight *= side_weight;
+            point
+        }));
+    }
+    (latency, support)
+}
+
 /// Support weight of the upper point; the lower point's is `1.0 - weight`.
 fn direct_weight(lo: u32, hi: u32, coordinate: f64) -> f64 {
     (coordinate - lo as f64) / (hi as f64 - lo as f64)
@@ -1343,6 +1422,7 @@ mod tests {
     fn op(phase: FpmPhase) -> FpmForwardOp {
         FpmForwardOp {
             dcp_size: None,
+            batch_bracket_fallback: false,
             name: format!("fpm_forward_{}", phase.as_str()),
             phase,
             model_path: "org/model-a".to_string(),
@@ -3259,6 +3339,61 @@ mod tests {
     }
 
     #[test]
+    fn direct_prefill_fallback_skips_batches_without_query_coverage() {
+        let (_tmp, db) = db_for(
+            [
+                (1, 12, 12.0),
+                (2, 24, 25.0),
+                (4, 12, 42.0),
+                (6, 24, 62.0),
+                (8, 12, 72.0),
+            ]
+            .into_iter()
+            .map(|(batch_size, tokens, latency_ms)| RowSpec {
+                workload_kind: "prefill",
+                batch_size,
+                total_prefill_tokens: tokens,
+                total_kv_read_tokens: 0,
+                latency_ms,
+                ..RowSpec::default()
+            }),
+        );
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        for batch in [2.0, 3.0, 5.0] {
+            assert!(direct.query_totals(&db, &[batch, 12.0, 0.0]).is_err());
+        }
+
+        direct.batch_bracket_fallback = true;
+        for (batch, expected_ms, sides) in [
+            // At 12 tokens, batches 1 and 4 measure 12 and 42 ms.
+            (2.0, 22.0, [1.0, 4.0]),
+            (3.0, 32.0, [1.0, 4.0]),
+            // Batches 4 and 8 measure 42 and 72 ms.
+            (5.0, 49.5, [4.0, 8.0]),
+        ] {
+            let result = direct.query_totals(&db, &[batch, 12.0, 0.0]).unwrap();
+            close(result.latency_ms, expected_ms);
+            let query = &result.fpm_queries.as_ref().unwrap()[0];
+            assert_eq!(query.resolution, FpmQueryResolution::BatchBracketFallback);
+            let measured_batches: Vec<_> = query
+                .support
+                .iter()
+                .map(|leaf| leaf.coordinates.batch_size)
+                .collect();
+            assert_eq!(measured_batches, sides);
+        }
+        let measured = direct.query_totals(&db, &[2.0, 24.0, 0.0]).unwrap();
+        close(measured.latency_ms, 25.0);
+        assert_eq!(
+            measured.fpm_queries.as_ref().unwrap()[0].resolution,
+            FpmQueryResolution::ExactLookup
+        );
+        // Batch 1 has no measured neighbor below it.
+        assert!(direct.query_totals(&db, &[1.0, 24.0, 0.0]).is_err());
+    }
+
+    #[test]
     fn direct_prefill_brackets_an_unmeasured_batch_between_measured_batches() {
         // Batches 1, 2 and 4 at 100 to 300 tokens and KV 0 to 128, with
         // latency t / 10 + kv / 16 + 5 b ms and power 100 b W.
@@ -3347,13 +3482,18 @@ mod tests {
                 .unwrap()
                 .contains(r#""batch_bracket":1"#)
         );
-        // Binary output always writes the count, so it round-trips at zero.
+        // Binary output writes both counters, including zero values.
         for counts in [
             crate::fpm::coverage::FpmQueryCoverageCounts::default(),
             coverage.prefill.clone(),
+            crate::fpm::coverage::FpmQueryCoverageCounts {
+                interpolated: 1,
+                batch_bracket_fallback: 1,
+                ..Default::default()
+            },
         ] {
             let bytes = bincode::serialize(&counts).unwrap();
-            assert_eq!(bytes.len(), 4 * 8);
+            assert_eq!(bytes.len(), 5 * 8);
             let back: crate::fpm::coverage::FpmQueryCoverageCounts =
                 bincode::deserialize(&bytes).unwrap();
             assert_eq!(back, counts);

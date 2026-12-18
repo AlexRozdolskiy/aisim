@@ -1427,7 +1427,8 @@
             "cross_kv_interpolation",
             "cross_batch_interpolation",
             "kv_first_interpolation",
-            "batch_bracket_interpolation"
+            "batch_bracket_interpolation",
+            "batch_bracket_fallback"
           ]
         },
         "latency_ms": {

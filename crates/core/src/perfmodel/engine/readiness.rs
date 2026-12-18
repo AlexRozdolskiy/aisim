@@ -1017,6 +1017,7 @@ mod tests {
                 sol_ops: vec![],
                 original_fmha_quant_mode: None,
                 dcp_size: None,
+                batch_bracket_fallback: false,
             };
             let error = validate_fpm(&db, &op).unwrap_err();
             assert_eq!(matches!(error, AicError::InvalidEngineConfig(_)), rejected);
@@ -1244,6 +1245,7 @@ mod tests {
                     })],
                     original_fmha_quant_mode: None,
                     dcp_size: None,
+                    batch_bracket_fallback: false,
                 })
             };
             let mut decode = sparse.clone();
@@ -1513,6 +1515,7 @@ mod tests {
                 let op = |phase: FpmPhase| {
                     Op::FpmForward(FpmForwardOp {
                         dcp_size: None,
+                        batch_bracket_fallback: false,
                         name: format!("fpm_forward_{}", phase.as_str()),
                         phase,
                         model_path: "org/model-a".into(),
