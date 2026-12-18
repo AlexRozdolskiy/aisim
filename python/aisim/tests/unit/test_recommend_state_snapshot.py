@@ -9624,7 +9624,7 @@ def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_al
         systems_paths=[hardware],
         kv_transfer_bytes_per_token="auto",
         decode_enable_prefix_caching=True,
-        decode_kv_bytes_per_token=2048,
+        decode_kv_bytes_per_token=2048 if offload else "auto",
         decode_native_host_offload={"num_host_blocks": 4096} if offload else None,
     )
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(cfg)
@@ -9641,7 +9641,7 @@ def test_unknown_decode_auto_transfer_uses_prefill_policy(tmp_path, synthetic_al
         worker["kv_cache"].update(capacity={"type": "fixed", "blocks": 1024})
         if role == "decode":
             worker["timing"]["systems_paths"] = [other]
-            worker["kv_cache"].update(prefix_caching=True, bytes_per_token=2048)
+            worker["kv_cache"].update(prefix_caching=True, bytes_per_token=2048 if offload else "auto")
             if offload:
                 worker["kv_cache"]["host_offload"] = {"num_host_blocks": 4096}
     prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
@@ -9744,11 +9744,36 @@ def test_saved_afd_roots_skip_unused_default(tmp_path, synthetic_alias_data, mon
 def test_afd_export_keeps_companion_capacity_roots(tmp_path, synthetic_alias_data, monkeypatch):
     from aisim.capacity import materialize_aic_num_gpu_blocks
     from aisim.recommend import _run_recommendation
+    from tests.unit.data.test_op_publish import _build
 
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    workers = raw["engine"]["workers"]
+    workers["prefill"], workers["decode"] = workers["decode"], workers["prefill"]
+    fitted = _planner(
+        "decode",
+        kinds=("decode",),
+        model=raw["engine"]["model"],
+        system=_SYSTEM,
+        backend="sglang",
+        backend_version="0.5.23",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        kv_block_size=1,
+        synthetic_observations=True,
+    )
+    snapshot = _moved(fitted, tmp_path, "afd-decode", include_perf_db=False)
+    workers["decode"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
     raw["engine"]["systems_paths"] = ["default"]
-    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
-    raw["engine"]["workers"]["prefill"]["kv_cache"]["capacity"] = {"type": "default", "memory_fraction": 0.01}
+    raw["engine"]["workers"]["prefill"]["timing"].pop("systems_paths")
+    published = tmp_path / "afd-published"
+    shutil.copy(synthetic_alias_data / "perf_data_reuse_manifest.yaml", timing)
+    policy = timing / "query_versions.yaml"
+    policy.write_text(yaml.safe_dump({**yaml.safe_load(policy.read_text()), "schema_version": 1, "overrides": {}}))
+    _build(timing, published)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    shutil.copytree(timing / "data", hardware / "data")
+    raw["engine"]["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "default", "memory_fraction": 0.01}
     path = hardware / f"{_SYSTEM}.yaml"
     spec = yaml.safe_load(path.read_text())
     spec["gpu"]["mem_capacity"] //= 2
@@ -9756,12 +9781,12 @@ def test_afd_export_keeps_companion_capacity_roots(tmp_path, synthetic_alias_dat
     monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(hardware))
     monkeypatch.setattr("aisim_core.sdk.perf_database._default_systems_path", lambda: str(hardware))
     prediction = {"engine": deepcopy(raw["engine"]), "traffic": raw["traffic"]}
-    worker = prediction["engine"]["workers"]["prefill"]
+    worker = prediction["engine"]["workers"]["decode"]
     worker["parallelism"].pop("preset", None)
     worker["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
     direct = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
     for field in ("n_a_nodes", "n_f_nodes"):
-        del raw["engine"]["workers"]["decode"]["afd"][field]
+        del raw["engine"]["workers"]["prefill"]["afd"][field]
     # Exercise the recommendation worker in process so its test-local default
     # hardware root is the same one used by the direct Predict compilation.
     [candidate] = _run_recommendation(
@@ -9771,12 +9796,15 @@ def test_afd_export_keeps_companion_capacity_roots(tmp_path, synthetic_alias_dat
         show_progress=False,
     ).selected_candidates
     exported = candidate.prediction_config
-    assert exported["engine"]["workers"]["decode"]["timing"]["systems_paths"] == [str(timing)]
+    assert (
+        exported["engine"]["workers"]["prefill"]["timing"]["systems_paths"]
+        == candidate.config["afd_selected_systems_paths"]["prefill"]
+    )
     assert exported["engine"]["systems_paths"] == [str(hardware)]
     restored = prediction_to_replay_spec(CorePredictionConfig.model_validate(exported))
     assert (
-        restored.backend_deployment.prefill_engine_args["num_gpu_blocks"]
-        == materialize_aic_num_gpu_blocks(direct.backend_deployment.prefill_engine_args)["num_gpu_blocks"]
+        restored.backend_deployment.decode_engine_args["num_gpu_blocks"]
+        == materialize_aic_num_gpu_blocks(direct.backend_deployment.decode_engine_args)["num_gpu_blocks"]
     )
     replay = _replay(exported)
     assert replay.metrics["completed_requests"] == 8
