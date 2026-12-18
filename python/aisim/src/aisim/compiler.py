@@ -179,7 +179,10 @@ def _pin_estimator_version_aliases(
     snapshot_default: str | None = None,
 ) -> BackendDeploymentSpec:
     alias = deployment.backend_version in {"current", "previous", "next"}
-    if not alias and snapshot_default is None:
+    # An omitted version is serialized as an empty string. Pin the release
+    # selected for automatic geometry just as for an explicit alias.
+    sized_default = not deployment.backend_version and sized_version is not None
+    if not alias and snapshot_default is None and not sized_default:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -1806,8 +1809,8 @@ def _worker_engine_args(
     if worker.timing.type != "default":
         if capacity.type == "default" and cache.state_cache is None:
             # Fixed and polynomial timing have no estimator to pin this release.
-            if engine.backend_version is not None:
-                version = geometry_version() if geometry_version is not None else _kv_geometry_version(engine)
+            version = geometry_version() if geometry_version is not None else _kv_geometry_version(engine)
+            if version is not None:
                 if role in ("prefill", "decode") and worker.timing.type in ("fixed", "polynomial"):
                     from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
@@ -1827,7 +1830,7 @@ def _worker_engine_args(
                                 roots=peer.timing.systems_paths or engine.systems_paths,
                                 role=peer_role,
                             )
-                        if not saved and engine.backend_version not in {"current", "previous", "next"}:
+                        if not saved and engine.backend_version not in {None, "current", "previous", "next"}:
                             _check_timing_peer_release(engine, peer, peer_role, version)
                         version = _companion_capacity_version(version, saved_version or version)
                 payload["aic_backend_version"] = version
@@ -2082,7 +2085,18 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
     estimators still resolve it independently and conflicts are rejected.
     """
     requested = engine.backend_version
-    if requested not in {"current", "previous", "next"}:
+    if requested is None:
+        # Only an ordinary timing peer can supply the omitted release
+        # for a fixed or polynomial worker. Keep standalone defaults lazy.
+        if engine.mode != "disaggregated":
+            return None
+        workers = (engine.workers.prefill, engine.workers.decode)
+        if not (
+            any(worker.timing.type == "default" for worker in workers)
+            and any(worker.timing.type in ("fixed", "polynomial") for worker in workers)
+        ):
+            return None
+    elif requested not in {"current", "previous", "next"}:
         return requested
     versions = set()
     for role in ("aggregated", "prefill", "decode"):
@@ -2142,7 +2156,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
                 roots=worker.timing.systems_paths or engine.systems_paths,
                 role=ordinary_role,
             )
-        if selected != UNKNOWN_IDENTITY:
+        if selected not in (None, UNKNOWN_IDENTITY):
             versions.add(selected)
     if len(versions) > 1:
         raise ValueError(
@@ -2150,6 +2164,8 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         )
     if versions:
         return versions.pop()
+    if requested is None:
+        return None
     geometry_roles = dict(fitted)
     if not fitted and memory_only_peer:
         # Fixed timing has no release identity. Resolve only workers whose

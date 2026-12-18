@@ -1083,7 +1083,9 @@ def _candidate_prediction(
         for estimator in deployment.forward_pass_estimators.values()
         if is_frozen_forest(estimator.config) and estimator.backend_version in {"current", "previous", "next"}
     }
-    if forest_aliases:
+    # AFD pools must replay the scored literal. The companion restores
+    # its own artifact spelling after checking that concrete release.
+    if forest_aliases and not deployment.has_afd:
         if len(forest_aliases) != 1:
             raise ValueError("cannot export frozen forests with different backend-version aliases")
         # The artifact binds this spelling. Predict resolves and validates

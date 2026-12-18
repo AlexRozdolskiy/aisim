@@ -624,6 +624,15 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     """Ordinary timing selects the roots/release before either pool is sized."""
     requested = search_space.requested_backend_version(backend)
     roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    # An ordinary peer may select a pinned default even when the
+    # memory-only worker has no local operation tables.
+    if (
+        requested is None
+        and (peer := _capacity_peer(search_space, role)) is not None
+        and search_space.state_snapshot_role(peer) is None
+        and getattr(search_space, f"{peer}_timing_model") is None
+    ):
+        return getattr(search_space, f"{role}_num_gpu_blocks") is None
     if requested not in ("current", "previous", "next"):
         if not _has_external_data_timing(search_space, roles):
             return False

@@ -22,10 +22,8 @@ facts stay unknown in the role's estimator identity only. Its recorded
 from __future__ import annotations
 
 import copy
-import json
 import os
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter, ValidationError
@@ -111,31 +109,14 @@ def is_frozen_forest(config) -> bool:
     )
 
 
-@lru_cache(maxsize=64)
-def _frozen_artifact_version(path: str, artifact: bool, revision: tuple) -> str | None:
-    # Cache only the spelling for this file revision. Core remains responsible
-    # for validating the full identity, including topology and model controls.
-    with open(path, encoding="utf-8") as source:
-        payload = json.load(source)
-    metadata = payload.get("metadata") if artifact else payload
-    identity = metadata.get("identity") if isinstance(metadata, dict) else None
-    return identity.get("backend_version") if isinstance(identity, dict) else None
-
-
 def afd_companion_version(config: dict[str, Any], *, roots: list[str] | None, role: str) -> str | None:
     """Use the forest's exact spelling when its release agrees with the AFD request."""
     requested = config.get("backend_version")
     if not is_frozen_forest(config) or state_snapshot_reference(config) is not None:
         return requested
-    learned = config["estimator_config"]["fpm_learned"]
-    artifact = learned.get("artifact_path")
-    checkpoint = learned.get("checkpoint_path")
-    if not artifact and not checkpoint:
-        return requested
-    path = os.path.abspath(os.path.expanduser(artifact or os.path.join(checkpoint, "manifest.json")))
-    stat = os.stat(path)
-    revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    bound = _frozen_artifact_version(path, bool(artifact), revision)
+    from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+    bound = _frozen_bound_version(config)
     policy = dict(system=config["system"], backend=config["backend"], roots=roots, role=role)
     if isinstance(bound, str) and bound != UNKNOWN:
         if requested is not None:

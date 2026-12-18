@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
+from functools import lru_cache
 from importlib import resources as pkg_resources
 from pathlib import Path
 from typing import Any
@@ -1141,6 +1142,32 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
+@lru_cache(maxsize=64)
+def _frozen_artifact_version(path: str, artifact: bool, revision: tuple) -> str | None:
+    # Cache only the spelling for this file revision. Core remains responsible
+    # for validating the full identity, including topology and model controls.
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+    metadata = payload.get("metadata") if artifact else payload
+    identity = metadata.get("identity") if isinstance(metadata, dict) else None
+    return identity.get("backend_version") if isinstance(identity, dict) else None
+
+
+def _frozen_bound_version(config: Mapping[str, Any]) -> str | None:
+    """Read a frozen artifact's release spelling separately from the operation dataset."""
+    learned = (config.get("estimator_config") or {}).get("fpm_learned") or {}
+    if config.get("estimation_mode") != "fpm_learned" or learned.get("adaptation") != "frozen":
+        return None
+    artifact = learned.get("artifact_path")
+    checkpoint = learned.get("checkpoint_path")
+    if not artifact and not checkpoint:
+        return None
+    path = os.path.abspath(os.path.expanduser(artifact or os.path.join(checkpoint, "manifest.json")))
+    stat = os.stat(path)
+    revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _frozen_artifact_version(path, bool(artifact), revision)
+
+
 def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None):
     """Resolve and load pinned dataset inputs; ``None`` (a no-op) when no pin is configured."""
     from aisim_core.data.ensure import ensure_data, ensuring, pin_from_environment
@@ -1161,7 +1188,31 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
         # carry the FPM tables of these modes and of the FPM candidates of ``auto``. The saved source is a default
         # for runs that name no roots; only a source the caller or environment names overrides them.
         return None
-    return ensure_data(payload, pin)
+    ensured = ensure_data(payload, pin)
+    requested = payload.get("backend_version")
+    if (
+        requested in ("current", "previous", "next")
+        and ensured.config.get("backend_version") != requested
+        and _frozen_bound_version(payload) == requested
+    ):
+        # Select the dataset by release, but let Core validate the exact
+        # spelling bound into this artifact. Never mask a policy conflict.
+        from aisim_core.data.ensure import DataConflictError
+        from aisim_core.sdk.perf_database import get_version_slots
+
+        roots = payload.get("systems_paths") or payload.get("systems_path")
+        if roots:
+            slots = get_version_slots(
+                payload["system"], payload["backend"], roots, snapshot_backed=True, include_next=requested == "next"
+            )
+            selected = ensured.config["backend_version"]
+            if slots and requested in slots and slots[requested] != selected:
+                raise DataConflictError(
+                    f"frozen backend_version {requested!r} resolves to {slots[requested]!r}, "
+                    f"but the dataset selects {selected!r}"
+                )
+        ensured.config["backend_version"] = requested
+    return ensured
 
 
 def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> bool:

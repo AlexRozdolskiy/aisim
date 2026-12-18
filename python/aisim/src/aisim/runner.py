@@ -900,6 +900,8 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 version=deployment.backend_version,
                 topology={
                     **raw["afd"],
+                    "a_system": worker["rank"]["afd"]["a_pool"]["system"],
+                    "f_system": worker["rank"]["afd"]["f_pool"]["system"],
                     "routing_location": worker["rank"]["afd"]["routing_location"],
                     "f_moe_ep_size": worker["rank"]["afd"]["f_pool"]["f_moe_ep_size"],
                 },
@@ -921,11 +923,36 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
     if shared_versions and (raw.get("timing_model") or {}).get("type") in ("fixed", "polynomial"):
         versions = set(shared_versions.values()) - {None}
         if len(versions) == 1:
-            version = next(iter(versions))
+            from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+            from .capacity import _DEFAULT_AIC_SYSTEM
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            # Only the timing peer needs operation tables for the shared release.
+            # A different explicit alias still has to match on this worker's policy.
+            peer = next(iter(versions))
+            version = _companion_capacity_version(peer, peer)
             raw = dict(raw)
             for name in ("aic_backend_version", "backend_version"):
-                if raw.get(name) in {"current", "previous", "next"}:
-                    raw[name] = version
+                configured = raw.get(name)
+                if configured is None:
+                    continue
+                if configured != deployment.backend_version:
+                    if configured in ("current", "previous", "next"):
+                        roots = raw.get("systems_path")
+                        configured = resolve_hardware_version_alias(
+                            configured,
+                            system=raw.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                            backend=deployment.backend,
+                            roots=[roots] if isinstance(roots, str) else roots,
+                            role=role,
+                        )
+                    if configured != peer:
+                        raise ValueError(
+                            f"engine provider {role} backend version {configured!r} "
+                            f"conflicts with BackendDeploymentSpec backend_version={peer!r}"
+                        )
+                raw[name] = version
     return _materialize_engine_role(
         deployment.backend,
         version,
