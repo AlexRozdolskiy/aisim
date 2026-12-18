@@ -20,6 +20,13 @@ from .config import archive_generator_overrides, delivery_environment_value, res
 from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
+_KEYED_VALUE_MAX_LENGTH = 7
+_CREDENTIAL_NAME = re.compile(
+    r"^(?:PGPASSWORD|SSHPASS)$|(?:^|_)(?:CREDENTIALS?|PASSPHRASE|PASSWORD|PASSWD|SECRETS?)(?:_|$)"
+    r"|(?:^|_)(?:ACCESS_KEY|API_?KEY|AUTH|AUTH_KEY|PASS|PASSCODE|PAT|PRIVATE_KEY|TOKEN)$|_PWD$",
+    re.I,
+)
+_AUTH_SWITCH_NAME = re.compile(r"(?:^|_)(?:DISABLE|ENABLE|REQUIRE|SKIP|USE|VERIFY)_AUTH$", re.I)
 
 
 def private_values(overrides, *, verify=False, environment=None):
@@ -36,13 +43,16 @@ def private_values(overrides, *, verify=False, environment=None):
     }
 
 
-def _offline_flags(values):
+def _keyed_private_values(values):
+    """Match short and decimal values by variable name unless the name identifies a credential."""
     if not isinstance(values, dict):
         return {}
     return {
         name: value
         for name, value in values.items()
-        if name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
+        if value
+        and (len(value) <= _KEYED_VALUE_MAX_LENGTH or value.isdecimal())
+        and (not _CREDENTIAL_NAME.search(name) or _AUTH_SWITCH_NAME.search(name))
     }
 
 
@@ -115,25 +125,59 @@ def redact_ansi_c_words(text, values):
     return re.sub(r"\$'((?:\\.|[^'\\])*)('|\Z)", replace, text, flags=re.DOTALL)
 
 
+def _literal_alternatives(forms):
+    return "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+
+
+def _replace_keyed_value(match):
+    prefix, quote = match["prefix"], match["quote"]
+    if not quote and re.search(r'"\s*:\s*$', prefix):
+        # Use a JSON string when the original value was an unquoted scalar.
+        quote = '"'
+    return f"{prefix}{quote}<redacted>{quote}"
+
+
+def _redact_keyed_value(text, name, value):
+    # Shell assignments, environment maps and flat {name, value} log entries.
+    key = re.escape(name)
+    env_key = rf"""(?<!\w)["']?{key}["']?\s*[:=]\s*"""
+    name_field = rf"""(?<!\w)["']?name["']?\s*:\s*["']?{key}["']?(?!\w)"""
+    value_field = r"""(?<!\w)["']?value["']?\s*:\s*"""
+    field_separator = r"(?:\s*,\s*|[ \t]*\n[ \t]+)"
+    variants = diagnostic_text_values((value,))
+    forms = {form for variant in variants for form in diagnostic_value_forms(variant)}
+    ansi_c_forms = {form for variant in variants for form in _ansi_c_interiors(variant)}
+    forms.update(f"$'{form}'" for form in ansi_c_forms)
+    if value.lower() in {"true", "false"}:
+        forms.add(value.lower())
+    delimiter = r"[\s,;}\])|&<>]"
+    end = rf"""(?=$|{delimiter}|\\[nrt]|\\?["'](?=$|{delimiter}|\\[nrt]))"""
+    token = rf"""(?P<quote>\\?["']|)(?:{_literal_alternatives(forms)})(?P=quote){end}"""
+    text = re.sub(
+        rf"(?P<prefix>{env_key}|{name_field}{field_separator}{value_field}){token}", _replace_keyed_value, text
+    )
+    text = re.sub(rf"(?P<prefix>{value_field}){token}(?={field_separator}{name_field})", _replace_keyed_value, text)
+    # Bash xtrace can quote the entire assignment as one argument.
+    assignment = _literal_alternatives(forms | ansi_c_forms)
+    return re.sub(
+        rf"""(?<!\w)(?P<prefix>\$?(?P<quote>["']){key}=)(?:{assignment})(?P=quote){end}""",
+        r"\g<prefix><redacted>\g<quote>",
+        text,
+    )
+
+
 def redact(text, values):
-    flags = _offline_flags(values)
+    keyed_values = _keyed_private_values(values)
     if isinstance(values, dict):
-        values = [value for name, value in values.items() if name not in flags]
+        values = [value for name, value in values.items() if name not in keyed_values]
     values = diagnostic_text_values(values)
     text = redact_ansi_c_words(text, values)
-    forms = {form for value in values if value for form in diagnostic_value_forms(value)}
+    forms = {form for value in values for form in diagnostic_value_forms(value)}
     for form in sorted(forms, key=len, reverse=True):
         text = text.replace(form, "<redacted>")
-    for name, value in flags.items():
-        if name not in text:
-            continue
-        # Shell assignments, environment maps and flat {name, value} log entries.
-        env_key = rf"""(?<!\w)["']?{name}["']?\s*[:=]\s*"""
-        name_field = rf"""["']name["']\s*:\s*["']{name}["']"""
-        value_field = r"""["']value["']\s*:\s*"""
-        digit = rf"""(["']?){value}\2(?=$|[\s,;}}\])])"""
-        text = re.sub(rf"({env_key}|{name_field}\s*,\s*{value_field}){digit}", r"\1\2<redacted>\2", text)
-        text = re.sub(rf"({value_field}){digit}(?=\s*,\s*{name_field})", r"\1\2<redacted>\2", text)
+    for name, value in keyed_values.items():
+        if name in text:
+            text = _redact_keyed_value(text, name, value)
     return text
 
 
@@ -226,7 +270,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=N
     """Sanitize retained text after exact transport verification, before archival."""
     if not values:
         return
-    flags = _offline_flags(values)
+    keyed_values = _keyed_private_values(values)
     for name in ("raw", "logs"):
         root = Path(directory) / name
         if not root.exists():
@@ -273,8 +317,12 @@ def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=N
                                     raise ValueError("private diagnostic key")
                                 result = {key: scrub(item, (*location, key)) for key, item in value.items()}
                                 for key, item in value.items():
-                                    flag = value.get("name") if key == "value" else key
-                                    if isinstance(flag, str) and flag in flags and item == flags[flag]:
+                                    env_name = value.get("name", key) if key == "value" else key
+                                    expected = keyed_values.get(env_name) if isinstance(env_name, str) else None
+                                    if expected is not None and (
+                                        item == expected
+                                        or (type(item) in (bool, int, float) and str(item).lower() == expected.lower())
+                                    ):
                                         result[key] = "<redacted>"
                                 return result
                             return value
