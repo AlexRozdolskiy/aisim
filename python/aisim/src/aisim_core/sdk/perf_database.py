@@ -405,8 +405,6 @@ def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
             raise ValueError("expected defaults or overrides")
         for backends in (doc.get("defaults", {}), *doc.get("overrides", {}).values()):
             for backend, slots in backends.items():
-                if slots.get("current") is None:
-                    raise ValueError(f"expected a current slot for {backend}")
                 for name, version in slots.items():
                     if version is not None and version.strip() in {"", "current", "previous", "next"}:
                         raise ValueError(f"invalid {name} slot for {backend}")
@@ -468,8 +466,12 @@ def _version_slots(
         raise VersionPolicyError(f"version policy {policy[0]} changed repeatedly while reading")
     override_entry = (doc.get("overrides") or {}).get(system, {}).get(backend)
     entry = override_entry if override_entry is not None else (doc.get("defaults") or {}).get(backend)
-    if not entry or not entry.get("current"):
+    if entry is None:
         return None
+    # A null slot in another backend or hardware override is irrelevant.
+    # A present policy for this target must still gate literal versions.
+    if entry.get("current") is None:
+        raise InvalidVersionPolicyError(f"invalid version policy {policy[0]}: expected a current slot for {backend}")
     # Regular lookups require operation data. A snapshot supplies its own
     # timings, so the hardware YAML and version policy suffice.
     for systems_root in systems_paths:

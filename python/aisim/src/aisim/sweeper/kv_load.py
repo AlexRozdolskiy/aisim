@@ -122,8 +122,8 @@ def _hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[tuple[int
 def _cuda_graph_controls(sample: dict[str, Any], role: str) -> dict[str, int]:
     timing = sample.get(f"{role}_timing_model") or {}
     if timing.get("type") == "external" and timing.get("provider") == "aic":
-        config = timing.get("config") or {}
-        if "cuda_graph_reserved_bytes" in config:
+        config = timing.get("config")
+        if isinstance(config, dict) and "cuda_graph_reserved_bytes" in config:
             return {"cuda_graph_reserved_bytes": config["cuda_graph_reserved_bytes"]}
     return {}
 

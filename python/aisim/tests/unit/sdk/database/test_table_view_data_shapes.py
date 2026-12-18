@@ -669,3 +669,40 @@ def test_mamba2_view_exposes_decode_leaves():
     assert all(
         isinstance(batch, int) and leaf["latency"] > 0 for by_batch in decode for batch, leaf in by_batch.items()
     )
+
+
+def test_shared_tables_follow_nccl_version_with_live_handle(systems_root):
+    from aisim_core.sdk import engine
+
+    for version, latency in (("2.26.2", 0.3), ("2.27.0", 0.9)):
+        _write_parquet(
+            systems_root,
+            f"data/h100_sxm/comm/nccl/{version}/nccl_perf.parquet",
+            {
+                "nccl_dtype": ["half"],
+                "num_gpus": [8],
+                "message_size": [1048576],
+                "op_name": ["all_reduce"],
+                "latency": [latency],
+            },
+        )
+    _write_parquet(
+        systems_root,
+        "data/h100_sxm/gemm/trtllm/1.0.0/gemm_perf.parquet",
+        {"m": [16], "n": [64], "k": [64], "gemm_dtype": ["bfloat16"], "latency": [0.8]},
+    )
+
+    def observed(db):
+        return _fetch(db, "_nccl_data")[common.CommQuantMode.half]["all_reduce"][8][1048576]["latency"]
+
+    original = _build_db(systems_root)
+    # Keep the old native tables alive across the edit to force a warm lookup.
+    probe = engine._probe_handle_for(original, None)
+    assert observed(original) == pytest.approx(0.3)
+    path = systems_root / "h100_sxm.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["misc"]["nccl_version"] = "2.27.0"
+    path.write_text(yaml.safe_dump(spec))
+    refreshed = _build_db(systems_root)
+    assert engine._probe_handle_for(refreshed, None) is not probe
+    assert observed(refreshed) == pytest.approx(0.9)

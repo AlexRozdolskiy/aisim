@@ -137,6 +137,8 @@ def _unavailable_version_message(
         return f"no timing data for {backend} on {system}; backends with data on {system}: {backends}"
     try:
         perf_database.resolve_query_version(system, backend, version, systems_paths=systems_paths)
+    except perf_database.VersionPolicyError:
+        raise
     except ValueError:
         listed = ", ".join(f"{slot_version} ({slot})" for slot, slot_version in slots.items())
         return f"no timing data for {backend} {version} on {system}; available: {listed}"
@@ -152,6 +154,8 @@ def _version_label(system: str | None, backend: str | None, version: str | None,
         return (
             f"{version} ({perf_database.resolve_query_version(system, backend, version, systems_paths=systems_paths)})"
         )
+    except perf_database.VersionPolicyError:
+        raise
     except ValueError:
         return str(version)
 

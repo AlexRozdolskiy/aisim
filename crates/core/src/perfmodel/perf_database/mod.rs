@@ -56,14 +56,14 @@ const SHARED_LOAD_GENERATION_ATTEMPTS: usize = 3;
 /// paths degrade lossily instead of failing.
 /// Process-global (or test-private) memo behind [`PerfDatabase::load_resolved_shared`],
 /// keeping the systems root each entry was loaded from.
-type SharedTablesMemo = Mutex<HashMap<String, (PathBuf, Weak<PerfTables>)>>;
+type SharedTablesMemo = Mutex<HashMap<(String, blake3::Hash), (PathBuf, Weak<PerfTables>)>>;
 
 /// Digest of the staged-library marker, empty for a root without one. A managed
 /// staging can atomically replace a library at the same paths. Its verified
 /// marker identifies the generation (pair digests, system YAML and overlay
 /// targets). Hash only this small preparation record, never the potentially
-/// large parquet on every engine construction. Ordinary roots without a marker
-/// retain their existing immutable-root cache behavior. Only an absent marker
+/// large parquet on every engine construction. Hardware YAML is tracked
+/// separately, including on ordinary roots without a marker. Only an absent marker
 /// means "ordinary root"; any other read error fails the load rather than
 /// silently disabling generation tracking.
 pub(crate) fn staged_generation(systems_root: &Path) -> Result<String, AicError> {
@@ -455,6 +455,7 @@ impl PerfDatabase {
         tolerate_missing_data: bool,
     ) -> Result<Self, AicError> {
         Self::load_with_resolver(
+            SystemSpec::load(&systems_root.join(format!("{system}.yaml")))?,
             systems_root,
             system,
             backend,
@@ -478,14 +479,32 @@ impl PerfDatabase {
     ) -> Result<ResolveCtx, AicError> {
         let system_yaml = systems_root.join(format!("{system}.yaml"));
         let spec = SystemSpec::load(&system_yaml)?;
-        Ok(ResolveCtx {
+        Ok(Self::context_for_spec(
+            systems_root,
+            &spec,
+            backend,
+            version,
+            enable_shared_layer,
+            strict_provenance,
+        ))
+    }
+
+    fn context_for_spec(
+        systems_root: &Path,
+        spec: &SystemSpec,
+        backend: &str,
+        version: &str,
+        enable_shared_layer: bool,
+        strict_provenance: bool,
+    ) -> ResolveCtx {
+        ResolveCtx {
             systems_root: systems_root.to_path_buf(),
             system_data_root: systems_root.join(&spec.data_dir),
             backend: backend.to_string(),
             version: version.to_string(),
             enable_shared_layer,
             strict: strict_provenance,
-        })
+        }
     }
 
     /// Load with ENGINE-OWNED shared-layer source resolution (Collector V3
@@ -503,15 +522,17 @@ impl PerfDatabase {
         strict_provenance: bool,
         tolerate_missing_data: bool,
     ) -> Result<Self, AicError> {
-        let ctx = Self::resolve_ctx(
+        let spec = SystemSpec::load(&systems_root.join(format!("{system}.yaml")))?;
+        let ctx = Self::context_for_spec(
             systems_root,
-            system,
+            &spec,
             backend,
             version,
             enable_shared_layer,
             strict_provenance,
-        )?;
+        );
         Self::load_with_resolver(
+            spec,
             systems_root,
             system,
             backend,
@@ -522,7 +543,9 @@ impl PerfDatabase {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_with_resolver(
+        spec: SystemSpec,
         systems_root: &Path,
         system: &str,
         backend: &str,
@@ -531,8 +554,6 @@ impl PerfDatabase {
         tolerate_missing_data: bool,
         fpm_parquet_path: Option<&Path>,
     ) -> Result<Self, AicError> {
-        let system_yaml = systems_root.join(format!("{system}.yaml"));
-        let spec = SystemSpec::load(&system_yaml)?;
         let system_data_root = systems_root.join(&spec.data_dir);
         let data_root = system_data_root.join(backend).join(version);
         // Accept either layout: the legacy `<backend>/<version>` dir itself,
@@ -755,20 +776,22 @@ impl PerfDatabase {
             // empty tables under the plain identity key would let a later
             // STRICT load of the same identity silently succeed with empty
             // tables instead of raising the loud missing-directory error.
-            let ctx = Self::resolve_ctx(
+            let spec = SystemSpec::load(&systems_root.join(format!("{system}.yaml")))?;
+            let ctx = Self::context_for_spec(
                 systems_root,
-                system,
+                &spec,
                 backend,
                 version,
                 enable_shared_layer,
                 strict_provenance,
             );
             return Self::load_with_resolver(
+                spec,
                 systems_root,
                 system,
                 backend,
                 version,
-                Arc::new(SourceResolver::live(ctx?)),
+                Arc::new(SourceResolver::live(ctx)),
                 true,
                 fpm_parquet_path,
             );
@@ -781,14 +804,18 @@ impl PerfDatabase {
         // never memoizes mixed generations.
         for _ in 0..SHARED_LOAD_GENERATION_ATTEMPTS {
             let generation = staged_generation(systems_root)?;
-            let ctx = Self::resolve_ctx(
+            // Communication roots and hardware parameters can change without
+            // a staging marker. Bind the key, resolver and tables to one read.
+            let (spec, source) =
+                SystemSpec::load_with_source(&systems_root.join(format!("{system}.yaml")))?;
+            let ctx = Self::context_for_spec(
                 systems_root,
-                system,
+                &spec,
                 backend,
                 version,
                 enable_shared_layer,
                 strict_provenance,
-            )?;
+            );
             let resolver = Arc::new(SourceResolver::live(ctx));
             let key = shared_tables_key(
                 systems_root,
@@ -799,6 +826,7 @@ impl PerfDatabase {
                 fpm_parquet_path,
                 &generation,
             );
+            let key = (key, blake3::hash(source.as_bytes()));
             if let Some(tables) = memo
                 .lock()
                 .unwrap()
@@ -808,6 +836,7 @@ impl PerfDatabase {
                 return Ok(Self::from_tables(tables));
             }
             let db = Self::load_with_resolver(
+                spec,
                 systems_root,
                 system,
                 backend,

@@ -212,14 +212,20 @@ fn default_mem_bw_scaling() -> f64 {
 impl SystemSpec {
     /// Load a system YAML from disk.
     pub fn load(path: &Path) -> Result<Self, AicError> {
+        Self::load_with_source(path).map(|(spec, _)| spec)
+    }
+
+    /// Keep the exact bytes parsed for callers that cache hardware-dependent tables.
+    pub(crate) fn load_with_source(path: &Path) -> Result<(Self, String), AicError> {
         let text = fs::read_to_string(path).map_err(|source| AicError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_yaml::from_str(&text).map_err(|source| AicError::Yaml {
+        let spec = serde_yaml::from_str(&text).map_err(|source| AicError::Yaml {
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        Ok((spec, text))
     }
 
     /// Point-to-point bandwidth (bytes/s) for a given collective fan-out.

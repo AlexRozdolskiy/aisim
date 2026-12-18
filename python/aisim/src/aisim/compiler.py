@@ -1008,6 +1008,10 @@ def _roles_with_afd_deployment(engine, *, workload):
                     update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
                 )
                 engine = engine.model_copy(update={"workers": engine.workers.model_copy(update={role: worker})})
+                # A ready estimator saved without a version cannot constrain
+                # the pools. Its hardware need not have any operation tables.
+                if snapshot_version is None:
+                    continue
             if snapshot_version is None:
                 paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
                 systems.add((worker.hardware or engine.hardware, paths))

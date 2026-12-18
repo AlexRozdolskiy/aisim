@@ -5997,8 +5997,14 @@ def test_unavailable_split_keeps_capacity_roots_per_ordinary_role(tmp_path, synt
     if larger_decode:
         path = Path(ordinary) / f"{_SYSTEM}.yaml"
         spec = yaml.safe_load(path.read_text())
+        original_capacity = spec["gpu"]["mem_capacity"]
         spec["gpu"]["mem_capacity"] += 1 << 30
+        # The ordinary profile is linked to the composed systems directory.
+        if path.is_symlink():
+            path.unlink()
         path.write_text(yaml.safe_dump(spec))
+        default_spec = Path(default_systems_path()) / path.name
+        assert yaml.safe_load(default_spec.read_text())["gpu"]["mem_capacity"] == original_capacity
     raw["optimizer"].update(max_trials=1, seed=42)
     config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
     assert {branch.deployment_mode for branch in enumerate_branches(config)} == {"agg"}
@@ -7022,3 +7028,68 @@ def test_external_strict_interpolation_inherits_search_root(tmp_path, synthetic_
     version, latency = run([str(ambient)])
     assert version == "0.34.0"
     assert latency > explicit_result[1]
+
+
+@pytest.mark.parametrize("requested", ["current", "0.5.23"])
+@pytest.mark.parametrize("saved", ["unknown", "0.5.23"])
+def test_afd_fitted_companion_without_operation_data(tmp_path, synthetic_alias_data, requested, saved):
+    raw, hardware, _ = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version=saved)
+    (hardware / "query_versions.yaml").write_text("defaults: {sglang: {current: 0.5.23}}\n")
+    engine = raw["engine"]
+    engine["backend_version"] = requested
+    worker = engine["workers"]["prefill"]
+    worker["parallelism"].pop("preset")
+    worker["timing"].update(estimation_mode="fpm_regression", fallback_policy="deny")
+    prediction = CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]})
+    assert prediction_to_replay_spec(prediction).backend_deployment.backend_version == "0.5.23"
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("decode_version", ["0.35.0", "0.32.0"])
+def test_conflicting_external_releases_do_not_consume_branch_budget(
+    tmp_path, synthetic_gemma_alias_data, decode_version
+):
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    other = tmp_path / "second"
+    other.mkdir()
+    system = "h100_sxm"
+    spec = yaml.safe_load((Path(ordinary) / f"{_SYSTEM}.yaml").read_text())
+    spec["data_dir"] = f"data/{system}"
+    (other / f"{system}.yaml").write_text(yaml.safe_dump(spec))
+    for family in ("gemm", "attention"):
+        shutil.copytree(
+            Path(ordinary) / f"data/{_SYSTEM}/{family}/vllm/0.32.0",
+            other / f"data/{system}/{family}/vllm/{decode_version}",
+        )
+    (other / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: {decode_version}}}}}\n")
+    engine = raw["engine"]
+    engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[ordinary])
+    workers = engine["workers"]
+    workers["aggregated"] = deepcopy(workers["prefill"])
+    for role in ("prefill", "decode"):
+        workers[role]["timing"] = {}
+        workers[role]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    expected = {"agg", "disagg"} if decode_version == "0.32.0" else {"agg"}
+    raw["optimizer"].update(max_trials=len(expected), seed=42)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    fields = config.search_space.model_dump()
+    fields.update(backend_version=None, decode_hardware_sku=system)
+    for role, hw, path in (("prefill", _SYSTEM, ordinary), ("decode", system, str(other))):
+        fields["role_estimator_controls"].pop(role, None)
+        timing = _external_op_config([path], model=engine["model"], worker_type=role, system=hw)
+        timing.pop("backend_version")
+        fields[f"{role}_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+    config.search_space = SearchSpace.model_validate(fields)
+    sweeper = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    if decode_version == "0.32.0":
+        assert {branch.deployment_mode for branch in enumerate_branches(config)} == expected
+        result = sweeper.run(config)
+    else:
+        with pytest.warns(UserWarning, match="conflicting vllm releases.*0.32.0.*0.35.0"):
+            result = sweeper.run(config)
+        assert [c.config["deployment_mode"] for c in result.candidates] == ["agg"]
+    assert result.counts.feasible == len(expected)
+    assert all(c.metrics["completed_requests"] == 8 for c in result.candidates)

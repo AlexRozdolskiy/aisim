@@ -369,3 +369,19 @@ def test_next_resolves_to_current_when_nothing_newer_has_data(systems_root):
     assert pdb.resolve_query_version("h200_sxm", "sglang", "next", root) == "0.5.14"
     # Override baselines still expose no next.
     assert "next" not in pdb.get_version_slots("a100_sxm", "trtllm", root)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_unrelated_null_current_does_not_disable_other_backends(systems_root, override):
+    from pathlib import Path
+
+    from aisim_core.data.ensure import _validate_version_policy
+
+    doc = {"defaults": {"trtllm": {"current": "1.3.0rc20"}}}
+    entries = doc.setdefault("overrides", {}).setdefault("h200_sxm", {}) if override else doc["defaults"]
+    entries["sglang"] = {"current": None}
+    _validate_version_policy(doc)
+    (Path(systems_root) / "query_versions.yaml").write_text(yaml.safe_dump(doc))
+    assert pdb.resolve_query_version("h200_sxm", "trtllm", "current", systems_root) == "1.3.0rc20"
+    with pytest.raises(pdb.InvalidVersionPolicyError, match="expected a current slot for sglang"):
+        pdb.get_version_slots("h200_sxm", "sglang", systems_root, snapshot_backed=True)

@@ -932,6 +932,7 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
     unavailable_shapes = set()
     companion_fits = None
     illegal_shapes = set()
+    conflicts = set()
     for config in configs:
         shapes = (config.shape,) if mode == "agg" else (config.prefill.shape, config.decode.shape)
         if shapes in illegal_shapes:
@@ -949,7 +950,17 @@ def _filter_ordinary_peer_capacity(space, backend, max_seq_len, configs, fixed_c
                     "unknown"
                 }
                 if len(versions) > 1:
-                    raise ForwardPassEstimatorResolutionError("inconsistent backend versions across candidate roles")
+                    # Both releases are known. This shape cannot form a
+                    # deployment, even if each worker has enough memory.
+                    conflict = tuple(sorted(versions))
+                    if conflict not in conflicts:
+                        warnings.warn(
+                            f"smart-sweep: excluding {mode} shapes with conflicting {backend} releases {conflict}",
+                            stacklevel=2,
+                        )
+                        conflicts.add(conflict)
+                    illegal_shapes.add(shapes)
+                    continue
                 version = (
                     next(iter(versions))
                     if versions

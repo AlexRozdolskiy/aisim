@@ -368,3 +368,15 @@ def test_predict_reports_unusable_version_policy(tmp_path, capsys, contents):
     assert str(policy) in err
     assert ("cannot resolve version policy" if contents is None else "invalid version policy") in err
     assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("formatter", ["_unavailable_version_message", "_version_label"])
+def test_readiness_preserves_policy_change_during_resolution(vllm_slots, monkeypatch, formatter):
+    from aisim import estimator_readiness
+
+    def changed(*args, **kwargs):
+        raise perf_database.InvalidVersionPolicyError("invalid version policy after refresh")
+
+    monkeypatch.setattr(perf_database, "resolve_query_version", changed)
+    with pytest.raises(perf_database.InvalidVersionPolicyError, match="after refresh"):
+        getattr(estimator_readiness, formatter)("h200_sxm", "vllm", "current", [])
