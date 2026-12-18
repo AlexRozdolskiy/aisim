@@ -23,6 +23,7 @@ entry-point group.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import multiprocessing as mp
@@ -769,7 +770,8 @@ def _materialize_one(
         if any(
             ("aggregated" if role == "agg" else role) not in space.afd_roles
             and (
-                _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
+                fixed_capacity_resolver is not None
+                or _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
                 or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
                 or any(
                     f"{role}_{knob}" in space.engine_integer_log_ranges
@@ -1627,6 +1629,7 @@ class Sweeper:
             }
         )
         replay_cache: dict[Any, tuple[dict[str, float | None] | None, str]] = {}
+        replay_identities: dict[Any, bytes] = {}
         suggest_seconds = 0.0
 
         def _best() -> float | None:
@@ -2059,14 +2062,11 @@ class Sweeper:
 
                         key = _suggestion_cache_key(suggestion, cache_context)
                         cached = replay_cache.get(key)
-                        # A supplied capacity resolver can change between rounds.
-                        # Recheck feasibility before feeding a prior score back.
-                        if cached is not None and (cached[0] is None or self._fixed_capacity_resolver is None):
-                            cached_metrics, cached_reason = cached
-                            if cached_metrics is None:
-                                sampler.observe_infeasible(suggestion, cached_reason)
-                            else:
-                                sampler.observe(suggestion, cached_metrics)
+                        # Only pre-materialization static failures can return
+                        # here. Scores require a freshly resolved replay identity
+                        # and a supplied capacity resolver must run again.
+                        if cached is not None and cached[0] is None and key not in replay_identities:
+                            sampler.observe_infeasible(suggestion, cached[1])
                             _cache_hits(1)
                             continue
                         if key in primary_by_key:
@@ -2116,14 +2116,21 @@ class Sweeper:
                             _cache_hits(len(duplicates))
                             continue
                         assert prepared is not None
-                        if key in replay_cache:
-                            cached_metrics, _ = replay_cache[key]
-                            assert cached_metrics is not None
+                        identity = hashlib.sha256(canonical_json(prepared.replay_spec).encode()).digest()
+                        if key in replay_cache and replay_identities.get(key) == identity:
+                            cached_metrics, cached_reason = replay_cache[key]
                             duplicates = duplicates_by_key.get(key, [])
                             for repeated in (suggestion, *duplicates):
-                                sampler.observe(repeated, cached_metrics)
+                                if cached_metrics is None:
+                                    sampler.observe_infeasible(repeated, cached_reason)
+                                else:
+                                    sampler.observe(repeated, cached_metrics)
                             _cache_hits(1 + len(duplicates))
                             continue
+                        # Do not leave an older score paired with the new
+                        # identity if this replay fails transiently.
+                        replay_cache.pop(key, None)
+                        replay_identities[key] = identity
                         todo.append((suggestion, prepared))
                         prepared_by_key[key] = prepared
 

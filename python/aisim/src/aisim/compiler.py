@@ -956,20 +956,31 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            afd_roots[role] = resolve_systems_paths(
-                (worker.timing.systems_paths if worker.timing is not None else None) or engine.systems_paths,
-                dataset_config={
-                    "model": engine.model,
-                    "system": worker.afd.a_system or engine.hardware,
-                    "backend": engine.backend,
-                    "backend_version": engine.backend_version,
-                    **(
-                        {"enable_shared_layer": engine.enable_shared_layer}
-                        if engine.enable_shared_layer is not None
-                        else {}
-                    ),
-                },
-            )
+            requested_roots = (
+                worker.timing.systems_paths if worker.timing is not None else None
+            ) or engine.systems_paths
+            # A saved source yields to explicit roots. Resolve both SKUs from
+            # the original request before making their selected roots explicit.
+            pool_roots = [
+                resolve_systems_paths(
+                    requested_roots,
+                    dataset_config={
+                        "model": engine.model,
+                        "system": system,
+                        "backend": engine.backend,
+                        "backend_version": engine.backend_version,
+                        **(
+                            {"enable_shared_layer": engine.enable_shared_layer}
+                            if engine.enable_shared_layer is not None
+                            else {}
+                        ),
+                    },
+                )
+                for system in dict.fromkeys(
+                    (worker.afd.a_system or engine.hardware, worker.afd.f_system or engine.hardware)
+                )
+            ]
+            afd_roots[role] = tuple(dict.fromkeys(root for roots in pool_roots for root in roots))
 
     # Bind the entire selection, including the ordinary companion chosen
     # before the A/F probes. The pool resolver alone cannot detect that race.

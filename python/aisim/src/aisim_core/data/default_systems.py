@@ -114,6 +114,49 @@ def resolved_default_systems_path() -> str | None:
         return None
 
 
+def configured_policy_systems_path(*, transport: Transport | None = None) -> str | None:
+    """Read an explicitly selected default dataset's verified policy, without composing its operation tables.
+
+    No override leaves offline, rootless frozen estimators on the packaged
+    policy. The returned root contains only policy; callers also supply the
+    packaged hardware specs. Fleet-derived ``next`` still needs composition.
+    """
+    if not (os.environ.get(LOCAL_ENV) or os.environ.get(DATASET_ENV)):
+        return None
+    from aisim_core.data import _verify
+    from aisim_core.data.ensure import DataPin, EnsuredData, _version_policy
+    from aisim_core.data.op_tree import lookup_yaml
+
+    repo, revision, local, offline, cache_dir, max_bytes = _settings(os.environ)
+    if local is None:
+        if transport is None and not offline:
+            from aisim_core.data.fetch import HfTransport
+
+            transport = HfTransport()
+        revision = resolve_revision(transport, repo, revision, offline=offline)
+    pin = DataPin(
+        repo=repo,
+        revision=revision,
+        local_root=Path(local) if local is not None else None,
+        offline=offline,
+        cache_dir=Path(cache_dir) if cache_dir is not None else None,
+        max_bytes=max_bytes,
+    )
+    index, _ = _version_policy(pin, transport, EnsuredData(config={}))
+    tree = Path(local) if local is not None else Cache(cache_dir).commit_root(repo, revision)
+    support = next(item for item in index.support if item.path == f"{DATA_PREFIX}/{QUERY_VERSIONS_NAME}.parquet")
+    data = lookup_yaml(_verify(tree, support))
+    # Content-addressed policy roots never change under a concurrent reader.
+    root = Cache(cache_dir).root / "systems" / "policies" / hashlib.sha256(data).hexdigest()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "query_versions.yaml"
+    if not path.is_file():
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as staging:
+            staging.write(data)
+        os.replace(staging.name, path)
+    return str(root)
+
+
 def clear_default_systems_cache() -> None:
     """Forget composed roots held by this process (tests); the on-disk cache is untouched."""
     _resolved.clear()

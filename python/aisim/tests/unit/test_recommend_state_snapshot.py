@@ -7033,7 +7033,8 @@ def test_repair_capacity_rejection_retries_same_suggestion(tmp_path, synthetic_g
         assert result.selected_candidates[0].metrics["completed_requests"] == 8
 
 
-def test_repair_external_native_snapshot_uses_authored_alias_policy(tmp_path, synthetic_alias_data):
+@pytest.mark.parametrize("requested", ["previous", "current"])
+def test_repair_external_native_snapshot_uses_authored_alias_policy(tmp_path, synthetic_alias_data, requested):
     from aisim.sweeper.search import Sweeper
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
@@ -7044,7 +7045,11 @@ def test_repair_external_native_snapshot_uses_authored_alias_policy(tmp_path, sy
     hardware = _hardware_policy(tmp_path, "0.30.0")
     (Path(hardware) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
     timing["systems_paths"] = [hardware]
-    config = _external_sdk_search(timing, backend_version="previous", systems_paths=[hardware])
+    config = _external_sdk_search(timing, backend_version=requested, systems_paths=[hardware])
+    if requested == "current":
+        with pytest.raises(ValueError, match=r"0\.30\.0.*0\.32\.0"):
+            Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        return
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     assert result.selected_candidates, [record.reason for record in result.candidates]
     [candidate] = result.selected_candidates
@@ -7860,8 +7865,10 @@ def test_external_fp8_weights_use_the_same_capacity_for_load_and_deployment(
     assert candidate.metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_external_fp8_snapshot_memory_controls_survive_preflight(tmp_path, synthetic_gemma_alias_data, packed):
+@pytest.mark.parametrize("packed,policy_memory", [(False, None), (True, None), (True, 136), (True, 144)])
+def test_external_fp8_snapshot_memory_controls_survive_preflight(
+    tmp_path, synthetic_gemma_alias_data, packed, policy_memory
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -7886,9 +7893,16 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(tmp_path, synth
         "aggregated",
     )
     snapshot = _moved(fitted, tmp_path, "fp8-aggregate", include_perf_db=packed)
+    policy_root = str(synthetic_gemma_alias_data)
+    if policy_memory is not None:
+        policy_root = _hardware_policy(tmp_path, "0.32.0")
+        path = Path(policy_root) / f"{_SYSTEM}.yaml"
+        hardware = yaml.safe_load(path.read_text())
+        hardware["gpu"]["mem_capacity"] = policy_memory * (1 << 30)
+        path.write_text(yaml.safe_dump(hardware))
     timing = {
         **_snapshot_config(snapshot),
-        "systems_paths": [str(synthetic_gemma_alias_data)],
+        "systems_paths": [policy_root],
         "cuda_graph_reserved_bytes": 340 << 20,
     }
     config = _external_sdk_search(
@@ -7898,8 +7912,8 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(tmp_path, synth
         deployment_mode=["agg"],
         gpu_budget=1,
         parallel_configs=[{"tp": 1}],
-        systems_paths=[str(synthetic_gemma_alias_data)],
-        context_length=2048,
+        systems_paths=[policy_root],
+        context_length=4096 if policy_memory == 144 else 2048,
         agg_num_gpu_blocks=None,
         agg_block_size=_BLOCK,
         agg_gpu_memory_utilization=[0.03002],
@@ -7907,6 +7921,14 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(tmp_path, synth
         agg_max_num_seqs=[256],
         workload={"isl": 1920, "osl": 16, "request_count": 8, "kv_load_ratio": 1.0},
     )
+    if policy_memory == 144:
+        from aisim.sweeper.model_hw import NoViableParallelConfig
+
+        # Packed hardware holds 3,680 usable tokens, even when the caller's
+        # policy root advertises enough memory for a 4,096-token context.
+        with pytest.raises(NoViableParallelConfig):
+            Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        return
     result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
     assert result.counts.feasible == 1, [c.reason for c in result.candidates]
     [candidate] = result.selected_candidates
@@ -10050,3 +10072,177 @@ def test_companion_kv_load_follows_newly_measured_root(tmp_path, synthetic_alias
     cold = size()
     assert cold[0] < before[0] and cold[1] < before[1]
     assert warm == cold
+
+
+@pytest.mark.parametrize("supplied_capacity", [False, True])
+@pytest.mark.parametrize("promote", [False, True])
+def test_repeated_suggestion_uses_current_replay_identity(tmp_path, synthetic_alias_data, supplied_capacity, promote):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.sweeper.sampler import Suggestion
+    from aisim.sweeper.search import Sweeper
+
+    root = synthetic_alias_data
+    # Independently distinguish the two releases through their synthetic GEMM rows.
+    path = root / f"data/{_SYSTEM}/gemm/vllm/0.30.0/gemm_perf.parquet"
+    rows = pq.read_table(path).to_pydict()
+    rows["latency"] = [3 * value for value in rows["latency"]]
+    pq.write_table(pa.table(rows), path)
+    config = _external_sdk_search(
+        _external_op_config([str(root)], worker_type="aggregated"),
+        role="agg",
+        systems_paths=[str(root)],
+        deployment_mode=["agg"],
+        gpu_budget=1,
+        parallel_configs=[{"tp": 1}],
+        agg_num_gpu_blocks=1024,
+        agg_block_size=_BLOCK,
+        agg_max_num_batched_tokens=[8192],
+        agg_max_num_seqs=[256],
+    )
+    config.sweep.max_trials = 2
+    config.sweep.max_rounds = 2
+    config.sweep.candidates_per_round = 1
+    observed = []
+
+    class RepeatSampler:
+        def __init__(self, branch, *args, **kwargs):
+            self.branch = branch
+
+        def suggest(self, count):
+            return [
+                Suggestion(
+                    selection={
+                        "deployment_mode": "agg",
+                        "backend": "vllm",
+                        "agg_max_num_batched_tokens": 8192,
+                        "agg_max_num_seqs": 256,
+                    },
+                    parallel_config=self.branch.parallel_configs[0],
+                    handle=None,
+                )
+                for _ in range(count)
+            ]
+
+        def observe(self, suggestion, metrics):
+            observed.append(metrics)
+            if promote and len(observed) == 1:
+                (root / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n")
+
+        def observe_infeasible(self, suggestion, reason):
+            pytest.fail(reason)
+
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(),
+        sampler_factory=RepeatSampler,
+        show_progress=False,
+        fixed_capacity_resolver=(lambda *_: 16384) if supplied_capacity else None,
+    ).run(config, top_n=None)
+    assert len(observed) == 2
+    assert result.counts.feasible == (2 if promote else 1)
+    assert result.counts.cache_hits == (0 if promote else 1)
+    versions = [candidate.config["backend_version"] for candidate in result.selected_candidates]
+    assert set(versions) == ({"0.32.0", "0.30.0"} if promote else {"0.32.0"})
+    if promote:
+        assert observed[0] != observed[1]
+    else:
+        assert observed[0] == observed[1]
+
+
+def test_cold_default_dataset_policy_matches_warm_predict_and_recommend(
+    tmp_path, synthetic_gemma_alias_data, monkeypatch
+):
+    from aisim_core.data import default_systems as ds
+    from tests.unit.data.test_op_publish import _build
+
+    release = "0.26.0"
+    root = synthetic_gemma_alias_data
+    (root / "query_versions.yaml").write_text(
+        f"schema_version: 1\ndefaults: {{vllm: {{current: {release}, previous: null}}}}\noverrides: {{}}\n"
+    )
+    publication = tmp_path / "custom-policy-publication"
+    _build(root, publication)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(publication))
+    ds.clear_default_systems_cache()
+    raw, _ = _gemma_decode_request(tmp_path, release, synthetic_observations=True)
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=8192)
+    engine.pop("systems_paths", None)
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 0.05}
+    saved_timing = deepcopy(engine["workers"]["decode"]["timing"])
+    saved_timing.pop("systems_paths", None)
+    for worker in engine["workers"].values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["parallelism"].pop("preset", None)
+        worker["kv_cache"] = {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}}
+        worker["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    raw["traffic"]["source"].update(input_tokens=4096, output_tokens=16)
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    cold = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert ds.resolved_default_systems_path() is None  # Policy lookup fetched no operation tables.
+    ds.default_systems_path()
+    warm = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    literal = deepcopy(prediction)
+    literal["engine"]["backend_version"] = release
+    control = prediction_to_replay_spec(CorePredictionConfig.model_validate(literal)).backend_deployment
+    # Two layers x K/V x two heads x 128 dimensions x two BF16 bytes.
+    expected = 2048
+    assert cold.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert warm.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert control.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert _replay(prediction).metrics["mean_ttft_ms"] == _replay(literal).metrics["mean_ttft_ms"]
+
+    # The same cold policy must admit a matching snapshot at Recommend startup.
+    engine["workers"]["decode"]["timing"] = saved_timing
+    for worker in engine["workers"].values():
+        worker["parallelism"]["preset"] = False
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "fresh-recommend-cache"))
+    ds.clear_default_systems_cache()
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == release
+    assert candidate.metrics["completed_requests"] == 8
+
+
+def test_predict_saved_source_stages_each_afd_hardware(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim_core.data import default_systems as ds
+    from aisim_core.data.config import InitConfig, save_config
+    from tests.unit.data.test_default_systems import SHA, DirTransport
+    from tests.unit.data.test_op_publish import _build
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    worker = _aggregate_afd(raw)
+    _widen_afd_fixture(raw, timing)
+    worker["afd"].update(
+        n_a_nodes=1,
+        n_f_nodes=1,
+        f_moe_ep_size=8,
+        a_system=_SYSTEM,
+        f_system="h100_sxm",
+        a_batch_size=18,
+        num_microbatches=3,
+    )
+    shutil.copytree(timing / f"data/{_SYSTEM}", timing / "data/h100_sxm")
+    # The two packaged SKUs name different NCCL releases. Both fixtures carry
+    # the same authored synthetic communication rows at their own release.
+    (timing / "data/h100_sxm/comm/nccl/2.26.2").rename(timing / "data/h100_sxm/comm/nccl/2.27.3")
+    shutil.copy(synthetic_alias_data / "perf_data_reuse_manifest.yaml", timing)
+    (timing / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {sglang: {current: 0.5.23, previous: 0.5.21}}\noverrides: {}\n"
+    )
+    published = tmp_path / "mixed-hardware-publication"
+    _build(timing, published)
+    # Populate a private, offline cache exactly as a downloaded publication.
+    ds._fetch_all("o/n", SHA, ds.Cache(), offline=False, max_bytes=10_000_000, transport=DirTransport(published))
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    save_config(InitConfig(repo="o/n", revision=SHA))
+    engine = raw["engine"]
+    engine.pop("systems_paths", None)
+    worker["timing"].pop("systems_paths", None)
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    saved_source = _replay(prediction)
+    monkeypatch.setenv("AISIM_DATASET", f"o/n@{SHA}")
+    explicit_pin = _replay(prediction)
+    assert saved_source.metrics["completed_requests"] == explicit_pin.metrics["completed_requests"] == 8
+    assert saved_source.metrics["mean_tpot_ms"] == explicit_pin.metrics["mean_tpot_ms"]

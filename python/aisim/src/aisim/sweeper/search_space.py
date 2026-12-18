@@ -888,7 +888,10 @@ def _companion_capacity_check(
         if fixed_capacity_resolver is not None:
             capacity = fixed_capacity_resolver(backend, "aggregated" if role == "agg" else role, shape)
             if capacity is not None:
-                return capacity > minimum
+                return (
+                    math.isinf(capacity)
+                    or _block_capacity(capacity, _capacity_block_sizes(best, role, backend)) > minimum
+                )
         blocks = getattr(space, f"{role}_num_gpu_blocks")
         if blocks is not None:
             return blocks * _largest_block_size(space, role, backend) > minimum

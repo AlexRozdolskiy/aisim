@@ -906,6 +906,20 @@ def tiny_dense_model(tmp_path):
     return model
 
 
+@pytest.mark.parametrize("capacity,expected", [(100, False), (128, True), (float("inf"), True)])
+def test_companion_supplied_capacity_rounds_to_whole_pages(tiny_dense_model, capacity, expected):
+    space = _config(
+        model_name=str(tiny_dense_model),
+        backend=["vllm"],
+        context_length=90,
+        agg_block_size=[64],
+        agg_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    ).search_space
+    fits = search_space_module._companion_capacity_check(space, "vllm", 90, (), lambda *_: capacity, mode="agg")
+    # 100 raw tokens hold one 64-token page; 128 hold two pages.
+    assert fits(_AGG_CFG) is expected
+
+
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
 @pytest.mark.parametrize("preset_widths", [(1, 3), (3, 1)])

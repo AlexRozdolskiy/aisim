@@ -2220,15 +2220,42 @@ def test_min_gpus_applies_aiperf_constraints_only_when_strict(monkeypatch, stric
 
 
 @pytest.mark.parametrize("second_capacity", [128, 1024])
-def test_cached_score_rechecks_supplied_capacity(monkeypatch, second_capacity):
+@pytest.mark.parametrize("memory_domain", [0.8, [0.8], [0.8, 0.9]])
+def test_cached_score_rechecks_supplied_capacity(tmp_path, monkeypatch, second_capacity, memory_domain):
     from aisim.sweeper.result import ReasonCategory
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
-    branch = _branch(_pc())
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "vocab_size": 32,
+                "max_position_embeddings": 8192,
+            }
+        )
+    )
+    branch = _branch(_pc(tp=1, replicas=1))
     _stub(monkeypatch, branch)
     monkeypatch.setattr(search_mod, "enumerate_branches", lambda *args, **kwargs: [branch])
     config = _config(max_rounds=2, max_trials=2, candidates_per_round=1, max_eval_seconds=None)
+    config.search_space.model_name = str(model)
+    config.search_space.systems_paths = [str(PACKAGED_SYSTEMS_DIR)]
+    config.search_space.backend_version = "1.3.0rc10"
     config.search_space.context_length = 512
-    config.search_space.agg_gpu_memory_utilization = [0.8, 0.9]
+    config.search_space.agg_gpu_memory_utilization = memory_domain
+    config.search_space.agg_max_num_batched_tokens = [8192]
+    config.search_space.agg_max_num_seqs = [256]
+    config.search_space.agg_block_size = 16
+    config.search_space.agg_num_gpu_blocks = 64
+    config.search_space.agg_timing_model = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     make_selection = _selection
     monkeypatch.setitem(
         globals(),

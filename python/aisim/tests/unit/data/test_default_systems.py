@@ -90,11 +90,16 @@ def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):
     from aisim.main import main
 
     first = Path(ds.default_systems_path(transport=DirTransport(published)))
+    with monkeypatch.context() as local:
+        local.setenv(ds.LOCAL_ENV, str(published))
+        policy = Path(ds.configured_policy_systems_path())
+    assert policy.is_dir()
     capsys.readouterr()
 
     assert main(["data", "clear", "--yes"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["removed_revisions"] == 1 and not first.exists() and not first.parent.exists()
+    assert not policy.exists()
 
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     with pytest.raises(MissingDataError, match="not fully cached"):
@@ -305,3 +310,27 @@ def test_restoring_an_unresolved_state_never_composes_the_default(cold_offline, 
     cold_offline.set_systems_paths(str(custom))
     cold_offline.restore_systems_paths([str(other)])
     assert cold_offline.explicit_systems_paths() == [str(other)]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_configured_policy_uses_verified_support_without_operation_tables(published, monkeypatch, remote):
+    from aisim.sweeper.forward_pass_estimator import policy_systems_paths
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    transport = DirTransport(published)
+    if remote:
+        monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
+        monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    else:
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    monkeypatch.setattr(
+        ds, "_ensure_tree", lambda *args, **kwargs: pytest.fail("policy lookup fetched operation tables")
+    )
+    roots = policy_systems_paths(None, "current")
+    assert get_version_slots("h200_sxm", "vllm", list(roots), snapshot_backed=True, include_next=False) == {
+        "current": "2.0",
+        "previous": "1.0",
+    }
+    assert ds.resolved_default_systems_path() is None
+    assert not any("gemm_perf" in path for path in transport.opened)
+    assert policy_systems_paths(None, "previous") == roots
