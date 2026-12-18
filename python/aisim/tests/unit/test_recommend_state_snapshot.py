@@ -4863,11 +4863,9 @@ def test_fitted_export_pins_only_active_defaults(tmp_path, monkeypatch, syntheti
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize(
-    "requested,binding",
-    [(None, None), ("current", None), ("next", None), ("0.5.23", None), ("current", "current"), ("current", "0.5.23")],
-)
-def test_afd_frozen_companion_resolves_matching_alias(tmp_path, synthetic_alias_data, requested, binding):
+@pytest.mark.parametrize("requested", [None, "current", "next", "0.5.23"])
+@pytest.mark.parametrize("bound", [None, "current", "0.5.23"])
+def test_afd_frozen_companion_resolves_matching_alias(tmp_path, synthetic_alias_data, requested, bound):
     raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     engine = raw["engine"]
     engine.update(backend_version=requested, systems_paths=[str(timing)])
@@ -4876,37 +4874,44 @@ def test_afd_frozen_companion_resolves_matching_alias(tmp_path, synthetic_alias_
     prefill["timing"] = _frozen_role_controls(tmp_path, "prefill")
     engine["workers"]["decode"]["timing"]["systems_paths"] = [str(timing)]
     prediction = {"engine": engine, "traffic": raw["traffic"]}
-    literal = deepcopy(prediction)
-    literal["engine"]["backend_version"] = "0.5.23"
-    expected = _replay(literal)
-    if binding is not None:
-        # Bind the artifact to the canonical request, including its authored
-        # release spelling. Equivalent aliases are not identical artifacts.
-        initial = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
-        identity = RustForwardPassPerfModel.learned_identity(
-            initial.backend_deployment.prefill_engine_args["timing_model"]["config"]
-        )
-        identity["backend_version"] = binding
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == "0.5.23"
+    if bound is None:
+        assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "0.5.23"
+    else:
+        identity = RustForwardPassPerfModel.learned_identity(deployment.prefill_engine_args["timing_model"]["config"])
+        identity["backend_version"] = bound
         path = tmp_path / "prefill.json"
         artifact = json.loads(path.read_text())
         artifact["metadata"]["identity"] = identity
         path.write_text(json.dumps(artifact))
-
-    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
-    assert deployment.backend_version == "0.5.23"
-    assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == (binding or "0.5.23")
+        deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+        assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == bound
     actual = _replay(prediction)
+    literal = deepcopy(prediction)
+    literal["engine"]["backend_version"] = "0.5.23"
+    expected = _replay(literal)
     assert actual.metrics["completed_requests"] == expected.metrics["completed_requests"] == 8
     assert actual.metrics["mean_ttft_ms"] == expected.metrics["mean_ttft_ms"]
     assert actual.metrics["mean_tpot_ms"] == expected.metrics["mean_tpot_ms"]
-    if requested is not None and binding != "0.5.23":
-        prefill["parallelism"]["preset"] = False
-        for name in ("n_a_nodes", "n_f_nodes"):
-            engine["workers"]["decode"]["afd"].pop(name)
-        [candidate] = _planner_run(raw).selected_candidates
-        replayed = _replay(candidate.prediction_config)
-        assert replayed.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
-        assert replayed.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+    recommendation = deepcopy(raw)
+    if bound is None and requested is None:
+        # The SDK requires a release identity for an unbound forest. Predict
+        # can obtain it directly from AFD; use that literal for this control.
+        recommendation["engine"]["backend_version"] = deployment.backend_version
+    recommendation["engine"]["workers"]["prefill"]["parallelism"]["preset"] = False
+    for name in ("n_a_nodes", "n_f_nodes"):
+        recommendation["engine"]["workers"]["decode"]["afd"].pop(name)
+    [candidate] = _planner_run(recommendation).selected_candidates
+    replayed = _replay(candidate.prediction_config)
+    assert replayed.metrics["completed_requests"] == 8
+    assert replayed.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+    if bound is not None:
+        artifact["metadata"]["identity"]["tp"] = 2
+        path.write_text(json.dumps(artifact))
+        with pytest.raises(ValueError, match=r"metadata.identity"):
+            _replay(prediction)
 
 
 def test_afd_frozen_companion_rejects_conflicting_worker_policy(tmp_path, synthetic_alias_data):
@@ -10833,6 +10838,28 @@ def test_memory_only_peer_ignores_unrelated_timing_release(tmp_path, synthetic_g
     replayed = _replay(candidate.prediction_config)
     assert replayed.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
     assert replayed.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+def test_memory_only_peer_requires_literal_on_timing_worker(tmp_path, synthetic_gemma_alias_data, timing, monkeypatch):
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, timing, multi_root=True)
+    engine = raw["engine"]
+    engine["backend_version"] = "0.32.0"
+    engine["workers"]["prefill"]["kv_cache"]["capacity"] = {"memory_fraction": 0.08}
+    for worker in engine["workers"].values():
+        worker["parallelism"].pop("preset", None)
+    _add_fleet_version(hardware, "0.26.0")
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+    # The memory-only role admits 0.26.0, but the ordinary timing role does not.
+    engine["backend_version"] = "0.26.0"
+    engine["workers"]["decode"]["timing"]["systems_paths"] = [ordinary]
+    with pytest.raises(UnlistedQueryVersionError, match="0.26.0"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
 def test_memory_only_worker_keeps_ordinary_peers_dataset_pin(tmp_path, synthetic_gemma_alias_data, monkeypatch):

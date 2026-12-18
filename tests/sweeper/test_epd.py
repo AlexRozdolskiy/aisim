@@ -516,6 +516,68 @@ def test_encoder_pools_share_one_language_replay(monkeypatch, per_round, outcome
     assert candidates[True] == candidates[False]
 
 
+@pytest.mark.parametrize("supplied_capacity", [False, True])
+@pytest.mark.parametrize("pool", ["repeat", "next_round", "same_batch"])
+@pytest.mark.parametrize("change", ["unchanged", "hardware", "composed", "reset"])
+def test_deferred_language_replay_tracks_source(tmp_path, monkeypatch, change, pool, supplied_capacity):
+    import yaml
+
+    from aisim_core.data import default_systems
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    _stub_pool_search(monkeypatch)
+    per_round = 2 if pool == "same_batch" else 1
+    config = _config(sweep=_config().sweep.model_dump() | {"candidates_per_round": per_round, "max_rounds": 2})
+    hardware = tmp_path / "h200_sxm.yaml"
+    definition = yaml.safe_load((PACKAGED_SYSTEMS_DIR / hardware.name).read_text())
+    hardware.write_text(yaml.safe_dump(definition))
+    original_paths = perf_database.explicit_systems_paths()
+
+    class Sampler(_PoolSampler):
+        def __init__(self, branch, **kwargs):
+            super().__init__(branch, **kwargs)
+            if pool == "repeat":
+                self.keys = iter(["one", "one"])
+
+    class Runner(_LanguageRunnerFactory):
+        def run(self, spec, output_requirements=None):
+            report = super().run(spec, output_requirements)
+            if yaml.safe_load(hardware.read_text())["data_dir"] == "slow":
+                return ReplayReport(report.metrics | {"mean_tpot_ms": 16.0}, report.metadata)
+            return report
+
+    def on_candidate(record):
+        if record.config["encoder_candidate"] == "one":
+            if change in {"hardware", "composed"}:
+                hardware.write_text(yaml.safe_dump(definition | {"data_dir": "slow"}))
+            elif change == "reset":
+                perf_database.set_systems_paths([str(tmp_path)])
+
+    factory = Runner()
+    try:
+        if change == "composed":
+            monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+            monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(tmp_path))
+            monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: str(tmp_path))
+            perf_database.set_systems_paths(None)
+        else:
+            perf_database.set_systems_paths([str(tmp_path)])
+        result = Sweeper(
+            runner_factory=factory,
+            sampler_factory=Sampler,
+            show_progress=False,
+            fixed_capacity_resolver=(lambda *_: 1_048_576) if supplied_capacity else None,
+        ).run(config, on_candidate=on_candidate)
+    finally:
+        perf_database.restore_systems_paths(original_paths)
+
+    assert factory.replays == (1 if change == "unchanged" else 2)
+    assert result.counts.cache_hits == int(pool == "repeat" and change == "unchanged")
+    if change in {"hardware", "composed"}:
+        assert [c.metrics["mean_tpot_ms"] for c in result.candidates] == [8.0, 16.0]
+
+
 @pytest.mark.parametrize("outcome", ["replayed", "timed_out"])
 @pytest.mark.parametrize("path", ["pool", "resource_aware"])
 def test_worker_paths_share_one_language_replay(monkeypatch, path, outcome):

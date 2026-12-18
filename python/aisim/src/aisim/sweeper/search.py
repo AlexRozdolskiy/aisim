@@ -102,7 +102,7 @@ from .search_space import (
     _selected_capacity_space,
     enumerate_branches,
 )
-from .state_snapshot import state_snapshot_reference
+from .state_snapshot import is_frozen_forest, state_snapshot_reference
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +148,11 @@ class _PreparedCandidate:
     prediction_config: dict[str, Any] | None = None
     # With a deferred encoder overlay: the language replay this pool shares.
     language_key: str | None = None
+    language_source: tuple | None = None
 
 
-def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
-    """Bind replay scores to the selected hardware definitions and SDK cache generation."""
+def _replay_source_identity(prepared: _PreparedCandidate) -> tuple | None:
+    """Bind both scoring and analytical language reuse to the selected hardware and SDK generation."""
     from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
 
     replay = prepared.replay_spec
@@ -161,6 +162,19 @@ def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
         if estimator.systems_paths
     }
     sample = prepared.sample
+    encoder = replay.backend_deployment.encoder
+    if encoder is not None and encoder.mode == "analytical":
+        # The legacy encoder path has no forward_pass_estimators. Its language
+        # workers use SDK or environment roots, with separate P/D hardware.
+        from aisim_core.data.default_systems import resolved_default_systems_path
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+        # A cache check must never fetch the default operation dataset.
+        paths = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
+        roots = tuple(paths) or (resolved_default_systems_path() or str(PACKAGED_SYSTEMS_DIR),)
+        roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+        sources.update((_role_hardware_sku(sample, role), roots) for role in roles)
     for role, topology in sample.get("afd_roles", {}).items():
         roots = sample.get("afd_selected_systems_paths", {}).get(role)
         if not roots:
@@ -173,8 +187,15 @@ def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
         revision = hardware_revision(system, roots)
         if revision is None or not any(revision):
             return None
-        revisions.append(revision)
-    return hashlib.sha256(canonical_json(replay).encode()).digest(), _SYSTEMS_CACHE_GENERATION, tuple(revisions)
+        revisions.append((system, roots, revision))
+    return _SYSTEMS_CACHE_GENERATION, tuple(revisions)
+
+
+def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
+    source = _replay_source_identity(prepared)
+    if source is None:
+        return None
+    return hashlib.sha256(canonical_json(prepared.replay_spec).encode()).digest(), source
 
 
 @dataclass
@@ -799,7 +820,16 @@ def _materialize_one(
             and (
                 fixed_capacity_resolver is not None
                 # Even a single root can now select a different release or hardware.
-                or (role in forward_pass_estimators and sample.get(f"{role}_num_gpu_blocks") is None)
+                or (
+                    role in forward_pass_estimators
+                    and sample.get(f"{role}_num_gpu_blocks") is None
+                    and (
+                        forward_pass_estimators[role].performance_data_root
+                        # An external frozen forest can select its own release
+                        # without ever loading operation tables.
+                        or is_frozen_forest(forward_pass_estimators[role].config)
+                    )
+                )
                 or (
                     sample.get(f"{role}_num_gpu_blocks") is None
                     and (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
@@ -1573,7 +1603,7 @@ class Sweeper:
         capabilities.require_agentic_warmup_policy(config.workload.agentic_warmup_policy)
         encoder_catalog = None
         output_requirements = self._output_requirements
-        language_replays: dict[str, _ReplayEvaluation] | None = None
+        language_replays: dict[str, tuple[tuple | None, _ReplayEvaluation]] | None = None
         if config.search_space.encoder is not None:
             mode = config.search_space.encoder.mode
             supported = capabilities.supports_native_epd if mode == "native" else capabilities.supports_analytical_epd
@@ -1741,10 +1771,13 @@ class Sweeper:
             )
 
         def _finish(prepared: _PreparedCandidate, result: _ReplayEvaluation) -> _EvalResult:
-            if language_replays is not None and prepared.language_key is not None:
-                # A deferred language replay: keep it for the pools that share it, then overlay this one.
-                if result.outcome == "replayed":
-                    language_replays[prepared.language_key] = result
+            if language_replays is not None:
+                if prepared.language_key is not None and result.outcome == "replayed":
+                    # A queued replay may have crossed a callback that changed the source.
+                    source = _replay_source_identity(prepared)
+                    if source != prepared.language_source:
+                        source = None
+                    language_replays[prepared.language_key] = source, result
                 result = _overlay_language_replay(result, prepared.replay_spec)
             return _score_prepared(prepared, result, config=config, goal=goal)
 
@@ -1759,25 +1792,33 @@ class Sweeper:
             groups: dict[str, list[tuple[Suggestion, _PreparedCandidate]]] = {}
             for suggestion, prepared in todo:
                 key = language_replay_key(prepared.replay_spec)
-                groups.setdefault(key, []).append((suggestion, replace(prepared, language_key=key)))
-            replays: list[tuple[Suggestion, _PreparedCandidate]] = []
-            siblings: dict[int, list[tuple[Suggestion, _PreparedCandidate]]] = {}
-            for key, members in groups.items():
-                if key in language_replays:
-                    for suggestion, prepared in members:
-                        yield suggestion, _finish(prepared, language_replays[key])
-                    continue
-                replays.append(members[0])
-                siblings[id(members[0][0])] = members[1:]
-            for suggestion, evaluation in _replay_batch(replays):
-                yield suggestion, evaluation
-                for sibling, prepared in siblings[id(suggestion)]:
-                    language = language_replays.get(prepared.language_key)
-                    if language is not None:
-                        yield sibling, _finish(prepared, language)
+                groups.setdefault(key, []).append((suggestion, prepared))
+            while groups:
+                replays = []
+                siblings = {}
+                for key, members in groups.items():
+                    for index, (suggestion, prepared) in enumerate(members):
+                        source = _replay_source_identity(prepared)
+                        cached = language_replays.get(key)
+                        if cached is not None and source is not None and cached[0] == source:
+                            yield suggestion, _finish(prepared, cached[1])
+                            continue
+                        language_replays.pop(key, None)
+                        replays.append((suggestion, replace(prepared, language_key=key, language_source=source)))
+                        siblings[id(suggestion)] = key, members[index + 1 :]
+                        break
+                groups = {}
+                for suggestion, evaluation in _replay_batch(replays):
+                    yield suggestion, evaluation
+                    key, pending = siblings[id(suggestion)]
+                    if key in language_replays:
+                        # Recheck the source after on_candidate, even for siblings in this batch.
+                        if pending:
+                            groups[key] = pending
                     else:
                         # A failed, timed-out or refused language replay fails every pool alike.
-                        yield sibling, replace(evaluation, runner_metadata=deepcopy(evaluation.runner_metadata))
+                        for sibling, _ in pending:
+                            yield sibling, replace(evaluation, runner_metadata=deepcopy(evaluation.runner_metadata))
 
         def _replay_batch(todo: list[tuple[Suggestion, _PreparedCandidate]]):
             """Yield ``(suggestion, _EvalResult)`` for each supported suggestion — across worker

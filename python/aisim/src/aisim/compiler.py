@@ -1072,30 +1072,13 @@ def _roles_with_afd_deployment(engine, *, workload):
             ):
                 from aisim_core.sdk import RustForwardPassPerfModel
 
-                from .sweeper.state_snapshot import is_frozen_forest, resolve_hardware_version_alias
+                from .sweeper.state_snapshot import afd_companion_version
 
                 config = _worker_timing_config(engine, worker, role)
-                if is_frozen_forest(config) and config["backend_version"] in {"current", "previous", "next"}:
-                    # A standalone forest can bind either the alias or its
-                    # literal release. Core validates the entire identity in
-                    # both cases; retain the spelling it actually accepts.
-                    literal = resolve_hardware_version_alias(
-                        config["backend_version"],
-                        system=worker.hardware or engine.hardware,
-                        backend=engine.backend,
-                        roots=worker.timing.systems_paths or engine.systems_paths,
-                        role=role,
-                    )
-                    try:
-                        model = RustForwardPassPerfModel.best_available({**config, "backend_version": literal})
-                    except ValueError as exc:
-                        if "learned artifact metadata.identity does not match resolved deployment identity" not in str(
-                            exc
-                        ):
-                            raise
-                        model = RustForwardPassPerfModel.best_available(config)
-                else:
-                    model = RustForwardPassPerfModel.best_available(config)
+                config["backend_version"] = afd_companion_version(
+                    config, roots=worker.timing.systems_paths or engine.systems_paths, role=role
+                )
+                model = RustForwardPassPerfModel.best_available(config)
                 try:
                     diagnostics = model.diagnostics()
                 finally:
@@ -1640,6 +1623,27 @@ def _worker_timing_config(
     return timing_config
 
 
+def _check_timing_peer_release(engine, peer, role, version):
+    """Admit a literal on the timing worker before bypassing the memory worker's policy."""
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
+
+    from .sweeper.state_snapshot import is_frozen_forest
+
+    config = _worker_timing_config(engine, peer, role)
+    if is_frozen_forest(config):
+        return
+    # Core tries timing roots independently. A hardware-only first root
+    # cannot veto the selected second root's release.
+    roots = config.get("systems_paths") or [None]
+    for index, root in enumerate(roots):
+        try:
+            resolve_query_version(peer.hardware or engine.hardware, engine.backend, version, systems_paths=root)
+            return
+        except UnlistedQueryVersionError:
+            if index == len(roots) - 1:
+                raise
+
+
 def _worker_engine_args(
     engine: EnginePredictionConfig,
     worker: WorkerPredictionConfig,
@@ -1823,6 +1827,8 @@ def _worker_engine_args(
                                 roots=peer.timing.systems_paths or engine.systems_paths,
                                 role=peer_role,
                             )
+                        if not saved and engine.backend_version not in {"current", "previous", "next"}:
+                            _check_timing_peer_release(engine, peer, peer_role, version)
                         version = _companion_capacity_version(version, saved_version or version)
                 payload["aic_backend_version"] = version
             payload = materialize_aic_num_gpu_blocks(payload)

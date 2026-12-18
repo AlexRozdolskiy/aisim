@@ -843,6 +843,12 @@ class ForwardPassEstimatorResolver:
                     ),
                 )
             )
+        if sample.get("afd_roles"):
+            from .state_snapshot import afd_companion_version
+
+            fields["backend_version"] = afd_companion_version(
+                fields, roots=self._search_space.systems_paths_for(role), role=role
+            )
         return ForwardPassPerfModelConfig(**fields)
 
     def _resolve(
