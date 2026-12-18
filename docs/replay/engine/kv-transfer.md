@@ -25,10 +25,10 @@ A native ReplaySpec or Sweeper search space whose prefill rank sets a positive
 YAML above always resolves the bytes. A rank with `kv_cache_groups` is the
 exception. It takes the bytes from its groups, and it refuses
 `kv_transfer_bytes_per_token`. The YAML leaves that field out for such a rank.
-A native ReplaySpec with grouped caches needs identical `kv_cache_groups`,
-the same `vllm_version`, equal resolved `tensor_parallel_size`, and
-`prefill_context_parallel_size: 1` on both roles. Grouped handoffs do not reshard KV between TP sizes;
-linear pairs may still use different TP sizes.
+A native ReplaySpec with grouped caches needs the same `vllm_version` and
+`prefill_context_parallel_size: 1` on both roles. At equal TP, both roles need
+identical `kv_cache_groups`. At different TP sizes, both roles must satisfy the
+[grouped cross-TP rules](#grouped-cross-tp).
 
 ## Transfer fields
 

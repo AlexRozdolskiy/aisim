@@ -1550,15 +1550,32 @@ impl NixlIdentity {
             .all(|(index, layers)| *by_group.entry(index).or_insert(layers) == layers)
     }
 
-    /// Validate the plan against corresponding ordinary attention layers recorded on both roles.
+    /// Compare recorded layers and any uniform rank geometry from the role configurations.
     pub(crate) fn check_cross_tp_heads(&self, wide: &Self, shards: u32) -> Result<(), AicError> {
-        for (layer, heads) in &self.metadata.layer_heads {
-            if let Some(peer) = wide.metadata.layer_heads.get(layer)
-                && let Some(field) = heads.shard_mismatch(peer, shards)
-            {
+        let check = |layer: &str, heads: &HeadGeometry, peer: &HeadGeometry| {
+            if let Some(field) = heads.shard_mismatch(peer, shards) {
                 return Err(AicError::InvalidEngineConfig(format!(
-                    "grouped cross-TP attention layer {layer} has incompatible {field} for {shards} shards per narrow rank"
+                    "grouped cross-TP attention {layer} has incompatible {field} for {shards} shards per narrow rank"
                 )));
+            }
+            Ok(())
+        };
+        let narrow_config = self.configured_rank_heads();
+        let wide_config = wide.configured_rank_heads();
+        if let Some(narrow) = &narrow_config {
+            if let Some(wide) = &wide_config {
+                check("configuration", narrow, wide)?;
+            }
+            for (layer, peer) in &wide.metadata.layer_heads {
+                check(layer, narrow, peer)?;
+            }
+        }
+        for (layer, heads) in &self.metadata.layer_heads {
+            if let Some(peer) = wide.metadata.layer_heads.get(layer) {
+                check(layer, heads, peer)?;
+            }
+            if let Some(peer) = &wide_config {
+                check(layer, heads, peer)?;
             }
         }
         Ok(())
@@ -7002,6 +7019,44 @@ mod tests {
                     .contains(field)
             );
         }
+        let configured = |tp, total_heads, width| NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("Qwen3ForCausalLM".into()),
+            metadata: serde_json::from_value(json!({"uniform_attention": {
+                "architecture": "Qwen3ForCausalLM", "ordered_architecture": true,
+                "num_kv_heads": total_heads, "head_size": width
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        for (narrow, wide) in [
+            (configured(2, 8, 64), observed(1, 128, 128)),
+            (observed(4, 64, 64), configured(4, 4, 128)),
+            (configured(2, 8, 64), configured(4, 4, 128)),
+        ] {
+            let result =
+                CrossTpTransfer::for_observed((2, &narrow_group), (4, &wide_group), &narrow, &wide);
+            assert!(result.unwrap_err().to_string().contains("head_size"));
+        }
+        assert!(check(&configured(4, 8, 64)).is_ok());
+        let mut ambiguous = configured(4, 8, 64);
+        let heads = &mut ambiguous.metadata.uniform_attention.as_mut().unwrap().heads;
+        heads.num_kv_heads = None;
+        heads.possible_heads = Some(BTreeSet::from([(4, Some(64)), (8, Some(64))]));
+        assert!(check(&ambiguous).is_ok());
+        ambiguous
+            .metadata
+            .uniform_attention
+            .as_mut()
+            .unwrap()
+            .heads
+            .possible_heads = Some(BTreeSet::from([(4, Some(64))]));
+        assert!(
+            check(&ambiguous)
+                .unwrap_err()
+                .to_string()
+                .contains("num_kv_heads")
+        );
         let replicated = observed(1, 64, 64);
         let replicated_group = [group(16_384)];
         assert!(

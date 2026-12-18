@@ -126,10 +126,26 @@ impl HeadGeometry {
                 return Some(field);
             }
         }
-        self.num_kv_heads
+        let counts_differ = self
+            .num_kv_heads
             .zip(wide.num_kv_heads)
-            .is_some_and(|(a, b)| u128::from(a) != u128::from(b) * u128::from(shards))
-            .then_some("num_kv_heads")
+            .is_some_and(|(a, b)| u128::from(a) != u128::from(b) * u128::from(shards));
+        if counts_differ {
+            return Some("num_kv_heads");
+        }
+        if (self.possible_heads.is_some() || wide.possible_heads.is_some())
+            && !self.choices().any(|(heads, width)| {
+                wide.choices().any(|(peer_heads, peer_width)| {
+                    heads
+                        .zip(peer_heads)
+                        .is_none_or(|(a, b)| u128::from(a) == u128::from(b) * u128::from(shards))
+                        && width.zip(peer_width).is_none_or(|(a, b)| a == b)
+                })
+            })
+        {
+            return Some("num_kv_heads and head_size");
+        }
+        None
     }
 
     pub(super) fn merge(&mut self, other: &Self) -> Result<(), AicError> {

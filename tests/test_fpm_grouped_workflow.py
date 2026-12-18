@@ -1027,6 +1027,25 @@ def test_predict_grouped_cross_tp_reports_rank_pair_model(grouped_case, tmp_path
     assert transfer["replicated_state_bytes"] == 64
 
 
+def test_grouped_cross_tp_checks_decode_transfer_markers(grouped_case):
+    from aisim.config.engine import grouped_pd_transfer_requirements
+    from aisim_core.fpm_profile import FpmDeploymentProfile
+
+    profile, _ = grouped_case
+    decode, prefill = _with_transfer_markers(profile)["deployments"]
+    del decode["resources"]["cache_groups"][0]["transfer_bytes_per_block"]
+    with pytest.raises(
+        ValueError,
+        match="every cache group to declare prefix_cacheable and transfer_bytes_per_block",
+    ):
+        grouped_pd_transfer_requirements(
+            FpmDeploymentProfile.model_validate(prefill),
+            FpmDeploymentProfile.model_validate(decode),
+            backend_version="0.31.0",
+            kv_transfer=None,
+        )
+
+
 def test_grouped_cross_tp_rejects_equal_byte_ratios_with_different_head_sizes():
     from aisim import _runtime
 
