@@ -334,3 +334,10 @@ def test_configured_policy_uses_verified_support_without_operation_tables(publis
     assert ds.resolved_default_systems_path() is None
     assert not any("gemm_perf" in path for path in transport.opened)
     assert policy_systems_paths(None, "previous") == roots
+
+    # The cache is derived. A stale copy must not supersede verified source bytes.
+    cached = Path(roots[0]) / "query_versions.yaml"
+    cached.write_text("defaults: {vllm: {current: '9.9', previous: '1.0'}}\n")
+    refreshed = policy_systems_paths(None, "current")
+    slots = get_version_slots("h200_sxm", "vllm", list(refreshed), snapshot_backed=True, include_next=False)
+    assert slots["current"] == "2.0"

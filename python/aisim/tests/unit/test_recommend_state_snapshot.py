@@ -7895,7 +7895,12 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(
     snapshot = _moved(fitted, tmp_path, "fp8-aggregate", include_perf_db=packed)
     policy_root = str(synthetic_gemma_alias_data)
     if policy_memory is not None:
-        policy_root = _hardware_policy(tmp_path, "0.32.0")
+        # Caller policy names the saved release as previous. The packed
+        # systems directory names it as current and owns the hardware size.
+        policy_root = _hardware_policy(tmp_path, "0.30.0")
+        (Path(policy_root) / "query_versions.yaml").write_text(
+            "defaults: {vllm: {current: 0.30.0, previous: 0.32.0}}\n"
+        )
         path = Path(policy_root) / f"{_SYSTEM}.yaml"
         hardware = yaml.safe_load(path.read_text())
         hardware["gpu"]["mem_capacity"] = policy_memory * (1 << 30)
@@ -7913,6 +7918,7 @@ def test_external_fp8_snapshot_memory_controls_survive_preflight(
         gpu_budget=1,
         parallel_configs=[{"tp": 1}],
         systems_paths=[policy_root],
+        backend_version="previous" if policy_memory is not None else "current",
         context_length=4096 if policy_memory == 144 else 2048,
         agg_num_gpu_blocks=None,
         agg_block_size=_BLOCK,

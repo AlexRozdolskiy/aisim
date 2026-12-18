@@ -146,11 +146,11 @@ def configured_policy_systems_path(*, transport: Transport | None = None) -> str
     tree = Path(local) if local is not None else Cache(cache_dir).commit_root(repo, revision)
     support = next(item for item in index.support if item.path == f"{DATA_PREFIX}/{QUERY_VERSIONS_NAME}.parquet")
     data = lookup_yaml(_verify(tree, support))
-    # Content-addressed policy roots never change under a concurrent reader.
+    # Use a content-addressed root and atomically replace stale derived copies.
     root = Cache(cache_dir).root / "systems" / "policies" / hashlib.sha256(data).hexdigest()
     root.mkdir(parents=True, exist_ok=True)
     path = root / "query_versions.yaml"
-    if not path.is_file():
+    if not path.is_file() or path.read_bytes() != data:
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as staging:
             staging.write(data)
         os.replace(staging.name, path)

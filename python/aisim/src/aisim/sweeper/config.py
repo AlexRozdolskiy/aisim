@@ -978,24 +978,23 @@ class SearchSpace(BaseModel):
                 return config
         return None
 
+    def hardware_paths_for(self, role: str) -> list[str] | None:
+        """Use the restored hardware for sizing without changing the caller's release policy."""
+        if role in self._external_snapshot_references:
+            from .state_snapshot import packed_systems_root
+
+            timing = getattr(self, f"{role}_timing_model")["config"]
+            packed = packed_systems_root(timing.get("estimator_config"))
+            if packed is not None:
+                return [packed]
+        return self.systems_paths_for(role)
+
     def systems_paths_for(self, role: str) -> list[str] | None:
         snapshot = self._state_snapshots.get(role)
         if snapshot is not None and snapshot.packed_root is not None:
             return [snapshot.packed_root]
         # Capacity enumeration must distinguish an external AIC estimator's
         # requested roots from its companion's operation catalog.
-        model = getattr(self, f"{role}_timing_model") or {}
-        timing = model.get("config")
-        if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
-            from .state_snapshot import packed_systems_root
-
-            packed = packed_systems_root(timing.get("estimator_config"))
-            if packed is not None:
-                return [packed]
-        return self.requested_systems_paths_for(role)
-
-    def requested_systems_paths_for(self, role: str) -> list[str] | None:
-        """Authored policy roots, before a packed snapshot supplies its capacity hardware."""
         model = getattr(self, f"{role}_timing_model") or {}
         timing = model.get("config")
         if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
@@ -1271,7 +1270,7 @@ class SearchSpace(BaseModel):
                     continue
                 backend, saved = self._external_snapshot_versions[role]
                 requested = self.requested_backend_version(backend)
-                roots = self.requested_systems_paths_for(role)
+                roots = self.systems_paths_for(role)
                 recorded = saved
                 if saved in ("current", "previous", "next"):
                     saved = resolve_hardware_version_alias(

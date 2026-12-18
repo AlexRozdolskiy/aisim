@@ -23,6 +23,7 @@ or infer another topology's resources from its GPU count.
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -366,6 +367,7 @@ def parallel_configs_for(
                 ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
+        block_sizes = (role_block_sizes or {}).get(role, 1)
         if fixed_capacity_resolver is not None:
             capacities = {
                 shape: fixed_capacity_resolver(backend, profile_role, shape) for shape in dict.fromkeys(shapes)
@@ -373,7 +375,13 @@ def parallel_configs_for(
             if any(value is not None for value in capacities.values()):
                 if any(value is None for value in capacities.values()):
                     raise ValueError("fixed capacity must resolve every topology of a worker role")
-                return {shape for shape, value in capacities.items() if value > role_seq_len}
+                # A supplied bound is in raw tokens. Only complete pages
+                # are usable, and infinity defers pruning to compilation.
+                return {
+                    shape
+                    for shape, value in capacities.items()
+                    if value == math.inf or _block_capacity(value, block_sizes) > role_seq_len
+                }
         if fixed_tokens is not None:
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
@@ -403,7 +411,6 @@ def parallel_configs_for(
                 else {}
             ),
         )
-        block_sizes = (role_block_sizes or {}).get(role, 1)
         return {
             shape
             for shape, capacity in linear_feasible.items()

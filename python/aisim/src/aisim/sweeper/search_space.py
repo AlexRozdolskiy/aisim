@@ -487,7 +487,7 @@ def _engine_memory_kwargs(search_space, role="agg"):
 
 
 def _estimator_root_kwargs(search_space, role, backend):
-    paths = search_space.systems_paths_for(role)
+    paths = search_space.hardware_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
 
     controls = search_space.role_estimator_controls.get(role, {})
@@ -889,7 +889,7 @@ def _companion_capacity_check(
             capacity = fixed_capacity_resolver(backend, "aggregated" if role == "agg" else role, shape)
             if capacity is not None:
                 return (
-                    math.isinf(capacity)
+                    capacity == math.inf
                     or _block_capacity(capacity, _capacity_block_sizes(best, role, backend)) > minimum
                 )
         blocks = getattr(space, f"{role}_num_gpu_blocks")
@@ -908,7 +908,7 @@ def _companion_capacity_check(
                     backend=backend,
                     backend_version=version,
                     systems_paths=list(
-                        roots if role in ordinary else resolve_systems_paths(space.systems_paths_for(role))
+                        roots if role in ordinary else resolve_systems_paths(space.hardware_paths_for(role))
                     ),
                     max_num_tokens=tokens,
                     max_batch_size=sequences,
@@ -1121,7 +1121,7 @@ def _heterogeneous_disagg_configs(
         and not _has_external_data_timing(search_space, role_hardware)
         and (
             role_hardware["prefill"] != role_hardware["decode"]
-            or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+            or search_space.hardware_paths_for("prefill") != search_space.hardware_paths_for("decode")
         )
     ):
         role_versions = {
@@ -1142,9 +1142,9 @@ def _heterogeneous_disagg_configs(
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
 
-    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.systems_paths_for(
+    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.hardware_paths_for(
         "prefill"
-    ) == search_space.systems_paths_for("decode")
+    ) == search_space.hardware_paths_for("decode")
 
     @cache
     def resolved_roots(role):
@@ -1637,7 +1637,7 @@ def _legal_parallel_configs(
     complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
-        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        or search_space.hardware_paths_for("prefill") != search_space.hardware_paths_for("decode")
         or _engine_memory_kwargs(search_space, "prefill") != _engine_memory_kwargs(search_space, "decode")
         # Even on a shared root, only the companion can skip timing admission.
         or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))

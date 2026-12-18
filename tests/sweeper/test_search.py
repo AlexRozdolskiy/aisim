@@ -2219,9 +2219,20 @@ def test_min_gpus_applies_aiperf_constraints_only_when_strict(monkeypatch, stric
         assert not rejected
 
 
-@pytest.mark.parametrize("second_capacity", [128, 1024])
+@pytest.mark.parametrize(
+    ("context", "page_size", "second_capacity", "fits"),
+    [
+        (512, 16, 128, False),
+        (512, 16, 1024, True),
+        (90, 64, 100, False),
+        (90, 64, 128, True),
+        (90, 64, float("inf"), True),
+    ],
+)
 @pytest.mark.parametrize("memory_domain", [0.8, [0.8], [0.8, 0.9]])
-def test_cached_score_rechecks_supplied_capacity(tmp_path, monkeypatch, second_capacity, memory_domain):
+def test_cached_score_rechecks_supplied_capacity(
+    tmp_path, monkeypatch, context, page_size, second_capacity, fits, memory_domain
+):
     from aisim.sweeper.result import ReasonCategory
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
@@ -2249,11 +2260,11 @@ def test_cached_score_rechecks_supplied_capacity(tmp_path, monkeypatch, second_c
     config.search_space.model_name = str(model)
     config.search_space.systems_paths = [str(PACKAGED_SYSTEMS_DIR)]
     config.search_space.backend_version = "1.3.0rc10"
-    config.search_space.context_length = 512
+    config.search_space.context_length = context
     config.search_space.agg_gpu_memory_utilization = memory_domain
     config.search_space.agg_max_num_batched_tokens = [8192]
     config.search_space.agg_max_num_seqs = [256]
-    config.search_space.agg_block_size = 16
+    config.search_space.agg_block_size = page_size
     config.search_space.agg_num_gpu_blocks = 64
     config.search_space.agg_timing_model = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
     make_selection = _selection
@@ -2279,7 +2290,8 @@ def test_cached_score_rechecks_supplied_capacity(tmp_path, monkeypatch, second_c
     ).run(config, top_n=None)
     assert runner.calls == 1
     assert len(sampler.scored) == 2
-    if second_capacity == 128:
+    # A 100-token bound on 64-token pages has only 64 usable tokens.
+    if not fits:
         assert sampler.scored[1][0] == "infeasible"
         assert result.candidates[-1].reason_category == ReasonCategory.KV_CAPACITY
     else:
