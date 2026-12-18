@@ -236,6 +236,8 @@ def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
         ({"load_choices": [float("inf")]}, "positive integers"),
         ({"load_choices": [1, 2.5]}, "positive integers"),
         ({"load_range": [1, 2.5]}, "positive integers"),
+        ({"load_choices": [True, 2]}, "positive integers"),
+        ({"load_range": [True, 2]}, "positive integers"),
         ({"load_choices": []}, "load_choices must be nonempty"),
         ({"load_range": [4, 2]}, "min < max"),
         ({"load_range": [2]}, "min < max"),

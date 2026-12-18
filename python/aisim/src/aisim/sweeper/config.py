@@ -23,7 +23,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
 
@@ -476,6 +485,17 @@ class Workload(BaseModel):
         if self.request_rate is None:
             return None
         return 1000.0 / self.request_rate
+
+    @field_validator("load_choices", "load_range", mode="before")
+    @classmethod
+    def _reject_boolean_lane_values(cls, value: object, info: ValidationInfo) -> object:
+        if (
+            info.data.get("load_search_field") == "agentic_lanes"
+            and isinstance(value, (list, tuple))
+            and any(isinstance(item, bool) for item in value)
+        ):
+            raise ValueError("agentic_lanes load search values must be positive integers")
+        return value
 
     def _validate_load_domain(self) -> None:
         if self.load_choices is not None and not self.load_choices:
