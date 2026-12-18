@@ -5428,6 +5428,54 @@ def test_external_snapshot_replays_with_deployed_roots_and_hardware(
     assert getattr(config.search_space, f"{role}_timing_model")["config"]["backend_version"] == saved
 
 
+def test_external_frozen_workers_keep_rootless_alias(tmp_path, synthetic_alias_data, monkeypatch):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+
+    workers = {}
+    for role in ("prefill", "decode"):
+        timing = ForwardPassPerfModelConfig(
+            model=_MODEL,
+            system=_SYSTEM,
+            backend="vllm",
+            backend_version="current",
+            worker_type=role,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            kv_block_size=_BLOCK,
+            **_frozen_role_controls(tmp_path, role),
+        ).to_dict(resolve_systems_paths=False)
+        workers[f"{role}_timing_model"] = {"type": "external", "provider": "aic", "config": timing}
+    # The search needs the hardware definition. The two standalone forests
+    # have explicit pools and no timing dataset or state snapshot to restore.
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    config = SmartSearchConfig(
+        search_space={
+            "model_name": _MODEL,
+            "hardware_sku": _SYSTEM,
+            "backend": ["vllm"],
+            "backend_version": "current",
+            "deployment_mode": ["disagg"],
+            "gpu_budget": 2,
+            "systems_paths": [_hardware_policy(tmp_path, "0.32.0")],
+            "prefill_num_gpu_blocks": 1024,
+            "decode_num_gpu_blocks": 1024,
+            "prefill_block_size": _BLOCK,
+            "decode_block_size": _BLOCK,
+            "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
+            **workers,
+        },
+        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["backend_version"] == "current"
+    assert candidate.metrics["completed_requests"] == 8
+
+
 def test_saved_alias_and_literal_share_host_cache_layout(tmp_path, synthetic_alias_data):
     from aisim.runner import _materialize_engine_role
 

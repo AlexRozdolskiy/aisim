@@ -14,6 +14,7 @@ from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_
 from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
 from .sample import sample_capacity_version, sample_systems_paths
+from .state_snapshot import state_snapshot_reference
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
@@ -175,8 +176,13 @@ def _engine_args_payload(
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
         timing = payload["timing_model"]
         if timing.get("type") == "external" and timing.get("provider") == "aic":
-            config = timing["config"]
-            if not config.get("systems_paths") and not config.get("systems_path") and payload.get("systems_path"):
+            config = timing.get("config")
+            if (
+                state_snapshot_reference(config) is not None
+                and not config.get("systems_paths")
+                and not config.get("systems_path")
+                and payload.get("systems_path")
+            ):
                 # Empty snapshot roots inherit the deployment's explicit roots.
                 # Keep them for alias validation after the flat args are stripped.
                 payload["timing_model"] = {**timing, "config": {**config, "systems_paths": payload["systems_path"]}}
@@ -218,8 +224,12 @@ def _engine_args_payload(
                 payload.pop(key)
     timing = payload.get("timing_model") or {}
     if timing.get("type") == "external" and timing.get("provider") == "aic":
-        config = timing["config"]
-        if config.get("system") == "unknown" and config.get("backend_version") in {"current", "previous", "next"}:
+        config = timing.get("config")
+        if (
+            isinstance(config, dict)
+            and config.get("system") == "unknown"
+            and config.get("backend_version") in {"current", "previous", "next"}
+        ):
             # Preserve deployed hardware separately from snapshot identity.
             payload["aic_system"] = _role_hardware_sku(sample, role)
     if sample.get("enable_chunked_prefill") is not None and role != "decode":
