@@ -811,7 +811,9 @@ def _selected_capacity_space(space, resolved, version, *, sample=None, backend=N
     return space.model_copy(update=updates)
 
 
-def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capacity_resolver, *, mode):
+def _companion_capacity_check(
+    space, backend, max_seq_len, ordinary, fixed_capacity_resolver, *, mode, ordinary_role=None
+):
     """Prepare bounds once per search when an ordinary estimator is unavailable.
 
     Unknown bounds preserve the timing diagnostic. Only reject a shape when
@@ -916,7 +918,9 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
         )
 
     return lambda config: all(
-        fits(role, config.shape if mode == "agg" else getattr(config, role).shape) for role in roles
+        fits(role, config.shape if mode == "agg" or ordinary_role else getattr(config, role).shape)
+        for role in roles
+        if ordinary_role is None or role == ordinary_role
     )
 
 
@@ -968,7 +972,7 @@ def _filter_ordinary_peer_capacity(
     groups = {}
     kept = set()
     selected_by_shapes = {}
-    unavailable_shapes = set()
+    kept_shapes = set()
     companion_fits = None
     illegal_shapes = set()
     conflicts = set()
@@ -976,7 +980,7 @@ def _filter_ordinary_peer_capacity(
         shapes = (config.shape,) if mode == "agg" or ordinary_role else (config.prefill.shape, config.decode.shape)
         if shapes in illegal_shapes:
             continue
-        if shapes in unavailable_shapes:
+        if shapes in kept_shapes:
             kept.add(config)
             continue
         try:
@@ -1012,6 +1016,7 @@ def _filter_ordinary_peer_capacity(
                     illegal_shapes.add(shapes)
                     continue
                 if not check_capacity:
+                    kept_shapes.add(shapes)
                     kept.add(config)
                     continue
                 version = (
@@ -1043,17 +1048,22 @@ def _filter_ordinary_peer_capacity(
                 continue
             # An unavailable estimator or release says nothing about capacity.
             # Let the trial report its error without losing other viable branches.
-            if not check_capacity or ordinary_role:
-                if ordinary_role:
-                    unavailable_shapes.add(shapes)
+            if not check_capacity:
+                kept_shapes.add(shapes)
                 kept.add(config)
                 continue
             if companion_fits is None:
                 companion_fits = _companion_capacity_check(
-                    space, backend, max_seq_len, ordinary, fixed_capacity_resolver, mode=mode
+                    space,
+                    backend,
+                    max_seq_len,
+                    ordinary,
+                    fixed_capacity_resolver,
+                    mode=mode,
+                    ordinary_role=ordinary_role,
                 )
             if companion_fits(config):
-                unavailable_shapes.add(shapes)
+                kept_shapes.add(shapes)
                 kept.add(config)
             else:
                 illegal_shapes.add(shapes)
@@ -1902,7 +1912,7 @@ def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bound
     return replace(accepted[0], candidates=tuple(candidates), generated_count=len(candidates), provenance=provenance)
 
 
-def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
+def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities, fixed_capacity_resolver=None):
     """Compose independently enumerated roles without materializing a Cartesian product."""
     from ..afd_config import matches_integer_domain
     from ..recommend import _choices, _integer_domain
@@ -2035,7 +2045,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
         else:
             entries = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
             pinned = [_replica_from_dict(entry) for entry in entries] if entries else None
-            domain = _ordinary_afd_configs(ss, legacy_role, backend, max_seq_len, pinned)
+            domain = _ordinary_afd_configs(ss, legacy_role, backend, max_seq_len, pinned, fixed_capacity_resolver)
             if pinned:
                 pinned_set = set(pinned)
                 domain = [c for c in domain if c in pinned_set]
@@ -2183,7 +2193,9 @@ def enumerate_branches(
         active = ("aggregated",) if deployment_mode == "agg" else ("prefill", "decode")
         if any(role in ss.afd_roles for role in active):
             try:
-                branch = _afd_roles_branch(config, deployment_mode, max_seq_len, runner_capabilities)
+                branch = _afd_roles_branch(
+                    config, deployment_mode, max_seq_len, runner_capabilities, fixed_capacity_resolver
+                )
             except (AFDInfeasible, NoPerfDatabase, NoViableParallelConfig) as exc:
                 # Natural infeasibility may leave another mode viable. Keep
                 # configuration/pin errors fatal and preserve the diagnostic

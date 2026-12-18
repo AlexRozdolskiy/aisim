@@ -564,12 +564,33 @@ class RustForwardPassPerfModel:
 
     @staticmethod
     def normalize_replay_config(config: Mapping[str, Any], worker_type: str) -> dict[str, Any]:
-        """Adapt external AIC timing with Rust's replay schema; retain memory fields on the rank."""
+        """Adapt external AIC timing, retaining memory fields and request-scoped data choices."""
         import aisim_core
 
-        return json.loads(
-            aisim_core.RustForwardPassPerfModel.normalize_replay_config(_json_dumps(dict(config)), worker_type)
+        payload = dict(config)
+        legacy = payload.get("systems_path")
+        if isinstance(legacy, str) and legacy.lower() == "default":
+            # The singular legacy spelling is a directory, unlike the plural
+            # SDK token. Rust folds it into systems_paths during adaptation.
+            payload["systems_path"] = os.path.join(os.curdir, legacy)
+        entries = payload.get("systems_paths")
+        symbolic = isinstance(entries, (list, tuple)) and any(
+            isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries
         )
+        if symbolic:
+            # Native normalization validates filesystem paths. Keep the SDK
+            # token until best_available applies the dataset pin and defaults.
+            payload.pop("systems_paths")
+            payload.pop("systems_path", None)
+        normalized = json.loads(
+            aisim_core.RustForwardPassPerfModel.normalize_replay_config(_json_dumps(payload), worker_type)
+        )
+        if symbolic:
+            normalized["systems_paths"] = [
+                "default" if isinstance(entry, str) and entry.strip().lower() == "default" else entry
+                for entry in entries
+            ]
+        return normalized
 
     @staticmethod
     def normalize_config(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:

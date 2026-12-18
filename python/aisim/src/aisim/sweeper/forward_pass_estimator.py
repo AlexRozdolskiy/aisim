@@ -717,32 +717,16 @@ class ForwardPassEstimatorResolver:
                 if roots is not None:
                     config["systems_paths"] = roots
             try:
-                # Keep the SDK's default token until dataset selection. The
-                # native replay adapter expects only filesystem paths.
-                entries = config.get("systems_paths", ())
-                legacy = config.get("systems_path")
-                if isinstance(legacy, str) and legacy.lower() == "default":
-                    # Normalization writes the singular path into the plural
-                    # field. Keep it distinct from that field's reserved token.
-                    config["systems_path"] = os.path.join(os.curdir, legacy)
-                named_roots = None
-                if isinstance(entries, (list, tuple)) and any(
-                    isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries
-                ):
-                    named_roots = request_systems_paths(
-                        entries, require_directories=state_snapshot_reference(config) is None
-                    )
-                    config.pop("systems_paths", None)
-                    if isinstance(legacy, str):
-                        config.pop("systems_path")
                 normalized = RustForwardPassPerfModel.normalize_replay_config(
                     config, "aggregated" if role == "agg" else role
                 )
-                if named_roots is not None:
-                    # normalize_config expands explicit tokens, so select an
-                    # operation-data pin before that validation, as in sizing.
+                entries = normalized.get("systems_paths", ())
+                if "default" in entries:
+                    # This resolver validates before construction, so select
+                    # the operation-data pin before normalize_config expands
+                    # the SDK token. Direct SDK callers defer it to best_available.
                     normalized["systems_paths"] = resolve_systems_paths(
-                        list(named_roots),
+                        list(entries),
                         require_directories=state_snapshot_reference(config) is None,
                         dataset_config=normalized,
                     )

@@ -844,6 +844,14 @@ def _materialize_one(
         backend_deployment = build_backend_deployment(
             sample, backend_version=backend_version, encoder=encoder, forward_pass_estimators=forward_pass_estimators
         )
+        # Save the external timing identity actually sent to replay, including
+        # its selected measurement root. Rebuilding with a literal release and
+        # the original root list could select a different table than the alias.
+        for role in ("agg", "prefill", "decode"):
+            args = getattr(backend_deployment, f"{role}_engine_args")
+            timing = sample.get(f"{role}_timing_model") or {}
+            if args is not None and timing.get("type") == "external" and timing.get("provider") == "aic":
+                sample[f"{role}_timing_model"] = deepcopy(args["timing_model"])
         # No compile-time measurement freeze — the native afd
         # provider measures at replay time (infeasible candidates fail there,
         # e.g. via the per-pool memory gate).

@@ -6979,6 +6979,8 @@ def _operation_controls(mode):
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 @pytest.mark.parametrize("snapshot_peer", [False, True])
 def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data, role, snapshot_peer, mode):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.replay import ReplaySpec
     from aisim.sweeper.search import Sweeper
     from aisim_core.sdk.rust_engine_step import _snapshot_config
 
@@ -7014,6 +7016,23 @@ def test_external_replay_inherits_requested_alias(tmp_path, synthetic_alias_data
         assert candidate.metrics["completed_requests"] == 8
         spec = candidate.config["forward_pass_estimators"][role]
         assert spec["config"]["systems_paths"] == [roots[0] if first_only else roots[1]]
+        # A saved sample must reproduce the scored replay without a live
+        # estimator argument. Literal admission on the original list would
+        # instead choose the synthetic 10x-slower first root.
+        deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+        timing = getattr(deployment, f"{role}_engine_args")["timing_model"]["config"]
+        assert timing["systems_paths"] == spec["config"]["systems_paths"]
+        assert timing["backend_version"] == spec["config"]["backend_version"]
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            replay = runner.run(
+                ReplaySpec(deployment, config.workload.model_dump(mode="json"), config.goal.model_dump(mode="json"))
+            )
+        finally:
+            runner.close()
+        assert replay.metrics["completed_requests"] == 8
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert replay.metrics[metric] == pytest.approx(candidate.metrics[metric])
         return candidate.metrics["mean_ttft_ms" if role == "prefill" else "mean_tpot_ms"]
 
     control = run(False)
@@ -8868,8 +8887,11 @@ def test_afd_unversioned_companion_is_offline(tmp_path, synthetic_alias_data, mo
         perf_database.restore_systems_paths(previous)
 
 
-@pytest.mark.parametrize("consumer", ["capacity", "timing"])
-def test_external_legacy_default_directory_preserves_timing(tmp_path, synthetic_alias_data, monkeypatch, consumer):
+@pytest.mark.parametrize("consumer", ["capacity", "timing", "sdk"])
+@pytest.mark.parametrize("requested", ["current", "0.32.0"])
+def test_external_legacy_default_directory_preserves_timing(
+    tmp_path, synthetic_alias_data, monkeypatch, consumer, requested
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -8886,13 +8908,18 @@ def test_external_legacy_default_directory_preserves_timing(tmp_path, synthetic_
     monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(synthetic_alias_data))
     results = []
     for paths in ({"systems_path": "default"}, {"systems_path": "./default"}, {"systems_paths": ["default"]}):
-        timing = _legacy_external_config(_external_op_config([str(local)], backend_version="0.32.0"))
+        timing = _legacy_external_config(_external_op_config([str(local)], backend_version=requested))
         timing.pop("systems_path")
         timing.update(paths)
         config = _external_sdk_search(timing, systems_paths=[str(synthetic_alias_data)])
         expected = synthetic_alias_data if "systems_paths" in paths else local
         if consumer == "capacity":
             assert resolve_systems_paths(config.search_space.systems_paths_for("prefill")) == (str(expected),)
+            continue
+        if consumer == "sdk":
+            normalized = RustForwardPassPerfModel.normalize_replay_config(timing, "prefill")
+            model = RustForwardPassPerfModel.best_available(normalized)
+            results.append(model.predict_prefill_latency(1, 128))
             continue
         [candidate] = (
             Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config).selected_candidates
@@ -8901,14 +8928,15 @@ def test_external_legacy_default_directory_preserves_timing(tmp_path, synthetic_
         results.append(candidate.metrics["mean_ttft_ms"])
     # Both legacy spellings select the authored slow tables. Only the plural
     # token selects the composed fixture; these are synthetic selection checks.
-    if consumer == "timing":
+    if consumer in ("timing", "sdk"):
         assert results[0] == results[1]
         assert results[0] > results[2]
 
 
 @pytest.mark.parametrize("requested", ["current", "0.5.23"])
 @pytest.mark.parametrize("fits", [False, True])
-def test_afd_ordinary_capacity_precedes_trial_budget(tmp_path, synthetic_alias_data, requested, fits):
+@pytest.mark.parametrize("available", [False, True])
+def test_afd_ordinary_capacity_precedes_trial_budget(tmp_path, synthetic_alias_data, requested, fits, available):
     raw, hardware, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
     engine = raw["engine"]
     engine.update(
@@ -8926,6 +8954,8 @@ def test_afd_ordinary_capacity_precedes_trial_budget(tmp_path, synthetic_alias_d
     ordinary = tmp_path / "ordinary"
     shutil.copytree(timing, ordinary)
     prefill["timing"] = {"systems_paths": [str(ordinary), str(hardware)], "estimation_mode": "op_level"}
+    if not available:
+        prefill["timing"].update(estimation_mode="fpm_interpolation", fallback_policy="deny")
     prefill["kv_cache"] = {
         "block_size": 1,
         "capacity": {"memory_fraction": 0.88 if fits else 0.2},
@@ -8943,7 +8973,7 @@ def test_afd_ordinary_capacity_precedes_trial_budget(tmp_path, synthetic_alias_d
     workers["decode"]["timing"]["systems_paths"] = [str(timing)]
     raw["optimizer"].update(max_trials=2 if fits else 1, seed=42)
     result = _planner_run(raw)
-    assert result.counts.feasible == (2 if fits else 1), [c.reason for c in result.candidates]
+    assert result.counts.feasible == (2 if fits and available else 1), [c.reason for c in result.candidates]
     assert {c.config["deployment_mode"] for c in result.candidates} == ({"agg", "disagg"} if fits else {"agg"})
     for candidate in result.selected_candidates:
         assert candidate.metrics["completed_requests"] == 8
@@ -9019,3 +9049,138 @@ def test_afd_ordinary_keeps_recorded_capacity_before_selection(
         with pytest.raises(NoViableParallelConfig):
             candidates()
         assert not probes
+
+
+def test_external_sdk_plural_default_without_local_directory(tmp_path, synthetic_alias_data, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(synthetic_alias_data))
+    timing = _external_op_config(["default"])
+    normalized = RustForwardPassPerfModel.normalize_replay_config(timing, "prefill")
+    assert normalized["systems_paths"] == ["default"]
+    model = RustForwardPassPerfModel.best_available(normalized)
+    explicit = RustForwardPassPerfModel.best_available(_external_op_config([str(synthetic_alias_data)]))
+    assert model.predict_prefill_latency(1, 128) == explicit.predict_prefill_latency(1, 128)
+
+
+def test_mixed_decode_afd_does_not_pin_aggregate_to_prefill_snapshot(tmp_path, synthetic_alias_data):
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    engine = raw["engine"]
+    engine.pop("backend_version")
+    engine.update(mode={"choices": ["aggregated", "disaggregated"]}, systems_paths=[str(timing)])
+    engine["workers"]["aggregated"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "timing": {"systems_paths": [str(timing)], "estimation_mode": "op_level"},
+        "kv_cache": {"block_size": 1, "capacity": {"type": "fixed", "blocks": 16384}},
+    }
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    assert config.search_space.for_deployment_mode("agg").requested_backend_version("sglang") is None
+    raw["optimizer"].update(max_trials=2, seed=42)
+    result = _planner_run(raw)
+    [candidate] = [c for c in result.selected_candidates if c.config["deployment_mode"] == "agg"]
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert candidate.metrics["completed_requests"] == 8
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+def test_afd_supplied_capacity_reaches_enumeration_and_replay(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.search import Sweeper
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    for name in ("n_a_nodes", "n_f_nodes"):
+        raw["engine"]["workers"]["decode"]["afd"].pop(name)
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    fields = config.search_space.model_dump(mode="json")
+    fields["role_estimator_controls"].pop("prefill")
+    fields["prefill_num_gpu_blocks"] = None
+    fields["prefill_timing_model"] = {
+        "type": "external",
+        "provider": "aic",
+        "config": _external_op_config(
+            [str(timing)],
+            model=raw["engine"]["model"],
+            backend="sglang",
+            kv_block_size=1,
+            **_frozen_role_controls(tmp_path, "prefill"),
+            deployment_limits={**_LIMITS, "max_kv_tokens": 192},
+        ),
+    }
+    config.search_space = SearchSpace.model_validate(fields)
+    calls = []
+
+    def capacity(backend, role, shape):
+        calls.append((backend, role, shape))
+        return 1024 if role == "prefill" else None
+
+    result = Sweeper(
+        runner_factory=EngineReplayRunnerFactory(), fixed_capacity_resolver=capacity, show_progress=False
+    ).run(config)
+    assert calls and all(backend == "sglang" for backend, _, _ in calls)
+    [candidate] = result.selected_candidates
+    assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_ordinary_peer_probe_reused_across_replica_pairs(synthetic_alias_data, monkeypatch, available):
+    from aisim.sweeper.search_space import enumerate_branches
+
+    timing = _external_op_config(
+        [str(synthetic_alias_data)],
+        estimation_mode="op_level" if available else "fpm_interpolation",
+        fallback_policy="deny",
+    )
+    config = _external_sdk_search(
+        timing,
+        systems_paths=[str(synthetic_alias_data)],
+        gpu_budget=32,
+        parallel_configs=[],
+        parallel_independent_by_mode={"disagg": {"prefill_tp": [1], "decode_tp": [1]}},
+    )
+    calls = []
+    probes = []
+    original = RustForwardPassPerfModel.best_available
+    resolve = ForwardPassEstimatorResolver._resolve
+
+    def counted(request):
+        calls.append(request)
+        return original(request)
+
+    def counted_probe(self, *args, **kwargs):
+        probes.append(1)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", staticmethod(counted))
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "_resolve", counted_probe)
+    [branch] = enumerate_branches(config)
+    assert len(branch.parallel_configs) == 496  # All positive P/D replica pairs summing to at most 32.
+    assert len(calls) == 1  # One shape, one selection attempt, including unavailability.
+    assert len(probes) == 1  # Successful cached constructions also avoid repeated normalization and discovery.
+
+
+@pytest.mark.parametrize("local_default", [False, True])
+def test_afd_pool_default_token_uses_normalized_hardware(tmp_path, synthetic_alias_data, monkeypatch, local_default):
+    from aisim_core.sdk.engine import compile_engine
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._default_systems_path", lambda: str(timing))
+    if local_default:
+        local = tmp_path / "default"
+        shutil.copytree(timing, local)
+        path = local / f"{_SYSTEM}.yaml"
+        spec = yaml.safe_load(path.read_text())
+        spec["gpu"].pop("fp8_tc_flops", None)
+        path.write_text(yaml.safe_dump(spec))
+    # The default fixture supports FP8. A cwd-relative impostor does not;
+    # both this read and the remaining compilation must select the fixture.
+    result = compile_engine(
+        raw["engine"]["model"],
+        _SYSTEM,
+        "sglang",
+        "0.5.23",
+        systems_path="default",
+        afd_pool_role="a",
+        gemm_quant_mode="fp8",
+    )
+    assert result

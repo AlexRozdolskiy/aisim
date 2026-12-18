@@ -1295,6 +1295,8 @@ class SearchSpace(BaseModel):
             from .state_snapshot import resolve_hardware_version_alias
 
             for role, snapshot in self._state_snapshots.items():
+                if role not in (("agg",) if mode == "agg" else active):
+                    continue
                 version = snapshot.identity["backend_version"]
                 if version in ("current", "previous", "next"):
                     # Resolve on the snapshot owner. Its peer can have a
