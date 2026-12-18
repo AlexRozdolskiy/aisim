@@ -160,6 +160,28 @@ def _unroll_parallel(
     return out
 
 
+def afd_search_timing(search_space: SearchSpace):
+    """Use the same timing controls for pool selection and sampled replay."""
+    estimator = {
+        k: getattr(search_space, k)
+        for k in (
+            "database_mode",
+            "systems_paths",
+            "transfer_policy",
+            "estimation_mode",
+            "fallback_policy",
+            "estimator_config",
+        )
+        if getattr(search_space, k) is not None
+    }
+    quant = {
+        k: getattr(search_space, k)
+        for k in ("gemm_quant_mode", "moe_quant_mode", "fmha_quant_mode", "kvcache_quant_mode", "comm_quant_mode")
+        if getattr(search_space, k) is not None
+    }
+    return {"estimator": estimator, "quant": quant}
+
+
 def unroll_sample(
     *,
     search_space: SearchSpace,
@@ -211,23 +233,7 @@ def unroll_sample(
         if raw["afd"].get("chunked_prefill_size") is not None:
             sample["afd_roles"][role]["chunked_prefill_size"] = raw["afd"]["chunked_prefill_size"]
     if afd_roles:
-        sample["estimator"] = {
-            k: getattr(search_space, k)
-            for k in (
-                "database_mode",
-                "systems_paths",
-                "transfer_policy",
-                "estimation_mode",
-                "fallback_policy",
-                "estimator_config",
-            )
-            if getattr(search_space, k) is not None
-        }
-        sample["quant"] = {
-            k: getattr(search_space, k)
-            for k in ("gemm_quant_mode", "moe_quant_mode", "fmha_quant_mode", "kvcache_quant_mode", "comm_quant_mode")
-            if getattr(search_space, k) is not None
-        }
+        sample.update(afd_search_timing(search_space))
     if mode == "agg" and sample.get("attention_dp", 1) > 1:
         interval = PREFILL_INTERVAL_FIELDS.get(sample["backend"])
         if interval in selection:

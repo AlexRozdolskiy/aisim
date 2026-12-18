@@ -460,6 +460,16 @@ def _engine_memory_kwargs(search_space, role="agg"):
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if getattr(search_space, name) not in (None, False)
     }
+    timing = search_space.external_data_config(role)
+    if timing:
+        from .forward_pass_estimator import replay_memory_controls
+
+        # Normalize both SDK and legacy names through replay's own adapter.
+        # Keep the replay-only memory fields on the original timing object.
+        normalized = replay_memory_controls(timing, "aggregated" if role == "agg" else role)
+        for name in ENGINE_MODEL_CONTROL_FIELDS:
+            if normalized.get(name) not in (None, False):
+                model_controls[name] = normalized[name]
     reservation = search_space.cuda_graph_reserved_bytes_for(role)
     if reservation:
         model_controls["cuda_graph_reserved_bytes"] = reservation
@@ -951,6 +961,14 @@ def _filter_ordinary_peer_capacity(
                 versions = {resolver.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
                     "unknown"
                 }
+                # Fitted timing does not need operation tables, but its known
+                # release still constrains the ordinary worker in the pair.
+                versions.update(
+                    saved
+                    for role in roles
+                    if role not in ordinary
+                    and (saved := _saved_capacity_version(space, role, backend)) not in (None, "unknown")
+                )
                 if len(versions) > 1:
                     # Both releases are known. This shape cannot form a
                     # deployment, even if each worker has enough memory.
@@ -1556,7 +1574,7 @@ def _legal_parallel_configs(
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
-        or search_space.cuda_graph_reserved_bytes_for("prefill") != search_space.cuda_graph_reserved_bytes_for("decode")
+        or _engine_memory_kwargs(search_space, "prefill") != _engine_memory_kwargs(search_space, "decode")
         # Even on a shared root, only the companion can skip timing admission.
         or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))
         or any(_defer_capacity_to_ordinary_peer(search_space, worker, backend) for worker in ("prefill", "decode"))
@@ -1644,6 +1662,13 @@ def _legal_parallel_configs(
         )
         if not configs:
             raise NoViableParallelConfig("ordinary aggregate has no legal shape at its selected release")
+    elif deployment_mode == "disagg" and _has_external_data_timing(search_space, ("prefill", "decode")):
+        # A shared hardware root does not imply shared literal timing pins.
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=False
+        )
+        if not configs:
+            raise NoViableParallelConfig("external P/D roles have no compatible release")
     return configs
 
 
@@ -1667,6 +1692,92 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         **_estimator_root_kwargs(space, role, backend),
         **({"candidate_configs": candidates} if candidates else {}),
     )
+
+
+def _afd_pool_domain(space, role, systems, paths, config):
+    """Price nodes from each pool's timing source before combining role budgets."""
+    from itertools import product
+
+    from aisim_core.sdk.perf_database import load_system_spec
+
+    from ..afd_config import afd_worker_timing
+    from .forward_pass_estimator import afd_pool_requests, resolve_afd_selection, resolve_systems_paths
+    from .sample import afd_search_timing
+
+    if not paths or len(paths) < 2:
+        return enumerate_afd_topologies(config)
+    roots = resolve_systems_paths(paths)
+
+    def widths(system):
+        return {
+            int(spec["node"]["num_gpus_per_node"])
+            for root in roots
+            if (spec := load_system_spec(system, systems_paths=[root]))
+        }
+
+    layouts = sorted(product(*(widths(system) for system in systems)))
+    if len(layouts) <= 1:
+        return enumerate_afd_topologies(config)
+
+    # Only a multi-root SKU with conflicting hardware descriptions needs
+    # probes here. A different TP or EP can select different source tables.
+    timing = afd_worker_timing(
+        space.afd_roles[role],
+        **afd_search_timing(space),
+        attention_backend=space.attention_backend,
+    )
+    version = space.requested_backend_version("sglang")
+
+    @cache
+    def selected_layout(tp, width, ep):
+        requests = afd_pool_requests(
+            model=space.model_name,
+            hardware=space.hardware_sku,
+            backend="sglang",
+            version=version,
+            topology={
+                "a_system": systems[0],
+                "f_system": systems[1],
+                "routing_location": config.routing_location,
+                "a_tp_size": tp,
+                "f_rank_count": width,
+                "f_moe_ep_size": ep,
+            },
+            nextn=space.aic_nextn or 0,
+            moe_kernel_source=space.moe_kernel_source,
+            **timing,
+        )
+        _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
+        return tuple(
+            int(load_system_spec(system, systems_paths=list(pool))["node"]["num_gpus_per_node"])
+            for system, pool in zip(systems, selected, strict=True)
+        )
+
+    candidates = []
+    accepted = []
+    for a_width, f_width in layouts:
+        try:
+            domain = enumerate_afd_topologies(replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width))
+        except AFDInfeasible as exc:
+            if exc.category not in (AFDReasonCategory.GPU_BUDGET, AFDReasonCategory.NO_FEASIBLE_TOPOLOGY):
+                raise
+            continue
+        valid = [
+            t
+            for t in domain.candidates
+            if selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size) == (a_width, f_width)
+        ]
+        if valid:
+            candidates.extend(valid)
+            accepted.append(domain)
+    if not candidates:
+        raise NoViableParallelConfig(f"{role} AFD pools have no measured layout within the GPU budget")
+    if len(candidates) > config.max_candidates:
+        raise AFDInfeasible(AFDReasonCategory.CANDIDATE_LIMIT, "selected AFD layouts exceed max_topology_candidates")
+    provenance = dict(accepted[0].provenance)
+    if len(accepted) > 1:
+        provenance["gpu_budget"] = {"layouts": [domain.provenance["gpu_budget"] for domain in accepted]}
+    return replace(accepted[0], candidates=tuple(candidates), generated_count=len(candidates), provenance=provenance)
 
 
 def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
@@ -1712,7 +1823,11 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     requested_tp = sorted({p["tp"] for p in pins_for_role})
                 if requested_tp is None and prefix + "tp" in ss.parallel_independent_log_ranges_by_mode.get(mode, {}):
                     requested_tp = [tp for tp in range(1, facts.gpus_per_node + 1) if facts.gpus_per_node % tp == 0]
-            domain = enumerate_afd_topologies(
+            domain = _afd_pool_domain(
+                ss,
+                role,
+                systems,
+                paths,
                 AFDSearchConfig(
                     total_gpus=ss.gpu_budget,
                     gpus_per_node=facts.gpus_per_node,
@@ -1731,7 +1846,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     max_af_ratio=afd["max_af_ratio"],
                     max_candidates=ss.max_topology_candidates,
                     min_gpu_budget=ss.min_gpu_budget if mode == "agg" else None,
-                )
+                ),
             )
             choices = {
                 name: frozenset(values) if values is not None else None

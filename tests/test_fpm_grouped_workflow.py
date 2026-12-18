@@ -1765,6 +1765,34 @@ def test_grouped_capacity_preserves_graph_reservation_and_rejects_fixed_blocks(g
         materialize_aic_num_gpu_blocks(args)
 
 
+def test_legacy_grouped_profile_charges_nested_graph_reservation(grouped_case):
+    profile, root = grouped_case
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_prediction(profile, root)))
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    config = args["timing_model"]["config"]
+    config.pop("estimation_mode", None)
+    config.pop("estimator_config", None)
+    args.pop("cuda_graph_reserved_bytes", None)
+    config["cuda_graph_reserved_bytes"] = 1000
+    args.update(
+        aic_model_path=config["model"],
+        aic_system=config["system"],
+        aic_fpm_profile=profile,
+        aic_backend=config["backend"],
+        aic_backend_version=config["backend_version"],
+        aic_tp_size=config["tp"],
+        aic_pp_size=config["pp"],
+        aic_attention_dp_size=config["attention_dp"],
+        aic_moe_tp_size=config["moe_tp_size"],
+        aic_moe_ep_size=config["moe_ep_size"],
+        systems_path=str(root),
+    )
+    nested = materialize_aic_num_gpu_blocks(args)
+    args["cuda_graph_reserved_bytes"] = config.pop("cuda_graph_reserved_bytes")
+    flat = materialize_aic_num_gpu_blocks(args)
+    assert nested["kv_cache_capacity_bytes"] == flat["kv_cache_capacity_bytes"] == 2486
+
+
 def test_grouped_topology_admission_uses_each_rank_byte_budget_before_collection(grouped_case, monkeypatch):
     from aisim_core.sdk import RustForwardPassPerfModel
 

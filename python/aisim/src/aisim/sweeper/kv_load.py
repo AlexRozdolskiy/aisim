@@ -5,15 +5,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import AliasPolicyRevision, alias_policy_revision, resolve_systems_paths
+from .forward_pass_estimator import hardware_revision as _hardware_revision
 from .kv_estimate import (
     DEFAULT_MEMORY_FRACTION,
     NoGroupedKVCapacity,
@@ -109,18 +108,6 @@ def _per_rank_capacity_tokens(
             f"max_num_batched_tokens={max_num_tokens}, max_num_seqs={max_batch_size}"
         )
     return tokens
-
-
-def _hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | None, ...]:
-    """Invalidate memory estimates after in-place or atomic hardware YAML edits."""
-    revisions = []
-    for root in roots:
-        try:
-            data = (Path(root) / f"{hardware}.yaml").read_bytes()
-            revisions.append(hashlib.sha256(data).digest())
-        except FileNotFoundError:
-            revisions.append(None)
-    return tuple(revisions)
 
 
 def _cuda_graph_controls(sample: dict[str, Any], role: str) -> dict[str, int]:

@@ -778,8 +778,44 @@ def _state_metadata(
     return metadata
 
 
+def _afd_timing(engine, settings):
+    from .afd_config import afd_worker_timing
+
+    return afd_worker_timing(
+        settings,
+        attention_backend=engine.attention_backend,
+        # Estimator policy passthrough for the afd provider: the
+        # native path honors these verbatim.
+        estimator={
+            key: value
+            for key, value in {
+                "database_mode": engine.database_mode,
+                "transfer_policy": engine.transfer_policy,
+                "systems_paths": engine.systems_paths,
+                "estimation_mode": engine.estimation_mode,
+                "fallback_policy": engine.fallback_policy,
+                "estimator_config": engine.estimator_config,
+                "enable_shared_layer": engine.enable_shared_layer,
+                "strict_provenance": engine.strict_provenance,
+            }.items()
+            if value not in (None, "SILICON", "auto", "deny", {})
+        },
+        quant={
+            key: value
+            for key, value in {
+                "gemm_quant_mode": engine.gemm_quant_mode,
+                "moe_quant_mode": engine.moe_quant_mode,
+                "fmha_quant_mode": engine.fmha_quant_mode,
+                "kvcache_quant_mode": engine.kvcache_quant_mode,
+                "comm_quant_mode": engine.comm_quant_mode,
+            }.items()
+            if value is not None
+        },
+    )
+
+
 def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
-    from .afd_config import afd_worker_runtime, afd_worker_timing
+    from .afd_config import afd_worker_runtime
 
     afd = worker.afd
     settings = worker.model_dump(mode="python", exclude_none=True)
@@ -842,44 +878,14 @@ def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
             # Keep the public model ceiling and default batching budget even
             # when the KV declaration is workload-sized.
             **({"default_context_length": default_context_length} if context_length is None else {}),
-            # Estimator policy passthrough for the afd provider: the
-            # native path honors these verbatim.
-            "estimator": {
-                key: value
-                for key, value in {
-                    "database_mode": engine.database_mode,
-                    "transfer_policy": engine.transfer_policy,
-                    "systems_paths": engine.systems_paths,
-                    "estimation_mode": engine.estimation_mode,
-                    "fallback_policy": engine.fallback_policy,
-                    "estimator_config": engine.estimator_config,
-                    "enable_shared_layer": engine.enable_shared_layer,
-                    "strict_provenance": engine.strict_provenance,
-                }.items()
-                if value not in (None, "SILICON", "auto", "deny", {})
-            },
-            "quant": {
-                key: value
-                for key, value in {
-                    "gemm_quant_mode": engine.gemm_quant_mode,
-                    "moe_quant_mode": engine.moe_quant_mode,
-                    "fmha_quant_mode": engine.fmha_quant_mode,
-                    "kvcache_quant_mode": engine.kvcache_quant_mode,
-                    "comm_quant_mode": engine.comm_quant_mode,
-                }.items()
-                if value is not None
-            },
+            **_afd_timing(engine, settings),
             # MTP draft depth for the native verify-width cost + sampler
             # acceptance; 0 when MTP is off. nextn_accepted feeds
             # the rank's burst sampler (the runner lowers it to conditional
             # accept rates); EnginePredictionConfig validates it is non-None
             # and within [0, nextn] whenever nextn > 0.
             "nextn": engine.nextn or 0,
-            **{
-                name: getattr(engine, name)
-                for name in ("attention_backend", "moe_kernel_source")
-                if getattr(engine, name) is not None
-            },
+            **{name: getattr(engine, name) for name in ("moe_kernel_source",) if getattr(engine, name) is not None},
             **({"nextn_accepted": engine.nextn_accepted} if engine.nextn else {}),
         }
     }
@@ -892,15 +898,6 @@ def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
         "aic_model_path": engine.model,
         **afd_worker_runtime(settings),
     }
-    metadata = performance_metadata[role]
-    metadata.update(
-        afd_worker_timing(
-            settings,
-            quant=metadata["quant"],
-            estimator=metadata["estimator"],
-            attention_backend=metadata.get("attention_backend"),
-        )
-    )
     return raw, performance_metadata[role], topology
 
 
@@ -952,20 +949,40 @@ def _roles_with_afd_deployment(engine, *, workload):
                     (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
                 )
                 continue
-            prepared_afd[role] = _afd_role(engine, worker, role, workload, model_config=model_config)
-            _, meta, topology = prepared_afd[role]
+            # Pure EP makes an authored F-EP count the only supported
+            # F width. Do not validate it against a shadow hardware file
+            # before Core has selected the actual measurement sources.
+            afd = worker.afd
+            width = afd.f_moe_ep_size
+            if width is None:
+                width = (
+                    afd.n_f_nodes
+                    * resolve_model_hardware(
+                        engine.model,
+                        afd.f_system or engine.hardware,
+                        backend=engine.backend,
+                        systems_paths=list(roots),
+                    ).gpus_per_node
+                )
+            meta = _afd_timing(engine, worker.model_dump(mode="python", exclude_none=True))
+            prepared_afd[role] = None
             pool_requests.extend(
                 afd_pool_requests(
                     model=engine.model,
                     backend=engine.backend,
                     version=engine.backend_version,
-                    topology=topology.provenance()["topology"],
+                    topology={
+                        "a_system": afd.a_system,
+                        "f_system": afd.f_system,
+                        "routing_location": afd.routing_location,
+                        "a_tp_size": afd.tp_a,
+                        "f_rank_count": width,
+                        "f_moe_ep_size": width,
+                    },
                     hardware=engine.hardware,
-                    quant=meta["quant"],
-                    estimator=meta["estimator"],
-                    nextn=meta["nextn"],
-                    attention_backend=meta.get("attention_backend"),
-                    moe_kernel_source=meta.get("moe_kernel_source"),
+                    nextn=engine.nextn or 0,
+                    moe_kernel_source=engine.moe_kernel_source,
+                    **meta,
                 )
             )
         else:
@@ -1017,8 +1034,6 @@ def _roles_with_afd_deployment(engine, *, workload):
     version, roots_by_role, pool_roots = resolve_afd_selection(
         engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
     )
-    if revisions != tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots):
-        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD roles; retry the request")
     for index, (role, roots) in enumerate(zip(prepared_afd, roots_by_role, strict=True)):
         # A literal export can reorder roots. Resolve geometry from the same
         # source as each pool's operation tables, even for a repeated SKU.
@@ -1030,7 +1045,30 @@ def _roles_with_afd_deployment(engine, *, workload):
             model_config=model_config,
             pool_roots=pool_roots[2 * index : 2 * index + 2],
         )
-        prepared_afd[role][1]["estimator"]["systems_paths"] = list(roots)
+        _, meta, topology = prepared_afd[role]
+        meta["estimator"]["systems_paths"] = list(roots)
+        original = pool_requests[2 * index : 2 * index + 2]
+        if original[1].tp != topology.f_rank_count:
+            # Omitted EP follows the measured hardware. Re-probe the final
+            # width and literal root order before exporting that topology.
+            from .sweeper.forward_pass_estimator import preserves_afd_selection
+
+            final = afd_pool_requests(
+                model=engine.model,
+                backend=engine.backend,
+                version=version,
+                topology=topology.provenance()["topology"],
+                hardware=engine.hardware,
+                quant=meta["quant"],
+                estimator=meta["estimator"],
+                nextn=meta["nextn"],
+                attention_backend=meta.get("attention_backend"),
+                moe_kernel_source=meta.get("moe_kernel_source"),
+            )
+            if not preserves_afd_selection(final, pool_roots[2 * index : 2 * index + 2], version, roots):
+                raise ForwardPassEstimatorResolutionError("AFD selected pool roots changed at the final F width")
+    if revisions != tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots):
+        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD roles; retry the request")
     if snapshot_version is not None and version != snapshot_version:
         raise ValueError(
             f"AFD pools resolve to {version!r}, but the companion {companion_kind} records {snapshot_version!r}"

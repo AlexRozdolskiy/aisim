@@ -212,6 +212,18 @@ def _engine_args_payload(
             payload["aic_backend_version"] = sample_capacity_version(
                 sample, role, backend_version, peer.config if peer is not None else None
             )
+            if external_aic and not snapshot and isinstance(config, dict) and "kv_cache_dtype" in config:
+                from .forward_pass_estimator import replay_memory_controls
+
+                # Rebuilding a saved candidate need not supply the live estimator.
+                # Use the same replay adapter for its legacy dtype spelling.
+                resolved = (
+                    forward_pass_estimator.config
+                    if forward_pass_estimator is not None
+                    else replay_memory_controls(config, payload["worker_type"])
+                )
+                if resolved.get("kvcache_quant_mode") is not None:
+                    payload["aic_kv_cache_dtype"] = resolved["kvcache_quant_mode"]
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
@@ -223,6 +235,7 @@ def _engine_args_payload(
             "aic_nextn",
             "aic_forward_model",
             "aic_fpm_parquet_path",
+            "aic_kv_cache_dtype",
         ):
             payload.pop(name, None)
     if forward_pass_estimator is not None and sample.get(f"{role}_timing_model") is None:

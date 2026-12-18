@@ -261,7 +261,7 @@ def materialize_aic_num_gpu_blocks(
     if attention_dp is not None and dp > 1:
         lowered["dp_size"] = dp
 
-    if _materialize_profile_cache_groups(lowered, memory_diagnostics):
+    if _materialize_profile_cache_groups(lowered, memory_diagnostics, graph_reservation=graph_reservation):
         return finish_lowering(lowered)
     if lowered.get("num_gpu_blocks") is not None:
         return finish_lowering(lowered)
@@ -387,7 +387,9 @@ def materialize_aic_num_gpu_blocks(
     return finish_lowering(lowered)
 
 
-def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str, Any] | None) -> bool:
+def _materialize_profile_cache_groups(
+    raw: dict[str, Any], diagnostics: dict[str, Any] | None, *, graph_reservation: int
+) -> bool:
     """Transport the canonical grouped byte budget without a scalar capacity."""
     profile = raw.get("aic_fpm_profile")
     if profile is None:
@@ -438,7 +440,7 @@ def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str
         context_length=raw.get("max_model_len"),
         memory_fraction_kind="of_total",
         memory_fraction_value=raw.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION),
-        cuda_graph_reserved_bytes=raw.get("cuda_graph_reserved_bytes", 0),
+        cuda_graph_reserved_bytes=graph_reservation,
         systems_path=raw.get("systems_path"),
         fpm_profile=profile,
         nextn=depth,

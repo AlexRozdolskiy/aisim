@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from copy import deepcopy
@@ -111,7 +112,35 @@ def alias_policy_revision(version: str | None, roots: list[str] | tuple[str, ...
     return tuple(revision(root) for root in roots), _SYSTEMS_CACHE_GENERATION
 
 
-def _preserves_afd_selection(pair, expected_roots, version, ordered):
+def replay_memory_controls(config: dict[str, Any], worker_type: str) -> dict[str, Any]:
+    """Normalize model controls without choosing a measurement source.
+
+    Rust accepts filesystem paths only. Leave symbolic roots such as
+    "default" for dataset selection and validation in _candidate_request.
+    """
+    controls = {k: v for k, v in config.items() if k not in ("systems_path", "systems_paths")}
+    return RustForwardPassPerfModel.normalize_replay_config(controls, worker_type)
+
+
+def hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[bytes | None, ...]:
+    """Invalidate cached estimates and root selections after in-place or atomic hardware YAML edits."""
+    revisions = []
+    for root in roots:
+        try:
+            data = (Path(root) / f"{hardware}.yaml").read_bytes()
+            revisions.append(hashlib.sha256(data).digest())
+        except FileNotFoundError:
+            revisions.append(None)
+    return tuple(revisions)
+
+
+def _pool_hardware_revisions(pool_requests):
+    return tuple(
+        hardware_revision(request.system, resolve_systems_paths(request.systems_paths)) for request in pool_requests
+    )
+
+
+def preserves_afd_selection(pair, expected_roots, version, ordered):
     for request, expected in zip(pair, expected_roots, strict=True):
         model = RustForwardPassPerfModel.best_available(
             replace(request, backend_version=version, systems_paths=ordered)
@@ -164,6 +193,7 @@ def resolve_afd_selection(
     # Pool probes read policies independently. Matching releases do not
     # describe a valid deployment if the policy changed between probes.
     revisions = _afd_policy_revisions(requested, systems, pool_requests)
+    hardware = _pool_hardware_revisions(pool_requests)
     versions = (
         {requested}
         if literal
@@ -209,7 +239,7 @@ def resolve_afd_selection(
             failure = None
             for ordered in (roots, roots[::-1]):
                 try:
-                    if _preserves_afd_selection(pair, expected, version, ordered):
+                    if preserves_afd_selection(pair, expected, version, ordered):
                         a_roots = ordered
                         break
                 except ValueError as exc:
@@ -222,6 +252,12 @@ def resolve_afd_selection(
                     "specify one common timing.systems_paths root" + (f": {failure}" if failure is not None else "")
                 ) from failure
         role_roots.append(a_roots)
+    # The literal order probes also read policy and hardware. A mixed
+    # revision must never enter the resolver cache.
+    if revisions != _afd_policy_revisions(requested, systems, pool_requests):
+        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD pools; retry the request")
+    if hardware != _pool_hardware_revisions(pool_requests):
+        raise ForwardPassEstimatorResolutionError("hardware changed while resolving AFD pools; retry the request")
     return version, tuple(role_roots), tuple(selected_roots)
 
 
@@ -243,7 +279,9 @@ def afd_pool_requests(
     Root admission and alias selection belong to best_available, not a combined
     catalog: a policy-only root cannot borrow a later root's operation tables.
     """
-    f_width = topology["n_f_nodes"] * (topology.get("f_gpus_per_node") or topology["gpus_per_node"])
+    f_width = topology.get("f_rank_count") or topology["n_f_nodes"] * (
+        topology.get("f_gpus_per_node") or topology["gpus_per_node"]
+    )
     f_ep = topology["f_moe_ep_size"]
     estimator = {key: value for key, value in estimator.items() if value is not None}
     if isinstance(estimator.get("transfer_policy"), str):
@@ -299,7 +337,7 @@ class ForwardPassEstimatorResolver:
 
         validate_snapshot_aliases(search_space)
         self._search_space = search_space
-        self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
+        self._resolved: dict[tuple[str, tuple[bytes | None, ...]], ForwardPassEstimatorSpec] = {}
         self._afd_versions: dict[tuple, tuple[str, tuple[tuple[str, ...], ...]]] = {}
         self._afd_candidate_policy: tuple | None = None
 
@@ -366,6 +404,7 @@ class ForwardPassEstimatorResolver:
             requested,
             ordered,
             revisions,
+            _pool_hardware_revisions(pools),
             tuple(resolve_systems_paths(request.systems_paths) for request in pools),
             tuple(json.dumps(request.to_dict(resolve_systems_paths=False), sort_keys=True) for request in pools),
         )
@@ -618,8 +657,10 @@ class ForwardPassEstimatorResolver:
                 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory
 
                 _require_forward_pass_profile_memory(request_payload)
-            revision = alias_policy_revision(request.backend_version, request_payload.get("systems_paths") or [])
-            cache_key = json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True)
+            roots = request_payload.get("systems_paths") or []
+            revision = alias_policy_revision(request.backend_version, roots)
+            hardware = hardware_revision(request.system, roots)
+            cache_key = (json.dumps((request_payload, warm_decode, max_model_len, revision), sort_keys=True), hardware)
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
@@ -702,6 +743,8 @@ class ForwardPassEstimatorResolver:
             diagnostics=diagnostics,
             hardware_facts=hardware_facts,
         )
+        if hardware != hardware_revision(request.system, roots):
+            raise ForwardPassEstimatorResolutionError("hardware changed during estimator selection; retry the request")
         self._resolved[cache_key] = deepcopy(spec)
         return spec
 
