@@ -1641,7 +1641,8 @@ If the profile deployment or its timing table is missing, the report records the
 also uses `unavailable` for an unreadable table or an invalid schema. The `reaches_context` threshold allows one token
 for Dynamo's reserve. For prefill, if the profile records a hash block smaller than the reviewed context, the threshold
 allows one hash block for the reserve and alignment. If the hash block size is unknown and prefill falls short of the
-one-token threshold, the report records `reaches_context: null`. Other shortfalls get `reaches_context: false`. The
+one-token threshold, the report records `reaches_context: null`. A phase with no one-request measurement also gets
+`reaches_context: null`. A measured shortfall with a known threshold gets `reaches_context: false`. The
 replay coverage report checks the queries in the trace and remains the pass criterion.
 
 ## Resolve cache geometry with a runtime probe

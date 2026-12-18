@@ -154,7 +154,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
 
 
 def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
-    """Mark whether each phase reaches the reviewed context; return notes for the phases that do not.
+    """Mark each phase's context extent and explain any unknown result or shortfall.
 
     The replay coverage report remains the pass criterion because the trace determines which contexts are queried.
     """
@@ -170,15 +170,19 @@ def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
     notes = []
     for phase in request.collection_phases:
         value = extent[phase]["max_request_context_tokens"]
+        if value is None:
+            extent[phase]["reaches_context"] = None
+            notes.append(f"No one-request context was measured for {phase}.")
+            continue
         gap = prefill_gap if phase == "prefill" else 1
         threshold = max(1, target - gap)
-        if phase == "prefill" and hash_block is None and value is not None and value < threshold:
+        if phase == "prefill" and hash_block is None and value < threshold:
             extent[phase]["reaches_context"] = None
             notes.append(
                 "The prefill context threshold is unknown because the profile does not record the hash block size."
             )
             continue
-        extent[phase]["reaches_context"] = value is not None and value >= threshold
+        extent[phase]["reaches_context"] = value >= threshold
         if not extent[phase]["reaches_context"]:
             notes.append(
                 f"{phase} rows reach a one-request context of {value} tokens, short of the reviewed "

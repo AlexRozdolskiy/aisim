@@ -148,6 +148,26 @@ def test_validate_fpm_compares_decode_extent_to_target_context(tmp_path, measure
     assert any(note.startswith("decode rows") for note in notes) is not reaches_context
 
 
+def test_validate_fpm_leaves_context_unknown_without_a_one_request_measurement(tmp_path):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request(context_length=4096)
+    write = _extent_rows(tmp_path, request)
+    write("prefill", 1, 15, 4080)
+    write("decode", 2, 0, 512)
+
+    extent = _context_extent(request, tmp_path)
+    notes = _mark_extent(request, extent)
+
+    assert extent["prefill"]["reaches_context"] is True
+    assert extent["decode"] == {
+        "max_request_context_tokens": None,
+        "max_total_kv_read_tokens": 512,
+        "reaches_context": None,
+    }
+    assert notes == ["No one-request context was measured for decode."]
+
+
 @pytest.mark.parametrize(("new_tokens", "reaches_context"), [(15, False), (16, True)])
 def test_validate_fpm_compares_prefill_extent_to_aligned_target(tmp_path, new_tokens, reaches_context):
     from aisim.support.validation import _context_extent, _mark_extent
