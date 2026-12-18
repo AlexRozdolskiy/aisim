@@ -519,21 +519,35 @@ def test_installed_validation_workflow_is_repository_infrastructure(tmp_path, pr
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
-def test_root_dataset_metadata_is_not_a_payload(tmp_path, profile):
+def test_repository_metadata_is_not_a_payload(tmp_path, profile):
     repo = INTERNAL_REPO if profile == "mirror" else PUBLIC
     root, _ = _mirror(tmp_path, repo=repo)
     payload_files = validate_tree(root, repo=repo, profile=profile).files
     (root / "README.md").write_text("---\nlicense: apache-2.0\n---\n# Synthetic dataset\n")
     (root / ".gitattributes").write_text("*.parquet filter=lfs diff=lfs merge=lfs -text\n")
+    for name in (
+        "AGENTS.md",
+        "CODE_OF_CONDUCT.md",
+        "COMPLIANCE.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
+        "docs/dsv41-pr304.md",
+    ):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("Dataset documentation\n")
     report = validate_tree(root, repo=repo, profile=profile)
     assert report.ok, report.errors
     assert report.files == payload_files and report.configurations == 1
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
-@pytest.mark.parametrize("name", ["README.md", ".gitattributes"])
-def test_root_dataset_metadata_symlinks_are_rejected(tmp_path, profile, name):
+@pytest.mark.parametrize("name", ["README.md", ".gitattributes", "LICENSE", "docs/dsv41-pr304.md"])
+def test_repository_metadata_symlinks_are_rejected(tmp_path, profile, name):
     root, _ = _mirror(tmp_path)
+    (root / name).parent.mkdir(exist_ok=True)
     (root / name).symlink_to(tmp_path / "missing")
     report = validate_tree(root, profile=profile)
     assert any(f.code == "symlink" and f.path == name for f in report.errors)
@@ -556,6 +570,34 @@ def test_public_root_metadata_receives_content_checks(tmp_path, name, content, c
     assert any(f.code == code and f.path == name for f in report.errors)
 
 
+def test_public_dataset_card_accepts_security_links_but_still_scans_the_card(tmp_path):
+    root, _ = _mirror(tmp_path, repo=PUBLIC)
+    card = root / "README.md"
+    links = (
+        "[Report](https://www.nvidia.com/en-us/support/submit-security-vulnerability/) "
+        "or use the [PGP key](https://www.nvidia.com/en-us/security/pgp-key/)."
+    )
+    card.write_text(links)
+    report = validate_tree(root, repo=PUBLIC, profile="public")
+    assert report.ok, report.errors
+
+    card.write_text(f"{links} See https://node7.corp.nvidia.com/report")
+    report = validate_tree(root, repo=PUBLIC, profile="public")
+    assert any(f.code == "internal-host" and f.path == "README.md" for f in report.errors)
+
+
+@pytest.mark.parametrize("name", ["SECURITY.md", "docs/dsv41-pr304.md"])
+def test_dataset_documentation_keeps_public_disclosure_checks(tmp_path, name):
+    document = tmp_path / name
+    document.parent.mkdir(exist_ok=True)
+    document.write_text("[Key](https://www.nvidia.com/en-us/security/pgp-key/)")
+    assert validate_tree(tmp_path, profile="public", allow_empty=True).ok
+
+    document.write_text("node7.corp.nvidia.com Bearer " + "a" * 24)
+    report = validate_tree(tmp_path, profile="public", allow_empty=True)
+    assert {f.code for f in report.errors if f.path == name} == {"internal-host", "secret"}
+
+
 def test_root_metadata_does_not_bypass_bootstrap_or_disclosure_rules(tmp_path):
     (tmp_path / "README.md").write_text("Bearer " + "a" * 24)
     assert not validate_tree(tmp_path).ok  # metadata does not replace the dataset index
@@ -564,10 +606,12 @@ def test_root_metadata_does_not_bypass_bootstrap_or_disclosure_rules(tmp_path):
     assert any(f.code == "secret" and f.path == "README.md" for f in public.errors)
 
 
-def test_root_metadata_size_is_bounded_before_reading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["README.md", "LICENSE", "docs/dsv41-pr304.md"])
+def test_metadata_size_is_bounded_before_reading(tmp_path, monkeypatch, name):
     from aisim_core.data.mirror import MAX_METADATA_BYTES
 
-    path = tmp_path / "README.md"
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
     with path.open("wb") as handle:
         handle.truncate(MAX_METADATA_BYTES + 1)
 
@@ -576,7 +620,7 @@ def test_root_metadata_size_is_bounded_before_reading(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_bytes", refuse_read)
     report = validate_tree(tmp_path, allow_empty=True)
-    assert any(f.code == "metadata-too-large" and f.path == "README.md" for f in report.errors)
+    assert any(f.code == "metadata-too-large" and f.path == name for f in report.errors)
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
@@ -598,6 +642,10 @@ def test_repository_workflow_symlinks_are_rejected(tmp_path, profile):
         ".github/raw.json",
         "data/validate.yml",
         "data/README.md",
+        "data/LICENSE",
+        "docs/unreviewed.md",
+        "docs/dsv41-pr304.md.gz",
+        "LICENSE.txt",
         "readme.md",
         ".gitmodules",
     ],
