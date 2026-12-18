@@ -1,0 +1,7 @@
+--- measure.py
++++ probe-effective-settings.py
+@@ -38,0 +39,4 @@
++        "provenance": report["prediction_provenance"],
++        "observed_settings_fields": {name: value for name, value in report.items()
++                                     if any(term in name for term in ("version", "precision", "dtype", "parallel", "backend", "scheduler", "cudagraph", "cuda_graph", "gpus_per_worker"))},
++        "aisim_version": __import__("aisim").__version__,

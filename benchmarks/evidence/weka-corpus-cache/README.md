@@ -15,7 +15,7 @@ wave cause the scheduler to start a new pool for the next wave.
 Each figure is the median of three runs. Each run completed six candidates.
 The two variants produced the same normalized reports for each lane count.
 The [raw JSONL output](runs.jsonl) contains both records from each of the 12
-runs. The [SHA-256 manifest](SHA256SUMS) pins the output and the benchmark script.
+runs. The [SHA-256 manifest](SHA256SUMS) pins the benchmark output, script, and settings probe.
 
 | Trace | Baseline candidates/s | Candidate candidates/s | Speedup | Baseline wall time, median (range) | Candidate wall time, median (range) | Peak RSS, baseline / candidate medians |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -25,6 +25,29 @@ runs. The [SHA-256 manifest](SHA256SUMS) pins the output and the benchmark scrip
 Each baseline run scanned the corpus six times in the coordinator and six times
 across its workers. With the patch, the coordinator scanned once and the
 workers reused its counters.
+
+### Effective settings
+
+The requested values come from `kimi-k3.yaml` after `measure.py` applies its
+overrides. [Base configuration](../weka-worker-reuse/kimi-k3.yaml).
+
+A separate candidate replay of each trace size supplied the runtime fields
+below. Its normalized report hashes match both measured variants. `null` marks
+an unset input or an unreported value in the compact replay report. This
+benchmark uses CPU replay. [Settings probe output](probe-effective-settings.jsonl).
+
+| Setting | Requested | Runtime observation |
+| --- | --- | --- |
+| Model precision and KV dtype | Precision `null`, KV dtype `null` | Precision `null`, KV dtype `null` |
+| Parallelism | TP 16, PP 1, attention DP 1, MoE TP 16, EP 1, prefill CP `null`, DCP `null` | Individual degrees `null`. The aggregated report gives `decode_gpus_per_worker=16` and `prefill_gpus_per_worker=0`. |
+| CUDA graph policy and captured sizes | Policy `null`, sizes `null` | Policy `null`, sizes `null` |
+| Backend and timing model | Simulated vLLM 0.32.0 with op-level SOL timing | Serving backend `null`. The report gives AIC `op_level`, mode `SOL`, and timing data version `0.32.0`. |
+| Scheduler bounds | 8,192 batched tokens and 128 sequences | Batched token and sequence limits `null` |
+| AISim version in the replay report | `null` | `null` |
+
+The `aisim` distribution installed in the shared Python environment reported
+version `0.16.0`. The native extension SHA-256 in Setup identifies the loaded
+binary for both measured variants.
 
 ## Setup
 
@@ -72,6 +95,17 @@ in pair two. [Benchmark script](measure.py).
 PYTHONPATH="$TREE/python/aisim/src" taskset -c "$CPU_PAIR" \
   "$PYTHON" "$MEASURE" supervise "$TRACE" "$TREE" "$LABEL"
 ```
+
+To capture effective settings, generate the probe in a temporary directory.
+[Settings probe patch](probe-effective-settings.patch).
+
+```sh
+probe_dir=$(mktemp -d)
+patch -o "$probe_dir/probe-effective-settings.py" measure.py < probe-effective-settings.patch
+```
+
+Run the benchmark command once per trace with the candidate checkout,
+`LABEL=candidate`, and `MEASURE="$probe_dir/probe-effective-settings.py"`.
 
 The script reports the number of corpus scans and the SHA-256 of each replay
 report. It removes host wall time and the two rates that use it. It also
