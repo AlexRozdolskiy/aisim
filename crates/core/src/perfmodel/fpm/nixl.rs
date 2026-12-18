@@ -911,6 +911,7 @@ impl Worker {
             && self.tp_rank.is_none()
             && self
                 == &Self {
+                    group_layers: self.group_layers.clone(),
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
@@ -7506,14 +7507,23 @@ mod tests {
     fn historical_worker_projection_omits_group_membership() {
         let envelope = json!({"artifacts":[{"evidence":{
             "kind":"worker",
-            "cache":{"groups":[{"kind":"attention","block_size_tokens":64,
+            "cache":{"attention_backends":["FLASH_ATTN", "FLASHINFER"],
+                "groups":[{"kind":"attention","block_size_tokens":64,
                 "layer_names":["a"],"spec_page_size_bytes":128}]}
         }}]});
         let projection = |previous| {
             NixlIdentity::compact_observation(&envelope, None, None, None, previous).unwrap()
         };
-        assert_eq!(projection(false)[0]["group_layers"], json!([[["a"]]]));
-        assert!(projection(true)[0].get("group_layers").is_none());
+        let current = projection(false);
+        let previous = projection(true);
+        assert_eq!(current[0]["group_layers"], json!([[["a"]]]));
+        assert!(previous[0].get("group_layers").is_none());
+        for workers in [current, previous] {
+            assert_eq!(
+                workers[0]["unphased_backend_sets"],
+                json!([["flash_attn", "flashinfer"]])
+            );
+        }
     }
 
     #[test]
