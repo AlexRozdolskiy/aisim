@@ -4406,6 +4406,54 @@ def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatc
     assert report.metrics["completed_requests"] == 8
 
 
+@pytest.mark.parametrize("decode_release", ["0.32.0", "0.30.0"])
+def test_sdk_frozen_roles_validate_alias_across_hardware(tmp_path, monkeypatch, decode_release):
+    from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sample import unroll_sample
+    from aisim_core.sdk import perf_database
+
+    root = _hardware_policy(tmp_path, "0.32.0")
+    shutil.copy(Path(root) / f"{_SYSTEM}.yaml", Path(root) / "gb300.yaml")
+    (Path(root) / "query_versions.yaml").write_text(
+        f"defaults: {{vllm: {{current: 0.32.0}}}}\noverrides: {{gb300: {{vllm: {{current: {decode_release}}}}}}}\n"
+    )
+    # An ambient named root would enter the learned identity and disable the
+    # standalone shortcut. Supply only default hardware-policy discovery.
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: root)
+    space = SearchSpace(
+        model_name=_MODEL,
+        hardware_sku=_SYSTEM,
+        decode_hardware_sku="gb300",
+        backend=["vllm"],
+        backend_version="current",
+        deployment_mode=["disagg"],
+        role_estimator_controls={role: _frozen_role_controls(tmp_path, role) for role in ("prefill", "decode")},
+        prefill_num_gpu_blocks=1024,
+        decode_num_gpu_blocks=1024,
+    )
+    worker = ReplicaParallelConfig(ParallelShape(tp=1, pp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    selection = {"deployment_mode": "disagg", "backend": "vllm"}
+    for role in ("prefill", "decode"):
+        selection.update(
+            {f"{role}_max_num_batched_tokens": 512, f"{role}_max_num_seqs": 4, f"{role}_block_size": _BLOCK}
+        )
+    sample = unroll_sample(
+        search_space=space,
+        selection=selection,
+        parallel_config=DisaggParallelConfig(prefill=worker, decode=worker),
+    )
+    resolver = ForwardPassEstimatorResolver(space)
+    if decode_release != "0.32.0":
+        with pytest.raises(ForwardPassEstimatorResolutionError, match="inconsistent backend versions"):
+            resolver.resolve_candidate(sample)
+    else:
+        resolved = resolver.resolve_candidate(sample)
+        assert all(spec.config["systems_paths"] == [] for spec in resolved.values())
+        assert {resolver.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} == {"0.32.0"}
+
+
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize("frozen_role", ["prefill", "decode"])
 def test_frozen_peer_resolves_alias_before_capacity_filter(tmp_path, synthetic_gemma_alias_data, timing, frozen_role):
@@ -4675,8 +4723,9 @@ def test_mixed_ordinary_aggregate_sizes_selected_release(tmp_path, synthetic_gem
 
 
 @pytest.mark.parametrize("initial_measurements", [False, True])
+@pytest.mark.parametrize("hardware_only_edit", [False, True])
 def test_resolved_literal_capacity_refreshes_with_systems_generation(
-    tmp_path, synthetic_gemma_alias_data, initial_measurements
+    tmp_path, synthetic_gemma_alias_data, initial_measurements, hardware_only_edit
 ):
     from aisim.recommend import _candidate_prediction
     from aisim.sweeper.search import Sweeper
@@ -4688,7 +4737,11 @@ def test_resolved_literal_capacity_refreshes_with_systems_generation(
     lower = _hardware_policy(tmp_path / "lower", "0.26.0")
     # The snapshot carries no version. Geometry is selected from the two roots.
     engine = raw["engine"]
-    engine.update(backend_version="current", context_length=512, systems_paths=[str(hardware), lower])
+    engine.update(
+        backend_version="current",
+        context_length=512,
+        systems_paths=[str(hardware)] if hardware_only_edit else [str(hardware), lower],
+    )
     engine.pop("kv_transfer")
     raw["traffic"]["source"]["input_tokens"] = 384
     raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.01}
@@ -4728,9 +4781,10 @@ def test_resolved_literal_capacity_refreshes_with_systems_generation(
             spec = yaml.safe_load(spec_path.read_text())
             spec["gpu"]["mem_capacity"] = 80 << 30
             spec_path.write_text(yaml.safe_dump(spec))
-            _add_fleet_version(hardware, "0.26.0")
-            perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
-            engine["backend_version"] = "next"
+            if not hardware_only_edit:
+                _add_fleet_version(hardware, "0.26.0")
+                perf_database.restore_systems_paths(perf_database.explicit_systems_paths())
+                engine["backend_version"] = "next"
         cfg = CoreRecommendationConfig.model_validate(raw)
         [candidate] = sweeper.run(recommendation_to_sweeper(cfg)).selected_candidates
         prediction = CorePredictionConfig.model_validate(candidate.prediction_config)
@@ -6824,3 +6878,147 @@ def test_external_worker_inherits_search_roots(tmp_path, synthetic_alias_data, m
     version, override = replay(second)
     assert version == "0.34.0"
     assert override < explicit
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("pin", ["current", "0.32.0"])
+def test_external_literal_capacity_uses_selected_root(tmp_path, synthetic_alias_data, role, pin):
+    from aisim.sweeper.search import Sweeper
+
+    hardware = _hardware_policy(tmp_path, "0.35.0", previous="0.33.0")
+    measured = str(synthetic_alias_data)
+    timing = _external_op_config(
+        [hardware, measured], worker_type="aggregated" if role == "agg" else role, backend_version="0.32.0"
+    )
+    fields = {f"{role}_num_gpu_blocks": None}
+    if role == "agg":
+        fields.update(deployment_mode=["agg"], gpu_budget=1, parallel_configs=[{"tp": 1}], agg_block_size=_BLOCK)
+    config = _external_sdk_search(timing, role=role, systems_paths=[measured], backend_version=pin, **fields)
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["forward_pass_estimators"][role]["config"]["systems_paths"] == [measured]
+    assert candidate.config["backend_version"] == "0.32.0"
+    assert candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("reservation_mib", [340, 353])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+def test_external_cuda_graph_reservation_bounds_capacity(tmp_path, synthetic_gemma_alias_data, role, reservation_mib):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search import Sweeper
+    from aisim.sweeper.search_space import enumerate_branches
+
+    raw, _, measured = _ordinary_companion_request(tmp_path, "fixed")
+    model = raw["engine"]["model"]
+    timing = _external_op_config(
+        [measured],
+        model=model,
+        worker_type="aggregated" if role == "agg" else role,
+        cuda_graph_reserved_bytes=reservation_mib << 20,
+    )
+    fields = {
+        "model_name": model,
+        "context_length": 512,
+        f"{role}_num_gpu_blocks": None,
+        f"{role}_gpu_memory_utilization": [0.03002],
+        f"{role}_max_num_batched_tokens": [4096, 8192],
+        f"{role}_max_num_seqs": [256],
+    }
+    if role == "agg":
+        fields.update(deployment_mode=["agg"], gpu_budget=1, parallel_configs=[{"tp": 1}], agg_block_size=_BLOCK)
+    config = _external_sdk_search(
+        timing,
+        role=role,
+        systems_paths=[measured],
+        workload={"isl": 384, "osl": 16, "request_count": 8, "kv_load_ratio": 0.1},
+        **fields,
+    )
+    if reservation_mib == 353:
+        # This synthetic two-layer Gemma budget has only 11 pages (176 tokens)
+        # after graphs at the least scheduler reservation: no 512-token context fits.
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config)
+        return
+    config.sweep.max_trials = 4
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    assert result.selected_candidates, [c.reason for c in result.candidates]
+    for candidate in result.selected_candidates:
+        assert candidate.metrics["completed_requests"] == 8
+        deployment = build_backend_deployment(candidate.config, backend_version=candidate.config["backend_version"])
+        args = getattr(deployment, f"{role}_engine_args")
+        assert candidate.config[f"{role}_kv_capacity_tokens"] == args["num_gpu_blocks"] * _BLOCK
+        # With 340 MiB reserved, 115 pages remain at 4096 batched tokens;
+        # the unreserved 2835 pages would substantially overstate this load.
+        assert candidate.config[f"{role}_kv_capacity_tokens"] <= 1840
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("blocks", [None, 1024])
+def test_external_strict_interpolation_inherits_search_root(tmp_path, synthetic_alias_data, monkeypatch, role, blocks):
+    from aisim.sweeper.search import Sweeper
+    from tests.unit.sdk.test_fpm_forward import _median_pair_request, _write_pair
+
+    points = [
+        ("prefill", 1, 128, 0, 13.25),
+        ("prefill", 1, 256, 0, 26.5),
+        ("decode", 1, 0, 64, 3.5625),
+        ("decode", 1, 0, 128, 7.125),
+        ("decode", 1, 0, 256, 14.25),
+    ]
+    base, rows, metadata = _median_pair_request(
+        tmp_path, "vllm", model_path=_MODEL, version="0.32.0", tp=1, points=points
+    )
+    explicit = tmp_path / "systems"
+    shutil.copytree(tmp_path / "measured", explicit / "data/gb300/vllm/0.32.0")
+    (explicit / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0}}\n")
+    ambient = tmp_path / "ambient"
+    shutil.copytree(explicit, ambient)
+    (ambient / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.34.0, previous: 0.32.0}}\n")
+    # Invented medians: the ambient next release costs ten times as much.
+    slow = [{**row, "backend_version": "0.34.0", "latency_ms": row["latency_ms"] * 10} for row in rows]
+    _write_pair(
+        str(ambient / "data/gb300/vllm/0.34.0"), slow, sidecar_overrides={**metadata, "backend_version": "0.34.0"}
+    )
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(ambient))
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+
+    def run(worker_root, fallback="deny"):
+        timing = base.to_dict()
+        timing.update(
+            worker_type=role,
+            estimator_config={},
+            fallback_policy=fallback,
+        )
+        timing.pop("backend_version")
+        if worker_root is None:
+            timing.pop("systems_paths")
+        else:
+            timing["systems_paths"] = worker_root
+        config = _external_sdk_search(
+            timing,
+            role=role,
+            systems_paths=[str(explicit)],
+            backend_version=None,
+            hardware_sku="gb300",
+            workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+            **{f"{role}_num_gpu_blocks": blocks},
+        )
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+        assert result.counts.feasible == 1, [c.reason for c in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.metrics["completed_requests"] == 8
+        selected = candidate.config["forward_pass_estimators"][role]["config"]
+        assert selected["systems_paths"] == (worker_root or [str(explicit)])
+        return candidate.config["backend_version"], candidate.metrics[
+            "mean_ttft_ms" if role == "prefill" else "mean_tpot_ms"
+        ]
+
+    explicit_result = run([str(explicit)])
+    assert explicit_result[0] == "0.32.0"
+    assert run(None) == explicit_result
+    assert run(None, fallback="allow") == explicit_result
+    version, latency = run([str(ambient)])
+    assert version == "0.34.0"
+    assert latency > explicit_result[1]

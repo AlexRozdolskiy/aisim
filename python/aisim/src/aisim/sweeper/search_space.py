@@ -454,12 +454,15 @@ def _runner_supports_parallel_config(
     )
 
 
-def _engine_memory_kwargs(search_space):
+def _engine_memory_kwargs(search_space, role="agg"):
     model_controls = {
         name: getattr(search_space, name)
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if getattr(search_space, name) not in (None, False)
     }
+    reservation = search_space.cuda_graph_reserved_bytes_for(role)
+    if reservation:
+        model_controls["cuda_graph_reserved_bytes"] = reservation
     return {
         **({"model_controls": model_controls} if model_controls else {}),
         **({"nextn": search_space.aic_nextn} if search_space.aic_nextn else {}),
@@ -556,22 +559,29 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
     return result or None
 
 
-def _has_external_operation_timing(search_space, roles) -> bool:
+def _has_external_data_timing(search_space, roles) -> bool:
     """External timing selects its own release, including its root's default."""
     return any(
-        search_space.external_operation_config(role) is not None for role in roles if role not in search_space.afd_roles
+        search_space.external_data_config(role) is not None for role in roles if role not in search_space.afd_roles
     )
 
 
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
     """Ordinary timing selects the roots/release before either pool is sized."""
     requested = search_space.requested_backend_version(backend)
-    if requested is None:
-        roles = ("agg",) if role == "agg" else ("prefill", "decode")
-        if not _has_external_operation_timing(search_space, roles):
+    roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    if requested not in ("current", "previous", "next"):
+        if not _has_external_data_timing(search_space, roles):
             return False
-    elif requested not in ("current", "previous", "next"):
-        return False
+        # A literal still needs timing selection across roots. Once selection
+        # pins one root and a literal, size it directly rather than deferring
+        # the selected space recursively.
+        if requested is not None and not any(
+            search_space.external_data_config(other) is not None
+            and len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1
+            for other in roles
+        ):
+            return False
     if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
         return False
     snapshot = search_space.state_snapshot_role(role)
@@ -579,7 +589,7 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
         return False
     custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
     if role == "agg":
-        if search_space.external_operation_config(role) is not None:
+        if search_space.external_data_config(role) is not None:
             return True
         return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
     return any(
@@ -820,7 +830,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
     requested = space.requested_backend_version(backend)
     for role in ordinary:
         options_by_role[role] = set()
-        timing = space.external_operation_config(role) or {}
+        timing = space.external_data_config(role) or {}
         version = timing.get("backend_version") or requested
         hardware = space.hardware_sku_for(role)
         for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
@@ -864,7 +874,7 @@ def _companion_capacity_check(space, backend, max_seq_len, ordinary, fixed_capac
                     max_num_tokens=tokens,
                     max_batch_size=sequences,
                     memory_fraction=fraction,
-                    **_engine_memory_kwargs(space),
+                    **_engine_memory_kwargs(space, role),
                 )
             except IllegalParallelShape:
                 capacity = None  # This release definitively rejects the shape.
@@ -1011,7 +1021,7 @@ def _heterogeneous_disagg_configs(
     # estimator's actual release after resolving external timing.
     if (
         backend_version is None
-        and not _has_external_operation_timing(search_space, role_hardware)
+        and not _has_external_data_timing(search_space, role_hardware)
         and (
             role_hardware["prefill"] != role_hardware["decode"]
             or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -1241,7 +1251,7 @@ def _heterogeneous_disagg_configs(
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
                     else None
                 ),
-                **_engine_memory_kwargs(search_space),
+                **_engine_memory_kwargs(search_space, role),
                 **role_roots(role),
                 **(
                     {"config_filter": eligible_allocation}
@@ -1407,7 +1417,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
                         max_batch_size=min(batch, resources.max_batch_size),
                         memory_fraction=capacity_fraction,
                         **_estimator_root_kwargs(space, role, "vllm"),
-                        **_engine_memory_kwargs(space),
+                        **_engine_memory_kwargs(space, role),
                     )
 
                 if exceeds(options[-1]):
@@ -1524,6 +1534,7 @@ def _legal_parallel_configs(
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        or search_space.cuda_graph_reserved_bytes_for("prefill") != search_space.cuda_graph_reserved_bytes_for("decode")
         # Even on a shared root, only the companion can skip timing admission.
         or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))
         or any(_defer_capacity_to_ordinary_peer(search_space, worker, backend) for worker in ("prefill", "decode"))
@@ -1592,7 +1603,7 @@ def _legal_parallel_configs(
             if fixed_capacity_resolver
             else {}
         ),
-        **_engine_memory_kwargs(search_space),
+        **_engine_memory_kwargs(search_space, role),
         **_estimator_root_kwargs(search_space, role, backend),
         **(
             {
@@ -1630,7 +1641,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
         fixed_capacity_resolver=fixed_capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
-        **_engine_memory_kwargs(space),
+        **_engine_memory_kwargs(space, role),
         **_estimator_root_kwargs(space, role, backend),
         **({"candidate_configs": candidates} if candidates else {}),
     )

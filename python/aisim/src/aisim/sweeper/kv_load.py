@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
@@ -71,6 +72,7 @@ def _per_rank_capacity_tokens(
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
     policy_revision: AliasPolicyRevision | None = None,
     systems_generation: int = 0,
+    hardware_revision: tuple[tuple[int, ...] | None, ...] = (),
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -102,6 +104,28 @@ def _per_rank_capacity_tokens(
             f"max_num_batched_tokens={max_num_tokens}, max_num_seqs={max_batch_size}"
         )
     return tokens
+
+
+def _hardware_revision(hardware: str, roots: tuple[str, ...]) -> tuple[tuple[int, ...] | None, ...]:
+    """Invalidate memory estimates after in-place or atomic hardware YAML edits."""
+    from aisim_core.sdk.perf_database import _file_revision
+
+    revisions = []
+    for root in roots:
+        try:
+            revisions.append(_file_revision(Path(root) / f"{hardware}.yaml"))
+        except FileNotFoundError:
+            revisions.append(None)
+    return tuple(revisions)
+
+
+def _cuda_graph_controls(sample: dict[str, Any], role: str) -> dict[str, int]:
+    timing = sample.get(f"{role}_timing_model") or {}
+    if timing.get("type") == "external" and timing.get("provider") == "aic":
+        config = timing.get("config") or {}
+        if "cuda_graph_reserved_bytes" in config:
+            return {"cuda_graph_reserved_bytes": config["cuda_graph_reserved_bytes"]}
+    return {}
 
 
 def _load_roots(sample: dict[str, Any], role: str, resolved: dict[str, Any]) -> tuple[str, ...]:
@@ -166,6 +190,7 @@ def _role_capacity_tokens(
             if resolved.get(name, sample.get(name)) is not None
             and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
         }
+        model_controls.update(_cuda_graph_controls(sample, role))
         vision = sample.get(f"{role}_vision")
         if vision is not None:
             # The runtime deducts the tower weights and the embedding cache from the
@@ -177,15 +202,17 @@ def _role_capacity_tokens(
             )
         from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
 
+        hardware = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
         per_rank_tokens = _per_rank_capacity_tokens(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
-            hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
+            hardware_sku=hardware,
             backend=str(resolved.get("backend", sample["backend"])),
             backend_version=version,
             systems_paths=paths,
             policy_revision=alias_policy_revision(version, paths),
             systems_generation=_SYSTEMS_CACHE_GENERATION,
+            hardware_revision=_hardware_revision(hardware, paths),
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(
@@ -261,6 +288,7 @@ def _role_grouped_budget(
         if resolved.get(name, sample.get(name)) is not None
         and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
     }
+    controls.update(_cuda_graph_controls(sample, role))
     try:
         budget = estimate_grouped_cache_budget(
             shape,

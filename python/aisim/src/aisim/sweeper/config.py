@@ -942,7 +942,14 @@ class SearchSpace(BaseModel):
             return self.decode_hardware_sku or self.hardware_sku
         raise ValueError(f"unknown engine role {role!r}")
 
-    def external_operation_config(self, role: str) -> dict[str, Any] | None:
+    def cuda_graph_reserved_bytes_for(self, role: str) -> int:
+        """Rank-local reservation carried by external AIC replay timing."""
+        timing = getattr(self, f"{role}_timing_model") or {}
+        if timing.get("type") == "external" and timing.get("provider") == "aic":
+            return timing["config"].get("cuda_graph_reserved_bytes", 0)
+        return 0
+
+    def external_data_config(self, role: str) -> dict[str, Any] | None:
         """External AIC timing that still needs to select its own measurement source."""
         from .state_snapshot import state_snapshot_reference
 
@@ -954,10 +961,13 @@ class SearchSpace(BaseModel):
             and isinstance(config, dict)
             and state_snapshot_reference(config) is None
         ):
-            # Mirror Core's candidate_modes: auto starts with operations,
-            # and an explicit mode may still fall back to them.
+            # Operations and interpolation both select a measurement root,
+            # independently of whether operation fallback is permitted.
             mode = config.get("estimation_mode", config.get("forward_model"))
-            if mode in (None, "auto", "op_level") or config.get("fallback_policy") == "allow":
+            if (
+                mode in (None, "auto", "op_level", "fpm", "fpm_interpolation")
+                or config.get("fallback_policy") == "allow"
+            ):
                 return config
         return None
 
@@ -1253,8 +1263,7 @@ class SearchSpace(BaseModel):
                     # Only a custom companion can borrow this release. Ordinary
                     # estimators must select their own alias before comparison.
                     if any(
-                        getattr(self, f"{peer}_timing_model") is None
-                        or self.external_operation_config(peer) is not None
+                        getattr(self, f"{peer}_timing_model") is None or self.external_data_config(peer) is not None
                         for peer in roles
                     ):
                         continue

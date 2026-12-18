@@ -456,14 +456,7 @@ class ForwardPassEstimatorResolver:
                 )
             # Match capacity's role and search roots before consulting ambient
             # defaults. Explicit worker paths (including legacy paths) win.
-            if (
-                not config.get("systems_paths")
-                and not config.get("systems_path")
-                and (
-                    state_snapshot_reference(config) is not None
-                    or self._search_space.external_operation_config(role) is not None
-                )
-            ):
+            if not config.get("systems_paths") and not config.get("systems_path"):
                 roots = self._search_space.systems_paths_for(role)
                 if roots is not None:
                     config["systems_paths"] = roots
@@ -777,6 +770,7 @@ class ForwardPassEstimatorResolver:
         return (
             requested in ("current", "previous", "next")
             and not sample.get("afd_roles")
+            and len({_role_hardware_sku(sample, role) for role in roles}) == 1
             and len(resolved) == len(roles)
             and all(
                 spec.backend_version == requested
