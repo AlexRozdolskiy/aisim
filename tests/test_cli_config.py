@@ -2804,19 +2804,44 @@ def test_vllm_disaggregated_pcp_plus_dcp_prefill_pairs_with_a_dividing_decode_dc
 
 
 @pytest.mark.parametrize(
-    "domain,sampled",
+    "domain,sampled,tp,dp,replicas,disagg,ranks,expected",
     [
-        ({"choices": [4, 8]}, 8),
-        ({"range": {"min": 2, "max": 8, "step": 2}}, 6),
-        ({"range": {"min": 2, "max": 8, "scale": "log"}}, 5.2),
-        ({"range": {"min": 8, "max": 8, "step": 1}}, None),
+        pytest.param({"choices": [4, 8]}, 8, 1, 1, 2, False, None, 8, id="absolute-choices"),
+        pytest.param({"range": {"min": 2, "max": 8, "step": 2}}, 6, 1, 1, 2, False, None, 6, id="absolute-range"),
+        pytest.param({"range": {"min": 2, "max": 8, "scale": "log"}}, 5.2, 1, 1, 2, False, None, 5, id="absolute-log"),
+        pytest.param(
+            {"range": {"min": 8, "max": 8, "step": 1}}, None, 1, 1, 2, False, None, 8, id="absolute-singleton"
+        ),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 2, 1, False, 2, 16, id="dep2"),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 16, 1, False, 16, 128, id="dep16"),
+        pytest.param(
+            {"per_attention_rank": {"range": {"min": 2, "max": 8, "step": 2}}}, 6, 4, 1, 2, False, 2, 12, id="tp4-x2"
+        ),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 16, 1, True, 16, 128, id="3p-dep4-1d-dep16"),
+        pytest.param({"per_attention_rank": 8}, None, 1, 2, 1, False, 2, 16, id="fixed-per-rank"),
+        pytest.param(
+            {"per_attention_rank": {"range": {"min": 8, "max": 8, "step": 1}}},
+            None,
+            1,
+            2,
+            1,
+            False,
+            2,
+            16,
+            id="per-rank-singleton",
+        ),
     ],
-    ids=["choices", "range", "log-range", "singleton-range"],
 )
-def test_recommend_materializes_agentic_lane_load(domain, sampled):
+def test_recommend_materializes_agentic_lane_load(domain, sampled, tp, dp, replicas, disagg, ranks, expected):
     from aisim.resources import workload_bounds
-    from aisim.sweeper.search import _materialize_one
+    from aisim.sweeper.sampler import Suggestion
+    from aisim.sweeper.search import _materialize_one, _suggestion_snapshot
 
+    roles = ("prefill", "decode") if disagg else ("aggregated",)
+    worker = {
+        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 2048}},
+        "timing": {"type": "polynomial"},
+    }
     config = CoreRecommendationConfig.model_validate(
         {
             "engine": {
@@ -2824,34 +2849,31 @@ def test_recommend_materializes_agentic_lane_load(domain, sampled):
                 "backend": "vllm",
                 "backend_version": "0.19.0",
                 "context_length": 1024,
-                "mode": "aggregated",
-                "workers": {
-                    "aggregated": {
-                        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 2048}},
-                        "timing": {"type": "polynomial"},
-                    }
-                },
+                "mode": "disaggregated" if disagg else "aggregated",
+                "workers": dict.fromkeys(roles, worker),
             },
             "traffic": {
                 "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
                 "load": {"type": "trace_timestamps", "agentic_lanes": domain, "agentic_snapshot": {"seed": 42}},
             },
-            "optimization": {"target": "throughput", "constraints": {"max_candidate_gpus": 2}},
+            "optimization": {"target": "throughput", "constraints": {"max_candidate_gpus": 32}},
         }
     )
     smart = recommendation_to_sweeper(config)
-    assert workload_bounds(config)["agentic_lanes"] == 8
-    selection = {
-        "deployment_mode": "agg",
-        "backend": "vllm",
-        "agg_max_num_batched_tokens": 8192,
-        "agg_max_num_seqs": 256,
-    }
+    assert workload_bounds(config)["agentic_lanes"] == (8 if ranks is None else 8 * 32)
+    selection = {"deployment_mode": "disagg" if disagg else "agg", "backend": "vllm"}
+    for role in ("prefill", "decode") if disagg else ("agg",):
+        selection[f"{role}_max_num_batched_tokens"] = 8192
+        selection[f"{role}_max_num_seqs"] = 256
     if sampled is not None:
         assert smart.workload.load_search_field == "agentic_lanes"
         assert smart.workload.load_integer
         selection["traffic_load"] = sampled
-    parallel = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=2)
+    worker_parallel = ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=tp, moe_ep=dp), replicas=replicas)
+    parallel = worker_parallel
+    if disagg:
+        prefill = ReplicaParallelConfig(ParallelShape(tp=1, dp=4, moe_tp=1, moe_ep=4), replicas=3)
+        parallel = DisaggParallelConfig(prefill, worker_parallel)
 
     candidate, error = _materialize_one(
         selection,
@@ -2865,12 +2887,21 @@ def test_recommend_materializes_agentic_lane_load(domain, sampled):
     )
 
     assert error is None, error
-    expected = 8 if sampled is None else round(sampled)
+    per_rank = expected // ranks if ranks is not None else None
     assert candidate.sample["agentic_lanes"] == expected
+    assert candidate.sample.get("agentic_lanes_per_rank") == per_rank
+    assert candidate.sample.get("agentic_lane_ranks") == ranks
     assert candidate.replay_spec.workload["agentic_lanes"] == expected
-    assert CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load.agentic_lanes == expected
+    prediction_load = CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load
+    assert prediction_load.agentic_lanes == expected
+    assert prediction_load.agentic_lanes_per_rank == per_rank
+    if ranks is not None:
+        rejected = _suggestion_snapshot(Suggestion(selection, parallel, handle=None), smart)
+        assert rejected["agentic_lanes"] == expected
+        assert rejected["agentic_lanes_per_rank"] == per_rank
 
 
+@pytest.mark.parametrize("lane_domain", [{"choices": [2, 4]}, {"per_attention_rank": {"choices": [2, 4]}}])
 @pytest.mark.parametrize(
     "extra_load,extra_config,error",
     [
@@ -2893,20 +2924,22 @@ def test_recommend_materializes_agentic_lane_load(domain, sampled):
         ),
     ],
 )
-def test_agentic_lane_domains_require_compatible_recommendation_load(extra_load, extra_config, error):
+def test_agentic_lane_domains_require_compatible_recommendation_load(lane_domain, extra_load, extra_config, error):
     raw = {
         "engine": _engine() | {"mode": "aggregated"},
         "optimization": {},
         "traffic": {
             "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
-            "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [2, 4]}} | extra_load,
+            "load": {"type": "trace_timestamps", "agentic_lanes": lane_domain} | extra_load,
         },
     }
     with pytest.raises(ValidationError, match=error):
         CoreRecommendationConfig.model_validate(raw | extra_config)
 
 
-@pytest.mark.parametrize("lanes", [{"choices": [2, 4]}, {"range": {"min": 2, "max": 4, "step": 1}}])
+@pytest.mark.parametrize(
+    "lanes", [{"choices": [2, 4]}, {"range": {"min": 2, "max": 4, "step": 1}}, {"per_attention_rank": 2}]
+)
 def test_prediction_rejects_agentic_lane_search(lanes):
     traffic = {
         "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},

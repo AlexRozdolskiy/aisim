@@ -347,6 +347,7 @@ class Workload(BaseModel):
     weka_chat_template: WekaChatTemplate | None = None
     arrival_speedup_ratio: float = 1.0  # scale trace inter-arrival times
     agentic_lanes: int | None = Field(default=None, strict=True, gt=0)
+    scale_agentic_lanes_by_attention_dp: bool = Field(default=False, strict=True)
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -522,8 +523,10 @@ class Workload(BaseModel):
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
         if self.load_search_field == "agentic_lanes" and (self.agentic_lanes is None or not self.load_integer):
             raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+        if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
+            raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
         if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
-            if self.load_search_field == "agentic_lanes":
+            if self.load_search_field == "agentic_lanes" or self.scale_agentic_lanes_by_attention_dp:
                 raise ValueError("initial_selections requires a fixed agentic_lanes count")
             if len(self.agentic_snapshot.initial_selections) != self.agentic_lanes:
                 raise ValueError("initial_selections must contain exactly one selection per lane")
@@ -1481,6 +1484,7 @@ class SmartSearchConfig(BaseModel):
             or workload.load_search_field is not None
             or workload.load_choices is not None
             or workload.load_range is not None
+            or workload.scale_agentic_lanes_by_attention_dp
         ):
             raise ValueError("min_gpus requires a fixed absolute traffic load")
         if workload.is_trace_based:

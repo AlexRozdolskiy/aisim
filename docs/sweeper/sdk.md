@@ -421,6 +421,7 @@ Every `Workload` field:
 | `weka_chat_template` | `WekaChatTemplate \| None` | `None` | [Chat-template tokens](../replay/workloads.md#weka-chat-template) to add to replayed prompts: `request_tokens`, `user_tokens`, `assistant_tokens`, `tail_tokens` and `append_tail_tokens`, each a nonnegative integer, with `append_tail_tokens <= tail_tokens <= request_tokens`. `None` replays the trace's lengths. Requires `source_type: trace`, `trace_path`, and `trace_format: weka`. |
 | `arrival_speedup_ratio` | `float` | `1.0` | Scales the trace's inter-arrival times (open-loop trace only). `>1` speeds arrivals up. |
 | `agentic_lanes` | `int \| None` | `None` | Positive number of client play lanes for `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay; does not cap concurrent child requests. Requires `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`. |
+| `scale_agentic_lanes_by_attention_dp` | `bool` | `False` | Interpret `agentic_lanes` and its search domain as lanes per attention data-parallel rank. |
 | `agentic_snapshot` | `AgenticSnapshotOptions \| None` | `None` (unset) | Optional object with required unsigned 64-bit `seed` (`0` through `2^64 - 1`) and the optional import fields below. Requires positive `agentic_lanes`, `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`; supported formats are `weka`, `agentic_mooncake`, and agentic `dynamo`. Unset preserves turn-zero execution. |
 | `agentic_snapshot.initial_selections` | `list[AgenticSnapshotSelection] \| None` | `None` (unset) | Exact imported `{source_play_id, t_star_ms}` cuts in lane order, with exactly one selection per `agentic_lanes`. Requires `corpus_cursor`; source IDs must exist in the input corpus and finite cuts must lie within the selected play's request-start bounds in the loaded graph's clock (Weka: play-relative milliseconds). Cuts are not re-sampled. |
 | `agentic_snapshot.corpus_cursor` | `int \| None` | `None` (unset) | Unsigned 64-bit next sequential source draw, including skipped draws. Requires `initial_selections` and must be at least their count; it may exceed the lane count. |
@@ -473,6 +474,15 @@ Supply a domain with `load_choices` or `load_range`. For a range, set
 `load_log_scale: true` to sample on a log scale. Set `agentic_lanes` to a
 positive value from the domain for validation before sampling.
 Each candidate's `ReplaySpec.workload.agentic_lanes` carries the sampled count.
+
+Set `scale_agentic_lanes_by_attention_dp: true` to make the sampled value a
+lane count per attention data-parallel rank. A fixed `agentic_lanes` value
+also supports scaling. AISim uses the same
+[rank count](search-space.md#agentic-lane-load) as the CLI.
+`ReplaySpec.workload.agentic_lanes` then carries the resolved total.
+Each candidate records the total, the attention rank count, and the sampled
+value as `agentic_lanes`, `agentic_lane_ranks`, and `agentic_lanes_per_rank`.
+For imported snapshot selections or `min_gpus`, use a fixed total lane count.
 
 ## Validation (`Workload._validate_workload`)
 

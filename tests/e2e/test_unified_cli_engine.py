@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
 import os
 import subprocess
@@ -733,6 +734,54 @@ def test_agentic_snapshot_prediction_and_recommendation_keep_identical_evidence(
     recommended = yaml.safe_load(recommended_path.read_text())
     assert recommended["traffic"]["load"]["agentic_snapshot"] == {"seed": 42}
     assert recommended["traffic"]["load"].get("agentic_warmup", False) is warmup
+
+
+def test_recommend_per_rank_agentic_lane_counts_round_trip(tmp_path: Path) -> None:
+    fixture = _REPO_ROOT / _CONFIG_ROOT / "predict/engine/12-trace-weka-jsonl-agentic-lane.yaml"
+    config = yaml.safe_load(fixture.read_text())
+    config["traffic"]["load"].update(
+        agentic_lanes={"per_attention_rank": {"choices": [1, 2]}}, agentic_snapshot={"seed": 42}
+    )
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["parallelism"].update(preset=False, replicas={"choices": [1, 2]})
+    worker["kv_cache"].update(block_size=2, capacity={"type": "fixed", "blocks": 2048})
+    config["optimization"] = {"target": "throughput", "constraints": {"max_candidate_gpus": 2}}
+    config["optimizer"] = {"algorithm": "random", "max_trials": 4, "parallelism": 1, "seed": 11}
+    source = tmp_path / "recommend.yaml"
+    source.write_text(yaml.safe_dump(config))
+    output = tmp_path / "recommendation"
+    _run_cli("recommend", "--stack", "engine", "--config", str(source), "--output-dir", str(output))
+    candidates = json.loads((output / "recommendation.json").read_text())["candidates"]
+    with (output / "recommendation.csv").open(newline="") as csv_file:
+        csv_configs = {row["candidate_id"]: json.loads(row["config_json"]) for row in csv.DictReader(csv_file)}
+    expected = {(1, 1): 1, (1, 2): 2, (2, 1): 2, (2, 2): 4}
+    completed = {}
+    for candidate in candidates:
+        assert candidate["status"] == "feasible", candidate.get("reason")
+        sample = candidate["config"]
+        assert csv_configs[candidate["candidate_id"]] == sample
+        key = (sample["replicas"], sample["agentic_lanes_per_rank"])
+        assert sample["agentic_lane_ranks"] == sample["replicas"]
+        assert sample["agentic_lanes"] == candidate["provenance"]["workload"]["agentic_lanes"] == expected[key]
+        assert len(candidate["provenance"]["runner_metadata"]["agentic_snapshots"]) == expected[key]
+        completed[key] = candidate["metrics"]["completed_requests"]
+    assert completed.keys() == expected.keys()
+
+    saved_paths = sorted((output / "recommendations").glob("*.yaml"))
+    saved_keys = set()
+    for path in saved_paths:
+        prediction = CorePredictionConfig.from_yaml(path)
+        replicas = prediction.engine.workers.aggregated.parallelism.replicas
+        load = prediction.traffic.load
+        key = (replicas, load.agentic_lanes_per_rank)
+        saved_keys.add(key)
+        assert load.agentic_lanes == expected[key]
+        prediction_output = tmp_path / f"prediction-{path.stem}"
+        _run_cli("predict", "--stack", "engine", "--config", str(path), "--output-dir", str(prediction_output))
+        report = json.loads((prediction_output / "prediction.json").read_text())
+        assert len(report["agentic_snapshots"]) == expected[key]
+        assert report["completed_requests"] == completed[key]
+    assert saved_keys == expected.keys()
 
 
 @pytest.mark.parametrize("target", ["throughput", "ttft", "e2e_latency", "pareto"])

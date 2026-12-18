@@ -19,6 +19,8 @@ from aisim.sweeper.afd_parallel import (
     enumerate_afd_topologies,
     validate_afd_model,
 )
+from aisim.sweeper.config import Workload
+from aisim.sweeper.search import _candidate_workload
 from aisim_core._native import resolve_afd_parallelism, validate_afd_model_shape
 
 
@@ -49,6 +51,21 @@ def test_rust_python_json_use_identical_counts_and_sizes():
     for old in ("attention_workers", "ffn_workers", "ffn_tp", "tp_a", "a_batch_size"):
         assert not hasattr(topology, old)
         assert old not in identity
+
+
+def test_agentic_lane_load_counts_attention_replicas_in_afd():
+    workload = Workload(
+        trace_path="trace.jsonl",
+        trace_format="weka",
+        source_type="trace",
+        load_type="trace_timestamps",
+        agentic_lanes=3,
+        scale_agentic_lanes_by_attention_dp=True,
+    )
+    sample = {}
+    payload, _ = _candidate_workload(sample, {}, _topology(a_tp_size=2), workload)
+    assert sample == {"agentic_lane_ranks": 8, "agentic_lanes_per_rank": 3, "agentic_lanes": 24}
+    assert payload["agentic_lanes"] == 24
 
 
 def test_topology_mapping_round_trips_and_checks_derived_counts():

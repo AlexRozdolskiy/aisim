@@ -228,6 +228,8 @@ class TrafficPredictionLoad(StrictModel):
             result.pop("agentic_warmup_requests_per_lane", None)
         if not self.ignore_trace_delays:
             result.pop("ignore_trace_delays", None)
+        if self.agentic_lanes_per_rank is None:
+            result.pop("agentic_lanes_per_rank", None)
         return result
 
     type: Literal[
@@ -242,6 +244,7 @@ class TrafficPredictionLoad(StrictModel):
     seed: NonNegativeInt | None = None
     speedup: PositiveFloat | None = None
     agentic_lanes: PositiveInt | None = None
+    agentic_lanes_per_rank: PositiveInt | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -259,7 +262,16 @@ class TrafficPredictionLoad(StrictModel):
     @model_validator(mode="after")
     def _validate_fields_for_type(self) -> TrafficPredictionLoad:
         _validate_load_fields(self)
+        if self.agentic_lanes_per_rank is not None and self.agentic_lanes is None:
+            raise ValueError("agentic_lanes_per_rank requires a resolved agentic_lanes count")
         return self
+
+
+LaneDomain = Choices[PositiveInt] | IntegerRange
+
+
+class AgenticLanesPerAttentionRank(StrictModel):
+    per_attention_rank: PositiveInt | LaneDomain
 
 
 class TrafficRecommendationLoad(StrictModel):
@@ -289,7 +301,7 @@ class TrafficRecommendationLoad(StrictModel):
     seed: NonNegativeInt | None = None
     fraction: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
     speedup: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
-    agentic_lanes: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+    agentic_lanes: PositiveInt | LaneDomain | AgenticLanesPerAttentionRank | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -307,9 +319,10 @@ class TrafficRecommendationLoad(StrictModel):
     @model_validator(mode="after")
     def _validate_fields_for_type(self) -> TrafficRecommendationLoad:
         _validate_load_fields(self)
-        if isinstance(self.agentic_lanes, (Choices, IntegerRange)) and isinstance(
-            self.speedup, (Choices, NumericRange)
-        ):
+        lanes = self.agentic_lanes
+        if isinstance(lanes, AgenticLanesPerAttentionRank):
+            lanes = lanes.per_attention_rank
+        if isinstance(lanes, (Choices, IntegerRange)) and isinstance(self.speedup, (Choices, NumericRange)):
             raise ValueError("traffic.load can search speedup or agentic_lanes, but cannot search both")
         for name in (
             "concurrency",
@@ -319,7 +332,7 @@ class TrafficRecommendationLoad(StrictModel):
             "speedup",
             "agentic_lanes",
         ):
-            value = getattr(self, name)
+            value = lanes if name == "agentic_lanes" else getattr(self, name)
             if isinstance(value, (IntegerRange, NumericRange)) and value.range.min <= 0:
                 raise ValueError(f"traffic.load.{name} range requires min > 0")
         return self
@@ -336,6 +349,7 @@ def _validate_load_fields(load) -> None:
             "fraction",
             "speedup",
             "agentic_lanes",
+            "agentic_lanes_per_rank",
             "agentic_snapshot",
             "agentic_warmup_requests_per_lane",
             "agentic_profile",
@@ -356,6 +370,7 @@ def _validate_load_fields(load) -> None:
         "trace_timestamps": {
             "speedup",
             "agentic_lanes",
+            "agentic_lanes_per_rank",
             "agentic_snapshot",
             "agentic_warmup",
             "agentic_warmup_policy",

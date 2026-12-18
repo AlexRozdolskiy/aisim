@@ -230,12 +230,16 @@ def workload_bounds(config: Any) -> dict[str, Any]:
     raw = traffic.model_dump(mode="python", exclude_none=True)
     source, load, stop = raw["source"], raw["load"], raw.get("stop", {})
     if source["type"] == "trace":
+        lanes = load.get("agentic_lanes")
+        if isinstance(lanes, dict) and "per_attention_rank" in lanes:
+            # The GPU budget bounds the number of attention-DP ranks.
+            lanes = _upper(lanes["per_attention_rank"], 1) * config.optimization.constraints.max_candidate_gpus
         return {
             "source_type": "trace",
             "trace_paths": source["paths"],
             "trace_format": source["format"],
             "trace_block_size": source.get("block_size"),
-            "agentic_lanes": _upper(load.get("agentic_lanes"), 1),
+            "agentic_lanes": _upper(lanes, 1),
             **{key: load[key] for key in ("agentic_snapshot", "agentic_warmup", "agentic_profile") if key in load},
         }
     session = source["type"] == "synthetic-session"
