@@ -4,10 +4,13 @@
 
 //! Modified from vLLM's `v1/kv_cache_layout.py`, pinned in THIRD_PARTY_NOTICES.md.
 
-use super::{BackendNameRule, HeadGeometry, UNIFORM_SPEC, Worker, conflict, known};
+use super::{
+    BackendNameRule, BackendNameSource, HeadGeometry, UNIFORM_SPEC, Worker, conflict, known,
+};
 use crate::AicError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Physical axes in descending stride order. The initialized layer view's logical axes are
@@ -680,14 +683,34 @@ fn engine_proves_observation(worker: &Worker, combined: &Worker, orders: u8) -> 
 fn place_observations(
     roles: &mut [Deployment; 2],
     observations: &[(usize, &Worker)],
+    anonymous_engines: Option<[usize; 2]>,
     fits: &impl Fn(&[Deployment; 2]) -> bool,
 ) -> bool {
     let Some((&(side, observation), later)) = observations.split_first() else {
         return fits(roles);
     };
+    // Within one route, identical slots are interchangeable once every ranked
+    // observation for that side has been placed.
+    let interchangeable = anonymous_engines.is_some()
+        && observation.tp_rank.is_none()
+        && later
+            .iter()
+            .all(|(other, w)| *other != side || w.tp_rank.is_none());
     for dp in 0..roles[side].engines.len() {
         if observation.dp_rank.is_some_and(|d| d != dp as u64) {
             continue;
+        }
+        if let Some(first) = anonymous_engines.map(|engines| engines[side])
+            && dp >= first
+        {
+            // Only unobserved engines have no observations pinned to their ID.
+            let candidate = &roles[side].engines[dp];
+            if roles[side].engines[first..dp]
+                .iter()
+                .any(|e| e.layouts == candidate.layouts && e.workers == candidate.workers)
+            {
+                continue;
+            }
         }
         let mut engine_orders_tried = BTreeSet::new();
         let ranks = roles[side].engines[dp].workers.len() as u64;
@@ -696,9 +719,26 @@ fn place_observations(
                 continue;
             }
             let engine = &mut roles[side].engines[dp];
+            if interchangeable
+                && engine
+                    .workers
+                    .range(..tp)
+                    .any(|(_, w)| w == &engine.workers[&tp])
+            {
+                continue;
+            }
             let worker = engine.workers.get_mut(&tp).expect("complete TP roster");
             let mut combined = worker.clone();
-            if combined.combine(observation).is_err() {
+            if anonymous_engines.is_some() && combined == Worker::default() {
+                // The first observation is the slot's evidence. Merging into an
+                // empty worker can drop its historical backend alternatives.
+                combined.clone_from(observation);
+                combined.tp_rank = None;
+                combined.dp_rank = None;
+                if combined.constrain_registration_layout().is_err() {
+                    continue;
+                }
+            } else if combined.combine(observation).is_err() {
                 continue;
             }
             let order = engine.layouts & possible_gpu(&combined);
@@ -709,11 +749,11 @@ fn place_observations(
                 // This observation constrains only the engine. Every equivalent TP slot
                 // yields the same state, including for observations that will be placed later.
                 if order == engine.layouts {
-                    return place_observations(roles, later, fits);
+                    return place_observations(roles, later, anonymous_engines, fits);
                 }
                 if engine_orders_tried.insert(order) {
                     let prior = std::mem::replace(&mut engine.layouts, order);
-                    if place_observations(roles, later, fits) {
+                    if place_observations(roles, later, anonymous_engines, fits) {
                         return true;
                     }
                     roles[side].engines[dp].layouts = prior;
@@ -722,7 +762,7 @@ fn place_observations(
             }
             let prior_worker = std::mem::replace(worker, combined);
             let prior_order = std::mem::replace(&mut engine.layouts, order);
-            if place_observations(roles, later, fits) {
+            if place_observations(roles, later, anonymous_engines, fits) {
                 return true;
             }
             let engine = &mut roles[side].engines[dp];
@@ -831,18 +871,18 @@ fn partial_routes_fit(
     push: bool,
     check: Option<(u8, BackendNameRule)>,
 ) -> bool {
-    type Observation<'a> = (&'a Worker, Option<usize>);
+    type Observation<'a> = (&'a Worker, Option<usize>, Option<u64>);
     type Route<'a> = [Vec<Observation<'a>>; 2];
     let narrow = tp[0].min(tp[1]);
     let packed_rule = packed_backend_rule(check);
     let mut routes = BTreeMap::<_, Route<'_>>::new();
-    let mut unranked = BTreeMap::new();
+    let mut unranked = BTreeSet::new();
     let mut engine_orders = Vec::new();
+    let mut known_engines = [0..0, 0..0];
     let mut anonymous_engines = [None, None];
     let sender_side = usize::from(push);
     let receiver_side = 1 - sender_side;
     let sender_ranks = tp[sender_side] / narrow;
-    let mut sender_engines = 0..0;
     for (side, (role, assigned)) in roles.into_iter().enumerate() {
         let dp_count = observed_dp_count(role.phase_width, tp[side] as u64);
         let ranks_per_route = (tp[side] / narrow) as u64;
@@ -860,6 +900,7 @@ fn partial_routes_fit(
                 ALL,
                 w.observed_tp_route(tp[side] as u64, ranks_per_route),
                 w.dp_rank,
+                w.observed_tp_rank(tp[side] as u64),
             )
         });
         let placed = assigned
@@ -873,10 +914,11 @@ fn partial_routes_fit(
                         engine.layouts,
                         Some(rank / ranks_per_route),
                         Some(dp as u64),
+                        Some(rank),
                     )
                 })
             });
-        for (worker, domain, route, dp) in recorded.chain(placed) {
+        for (worker, domain, route, dp, rank) in recorded.chain(placed) {
             let incomplete = worker.tp_rank.is_none()
                 && (registration_observed(worker)
                     || check.is_some() && !worker.backends.is_empty());
@@ -892,52 +934,35 @@ fn partial_routes_fit(
                 engine_orders[index] &= domain & possible_gpu(worker);
                 index
             });
-            anonymous_workers += usize::from(engine.is_none());
             if let Some(route) = route {
-                routes.entry(route).or_default()[side].push((worker, engine));
-            } else {
-                // Only observations with the same engine constraint can share a search entry.
-                let backend = check.map(|(_, rule)| {
-                    (
-                        &worker.backends,
-                        &worker.first_backend_names,
-                        worker.selected_names_known(rule),
-                    )
-                });
-                let registration = (
-                    &worker.gpu_cache_layout,
-                    &worker.kv_cache_layout,
-                    worker.host_buffer,
-                    worker.use_mla,
-                    worker.permit_permute,
-                    worker.requires_hma,
-                    &worker.packed_mla_members,
-                    worker.packed_mla_group_count,
-                    selected_gpu_pages(worker),
-                );
-                // Packed hashes can depend on alternative backend spellings and class evidence.
-                let wire = packed_rule.map(|_| worker);
-                unranked.insert((side, engine, backend, registration, wire), worker);
+                anonymous_workers += usize::from(engine.is_none());
+                routes.entry(route).or_default()[side].push((worker, engine, rank));
+            } else if unranked.insert((side, engine, worker)) {
+                // Identical observations can refer to the same worker. Preserve
+                // all fields that can prevent two observations from merging.
+                anonymous_workers += usize::from(engine.is_none());
             }
         }
-        if side == sender_side {
-            sender_engines = first_engine..engine_orders.len();
-        }
+        known_engines[side] = first_engine..engine_orders.len();
         if let Some(dp) = dp_count
             && anonymous_workers > 0
             && engines.keys().all(|&rank| rank < dp)
         {
             let unseen = dp - engines.len() as u64;
-            // Enough unseen engines can supply every allowed GPU order.
-            if unseen < u64::from(layouts.count_ones()) {
-                engine_orders.resize(
-                    engine_orders.len() + (unseen as usize).min(anonymous_workers),
-                    layouts,
-                );
+            // With enough unseen engines, every anonymous worker could have
+            // its own engine. Otherwise they share the available TP slots.
+            if unseen < anonymous_workers as u64 {
+                engine_orders.resize(engine_orders.len() + unseen as usize, layouts);
                 anonymous_engines[side] = Some(first_engine..engine_orders.len());
             }
         }
     }
+    let engine_ranges = std::array::from_fn::<_, 2, _>(|side| {
+        anonymous_engines[side]
+            .as_ref()
+            .unwrap_or(&known_engines[side])
+    });
+    let sender_engines = &known_engines[sender_side];
     let unknown = Worker::default();
     let unknown_choices = std::array::from_fn(|gpu| transfer(&unknown, gpu, version, no_repack));
     let registrations_fit = |route: &Route<'_>, orders: &[u8]| {
@@ -953,12 +978,12 @@ fn partial_routes_fit(
         let worker_orders = |side: usize, engine: Option<usize>| {
             engine.map_or(anonymous_orders[side], |i| orders[i])
         };
-        let registration = |side: usize, &(worker, engine): &Observation<'_>| {
+        let registration = |side: usize, &(worker, engine, _): &Observation<'_>| {
             registration_options(worker, worker_orders(side, engine), version, no_repack)
         };
-        if route[0].iter().any(|&(p, p_engine)| {
+        if route[0].iter().any(|&(p, p_engine, _)| {
             has_packed_evidence(p)
-                && route[1].iter().any(|&(d, d_engine)| {
+                && route[1].iter().any(|&(d, d_engine, _)| {
                     packed_members_conflict(
                         p,
                         d,
@@ -973,7 +998,7 @@ fn partial_routes_fit(
         let mut observed = vec![0; sender_engines.len()];
         for worker in &route[sender_side] {
             senders.push(announced(&registration(sender_side, worker)));
-            if let Some(engine) = worker.1 {
+            if let Some(engine) = worker.1.filter(|engine| sender_engines.contains(engine)) {
                 observed[engine - sender_engines.start] += 1;
             }
         }
@@ -993,17 +1018,41 @@ fn partial_routes_fit(
     };
     let backends_fit = |route: &Route<'_>| {
         check.is_none_or(|check| {
-            super::roster::routed_backends_fit(route.iter().flatten().map(|&(w, _)| (0, w)), check)
+            super::roster::routed_backends_fit(
+                route.iter().flatten().map(|&(w, _, _)| (0, w)),
+                check,
+            )
+        })
+    };
+    let declarations_fit = |route: &Route<'_>| {
+        (0..2).all(|side| {
+            let capacity = (tp[side] / narrow).saturating_mul(engine_ranges[side].len());
+            if roles[side].1.is_some() || route[side].len() <= capacity {
+                return true;
+            }
+            // Distinct complete declarations cannot share a slot, even if
+            // they allow the same first backend for the route.
+            let declarations: BTreeSet<_> = route[side]
+                .iter()
+                .filter(|(_, engine, _)| engine.is_some() || anonymous_engines[side].is_some())
+                .filter(|(worker, _, _)| {
+                    worker.backend_name_source == Some(BackendNameSource::Declared)
+                        && worker.recorded_backend_sets.len() == 1
+                })
+                .filter_map(|(worker, _, _)| worker.recorded_backend_sets.first())
+                .collect();
+            declarations.len() <= capacity
         })
     };
     let fits = |route: &Route<'_>| {
-        registrations_fit(route, &engine_orders)
+        declarations_fit(route)
+            && registrations_fit(route, &engine_orders)
             && packed_rule.map_or_else(
                 || backends_fit(route),
                 |rule| {
                     // Newly placed workers can contribute more concrete wire
                     // candidates. Test only pairwise exclusions before the leaf.
-                    let workers = route.iter().flatten().map(|&(w, _)| w);
+                    let workers = route.iter().flatten().map(|&(w, _, _)| w);
                     workers.clone().enumerate().all(|(i, worker)| {
                         workers
                             .clone()
@@ -1026,12 +1075,13 @@ fn partial_routes_fit(
     type Placement<'a> = (usize, Observation<'a>, Vec<usize>);
     let mut placements = Vec::with_capacity(unranked.len());
     // A route that fails with one added observation cannot fit it later.
-    for ((side, engine, _, _, _), worker) in unranked {
+    for (side, engine, worker) in unranked {
+        let observation = (worker, engine, None);
         let candidates: Vec<_> = routes
             .iter_mut()
             .enumerate()
             .filter_map(|(index, route)| {
-                route[side].push((worker, engine));
+                route[side].push(observation);
                 let compatible = fits(route);
                 route[side].pop();
                 compatible.then_some(index)
@@ -1040,7 +1090,7 @@ fn partial_routes_fit(
         if candidates.is_empty() {
             return false;
         }
-        placements.push((side, (worker, engine), candidates));
+        placements.push((side, observation, candidates));
     }
     placements.sort_by_key(|(_, _, candidates)| candidates.len());
 
@@ -1065,10 +1115,113 @@ fn partial_routes_fit(
         }
         false
     }
+    let slots_fit = |route: &Route<'_>, orders: &[u8]| {
+        let mut outside: Route<'_> = Default::default();
+        let mut deployments = [Deployment::default(), Deployment::default()];
+        let mut observations = Vec::new();
+        for side in 0..2 {
+            let mut coordinates = BTreeSet::new();
+            let needs_slots = roles[side].1.is_none()
+                && route[side]
+                    .iter()
+                    .any(|&(_, engine, rank)| match (engine, rank) {
+                        (Some(engine), Some(rank)) => !coordinates.insert((engine, rank)),
+                        (Some(_), None) => true,
+                        (None, _) => anonymous_engines[side].is_some(),
+                    });
+            if !needs_slots {
+                outside[side].extend_from_slice(&route[side]);
+                continue;
+            }
+            let ranks: BTreeSet<_> = route[side]
+                .iter()
+                .filter_map(|&(_, _, rank)| rank)
+                .collect();
+            let ranks: BTreeMap<_, _> = ranks
+                .into_iter()
+                .enumerate()
+                .map(|(i, rank)| (rank, i as u64))
+                .collect();
+            // Distinct recorded ranks keep their identity. Any unrecorded
+            // rank within the route is interchangeable until assigned.
+            let slots = (tp[side] / narrow).min(route[side].len());
+            let engines = engine_ranges[side];
+            deployments[side].engines = engines
+                .clone()
+                .map(|engine| Engine {
+                    layouts: orders[engine],
+                    workers: (0..slots as u64)
+                        .map(|rank| (rank, Worker::default()))
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect();
+            for &(worker, engine, rank) in &route[side] {
+                if engine.is_none() && anonymous_engines[side].is_none() {
+                    outside[side].push((worker, engine, rank));
+                } else {
+                    let mut observed = worker.clone();
+                    observed.dp_rank = engine.map(|index| (index - engines.start) as u64);
+                    observed.tp_rank = rank.map(|rank| ranks[&rank]);
+                    observations.push((side, observed));
+                }
+            }
+        }
+        if observations.is_empty() {
+            return true;
+        }
+        observations.sort_by_key(|(_, w)| (w.tp_rank.is_none(), w.dp_rank.is_none()));
+        let observations: Vec<_> = observations.iter().map(|(side, w)| (*side, w)).collect();
+        let unobserved = std::array::from_fn(|side| {
+            known_engines[side]
+                .len()
+                .min(deployments[side].engines.len())
+        });
+        place_observations(
+            &mut deployments,
+            &observations,
+            Some(unobserved),
+            &|placed| {
+                let combined: Route<'_> = std::array::from_fn(|side| {
+                    outside[side]
+                        .iter()
+                        .copied()
+                        .chain(
+                            placed[side]
+                                .engines
+                                .iter()
+                                .zip(engine_ranges[side].clone())
+                                .flat_map(|(engine, index)| {
+                                    engine
+                                        .workers
+                                        .values()
+                                        .filter(|worker| **worker != unknown)
+                                        .map(move |w| (w, Some(index), None))
+                                }),
+                        )
+                        .collect()
+                });
+                registrations_fit(&combined, orders) && backends_fit(&combined)
+            },
+        )
+    };
     place(&mut routes, &placements, &fits, &|routes| {
         (packed_rule.is_none() || routes.iter().all(&backends_fit))
             && shared_gpu_orders_fit(&mut engine_orders.clone(), &|orders| {
-                routes.iter().all(|route| registrations_fit(route, orders))
+                // Unobserved engines are interchangeable. Try each assignment of
+                // orders to them once, without permuting their engine IDs.
+                let ordered = (0..2).all(|side| {
+                    orders[known_engines[side].end..engine_ranges[side].end]
+                        .windows(2)
+                        .all(|pair| {
+                            pair.iter().any(|order| order.count_ones() > 1) || pair[0] <= pair[1]
+                        })
+                });
+                let resolved = orders.iter().all(|order| order.count_ones() <= 1);
+                ordered
+                    && routes.iter().all(|route| {
+                        registrations_fit(route, orders) && (!resolved || slots_fit(route, orders))
+                    })
             })
     })
 }
@@ -1157,11 +1310,7 @@ pub(super) fn anonymous_layout_mismatch(
                 && (worker.selected_names_known(rule) || worker.physical_selection().is_some())
         });
         (registration_observed(worker) || has_wire_evidence)
-            && (worker.tp_rank.is_none()
-                && worker
-                    .observed_tp_route(width, ranks_per_route[side])
-                    .is_none()
-                || worker.dp_rank.is_none() && multiple_dp)
+            && (worker.tp_rank.is_none() && width > 1 || worker.dp_rank.is_none() && multiple_dp)
     };
     // The Push caller checks layer-first and block-first hash candidates separately.
     let check_partial_routes = (!push || layouts & LAYER_FIRST == 0 || layouts & BLOCK_FIRST == 0)
@@ -1210,8 +1359,31 @@ pub(super) fn anonymous_layout_mismatch(
                 && (worker.phase.is_some()
                     || (worker.tp_rank.is_some() && worker.dp_rank.is_some()))
             {
-                supplemental.push((side, worker));
-            } else if first_backend_rule.is_some_and(|rule| {
+                supplemental.push((side, Cow::Borrowed(worker)));
+                continue;
+            }
+            if !fixed[side] && factors != [1, 1] && registration_observed(worker) {
+                // Keep the registration without treating a phase-less backend
+                // inventory as an exact declaration for the selected slot.
+                supplemental.push((
+                    side,
+                    Cow::Owned(Worker {
+                        tp_rank: worker.tp_rank,
+                        dp_rank: worker.dp_rank,
+                        gpu_cache_layout: worker.gpu_cache_layout.clone(),
+                        kv_cache_layout: worker.kv_cache_layout.clone(),
+                        host_buffer: worker.host_buffer,
+                        use_mla: worker.use_mla,
+                        permit_permute: worker.permit_permute,
+                        requires_hma: worker.requires_hma,
+                        packed_mla_members: worker.packed_mla_members.clone(),
+                        packed_mla_group_count: worker.packed_mla_group_count,
+                        gpu_mla_pages: worker.gpu_mla_pages.clone(),
+                        ..Default::default()
+                    }),
+                ));
+            }
+            if first_backend_rule.is_some_and(|rule| {
                 worker.tp_rank.is_none()
                     && !worker.backends.is_empty()
                     && worker.selected_names_known(rule)
@@ -1254,6 +1426,10 @@ pub(super) fn anonymous_layout_mismatch(
         return None;
     }
     supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
+    let supplemental: Vec<_> = supplemental
+        .iter()
+        .map(|(side, w)| (*side, w.as_ref()))
+        .collect();
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8, check_backend: bool| {
         let (sender, receiver, orders) = if push { (d, p, (b, a)) } else { (p, d, (a, b)) };
         p.tp_rank
@@ -1359,7 +1535,7 @@ pub(super) fn anonymous_layout_mismatch(
         let Some(d) = deployment(1) else {
             return false;
         };
-        place_observations(&mut [p, d], &supplemental, &|[p, d]| {
+        place_observations(&mut [p, d], &supplemental, None, &|[p, d]| {
             (!check_backend || backends_fit(p, d))
                 && layouts_fit(p, d)
                 && (!check_partial_routes
