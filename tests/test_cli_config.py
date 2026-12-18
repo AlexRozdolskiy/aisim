@@ -2895,10 +2895,9 @@ def test_recommend_materializes_agentic_lane_load(domain, sampled, tp, dp, repli
     prediction_load = CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load
     assert prediction_load.agentic_lanes == expected
     assert prediction_load.agentic_lanes_per_rank == per_rank
-    if ranks is not None:
-        rejected = _suggestion_snapshot(Suggestion(selection, parallel, handle=None), smart)
-        assert rejected["agentic_lanes"] == expected
-        assert rejected["agentic_lanes_per_rank"] == per_rank
+    rejected = _suggestion_snapshot(Suggestion(selection, parallel, handle=None), smart)
+    assert rejected["agentic_lanes"] == expected
+    assert rejected.get("agentic_lanes_per_rank") == per_rank
 
 
 @pytest.mark.parametrize("lane_domain", [{"choices": [2, 4]}, {"per_attention_rank": {"choices": [2, 4]}}])
@@ -2947,6 +2946,21 @@ def test_prediction_rejects_agentic_lane_search(lanes):
     }
     with pytest.raises(ValidationError, match="agentic_lanes"):
         CorePredictionConfig.model_validate({"engine": _engine(), "traffic": traffic})
+
+
+@pytest.mark.parametrize(
+    "load_type,error",
+    [
+        ("trace_timestamps", "agentic_lanes_per_rank requires a resolved agentic_lanes count"),
+        ("concurrency", "does not accept.*agentic_lanes_per_rank"),
+        ("poisson", "does not accept.*agentic_lanes_per_rank"),
+    ],
+)
+def test_prediction_per_rank_lane_metadata_requires_a_resolved_trace_load(load_type, error):
+    from aisim.config.traffic import TrafficPredictionLoad
+
+    with pytest.raises(ValidationError, match=error):
+        TrafficPredictionLoad(type=load_type, agentic_lanes_per_rank=2)
 
 
 @pytest.mark.parametrize("seed", [0, 42, 2**64 - 1])

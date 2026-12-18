@@ -34,6 +34,17 @@ def _workload(**overrides):
     }
 
 
+def _agentic_workload(**overrides):
+    return {
+        "source_type": "trace",
+        "load_type": "trace_timestamps",
+        "trace_format": "weka",
+        "trace_path": "trace.jsonl",
+        "agentic_lanes": 1,
+        **overrides,
+    }
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -211,15 +222,44 @@ def test_search_space_preserves_normalized_role_estimator_controls_on_reload(rol
 def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
     with pytest.raises(ValidationError, match="requires positive agentic_lanes and load_integer=True"):
         Workload(
-            source_type="trace",
-            load_type="trace_timestamps",
-            trace_format="weka",
-            trace_path="trace.jsonl",
-            agentic_lanes=lanes,
-            load_search_field="agentic_lanes",
-            load_choices=[1, 2],
-            load_integer=integer,
+            **_agentic_workload(
+                agentic_lanes=lanes, load_search_field="agentic_lanes", load_choices=[1, 2], load_integer=integer
+            )
         )
+
+
+@pytest.mark.parametrize(
+    "domain,error",
+    [
+        ({"load_choices": [0, 2]}, "finite and at least 1"),
+        ({"load_range": [0, 2]}, "finite and at least 1"),
+        ({"load_choices": [float("inf")]}, "finite and at least 1"),
+        ({"load_choices": []}, "load_choices must be nonempty"),
+        ({"load_range": [4, 2]}, "min < max"),
+        ({"load_range": [2]}, "min < max"),
+    ],
+)
+def test_agentic_lane_search_rejects_invalid_domains(domain, error):
+    with pytest.raises(ValidationError, match=error):
+        Workload(**_agentic_workload(load_search_field="agentic_lanes", load_integer=True, **domain))
+
+
+def test_agentic_lane_scaling_requires_a_base_count():
+    with pytest.raises(ValidationError, match="scale_agentic_lanes_by_attention_dp requires positive agentic_lanes"):
+        Workload(**_agentic_workload(agentic_lanes=None, scale_agentic_lanes_by_attention_dp=True))
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        {"load_search_field": "agentic_lanes", "load_choices": [1, 2], "load_integer": True},
+        {"scale_agentic_lanes_by_attention_dp": True},
+    ],
+)
+def test_agentic_snapshot_selections_require_a_fixed_absolute_lane_count(load):
+    snapshot = {"seed": 42, "initial_selections": [{"source_play_id": "play", "t_star_ms": 0}], "corpus_cursor": 1}
+    with pytest.raises(ValidationError, match="initial_selections requires a fixed agentic_lanes count"):
+        Workload(**_agentic_workload(agentic_snapshot=snapshot, **load))
 
 
 def test_min_gpus_requires_sla_and_rejects_pareto_use():
@@ -259,6 +299,7 @@ def test_min_gpus_rejects_invalid_min_goodput(minimum):
             "load_type matching",
         ),
         ({"trace_path": "trace.jsonl", "load_type": "concurrency"}, 1, "load_type matching"),
+        (_agentic_workload(scale_agentic_lanes_by_attention_dp=True), None, "fixed absolute traffic load"),
     ],
 )
 def test_min_gpus_sdk_validates_workload(workload, minimum, error):

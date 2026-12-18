@@ -600,7 +600,7 @@ def _suggestion_snapshot(suggestion: Suggestion, config: SmartSearchConfig, *, e
             selection=suggestion.selection,
             parallel_config=suggestion.parallel_config,
         )
-        if config.workload.scale_agentic_lanes_by_attention_dp:
+        if config.workload.agentic_lanes is not None:
             _candidate_workload(sample, suggestion.selection, suggestion.parallel_config, config.workload)
     except Exception:
         parallel_config = suggestion.parallel_config

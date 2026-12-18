@@ -66,6 +66,7 @@ def test_agentic_lane_load_counts_attention_replicas_in_afd():
     payload, _ = _candidate_workload(sample, {}, _topology(a_tp_size=2), workload)
     assert sample == {"agentic_lane_ranks": 8, "agentic_lanes_per_rank": 3, "agentic_lanes": 24}
     assert payload["agentic_lanes"] == 24
+    assert "scale_agentic_lanes_by_attention_dp" not in payload
 
 
 def test_topology_mapping_round_trips_and_checks_derived_counts():

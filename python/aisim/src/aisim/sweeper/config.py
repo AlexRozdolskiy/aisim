@@ -475,6 +475,12 @@ class Workload(BaseModel):
             return None
         return 1000.0 / self.request_rate
 
+    def _validate_load_domain(self) -> None:
+        if self.load_choices is not None and not self.load_choices:
+            raise ValueError("load_choices must be nonempty")
+        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
+            raise ValueError("load_range must contain [min, max] with min < max")
+
     @model_validator(mode="after")
     def _validate_workload(self) -> Workload:
         if self.agentic_profile is not None:
@@ -521,8 +527,13 @@ class Workload(BaseModel):
                 raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if self.agentic_snapshot is not None and self.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
-        if self.load_search_field == "agentic_lanes" and (self.agentic_lanes is None or not self.load_integer):
-            raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+        if self.load_search_field == "agentic_lanes":
+            if self.agentic_lanes is None or not self.load_integer:
+                raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+            self._validate_load_domain()
+            for domain in (self.load_choices, self.load_range):
+                if domain is not None and any(not 1 <= value < math.inf for value in domain):
+                    raise ValueError("agentic_lanes load search values must be finite and at least 1")
         if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
             raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
         if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
@@ -582,10 +593,7 @@ class Workload(BaseModel):
             raise ValueError(f"concurrency must be a positive integer, got {self.concurrency!r}")
         if self.request_count is not None and (isinstance(self.request_count, bool) or self.request_count <= 0):
             raise ValueError("request_count must be a positive integer")
-        if self.load_choices is not None and not self.load_choices:
-            raise ValueError("load_choices must be nonempty")
-        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
-            raise ValueError("load_range must contain [min, max] with min < max")
+        self._validate_load_domain()
         if self.kv_load_ratio is not None:
             ratios = self.kv_load_ratio if isinstance(self.kv_load_ratio, list) else [self.kv_load_ratio]
             if isinstance(self.kv_load_ratio, list) and len(ratios) != 2:
