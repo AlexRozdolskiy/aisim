@@ -156,21 +156,33 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
 def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
     """Mark whether each phase reaches the reviewed context; return notes for the phases that do not.
 
-    The replay coverage report remains the pass criterion: the trace decides which contexts are queried. Engine limits
-    and block alignment keep the longest point below the context by at most one scheduled chunk.
+    The replay coverage report remains the pass criterion because the trace determines which contexts are queried.
     """
 
     if "unavailable" in extent:
         return [f"the context extent is unavailable: {extent['unavailable']}"]
-    floor = request.search.context_length - request.scheduler_limits()["max_batched_tokens"]
+    target = request.search.context_length
+    deployment = request.profile_deployment()
+    memory = deployment.resources.runtime_memory if deployment is not None else None
+    hash_block = memory.hash_block_size_tokens if memory is not None else None
+    # Dynamo leaves one token free. Prefill rounds the cached prefix down to a whole hash block.
+    prefill_gap = hash_block if hash_block is not None and hash_block < target else 1
     notes = []
     for phase in request.collection_phases:
         value = extent[phase]["max_request_context_tokens"]
-        extent[phase]["reaches_context"] = value is not None and value >= floor
+        gap = prefill_gap if phase == "prefill" else 1
+        threshold = max(1, target - gap)
+        if phase == "prefill" and hash_block is None and value is not None and value < threshold:
+            extent[phase]["reaches_context"] = None
+            notes.append(
+                "The prefill context threshold is unknown because the profile does not record the hash block size."
+            )
+            continue
+        extent[phase]["reaches_context"] = value is not None and value >= threshold
         if not extent[phase]["reaches_context"]:
             notes.append(
                 f"{phase} rows reach a one-request context of {value} tokens, short of the reviewed "
-                f"{request.search.context_length}-token context; longer trace requests cannot be interpolated"
+                f"{target}-token context. Longer one-request contexts cannot be interpolated."
             )
     return notes
 

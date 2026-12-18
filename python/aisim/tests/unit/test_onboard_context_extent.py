@@ -60,11 +60,11 @@ def _profile() -> dict:
     }
 
 
-def _request(*, with_profile: bool = True) -> SupportRequest:
+def _request(*, with_profile: bool = True, context_length: int = 1048576) -> SupportRequest:
     return SupportRequest.model_validate(
         {
             "identity": _IDENTITY,
-            "search": {"tensor_parallel": 2, "context_length": 1048576},
+            "search": {"tensor_parallel": 2, "context_length": context_length},
             "fpm_profile": _profile() if with_profile else None,
         }
     )
@@ -119,7 +119,7 @@ def test_validate_fpm_reports_the_measured_context_extent(tmp_path):
     assert extent["prefill"] == {
         "max_request_context_tokens": 1044480,
         "max_total_kv_read_tokens": 2097152,
-        "reaches_context": True,
+        "reaches_context": None,
     }
     assert extent["decode"] == {
         "max_request_context_tokens": 262144,
@@ -127,9 +127,51 @@ def test_validate_fpm_reports_the_measured_context_extent(tmp_path):
         "reaches_context": False,
     }
     assert notes == [
-        "decode rows reach a one-request context of 262144 tokens, short of the reviewed 1048576-token context; "
-        "longer trace requests cannot be interpolated"
+        "The prefill context threshold is unknown because the profile does not record the hash block size.",
+        "decode rows reach a one-request context of 262144 tokens, short of the reviewed 1048576-token context. "
+        "Longer one-request contexts cannot be interpolated.",
     ]
+
+
+@pytest.mark.parametrize(("measured", "reaches_context"), [(128, False), (4094, False), (4095, True)])
+def test_validate_fpm_compares_decode_extent_to_target_context(tmp_path, measured, reaches_context):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request(context_length=4096)
+    assert request.scheduler_limits()["max_batched_tokens"] == 8192
+    _extent_rows(tmp_path, request)("decode", 1, 0, measured)
+
+    extent = _context_extent(request, tmp_path)
+    notes = _mark_extent(request, extent)
+
+    assert extent["decode"]["reaches_context"] is reaches_context
+    assert any(note.startswith("decode rows") for note in notes) is not reaches_context
+
+
+@pytest.mark.parametrize(("new_tokens", "reaches_context"), [(15, False), (16, True)])
+def test_validate_fpm_compares_prefill_extent_to_aligned_target(tmp_path, new_tokens, reaches_context):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    data = _request(context_length=4096).model_dump()
+    resources = data["fpm_profile"]["deployments"][0]["resources"]
+    for name in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(name)
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 65536,
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 4096,
+        "hash_block_size_tokens": 16,
+        "provenance": "Synthetic runtime memory fixture.",
+    }
+    request = SupportRequest.model_validate(data)
+    _extent_rows(tmp_path, request)("prefill", 1, new_tokens, 4064)
+
+    extent = _context_extent(request, tmp_path)
+    notes = _mark_extent(request, extent)
+
+    assert extent["prefill"]["max_request_context_tokens"] == 4064 + new_tokens
+    assert extent["prefill"]["reaches_context"] is reaches_context
+    assert any(note.startswith("prefill rows") for note in notes) is not reaches_context
 
 
 def test_validate_fpm_context_extent_counts_only_the_replayed_cell(tmp_path):
