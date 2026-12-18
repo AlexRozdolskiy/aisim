@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..sweeper.replay import ReplaySpec
 
-_SEARCH_ONLY_TRAFFIC = ("load_search_field", "load_choices", "load_range", "load_integer", "load_log_scale")
-
 
 def _execution_traffic(spec: ReplaySpec) -> dict[str, Any]:
     """The traffic the runner executes for `spec`, in one spelling.
@@ -22,11 +20,12 @@ def _execution_traffic(spec: ReplaySpec) -> dict[str, Any]:
     the resolved concurrency travels on the spec, and the request count of a
     relative stop is the runner's `round(ratio * load)`.
     """
+    from ..sweeper.config import TRAFFIC_LOAD_SEARCH_FIELDS
     from ..sweeper.epd import replay_workload
 
     interval = spec.workload.get("arrival_interval_ms")
     traffic = replay_workload(spec.workload).model_dump(mode="json")
-    for key in _SEARCH_ONLY_TRAFFIC:
+    for key in TRAFFIC_LOAD_SEARCH_FIELDS:
         traffic.pop(key, None)
     rate = traffic.pop("request_rate", None)
     if rate is not None:

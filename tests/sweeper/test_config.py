@@ -244,6 +244,25 @@ def test_agentic_lane_search_rejects_invalid_domains(domain, error):
         Workload(**_agentic_workload(load_search_field="agentic_lanes", load_integer=True, **domain))
 
 
+@pytest.mark.parametrize(
+    "lanes,domain,error",
+    [
+        (1, {"load_choices": [4, 8]}, "must be one of load_choices"),
+        (4, {"load_choices": [4, 8]}, None),
+        (1, {"load_range": [4, 8]}, "must be within load_range"),
+        (9, {"load_range": [4, 8]}, "must be within load_range"),
+        (8, {"load_range": [4, 8]}, None),
+    ],
+)
+def test_agentic_lane_search_requires_an_in_domain_base_count(lanes, domain, error):
+    workload = _agentic_workload(agentic_lanes=lanes, load_search_field="agentic_lanes", load_integer=True, **domain)
+    if error is None:
+        assert Workload(**workload).agentic_lanes == lanes
+    else:
+        with pytest.raises(ValidationError, match=error):
+            Workload(**workload)
+
+
 def test_agentic_lane_scaling_requires_a_base_count():
     with pytest.raises(ValidationError, match="scale_agentic_lanes_by_attention_dp requires positive agentic_lanes"):
         Workload(**_agentic_workload(agentic_lanes=None, scale_agentic_lanes_by_attention_dp=True))

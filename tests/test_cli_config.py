@@ -2834,6 +2834,7 @@ def test_vllm_disaggregated_pcp_plus_dcp_prefill_pairs_with_a_dividing_decode_dc
 )
 def test_recommend_materializes_agentic_lane_load(domain, sampled, tp, dp, replicas, disagg, ranks, expected):
     from aisim.resources import workload_bounds
+    from aisim.sweeper.epd import replay_workload
     from aisim.sweeper.sampler import Suggestion
     from aisim.sweeper.search import _materialize_one, _suggestion_snapshot
 
@@ -2891,7 +2892,9 @@ def test_recommend_materializes_agentic_lane_load(domain, sampled, tp, dp, repli
     assert candidate.sample["agentic_lanes"] == expected
     assert candidate.sample.get("agentic_lanes_per_rank") == per_rank
     assert candidate.sample.get("agentic_lane_ranks") == ranks
-    assert candidate.replay_spec.workload["agentic_lanes"] == expected
+    replay = replay_workload(candidate.replay_spec.workload)
+    assert replay.agentic_lanes == expected
+    assert replay.load_search_field is None
     prediction_load = CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load
     assert prediction_load.agentic_lanes == expected
     assert prediction_load.agentic_lanes_per_rank == per_rank

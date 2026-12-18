@@ -51,6 +51,8 @@ from ..config.engine import (
 )
 from .ais_perf_model import lower_search_space
 
+TRAFFIC_LOAD_SEARCH_FIELDS = ("load_search_field", "load_choices", "load_range", "load_integer", "load_log_scale")
+
 
 class OptimizationTarget(str, Enum):
     """What the search optimizes for.
@@ -534,6 +536,10 @@ class Workload(BaseModel):
             for domain in (self.load_choices, self.load_range):
                 if domain is not None and any(not 1 <= value < math.inf for value in domain):
                     raise ValueError("agentic_lanes load search values must be finite and at least 1")
+            if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
+                raise ValueError("agentic_lanes must be one of load_choices")
+            if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
+                raise ValueError("agentic_lanes must be within load_range")
         if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
             raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
         if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
