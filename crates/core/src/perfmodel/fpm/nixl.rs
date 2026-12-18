@@ -1626,10 +1626,13 @@ impl NixlIdentity {
                 &uniform(wide, wide_config)?,
             )?;
         }
+        let unknown = HeadGeometry::default();
         for (layer, heads) in &self.metadata.layer_heads {
-            if let Some(peer) = wide.metadata.layer_heads.get(layer) {
-                check(layer, heads, peer)?;
-            }
+            check(
+                layer,
+                heads,
+                wide.metadata.layer_heads.get(layer).unwrap_or(&unknown),
+            )?;
         }
         Ok(())
     }
@@ -7056,6 +7059,22 @@ mod tests {
         };
         assert!(check(&observed(2, 64, 64)).is_ok());
         assert!(check(&NixlIdentity::default()).is_ok());
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &narrow_group),
+                (4, &wide_group),
+                &NixlIdentity::default(),
+                &observed(2, 64, 64),
+            )
+            .is_ok()
+        );
+        let unpaired = CrossTpTransfer::for_observed(
+            (2, &[group(49_152)]),
+            (4, &[group(24_576)]),
+            &observed(3, 64, 64),
+            &NixlIdentity::default(),
+        );
+        assert!(unpaired.unwrap_err().to_string().contains("num_kv_heads"));
         for (wide, field) in [
             (observed(1, 128, 128), "head_size"),
             (observed(2, 64, 128), "kv_cache_head_width"),

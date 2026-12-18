@@ -126,19 +126,18 @@ impl HeadGeometry {
                 return Some(field);
             }
         }
-        let counts_differ = self
-            .num_kv_heads
-            .zip(wide.num_kv_heads)
-            .is_some_and(|(a, b)| u128::from(a) != u128::from(b) * u128::from(shards));
-        if counts_differ {
+        let counts_match = |narrow: Option<u64>, wide: Option<u64>| match (narrow, wide) {
+            (Some(n), Some(w)) => u128::from(n) == u128::from(w) * u128::from(shards),
+            (Some(n), None) => n.is_multiple_of(u64::from(shards)),
+            (None, _) => true,
+        };
+        if !counts_match(self.num_kv_heads, wide.num_kv_heads) {
             return Some("num_kv_heads");
         }
         if (self.possible_heads.is_some() || wide.possible_heads.is_some())
             && !self.choices().any(|(heads, width)| {
                 wide.choices().any(|(peer_heads, peer_width)| {
-                    heads
-                        .zip(peer_heads)
-                        .is_none_or(|(a, b)| u128::from(a) == u128::from(b) * u128::from(shards))
+                    counts_match(heads, peer_heads)
                         && width.zip(peer_width).is_none_or(|(a, b)| a == b)
                 })
             })

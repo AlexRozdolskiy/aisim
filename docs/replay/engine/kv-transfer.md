@@ -276,6 +276,11 @@ groups must use one shard ratio and block mapping across the plan. Replicated
 attention can supply a copy to each decode rank. The transfer completes when
 all participating rank pairs finish.
 
+Each recorded KV head count on the smaller TP side must be a multiple of the
+shard ratio. Corresponding layers must agree on recorded head widths. For
+historical captures with missing head geometry, the simulator uses the
+recorded group plan and transfer byte widths to model the handoff.
+
 NIXL can send a physical state copy to each receiver replica. The cross-TP
 model charges a single copy of replicated state across the request.
 
