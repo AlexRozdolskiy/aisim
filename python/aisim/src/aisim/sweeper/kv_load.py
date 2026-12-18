@@ -124,6 +124,7 @@ def _role_capacity_tokens(
 ) -> int:
     """Aggregate scheduler-visible KV tokens across attention-DP ranks and replicas."""
     from ..config.engine import resolve_block_size
+    from .state_snapshot import state_snapshot_reference
 
     block_size = resolve_block_size(sample["backend"], sample[f"{role}_block_size"])
     if block_size <= 0:
@@ -145,7 +146,12 @@ def _role_capacity_tokens(
             else:
                 resolved = {}
         paths = _load_roots(sample, role, resolved)
-        version = sample_capacity_version(sample, role, resolved.get("backend_version") or backend_version, peer_config)
+        version = resolved.get("backend_version") or backend_version
+        if version in ("current", "previous", "next") and state_snapshot_reference(resolved) is not None:
+            # Restoration keeps the saved spelling. Capacity consumes the
+            # deployment release already validated against that snapshot.
+            version = backend_version
+        version = sample_capacity_version(sample, role, version, peer_config)
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))

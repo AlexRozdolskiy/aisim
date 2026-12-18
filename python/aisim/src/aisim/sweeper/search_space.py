@@ -558,15 +558,31 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
 def _saved_capacity_version(search_space, role: str, backend: str) -> str | None:
     snapshot = search_space.state_snapshot_role(role)
     saved = snapshot.identity.get("backend_version") if snapshot is not None else None
+    controls = search_space.role_estimator_controls.get(role, {})
+    roots = controls.get("systems_paths", search_space.systems_paths)
+    if snapshot is None:
+        external = search_space._external_snapshot_versions.get(role)
+        timing_model = getattr(search_space, f"{role}_timing_model") or {}
+        if (
+            external is None
+            or external[0] != backend
+            or timing_model.get("type") != "external"
+            or timing_model.get("provider") != "aic"
+        ):
+            return None
+        saved = external[1]
+        timing = timing_model["config"]
+        roots = timing.get("systems_paths")
+        if roots is None:
+            roots = [timing["systems_path"]] if timing.get("systems_path") else search_space.systems_paths_for(role)
     if saved in ("current", "previous", "next"):
         from .state_snapshot import resolve_hardware_version_alias
 
-        controls = search_space.role_estimator_controls.get(role, {})
         return resolve_hardware_version_alias(
             saved,
             system=search_space.hardware_sku_for(role),
             backend=backend,
-            roots=controls.get("systems_paths", search_space.systems_paths),
+            roots=roots,
             role=role,
         )
     return saved
@@ -632,8 +648,15 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
 def _capacity_peer(space, role):
     """A fixed or polynomial companion sizes its own pool at the peer's release."""
     timing = getattr(space, f"{role}_timing_model")
-    if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
-        return space.state_snapshot_role("decode" if role == "prefill" else "prefill")
+    if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        peer = "decode" if role == "prefill" else "prefill"
+        peer_timing = getattr(space, f"{peer}_timing_model") or {}
+        if space.state_snapshot_role(peer) is not None or (
+            peer in space._external_snapshot_versions
+            and peer_timing.get("type") == "external"
+            and peer_timing.get("provider") == "aic"
+        ):
+            return peer
     return None
 
 
@@ -1092,12 +1115,12 @@ def _heterogeneous_disagg_configs(
         capacity_version = (
             backend_version if deferred_peer else _capacity_version(search_space, role, backend_version, backend)
         )
-        if _capacity_peer(search_space, role) is not None:
+        if (capacity_peer := _capacity_peer(search_space, role)) is not None:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
             capacity_version = _companion_capacity_version(
                 capacity_version,
-                _saved_capacity_version(search_space, "decode" if role == "prefill" else "prefill", backend),
+                _saved_capacity_version(search_space, capacity_peer, backend),
             )
 
         blocks = getattr(search_space, f"{role}_num_gpu_blocks")

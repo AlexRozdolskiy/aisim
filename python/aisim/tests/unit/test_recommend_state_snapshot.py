@@ -5186,20 +5186,33 @@ def test_shared_host_cache_requires_one_frozen_release(tmp_path, synthetic_alias
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("companion_timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize(
-    ("saved", "deployment", "timing_version", "fixed_blocks"),
+    ("saved", "deployment", "timing_version", "fixed_blocks", "unlisted_release", "kv_load"),
     [
-        ("0.32.0", {}, {"backend_version": "0.32.0"}, False),
-        ("0.32.0", {"backend_version": None}, {}, True),
-        ("0.32.0", {"backend_version": "current"}, {"backend_version": None}, True),
-        ("0.32.0", {"backend_version": "0.32.0"}, {"backend_version": None}, False),
-        ("0.32.0", {"backend_version": "0.32.0"}, {}, True),
-        ("current", {}, {"backend_version": "current"}, False),
-        ("current", {}, {"backend_version": None}, True),
+        ("0.32.0", {}, {"backend_version": "0.32.0"}, False, False, False),
+        ("0.32.0", {"backend_version": None}, {}, True, False, False),
+        ("0.32.0", {"backend_version": "current"}, {"backend_version": None}, True, False, False),
+        ("0.32.0", {"backend_version": "0.32.0"}, {"backend_version": None}, False, False, False),
+        ("0.32.0", {"backend_version": "0.32.0"}, {}, True, False, False),
+        ("current", {}, {"backend_version": "current"}, False, False, False),
+        ("current", {}, {"backend_version": None}, True, False, False),
+        ("0.32.0", {"backend_version": "current"}, {"backend_version": "0.32.0"}, True, True, False),
+        ("current", {}, {"backend_version": "current"}, False, False, True),
     ],
 )
 def test_external_snapshot_enumeration_sizes_both_orientations(
-    tmp_path, synthetic_alias_data, role, saved, deployment, timing_version, fixed_blocks, monkeypatch
+    tmp_path,
+    synthetic_alias_data,
+    role,
+    companion_timing,
+    saved,
+    deployment,
+    timing_version,
+    fixed_blocks,
+    unlisted_release,
+    kv_load,
+    monkeypatch,
 ):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.kv_estimate import resolve_backend_version
@@ -5214,6 +5227,13 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     (synthetic_alias_data / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.35.0, previous: 0.32.0}}\n")
     assert resolve_backend_version(_SYSTEM, "vllm", systems_paths=roots) == "0.35.0"
     policy = _hardware_policy(tmp_path, "0.32.0")
+    if unlisted_release:
+        # Snapshot memory is valid even when its fixed/polynomial companion's
+        # timing catalog does not admit the saved release.
+        (synthetic_alias_data / "query_versions.yaml").write_text(
+            "defaults: {vllm: {current: 0.35.0, previous: 0.30.0}}\n"
+        )
+        _add_fleet_version(policy, "0.32.0")
     fitted = _planner(
         role,
         kinds=(role,),
@@ -5238,13 +5258,18 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
             "gpu_budget": 2,
             "systems_paths": roots,
             f"{role}_timing_model": {"type": "external", "provider": "aic", "config": timing},
-            f"{companion}_timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            f"{companion}_timing_model": {"type": companion_timing, "prefill_ms": 1.0, "decode_ms": 1.0},
             **({f"{role}_num_gpu_blocks": 1024} if fixed_blocks else {}),
             "prefill_block_size": _BLOCK,
             "decode_block_size": _BLOCK,
             "parallel_configs": [{"prefill": {"tp": 1}, "decode": {"tp": 1}}],
         },
-        workload={"isl": 128, "osl": 16, "request_count": 8, "concurrency": 1},
+        workload={
+            "isl": 128,
+            "osl": 16,
+            "request_count": 8,
+            **({"kv_load_ratio": 0.001} if kv_load else {"concurrency": 1}),
+        },
         sweep={"max_trials": 1, "seed": 42},
     )
     versions = []
@@ -5263,6 +5288,23 @@ def test_external_snapshot_enumeration_sizes_both_orientations(
     [candidate] = result.selected_candidates
     assert candidate.config["backend_version"] == "0.32.0"
     assert candidate.metrics["completed_requests"] == 8
+    assert getattr(config.search_space, f"{role}_timing_model")["config"]["backend_version"] == saved
+    assert set(versions) == {"0.32.0"}
+    if unlisted_release:
+        from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+
+        # Capacity admission for the custom companion cannot admit an ordinary
+        # estimator at the same unlisted literal, including after cache reuse.
+        with pytest.raises(UnlistedQueryVersionError, match="0.32.0"):
+            KVCacheEstimator.from_request(
+                _MODEL,
+                _SYSTEM,
+                "vllm",
+                backend_version="0.32.0",
+                systems_path=roots,
+                max_num_tokens=512,
+                max_batch_size=4,
+            )
     if deployment.get("backend_version") == "current":
         # Ordinary timing must still resolve its own policy, even if it can
         # also run the external snapshot's concrete release.

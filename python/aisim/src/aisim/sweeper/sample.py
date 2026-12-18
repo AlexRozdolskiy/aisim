@@ -97,18 +97,24 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
 def sample_capacity_version(sample: dict[str, Any], role: str, version: str, peer_config: dict[str, Any] | None) -> str:
     """A fixed or polynomial peer shares a snapshot release only for memory."""
     timing = sample.get(f"{role}_timing_model")
-    if (
-        peer_config
-        and role in ("prefill", "decode")
-        and isinstance(timing, dict)
-        and timing.get("type") in ("fixed", "polynomial")
-    ):
+    if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
         from .state_snapshot import state_snapshot_reference
 
         other = "decode" if role == "prefill" else "prefill"
-        if sample.get(f"{other}_timing_model") is None and state_snapshot_reference(peer_config) is not None:
+        peer_timing = sample.get(f"{other}_timing_model")
+        if peer_timing is not None:
+            # Direct SDK timing carries the snapshot outside the resolved
+            # estimator map used by ordinary recommendation roles.
+            peer_config = (
+                peer_timing.get("config")
+                if isinstance(peer_timing, dict)
+                and peer_timing.get("type") == "external"
+                and peer_timing.get("provider") == "aic"
+                else None
+            )
+        if peer_config and state_snapshot_reference(peer_config) is not None:
             saved = peer_config.get("backend_version")
             if saved in ("current", "previous", "next"):
                 # Candidate resolution already checked this deployment release
