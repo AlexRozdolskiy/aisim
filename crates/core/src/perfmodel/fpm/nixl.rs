@@ -23,7 +23,7 @@ use layout::Layouts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::FpmRuntimeMemoryConfig;
+use super::{FpmCacheGroup, FpmCacheKind, FpmRuntimeMemoryConfig};
 use crate::AicError;
 
 const FINALIZATION: &str = "aisimulate-onboarding-finalization/v1";
@@ -735,8 +735,19 @@ impl Worker {
         let mut ordinary = None;
         let mut hybrid = false;
         let mut mamba = false;
+        let mut group_layers = Vec::new();
         if let Some(groups) = groups {
-            for group in groups {
+            for (index, group) in groups.iter().enumerate() {
+                let layers = group
+                    .get("layer_names")
+                    .map(BTreeSet::<String>::deserialize)
+                    .transpose()
+                    .map_err(|_| {
+                        AicError::InvalidEngineConfig(format!(
+                            "cache group {index} layer_names must be an array of strings"
+                        ))
+                    })?;
+                group_layers.push(layers);
                 layout::check_layer_specs(group)?;
                 mamba |= Self::contains_spec(group, "vllm.v1.kv_cache_interface.MambaSpec");
                 hybrid |= group["kind"] == "state" || group["sliding_window"].as_u64().is_some();
@@ -829,20 +840,10 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             gpu_cache_layout: layout,
-            group_layers: groups
-                .map(|groups| {
-                    groups
-                        .iter()
-                        .map(|group| {
-                            group["layer_names"]
-                                .as_array()?
-                                .iter()
-                                .map(|name| Some(name.as_str()?.to_owned()))
-                                .collect()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|plan| plan.iter().any(Option::is_some))
+            group_layers: group_layers
+                .iter()
+                .any(Option::is_some)
+                .then_some(group_layers)
                 .into_iter()
                 .collect(),
             host_buffer: host,
@@ -1408,6 +1409,43 @@ impl Worker {
         self.gpu_cache_layout.is_some() || self.kv_cache_layout.is_some()
     }
 
+    fn contiguous_gpu_blocks(&self, groups: &[FpmCacheGroup]) -> bool {
+        let Some(layout) = self.kv_cache_layout.as_ref() else {
+            return false;
+        };
+        if self.host_buffer != Some(false) {
+            return false;
+        }
+        if layout.has_contiguous_blocks() {
+            return true;
+        }
+        // LHBNC and BHLNC separate blocks by head. A singleton head introduces no gap.
+        for (index, group) in groups.iter().enumerate() {
+            if group.kind == FpmCacheKind::State {
+                continue;
+            }
+            let layers = self
+                .group_layers
+                .iter()
+                .find_map(|plan| plan.get(index)?.as_ref());
+            if group.kind != FpmCacheKind::Attention
+                || !layers.is_some_and(|layers| {
+                    layers.len() == group.num_layers as usize
+                        && layers.iter().all(|name| {
+                            self.metadata
+                                .layer_heads
+                                .get(name)
+                                .and_then(|heads| heads.num_kv_heads)
+                                == Some(1)
+                        })
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn accepts_layout(
         &self,
         remote: &str,
@@ -1562,19 +1600,27 @@ impl NixlIdentity {
         };
         let narrow_config = self.configured_rank_heads();
         let wide_config = wide.configured_rank_heads();
-        if let Some(narrow) = &narrow_config {
-            if let Some(wide) = &wide_config {
-                check("configuration", narrow, wide)?;
-            }
-            for (layer, peer) in &wide.metadata.layer_heads {
-                check(layer, narrow, peer)?;
-            }
+        if narrow_config.is_some() || wide_config.is_some() {
+            // One uniform geometry and a fixed shard ratio require a common
+            // logical head shape on both sides. Storage widths are layer-local.
+            let uniform = |role: &Self, configured: Option<HeadGeometry>| {
+                let mut heads = configured.unwrap_or_default();
+                for observed in role.metadata.layer_heads.values() {
+                    heads.merge(&HeadGeometry {
+                        content_size: None,
+                        ..observed.clone()
+                    })?;
+                }
+                Ok::<_, AicError>(heads)
+            };
+            check(
+                "configuration",
+                &uniform(self, narrow_config)?,
+                &uniform(wide, wide_config)?,
+            )?;
         }
         for (layer, heads) in &self.metadata.layer_heads {
             if let Some(peer) = wide.metadata.layer_heads.get(layer) {
-                check(layer, heads, peer)?;
-            }
-            if let Some(peer) = &wide_config {
                 check(layer, heads, peer)?;
             }
         }
@@ -1589,15 +1635,12 @@ impl NixlIdentity {
                 .any(|worker| worker.metadata.transfer_mode == Some(TransferMode::Push))
     }
 
-    pub(crate) fn contiguous_gpu_blocks(&self) -> bool {
+    pub(crate) fn contiguous_gpu_blocks(&self, groups: &[FpmCacheGroup]) -> bool {
         !self.workers.is_empty()
-            && self.workers.iter().all(|worker| {
-                worker.host_buffer == Some(false)
-                    && worker
-                        .kv_cache_layout
-                        .as_ref()
-                        .is_some_and(Layouts::has_contiguous_blocks)
-            })
+            && self
+                .workers
+                .iter()
+                .all(|worker| worker.contiguous_gpu_blocks(groups))
     }
 
     pub(crate) fn compact_observation(
@@ -7080,6 +7123,153 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_pull_allows_unequal_contiguous_singleton_head_blocks() {
+        use crate::replay::CrossTpTransfer;
+
+        let role = |heads| {
+            let metadata = TransferMetadata {
+                layer_heads: BTreeMap::from([(
+                    "a".to_owned(),
+                    HeadGeometry {
+                        num_kv_heads: heads,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            };
+            NixlIdentity {
+                workers: vec![Worker {
+                    host_buffer: Some(false),
+                    kv_cache_layout: Layouts::named("LHBNC"),
+                    group_layers: BTreeSet::from([vec![Some(BTreeSet::from(["a".to_owned()]))]]),
+                    metadata: metadata.clone(),
+                    ..Default::default()
+                }],
+                metadata,
+                ..Default::default()
+            }
+        };
+        let group = |tokens: u32| FpmCacheGroup {
+            name: "full".to_owned(),
+            kind: FpmCacheKind::Attention,
+            num_layers: 1,
+            block_size_tokens: tokens,
+            page_size_bytes: u64::from(tokens) * 512,
+            transfer_bytes_per_block: Some(u64::from(tokens) * 512),
+            sliding_window: None,
+            blocks_per_request: None,
+            prefix_cacheable: None,
+            prefill_checkpoint_blocks: None,
+            prefill_checkpoint_alignment: None,
+        };
+        let prefill = role(Some(1));
+        let check = |decode: &NixlIdentity| {
+            CrossTpTransfer::for_observed((1, &[group(16)]), (2, &[group(32)]), &prefill, decode)
+        };
+        assert!(check(&role(Some(1))).is_ok());
+        for heads in [None, Some(2)] {
+            assert!(
+                check(&role(heads))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contiguous")
+            );
+        }
+        let mut missing_layer = role(Some(1));
+        missing_layer.workers[0].group_layers.clear();
+        assert!(
+            check(&missing_layer)
+                .unwrap_err()
+                .to_string()
+                .contains("contiguous")
+        );
+        let mut missing_worker_heads = role(Some(1));
+        missing_worker_heads.workers[0].metadata.layer_heads.clear();
+        assert!(
+            check(&missing_worker_heads)
+                .unwrap_err()
+                .to_string()
+                .contains("contiguous")
+        );
+    }
+
+    #[test]
+    fn cross_tp_uniform_head_choices_apply_to_all_layers() {
+        let configured = |tp| NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("Qwen3ForCausalLM".into()),
+            metadata: serde_json::from_value(json!({"uniform_attention": {
+                "architecture": "Qwen3ForCausalLM", "ordered_architecture": true,
+                "possible_heads": [[8, 64], [4, 128]]
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        let observed = |heads, other_heads, other_width| NixlIdentity {
+            metadata: serde_json::from_value(json!({"layer_heads": {
+                "a": {"num_kv_heads": heads, "head_size": 64},
+                "b": {"num_kv_heads": other_heads, "head_size": other_width}
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&observed(2, 2, 64), 2)
+                .is_ok()
+        );
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&observed(2, 1, 128), 2)
+                .is_err()
+        );
+        assert!(
+            observed(4, 4, 64)
+                .check_cross_tp_heads(&configured(4), 2)
+                .is_ok()
+        );
+        assert!(
+            observed(4, 2, 128)
+                .check_cross_tp_heads(&configured(4), 2)
+                .is_err()
+        );
+        let mut complementary_observations = observed(2, 2, 128);
+        let layers = &mut complementary_observations.metadata.layer_heads;
+        layers.get_mut("a").unwrap().head_size = None;
+        layers.get_mut("b").unwrap().num_kv_heads = None;
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&complementary_observations, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("num_kv_heads and head_size")
+        );
+        let registered = |tp, layer: &str, heads| {
+            NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("NemotronHForCausalLM".into()),
+            metadata: serde_json::from_value(json!({
+                "uniform_attention": {"architecture": "NemotronHForCausalLM", "ordered_architecture": true},
+                "layer_heads": {layer: {"num_kv_heads": heads}}
+            }))
+            .unwrap(),
+            ..Default::default()
+        }
+        };
+        let wide = registered(2, "model.layers.3.mixer.attn", 4);
+        assert!(
+            registered(1, "model.layers.0.mixer.attn", 8)
+                .check_cross_tp_heads(&wide, 2)
+                .is_ok()
+        );
+        assert!(
+            registered(1, "model.layers.0.mixer.attn", 4)
+                .check_cross_tp_heads(&wide, 2)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn selected_groups_preserve_observed_geometry_and_allow_unmeasured_transfer_bytes() {
         let group =
             json!({"kind":"attention","num_layers":1,"block_size_tokens":64,"page_size_bytes":256});
@@ -7529,6 +7719,9 @@ mod tests {
         assert!(restored.same_group_layers(&matching));
         assert!(!restored.same_group_layers(&conflicting));
         assert!(!conflicting.same_group_layers(&restored));
+        let invalid = json!({"cache": {"groups": [{}, {"layer_names": ["b", 7]}]}});
+        let error = Worker::observed(&invalid, None).err().unwrap().to_string();
+        assert!(error.contains("group 1") && error.contains("layer_names"));
     }
 
     #[test]

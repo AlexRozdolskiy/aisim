@@ -43,7 +43,7 @@ impl CrossTpTransfer {
             prefill,
             decode,
             source.push() || destination.push(),
-            destination.contiguous_gpu_blocks(),
+            destination.contiguous_gpu_blocks(decode.1),
         )?;
         if plan.prefill_token_block_bytes > 0 {
             let (narrow, wide) = if plan.prefill_tp < plan.decode_tp {
