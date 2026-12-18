@@ -1584,15 +1584,27 @@ pub(crate) struct NixlIdentity {
 }
 
 impl NixlIdentity {
-    pub(crate) fn same_group_layers(&self, decode: &Self) -> bool {
-        let mut by_group = BTreeMap::new();
+    fn observed_group_layers(&self) -> impl Iterator<Item = (usize, &BTreeSet<String>)> {
         self.workers
             .iter()
-            .chain(&decode.workers)
             .flat_map(|w| &w.group_layers)
             .flat_map(|plan| plan.iter().enumerate())
             .filter_map(|(index, layers)| Some((index, layers.as_ref()?)))
+    }
+
+    pub(crate) fn same_group_layers(&self, decode: &Self) -> bool {
+        let mut by_group = BTreeMap::new();
+        self.observed_group_layers()
+            .chain(decode.observed_group_layers())
             .all(|(index, layers)| *by_group.entry(index).or_insert(layers) == layers)
+    }
+
+    pub(crate) fn group_layer_counts_match(&self, groups: &[FpmCacheGroup]) -> bool {
+        self.observed_group_layers().all(|(index, layers)| {
+            groups
+                .get(index)
+                .is_some_and(|group| group.num_layers as usize == layers.len())
+        })
     }
 
     /// Compare recorded layers and any uniform rank geometry from the role configurations.
@@ -8105,6 +8117,169 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_partial_pull_couples_backends_and_registration_layouts() {
+        let worker = |tp_rank, backend: &str, host, permute| Worker {
+            tp_rank,
+            backends: vec![backend.to_owned()],
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = |rank| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(rank, "a", true, true)],
+            ..Default::default()
+        };
+        let decode = |second_permutes| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(Some(0), "b", false, true),
+                worker(Some(2), "a", false, second_permutes),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill(Some(0)).mismatch(&decode(false)).unwrap().0,
+            "attention_backend"
+        );
+        assert_eq!(
+            prefill(Some(1)).mismatch(&decode(false)).unwrap().0,
+            "kv_cache_layout"
+        );
+        assert!(prefill(None).mismatch(&decode(true)).is_none());
+        assert_eq!(
+            prefill(None).mismatch(&decode(false)).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+        let mut repeated = prefill(None);
+        repeated.phase_width = Some(128);
+        repeated.workers.extend((0..64).map(|dp_rank| Worker {
+            dp_rank: Some(dp_rank),
+            ..worker(None, "b", false, false)
+        }));
+        assert_eq!(
+            repeated.mismatch(&decode(false)).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+        let mut partial = decode(false);
+        partial.workers.pop();
+        assert!(prefill(None).mismatch(&partial).is_none());
+
+        let mut prefill = prefill(None);
+        prefill.workers.push(worker(Some(0), "b", false, true));
+        let mut decode = decode(false);
+        decode.workers[1].tp_rank = None;
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers[1].permit_permute = Some(true);
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_binds_unranked_receivers_to_a_compatible_route() {
+        let worker = |tp_rank, backend: &str, host| Worker {
+            tp_rank,
+            dp_rank: Some(0),
+            backends: vec![backend.to_owned()],
+            gpu_cache_layout: Layouts::named(if tp_rank.is_none() { "LBHNC" } else { "LBNHC" }),
+            kv_cache_layout: Layouts::named(if host || tp_rank.is_none() {
+                "LBHNC"
+            } else {
+                "LBNHC"
+            }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(Some(0), "a", true), worker(Some(1), "b", false)],
+            ..Default::default()
+        };
+        let decode = |backend| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(None, backend, false)],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode("a")).is_none());
+        assert_eq!(
+            prefill.mismatch(&decode("b")).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+    }
+
+    #[test]
+    fn cross_tp_pull_keeps_unranked_backends_with_one_complete_roster() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        };
+        let prefill_workers = vec![worker(Some(0), &["a", "b"]), worker(Some(1), &["a", "b"])];
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            workers: prefill_workers.clone(),
+            rosters: vec![prefill_workers],
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let decode = |unranked: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(Some(0), &["a", "c"]),
+                worker(Some(2), &["a", "c"]),
+                worker(None, unranked),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode(&["a", "b", "c"])).is_none());
+        assert_eq!(
+            prefill.mismatch(&decode(&["b", "c"])).unwrap().0,
+            "attention_backend"
+        );
+        let mut prefill = prefill;
+        for worker in &mut prefill.workers {
+            worker.backends.push("c".into());
+        }
+        prefill.rosters[0] = prefill.workers.clone();
+        let unranked = |third: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(None, &["a"]),
+                worker(None, &["b"]),
+                worker(None, third),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&unranked(&["a", "b", "c"])).is_none());
+        assert_eq!(
+            prefill.mismatch(&unranked(&["c"])).unwrap().0,
+            "attention_backend"
+        );
+    }
+
+    #[test]
     fn cross_tp_pair_rejects_conflicting_observed_layer_membership() {
         let worker = |layers: &[&str]| Worker {
             group_layers: BTreeSet::from([vec![Some(
@@ -8122,14 +8297,40 @@ mod tests {
             workers: vec![worker(&["attn.0"])],
             ..Default::default()
         };
-        let error =
-            crate::replay::CrossTpTransfer::for_observed((1, &[]), (2, &[]), &prefill, &decode)
-                .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("matching cache group layer memberships")
-        );
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full", "kind": "attention", "num_layers": 1,
+                "block_size_tokens": 64, "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes,
+            }))
+            .unwrap()
+        };
+        let check = |p, d| {
+            crate::replay::CrossTpTransfer::for_observed(
+                (1, &[group(65_536)]),
+                (2, &[group(32_768)]),
+                p,
+                d,
+            )
+        };
+        let missing = NixlIdentity::default();
+        let extra_layer = NixlIdentity {
+            workers: vec![worker(&["attn.0", "attn.1"])],
+            ..Default::default()
+        };
+        assert!(check(&decode, &missing).is_ok());
+        assert!(check(&missing, &decode).is_ok());
+        for error in [
+            check(&prefill, &decode).unwrap_err(),
+            check(&extra_layer, &missing).unwrap_err(),
+            check(&missing, &extra_layer).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("matching cache group layer memberships")
+            );
+        }
     }
 
     #[test]

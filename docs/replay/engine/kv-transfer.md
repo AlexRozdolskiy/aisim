@@ -269,7 +269,8 @@ the other. Both roles must list the same cache groups in the same order.
 Each group must have the same name, kind, layer count, sliding window, and
 `prefix_cacheable` value. The state policy fields `blocks_per_request`,
 `prefill_checkpoint_blocks`, and `prefill_checkpoint_alignment` must also match.
-Recorded layer memberships must match when both profiles record them.
+Each recorded membership must name exactly `num_layers` layers in its selected
+group. Both profiles must agree when they record membership for the same group.
 Replay uses the connector payload widths in `transfer_bytes_per_block` and
 leaves allocation padding in each role's pool.
 

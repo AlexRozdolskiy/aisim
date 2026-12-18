@@ -795,6 +795,116 @@ pub(super) struct RouteBackendChecks<F> {
     pub handshake: Option<(u8, BackendNameRule)>,
 }
 
+/// A partial capture can constrain a route without proving which physical slot an
+/// observation belongs to. Check the recorded registrations and backend together.
+fn partial_pull_routes_fit(
+    roles: [&super::NixlIdentity; 2],
+    tp: [usize; 2],
+    ranks_per_route: [u64; 2],
+    rule: BackendNameRule,
+    fits: impl Fn(&[Vec<&Worker>; 2]) -> bool,
+) -> bool {
+    let registration_observed = |worker: &Worker| {
+        worker.has_layout()
+            || worker.host_buffer.is_some()
+            || worker.use_mla.is_some()
+            || worker.permit_permute.is_some()
+            || worker.requires_hma
+    };
+    let route_of = |side: usize, worker: &Worker| {
+        worker.observed_tp_route(tp[side] as u64, ranks_per_route[side])
+    };
+    if !roles.iter().enumerate().any(|(side, role)| {
+        role.workers.iter().any(|worker| {
+            worker.tp_rank.is_none()
+                && registration_observed(worker)
+                && route_of(side, worker).is_none()
+        })
+    }) {
+        return true;
+    }
+    let mut routes = BTreeMap::<_, [Vec<_>; 2]>::new();
+    let mut unranked = BTreeMap::new();
+    for (side, role) in roles.into_iter().enumerate() {
+        for worker in &role.workers {
+            if let Some(route) = route_of(side, worker) {
+                routes.entry(route).or_default()[side].push(worker);
+            } else if worker.tp_rank.is_none()
+                && (registration_observed(worker) || !worker.backends.is_empty())
+            {
+                // Equivalent observations may use the same route, even if they came from
+                // different DP engines or captures.
+                let backend = (
+                    &worker.backends,
+                    &worker.first_backend_names,
+                    worker.selected_names_known(rule),
+                );
+                let registration = (
+                    &worker.gpu_cache_layout,
+                    &worker.kv_cache_layout,
+                    worker.host_buffer,
+                    worker.use_mla,
+                    worker.permit_permute,
+                    worker.requires_hma,
+                );
+                unranked.insert((side, backend, registration), worker);
+            }
+        }
+    }
+    let mut routes: Vec<_> = routes.into_values().collect();
+    if !routes.iter().all(&fits) {
+        return false;
+    }
+    // Empty routes are interchangeable. At most one is needed per observation.
+    let unobserved = tp[0].min(tp[1]).saturating_sub(routes.len());
+    routes.resize_with(
+        routes.len() + unobserved.min(unranked.len()),
+        Default::default,
+    );
+    type Placement<'a> = (usize, &'a Worker, Vec<usize>);
+    let mut placements = Vec::with_capacity(unranked.len());
+    // A route that fails with one added observation cannot fit it later.
+    for ((side, _, _), worker) in unranked {
+        let candidates: Vec<_> = routes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, route)| {
+                route[side].push(worker);
+                let compatible = fits(route);
+                route[side].pop();
+                compatible.then_some(index)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        placements.push((side, worker, candidates));
+    }
+    placements.sort_by_key(|(_, _, candidates)| candidates.len());
+
+    fn place<'a>(
+        routes: &mut [[Vec<&'a Worker>; 2]],
+        observations: &[Placement<'a>],
+        fits: &impl Fn(&[Vec<&'a Worker>; 2]) -> bool,
+    ) -> bool {
+        let Some(((side, worker, candidates), remaining)) = observations.split_first() else {
+            return true;
+        };
+        for &index in candidates {
+            if routes[..index].contains(&routes[index]) {
+                continue;
+            }
+            routes[index][*side].push(worker);
+            if fits(&routes[index]) && place(routes, remaining, fits) {
+                return true;
+            }
+            routes[index][*side].pop();
+        }
+        false
+    }
+    place(&mut routes, &placements, &fits)
+}
+
 /// Check PP1 handoffs with missing worker coordinates. Each rank must reach
 /// every peer in its TP route under one GPU order per engine.
 pub(super) fn anonymous_layout_mismatch(
@@ -852,13 +962,10 @@ pub(super) fn anonymous_layout_mismatch(
         return Some("kv_cache_layout");
     };
     let fixed_deployments = [prefill, decode];
-    if fixed
+    let missing_engines = fixed
         .iter()
         .zip(&fixed_deployments)
-        .any(|(&fixed, role)| fixed && role.engines.is_empty())
-    {
-        return None;
-    }
+        .any(|(&fixed, role)| fixed && role.engines.is_empty());
     let layouts_fit = |p: &Deployment, d: &Deployment| {
         let [p_ranks, d_ranks] = ranks_per_route;
         let (remote, local, widths) = if push {
@@ -875,7 +982,42 @@ pub(super) fn anonymous_layout_mismatch(
     if fixed == [true, true] {
         // The caller already checks registered engines and backends for known routes.
         let [p, d] = &fixed_deployments;
-        return (added_observations && !layouts_fit(p, d)).then_some("kv_cache_layout");
+        if !missing_engines && added_observations && !layouts_fit(p, d) {
+            return Some("kv_cache_layout");
+        }
+        if !push
+            && let Some(check) = backend.handshake
+            && !partial_pull_routes_fit(roles, tp, ranks_per_route, check.1, |[p, d]| {
+                routable(p, d, version, no_repack, layouts)
+                    && super::roster::routed_backends_fit(p.iter().chain(d).map(|&w| (0, w)), check)
+            })
+        {
+            return Some("attention_backend and kv_cache_layout");
+        }
+        return None;
+    }
+    // Workers from the incomplete side without a known route do not appear in
+    // its deployment. Keep their first-backend evidence for the placed roster.
+    let mut fixed_unranked = Vec::new();
+    if let Some((hash_layouts, rule)) = backend.handshake
+        && hash_layouts != 0
+        && hash_layouts & !LAYER_FIRST == 0
+    {
+        for (side, role) in roles.into_iter().enumerate() {
+            if fixed[side] {
+                fixed_unranked.extend(role.workers.iter().filter(|worker| {
+                    worker.tp_rank.is_none()
+                        && !worker.backends.is_empty()
+                        && worker.selected_names_known(rule)
+                        && worker
+                            .observed_tp_route(tp[side] as u64, ranks_per_route[side])
+                            .is_none()
+                }));
+            }
+        }
+    }
+    if missing_engines && fixed_unranked.is_empty() {
+        return None;
     }
     let packed = roles
         .iter()
@@ -908,6 +1050,7 @@ pub(super) fn anonymous_layout_mismatch(
     }
     if !added_observations
         && supplemental.is_empty()
+        && fixed_unranked.is_empty()
         && roles
             .iter()
             .flat_map(|role| role.rosters.iter().flatten())
@@ -989,16 +1132,23 @@ pub(super) fn anonymous_layout_mismatch(
                     .iter()
                     .flat_map(move |engine| engine.routed_workers(factor))
             });
-        backend
-            .handshake
-            .is_none_or(|check| super::roster::routed_backends_fit(workers, check))
-            && p.engines
-                .iter()
-                .flat_map(|source| source.routed_workers(ranks_per_route[0]))
-                .all(|(route, worker)| {
-                    d.route_workers(route, ranks_per_route[1])
-                        .all(|(other, _)| (backend.pair_fits)(worker, other))
-                })
+        backend.handshake.is_none_or(|check| {
+            if fixed_unranked.is_empty() {
+                super::roster::routed_backends_fit(workers, check)
+            } else {
+                let observations = workers
+                    .map(|(route, worker)| (Some(route), worker))
+                    .chain(fixed_unranked.iter().map(|&worker| (None, worker)));
+                super::roster::partial_routed_backends_fit(observations, check, Some(narrow as u64))
+            }
+        }) && p
+            .engines
+            .iter()
+            .flat_map(|source| source.routed_workers(ranks_per_route[0]))
+            .all(|(route, worker)| {
+                d.route_workers(route, ranks_per_route[1])
+                    .all(|(other, _)| (backend.pair_fits)(worker, other))
+            })
     };
     let assignment_fits = |placements: &[RosterPlacement; 2], check_backend: bool| {
         let deployment = |side: usize| {
