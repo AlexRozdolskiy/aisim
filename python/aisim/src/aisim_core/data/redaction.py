@@ -934,6 +934,7 @@ def check_publishable(
         _check_index_identity,
         _is_payload_path,
         _large_json_payloads,
+        _parse_document,
         _read_document,
         list_tree,
         snapshot_documents,
@@ -1010,7 +1011,8 @@ def check_publishable(
             valid_indexes = False  # An invalid index cannot authorize the wider limit.
 
     def discover_owner(rel: str) -> Manifest:
-        owner = _read_document(checked_path(root, rel), Manifest)
+        data = bounded_json_bytes(checked_path(root, rel))
+        owner = _parse_document(data, Manifest)
         # Disclosure scans can precede catalog refresh. Require the pin when using this owner
         # to classify a large payload, without suppressing findings in unrelated small files.
         if (
@@ -1021,7 +1023,7 @@ def check_publishable(
             category_name, entry = indexed[rel]
             if rel not in payload_paths:
                 raise ValueError("manifest must be a listed dataset payload file")
-            _verify(root, entry.manifest)
+            _verify(root, entry.manifest, data=data)
             _check_index_identity(category_name, entry, owner)
         return owner
 

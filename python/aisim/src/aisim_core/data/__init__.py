@@ -242,11 +242,17 @@ def _file(root: Path, relative: str) -> Path:
     return _plain_file(root, relative)
 
 
-def _verify(root: Path, artifact: Artifact) -> Path:
+def _verify(root: Path, artifact: Artifact, *, data: bytes | None = None) -> Path:
+    """Verify the exact bytes used by a bounded reader, or stream the file when no bytes were supplied."""
     path = _file(root, artifact.path)
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if path.stat().st_size != artifact.bytes or digest != artifact.sha256:
+    if data is None:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = path.stat().st_size
+    else:
+        digest = hashlib.sha256(data).hexdigest()
+        size = len(data)
+    if size != artifact.bytes or digest != artifact.sha256:
         raise ValueError(f"artifact integrity mismatch: {artifact.path}")
     if artifact.role == "fpm-library":
         # Native libraries are identified by the manifest declaration alone, so validate it before any branch on
@@ -258,7 +264,8 @@ def _verify(root: Path, artifact: Artifact) -> Path:
         if artifact.artifact_schema not in LIBRARY_SCHEMA_IDS:
             raise ValueError(f"unsupported FPM library schema ID {artifact.artifact_schema!r}: {artifact.path}")
     if artifact.format == "parquet" and (
-        artifact.rows is None or pq.ParquetFile(path).metadata.num_rows != artifact.rows
+        artifact.rows is None
+        or pq.ParquetFile(path if data is None else pa.BufferReader(data)).metadata.num_rows != artifact.rows
     ):
         raise ValueError(f"Parquet row count mismatch: {artifact.path}")
     return path

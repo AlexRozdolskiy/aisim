@@ -73,6 +73,7 @@ A shared file keeps the 4 MiB limit if any owner fails these requirements or an 
 All owners must agree on the file size and SHA-256 digest, including owners discovered by the filenames `manifest.json` and `aisim-manifest.json` outside the catalog.
 The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
 Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
+Before granting the wider limit, disclosure checks the catalog pin against the exact manifest bytes it parsed.
 Selected preloaded manifests must match their bounded source document even when all their artifacts are small.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
@@ -82,8 +83,10 @@ Moved FPM catalogs declare `data/fpm` as the category root. Embedded legacy `dat
 `data/fpm/<rest>` for transport and local reads; their stored strings and identities remain unchanged. Historical
 catalogs that declare the old root retain their original paths. Resolution follows the pinned catalog, without
 falling back between old and new files.
-Promotion copies and registers category support at its verified physical path. Snapshot discovery declares only
-the physical files it checks; a separate file at a legacy key must pass its own checks or is rejected as an orphan.
+Promotion copies and registers category support at its verified physical path. Within a category, declarations
+that resolve to the same file must agree on every other field. Identical declarations are registered once.
+Snapshot discovery declares only the physical files it checks. A separate file at a legacy key must pass its own
+checks or is rejected as an orphan.
 Host-cost manifest entries must use physical catalog paths, as required by the host-cost loader.
 
 E2E schema minor 3 adds an optional `observation_sha256` to observations and snapshot members. AIPerf keeps

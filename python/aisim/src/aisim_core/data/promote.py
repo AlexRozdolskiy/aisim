@@ -260,13 +260,15 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
             if reference is None:
                 continue
             index = CategoryIndex.model_validate_json(_verify(source, reference.index).read_bytes())
-            support = []
+            support: dict[str, Artifact] = {}
             for artifact in index.support:
                 path = _verify(source, artifact).relative_to(source).as_posix()
-                # Selection, copying and target registration must use the same file that passed verification.
-                support.append(artifact.model_copy(update={"path": path}))
+                # Target registration keys support by physical path. Never discard a conflicting descriptor.
+                normalized = artifact.model_copy(update={"path": path})
+                if support.setdefault(path, normalized) != normalized:
+                    raise ValueError(f"conflicting support declarations for {path}")
             if support:
-                out[category] = support
+                out[category] = list(support.values())
         return out
     except (OSError, ValueError, ValidationError) as exc:  # a pinned support file that fails its digest
         raise PromotionError(f"category support is invalid: {str(exc).splitlines()[0]}") from exc

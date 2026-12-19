@@ -91,7 +91,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "23"
+VALIDATOR_VERSION = "24"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -243,7 +243,10 @@ def list_tree(root: Path) -> list[CandidateFile]:
 
 def _read_document(path: Path, model):
     """Read bounded, unambiguous index or manifest bytes before using their declarations."""
-    data = bounded_json_bytes(path)
+    return _parse_document(bounded_json_bytes(path), model)
+
+
+def _parse_document(data: bytes, model):
     json_sidecar_value(data)
     return model.model_validate_json(data)
 
