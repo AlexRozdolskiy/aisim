@@ -663,10 +663,82 @@
   },
   "$id": "aic_fpm_forward_perf.metadata/v8",
   "additionalProperties": true,
-  "description": "Schema 8 adds measured GPU power to a schema-7 pair; the sidecar gains no field of its own.\n\nIt pairs only with the power-window policy and backend ``vllm``. The table must carry a nullable float64\n``power_w`` column (see ``FpmLibraryRowV8``).",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "dynamo_native_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "vllm"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "sglbench_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "trtllm_observer_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "trtllm"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    }
+  ],
+  "description": "Schema 8 adds measured GPU power to a schema-7 pair; the sidecar gains no field of its own.\n\nEach power-window policy is bound to its producer backend. The table must carry a nullable float64\n``power_w`` column (see ``FpmLibraryRowV8``).",
   "properties": {
     "backend": {
-      "const": "vllm",
+      "enum": [
+        "vllm",
+        "sglang",
+        "trtllm"
+      ],
       "title": "Backend",
       "type": "string"
     },
@@ -715,7 +787,11 @@
       "type": "string"
     },
     "measurement_policy": {
-      "const": "dynamo_native_single_sample_power_window_v1",
+      "enum": [
+        "dynamo_native_single_sample_power_window_v1",
+        "sglbench_single_sample_power_window_v1",
+        "trtllm_observer_single_sample_power_window_v1"
+      ],
       "title": "Measurement Policy",
       "type": "string"
     },

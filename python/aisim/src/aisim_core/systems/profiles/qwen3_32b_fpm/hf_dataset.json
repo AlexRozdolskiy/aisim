@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "repo_id": "ai-dynamo/aisim-data",
-  "revision": "f3a67509673fafa379ccbda4192fc6085ea51d15",
+  "revision": "aee22a4f3a91b45aad69a5bbb8a4d9e9afe95d7e",
   "profiles": {
     "h200_sxm-vllm-fp8-tp2": {
       "admission": "development",
@@ -56,6 +56,114 @@
         }
       ],
       "packaged_system": "gb200"
+    },
+    "h200_sxm-sglang-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "h200_sxm",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/h200_sxm/sglang/0.5.23/fpm_forward_perf.parquet",
+          "sha256": "c494e5f31b575c4d96d501212c191acdd28c2b0df4426e115da2c6f04a4cd20a"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/h200_sxm/sglang/0.5.23/fpm_forward_perf.metadata.json",
+          "sha256": "b67f330d25070c37781d78b03277fd7634c70f09461552e1c37102130401b0dc"
+        }
+      ]
+    },
+    "b200_sxm-sglang-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "b200_sxm",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/b200_sxm/sglang/0.5.23/fpm_forward_perf.parquet",
+          "sha256": "d1fdb422d355ffb03c3fff902a5cc0d0ad8cc44881e9808011dc89cfcafece58"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/b200_sxm/sglang/0.5.23/fpm_forward_perf.metadata.json",
+          "sha256": "37d375dce2e4614ee89ed4f41fa8229e18180ea2aeebb177f0b07283cecc2343"
+        }
+      ]
+    },
+    "gb200-sglang-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "gb200",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/gb200/sglang/0.5.23/fpm_forward_perf.parquet",
+          "sha256": "9b37648d242382ad85cf1a0bb402b18c553cce358d84bc85ea03270490855096"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/sglang/0.5.23/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/gb200/sglang/0.5.23/fpm_forward_perf.metadata.json",
+          "sha256": "131020b953f8828f8e47170957c37622196b81dad2f6d4490514ddbfcdb3579e"
+        }
+      ]
+    },
+    "h200_sxm-trtllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "h200_sxm",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/h200_sxm/trtllm/1.3.0rc29/fpm_forward_perf.parquet",
+          "sha256": "e01a8933818e8ebdecc8f5cdcf8e27d3ab90ea8116c38d854bce65e1a87482f6"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/h200_sxm/trtllm/1.3.0rc29/fpm_forward_perf.metadata.json",
+          "sha256": "7277cf80ed0323e879e350f3e54358c93f61b0efee7a9a6ff5b9a7670012750c"
+        }
+      ]
+    },
+    "b200_sxm-trtllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "b200_sxm",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/b200_sxm/trtllm/1.3.0rc29/fpm_forward_perf.parquet",
+          "sha256": "12ff9ddb21fab28de0e6bc7a14f9265b679b18e713bbd0f4c8f4274b4c876a5b"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/b200-sxm/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/b200_sxm/trtllm/1.3.0rc29/fpm_forward_perf.metadata.json",
+          "sha256": "68ffc523c8b52fd1f5f1251eee00d99d786871ce84892ec7c8e7a8f1bc63910d"
+        }
+      ]
+    },
+    "gb200-trtllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. Aggregate active-forward power passed at concurrency 1, 4 and 8 for Qwen3-32B-FP8 eager TP2/DP1. Latency and isolated mixed-step accuracy are separate qualifications. The bundled hardware definition is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "packaged_system": "gb200",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/gb200/trtllm/1.3.0rc29/fpm_forward_perf.parquet",
+          "sha256": "d3b3d702ad5061591c5fd996aa63f71ebc6f4e35639b4c283baf5b70676337ba"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/gb200/trtllm/1.3.0rc29/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/gb200/trtllm/1.3.0rc29/fpm_forward_perf.metadata.json",
+          "sha256": "a2aa47fa16ffe46a1a5311b09be198ff70f4ef75035db7037abbbe2b2b48cb2c"
+        }
+      ]
     }
   }
 }

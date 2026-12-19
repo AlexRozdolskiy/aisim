@@ -289,6 +289,34 @@ even on a powered table.
 A static or disaggregated FPM run over a schema-6 or 7 table now reports
 `power_w: None` instead of `0.0`. Its latency is unchanged.
 
+### Published Qwen3-32B-FP8 power profiles
+
+The `qwen3_32b_fpm` manifest provides measured-power profiles for all nine
+backend/GPU combinations below. They are development profiles; fetching requires
+`--allow-unqualified`. Qualification covers aggregate active-forward power for
+eager TP2/DP1 at concurrency 1, 4 and 8. It does not establish latency accuracy,
+isolated mixed-step accuracy, or behavior under a changed TGP cap.
+
+| Backend | Runtime | Profile names (replace `GPU`) |
+| --- | --- | --- |
+| vLLM | 0.34.0 | `GPU-vllm-fp8-tp2` |
+| SGLang | 0.5.23 | `GPU-sglang-fp8-tp2` |
+| TRT-LLM | 1.3.0rc29 | `GPU-trtllm-fp8-tp2` |
+
+`GPU` is `h200_sxm`, `b200_sxm`, or `gb200`. For example:
+
+```bash
+aisim perf-model fetch qwen3_32b_fpm gb200-sglang-fp8-tp2 --allow-unqualified
+```
+
+The command prints the staged systems directory. Use it in
+`engine.ais_perf_model.systems_paths`, select `fpm_interpolation`, and match the
+backend, exact runtime version, TP2/DP1, FP8-block weights and BF16 KV. SGLang
+uses `moe_quant_mode: fp8_block`; TRT-LLM uses `moe_quant_mode: bfloat16`
+in the recorded dense identity. Power and latency are queried from the same
+pinned table. The packaged hardware definition is a reference, so provide
+measured serving memory and scheduler limits when reproducing a deployment.
+
 ### Try the published H200 profile
 
 Schema-8 tables with measured power are published for Qwen/Qwen3-32B-FP8,

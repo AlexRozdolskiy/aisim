@@ -1,6 +1,74 @@
 {
   "$id": "aic_fpm_forward_perf/v8",
   "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "dynamo_native_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "vllm"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "sglbench_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "trtllm_observer_single_sample_power_window_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "trtllm"
+          }
+        },
+        "required": [
+          "backend"
+        ]
+      }
+    }
+  ],
   "description": "Schema-8 columns: every row names the power-window policy and carries ``power_w``.\n\n``power_w`` is the mean power of one GPU over the row's power window, averaged across the topology's GPUs,\nin watts. The column is always present (Parquet DOUBLE); ``null`` means the point has no power, and every\nnon-null value is finite and greater than zero. Power is never derived from latency, TDP or power limits.",
   "properties": {
     "attention_backend": {
@@ -74,7 +142,11 @@
       "type": "number"
     },
     "measurement_policy": {
-      "const": "dynamo_native_single_sample_power_window_v1",
+      "enum": [
+        "dynamo_native_single_sample_power_window_v1",
+        "sglbench_single_sample_power_window_v1",
+        "trtllm_observer_single_sample_power_window_v1"
+      ],
       "title": "Measurement Policy",
       "type": "string"
     },
@@ -121,6 +193,7 @@
     "power_w": {
       "anyOf": [
         {
+          "exclusiveMinimum": 0,
           "type": "number"
         },
         {

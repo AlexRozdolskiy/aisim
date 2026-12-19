@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "repo_id": "ai-dynamo/aisim-data",
-  "revision": "f3a67509673fafa379ccbda4192fc6085ea51d15",
+  "revision": "aee22a4f3a91b45aad69a5bbb8a4d9e9afe95d7e",
   "profiles": {
     "gb200-tp4-full": {
       "admission": "serving",
