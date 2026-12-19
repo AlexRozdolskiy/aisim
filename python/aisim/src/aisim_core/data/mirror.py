@@ -68,6 +68,7 @@ from aisim_core.data.evidence import EVIDENCE_ROOT, check_evidence
 from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
 from aisim_core.data.fpm_library import LARGE_JSON_ROLES
 from aisim_core.data.hygiene import (
+    MANIFEST_SUFFIX,
     CandidateFile,
     CandidatePolicy,
     Finding,
@@ -79,7 +80,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "14"
+VALIDATOR_VERSION = "15"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -558,6 +559,7 @@ def validate_tree(
         for file in oversized
         if file.path.startswith(PHYSICAL_PREFIX)
         and file.path.lower().endswith(".json")
+        and not file.path.endswith(MANIFEST_SUFFIX)
         and file.size <= limits.max_payload_json_bytes
     )
     blocking = [file for file in oversized if file.path not in pending]
