@@ -65,7 +65,7 @@ from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, _write, build_ca
 from aisim_core.data.e2e import SNAPSHOT_SCHEMA, load_e2e, read_snapshot, verify_snapshot_members
 from aisim_core.data.eval import TIER_RANK, load_record, record_dir, record_paths
 from aisim_core.data.evidence import EVIDENCE_ROOT, check_evidence
-from aisim_core.data.fpm_layout import PHYSICAL_PREFIX
+from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
 from aisim_core.data.fpm_library import LARGE_JSON_ROLES
 from aisim_core.data.hygiene import (
     CandidateFile,
@@ -79,7 +79,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "13"
+VALIDATOR_VERSION = "14"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -261,44 +261,56 @@ def _check_indexes(
     declared: set[str],
     eligible: set[str],
     oversized: frozenset[str] = frozenset(),
-) -> dict[str, Manifest]:
+) -> tuple[dict[str, Manifest], set[str]]:
+    """Verify indexes and return manifests plus physical paths eligible for the JSON payload limit.
+
+    Indexed documents are reserved even when their validation fails; another entry cannot turn a manifest
+    into an oversized payload. Resolve every reference by the same catalog rule as the manifest readers.
+    """
     index_rel = f"{CATALOG_DIR}/dataset.json"
     if not (root / index_rel).is_file():
         report.add("dataset-index-missing", "catalog/dataset.json is missing", index_rel)
-        return {}
+        return {}, set()
     dataset = _read_json(root, index_rel, DatasetIndex, report)
     if dataset is None:
-        return {}
+        return {}, set()
     if report.repo is not None and dataset.dataset_id != report.repo:
         report.add("dataset-id-mismatch", f"dataset_id {dataset.dataset_id!r} is not {report.repo!r}", index_rel)
     declared.add(index_rel)
     manifests: dict[str, Manifest] = {}
+    category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    documents = {index_rel}
+    payloads: set[str] = set()
     for category, ref in dataset.categories.items():
+        index_path = storage_path(ref.index.path, category_roots)
+        documents.add(index_path)
         try:
-            if ref.index.path not in eligible:
+            if index_path not in eligible:
                 raise ValueError("category index must be a listed dataset payload file")
             _verify(root, ref.index)
         except (ValueError, OSError) as exc:
             report.add("index-integrity", str(exc), ref.index.path)
             continue
-        declared.add(ref.index.path)
-        entries = _read_json(root, ref.index.path, CategoryIndex, report)
+        declared.add(index_path)
+        entries = _read_json(root, index_path, CategoryIndex, report)
         if entries is None:
             continue
         if entries.category != category:
             report.add("index-category", "category index identity mismatch", ref.index.path)
         for artifact in entries.support:  # files every selection of the category needs, pinned by this index
+            artifact_path = storage_path(artifact.path, category_roots)
             try:
-                if artifact.path not in eligible:
+                if artifact_path not in eligible:
                     raise ValueError(f"support artifact {artifact.path} must be a listed dataset payload file")
                 _verify(root, artifact)
             except (ValueError, OSError) as exc:
                 report.add("index-integrity", str(exc).splitlines()[0], artifact.path)
                 continue
-            declared.add(artifact.path)
+            declared.add(artifact_path)
         seen: set[str] = set()
         for entry in entries.entries:
-            path = entry.manifest.path
+            path = storage_path(entry.manifest.path, category_roots)
+            documents.add(path)
             if entry.configuration_id in seen:
                 report.add("duplicate-configuration", entry.configuration_id, path)
             seen.add(entry.configuration_id)
@@ -317,7 +329,7 @@ def _check_indexes(
                 ):
                     raise ValueError("catalog and manifest identity mismatch")
                 for artifact in manifest.artifacts:
-                    if artifact.path not in eligible:
+                    if storage_path(artifact.path, category_roots) not in eligible:
                         raise ValueError(f"artifact {artifact.path} must be a listed dataset payload file")
             except (ValueError, LoaderError, ValidationError, OSError) as exc:
                 report.add("manifest-invalid", str(exc).splitlines()[0], path)
@@ -325,8 +337,14 @@ def _check_indexes(
             manifests[path] = manifest
             report.configurations += 1
             declared.add(path)
-            declared.update(a.path for a in manifest.artifacts)
-    return manifests
+            declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
+            if manifest.category == "fpm":
+                payloads.update(
+                    storage_path(a.path, category_roots)
+                    for a in manifest.artifacts
+                    if a.format == "json" and a.role in LARGE_JSON_ROLES
+                )
+    return manifests, {p for p in payloads - documents if p.startswith(PHYSICAL_PREFIX)}
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -551,15 +569,9 @@ def validate_tree(
 
     declared: set[str] = set()
     eligible = {f.path for f in listing if not check_listing(_tree_policy(()), [f])}
-    manifests = _check_indexes(root, report, declared, eligible, pending)
+    manifests, payloads = _check_indexes(root, report, declared, eligible, pending)
     report.manifests = manifests
-    large_json = pending & {
-        artifact.path
-        for manifest in manifests.values()
-        if manifest.category == "fpm"
-        for artifact in manifest.artifacts
-        if artifact.format == "json" and artifact.role in LARGE_JSON_ROLES
-    }
+    large_json = pending & payloads
     # Second half of the preflight: any other oversized JSON stops validation, as it did before the indexes loaded.
     undeclared = sorted(pending - large_json)
     for path in undeclared:

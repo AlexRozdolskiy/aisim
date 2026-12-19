@@ -464,7 +464,7 @@ def _check_manifest(
             # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
             large = (
                 manifest.category == "fpm"
-                and artifact.path.startswith(PHYSICAL_PREFIX)
+                and path.relative_to(root).as_posix().startswith(PHYSICAL_PREFIX)
                 and artifact.role in LARGE_JSON_ROLES
             )
             limit = CandidatePolicy().max_payload_json_bytes if large else None
