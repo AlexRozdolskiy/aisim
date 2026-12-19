@@ -2758,13 +2758,12 @@ def _codes(report, path):
     return sorted(f.code for f in report.errors if f.path == path)
 
 
-def _publication_findings(root):
-    """Publication findings for the prediction pair plus the large file (the test measurement table has no schema)."""
+def _publication_findings(root, *, roles):
+    """Publish selected artifacts without the synthetic measurement table, which has no schema."""
     from aisim_core.data.redaction import check_publishable
 
     document = json.loads((root / MANIFEST).read_text())
-    keep = (*PREDICTION_ROLES, document["artifacts"][-1]["role"])
-    document["artifacts"] = [a for a in document["artifacts"] if a["role"] in keep]
+    document["artifacts"] = [a for a in document["artifacts"] if a["role"] in roles]
     (root / MANIFEST).write_text(json.dumps(document))
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
     return [(f.code, f.path) for f in findings], findings
@@ -2778,6 +2777,23 @@ def test_tree_validator_accepts_a_declared_large_fpm_json(root, profile):
     assert report.configurations == 1
     assert not any(f.code == "json-too-large" for f in report.errors)
     assert _codes(report, LARGE_JSON) == []
+
+
+def test_large_library_metadata_passes_tree_and_publication_checks(root, profile):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+
+    limit = CandidatePolicy().max_json_bytes
+    make_entry(root, profile, version=7, with_measurements=True, sidecar_extra={"samples": [0] * (limit // 6)})
+    (root / ENTRY / "manifest.json").write_bytes(b"{}")
+    sidecar = f"{ENTRY}/fpm/fpm_forward_perf.metadata.json"
+    assert (root / sidecar).stat().st_size > limit
+    _entry_catalog(root)
+    report = validate_tree(root, repo=REPO)
+    assert report.configurations == 1
+    assert _codes(report, sidecar) == []
+    found, _ = _publication_findings(root, roles=PREDICTION_ROLES)
+    assert found == []
 
 
 def test_tree_validator_still_parses_a_declared_large_fpm_json(root, profile):
@@ -2843,15 +2859,35 @@ def test_tree_validator_never_loads_an_oversized_fpm_manifest(root, profile, mon
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_disclosure_scans_a_declared_large_fpm_json(root, profile, sensitive):
     _large_json_entry(root, profile, text="/home/private/source" if sensitive else "measured")
-    found, _ = _publication_findings(root)
+    found, _ = _publication_findings(root, roles=(*PREDICTION_ROLES, "fpm-provenance"))
     assert found == ([("local-path", LARGE_JSON)] if sensitive else [])
 
 
 def test_disclosure_keeps_the_document_limit_for_other_roles(root, profile):
     _large_json_entry(root, profile, role="measurement-provenance")
-    found, findings = _publication_findings(root)
+    found, findings = _publication_findings(root, roles=(*PREDICTION_ROLES, "measurement-provenance"))
     assert found == [("document-invalid", MANIFEST)]
     assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("directory", ["data/fpm", "data/e2e"])
+def test_publication_requires_fpm_path_for_large_provenance(root, profile, directory):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    rel = f"{directory}/launch.json"
+    (root / directory).mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(b"{}" + b" " * CandidatePolicy().max_json_bytes)
+    document = json.loads((root / MANIFEST).read_text())
+    document["artifacts"] = [_artifact(root, rel, "fpm-provenance", "json", "unversioned")]
+    (root / MANIFEST).write_text(json.dumps(document))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
+    if directory == "data/fpm":
+        assert findings == []
+    else:
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+        assert "byte limit" in findings[0].message
 
 
 @pytest.mark.parametrize("valid", [True, False])

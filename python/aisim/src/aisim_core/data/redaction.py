@@ -379,6 +379,7 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
+    from aisim_core.data.fpm_layout import PHYSICAL_PREFIX
     from aisim_core.data.fpm_library import LARGE_JSON_ROLES, LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
 
     primary = None
@@ -461,7 +462,11 @@ def _check_manifest(
             out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
             # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
-            large = manifest.category == "fpm" and artifact.role in LARGE_JSON_ROLES
+            large = (
+                manifest.category == "fpm"
+                and artifact.path.startswith(PHYSICAL_PREFIX)
+                and artifact.role in LARGE_JSON_ROLES
+            )
             limit = CandidatePolicy().max_payload_json_bytes if large else None
             out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar", limit=limit))
         elif artifact.format == "yaml":
