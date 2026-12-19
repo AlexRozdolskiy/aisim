@@ -288,6 +288,14 @@ def check_manifest(root: Path, path: str) -> Manifest:
 
 def _check_manifest(root: Path, manifest: Manifest) -> Manifest:
     """Validate an already parsed manifest and all its declared inputs."""
+    _check_manifest_fields(manifest)
+    for artifact in manifest.artifacts:
+        _verify(root, artifact)
+    return manifest
+
+
+def _check_manifest_fields(manifest: Manifest) -> None:
+    """Check identity, purpose and artifact uniqueness without reading any files."""
     if manifest.configuration_id != configuration_id(manifest.category, manifest.purpose, manifest.identity):
         raise ValueError("configuration identity hash mismatch")
     # fpm manifests are execution-profile bundles (the shared-envelope FPM layout);
@@ -302,9 +310,6 @@ def _check_manifest(root: Path, manifest: Manifest) -> Manifest:
         values = [getattr(a, field) for a in manifest.artifacts if getattr(a, field) is not None]
         if len(values) != len(set(values)):
             raise ValueError(f"duplicate artifact {field}")
-    for artifact in manifest.artifacts:
-        _verify(root, artifact)
-    return manifest
 
 
 def check_envelope(root: Path, path: str) -> Manifest:

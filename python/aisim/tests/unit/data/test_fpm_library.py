@@ -2936,6 +2936,98 @@ def test_standalone_large_provenance_requires_valid_owner(root, json_limit_profi
     assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
 
 
+@pytest.mark.parametrize("field", [None, "artifact_id", "path", "runtime_path"])
+def test_standalone_duplicate_owner_fields_keep_document_limit(root, json_limit_profile, field):
+    from aisim_core.data import check_manifest
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = []
+    for name in ("first", "second"):
+        path = f"data/fpm/{name}.json"
+        (root / path).write_bytes(b"{}".ljust(CandidatePolicy().max_json_bytes + 1))
+        artifact = _artifact(root, path, "fpm-provenance", "json", "unversioned")
+        artifact["runtime_path"] = f"runtime/{name}.json"
+        owner["artifacts"].append(artifact)
+    if field:
+        first, second = owner["artifacts"]
+        second[field] = first[field]
+    rel = "data/fpm/manifest.json"
+    (root / rel).write_text(json.dumps(owner))
+    if field:
+        with pytest.raises(ValueError, match=f"duplicate artifact {field}"):
+            check_manifest(root, rel)
+    else:
+        check_manifest(root, rel)
+    findings = check_publishable(root, [rel])
+    assert [(f.code, f.path) for f in findings] == ([("document-invalid", rel)] if field else [])
+
+
+@pytest.mark.parametrize(
+    ("other", "alias", "other_first"),
+    [
+        ("fpm-provenance", True, False),
+        ("measurement-provenance", False, False),
+        ("measurement-provenance", False, True),
+        ("measurement-provenance", True, False),
+        ("measurement-provenance", True, True),
+        ("op-latency", True, False),
+        ("support", True, False),
+    ],
+)
+def test_shared_large_json_uses_strictest_owner_limit(root, json_limit_profile, other, alias, other_first):
+    from aisim_core.data import Artifact
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={"note": "public"})
+    first = json.loads((root / MANIFEST).read_text())
+    owners = {MANIFEST: Manifest.model_validate(first)}
+    shared = dict(first["artifacts"][-1])
+    if alias:
+        shared["path"] = "data/shared/launch.json"
+    if other == "support":
+        register_manifests(root, [MANIFEST], REPO, support={"fpm": [Artifact.model_validate(shared)]})
+    else:
+        second = copy.deepcopy(first)
+        second["identity"]["effective_settings"]["fixture_variant"] = "second"
+        second["artifacts"] = [shared]
+        if other == "op-latency":
+            second.update(category="op-latency", purpose="operation-tables")
+            second["identity"].update(model=None, operation_family="gemm")
+        else:
+            shared["role"] = other
+        second["configuration_id"] = configuration_id(
+            second["category"], second["purpose"], Identity.model_validate(second["identity"])
+        )
+        rel = f"data/{second['category']}/second.json"
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(json.dumps(second))
+        owners[rel] = Manifest.model_validate(second)
+        register_manifests(root, list(owners), REPO)
+        if other == "measurement-provenance":
+            index = "catalog/fpm/index.json"
+            category = json.loads((root / index).read_text())
+            category["entries"].sort(key=lambda e: e["manifest"]["path"] == rel, reverse=other_first)
+            (root / index).write_text(json.dumps(category))
+            dataset = root / "catalog/dataset.json"
+            catalog = json.loads(dataset.read_text())
+            catalog["categories"]["fpm"]["index"] = _artifact(root, index, "index", "json", "x")
+            dataset.write_text(json.dumps(catalog))
+    build_catalog(root)
+    allowed = other == "fpm-provenance"
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert [(f.code, f.path) for f in report.errors] == ([] if allowed else [("json-too-large", path)])
+    findings = check_publishable(root, [MANIFEST], manifests=owners)
+    assert [(f.code, f.path) for f in findings] == ([] if allowed else [("document-invalid", MANIFEST)])
+
+
 @pytest.mark.parametrize("extra", [0, 1])
 def test_custom_snapshot_keeps_document_limit_during_promotion(root, json_limit_profile, extra):
     from aisim_core.data.catalog import build_catalog

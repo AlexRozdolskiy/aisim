@@ -26,8 +26,8 @@ does not permit contributors to change these repository files.
 
 JSON and YAML are parsed whole, so each file must fit ``max_json_bytes`` (4 MiB).
 One exception covers measured samples stored as JSON: a file under ``data/fpm/``
-that a verified FPM manifest declares with a role in ``LARGE_JSON_ROLES`` may
-reach ``max_payload_json_bytes``. It gets the same integrity, strict-parse and
+may reach ``max_payload_json_bytes`` if every owner is a verified FPM manifest
+using a role in ``LARGE_JSON_ROLES``. It gets the same integrity, strict-parse and
 disclosure checks as a small file. Indexes, manifests and every other document
 keep the 4 MiB limit.
 
@@ -51,7 +51,7 @@ import json
 import re
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -59,7 +59,15 @@ from typing import Literal
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from aisim_core.data import CategoryIndex, DatasetIndex, Manifest, _verify, check_manifest, configuration_id
+from aisim_core.data import (
+    CategoryIndex,
+    DatasetIndex,
+    Manifest,
+    _check_manifest_fields,
+    _verify,
+    check_manifest,
+    configuration_id,
+)
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, _write, build_catalog, catalog_files, known_system_specs
 from aisim_core.data.e2e import SNAPSHOT_SCHEMA, load_e2e, read_snapshot, verify_snapshot_members
 from aisim_core.data.eval import TIER_RANK, load_record, record_dir, record_paths
@@ -80,7 +88,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "17"
+VALIDATOR_VERSION = "18"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -256,6 +264,31 @@ def _check_manifest_any(root: Path, rel: str, category: str):
     return manifest
 
 
+def _large_json_payloads(
+    manifests: Iterable[Manifest], category_roots: Mapping[str, str], documents: set[str]
+) -> set[str]:
+    """The strictest declaration wins, even when different keys refer to the same file."""
+    payloads: set[str] = set()
+    restricted = set(documents)
+    for manifest in manifests:
+        valid_owner = manifest.category == "fpm"
+        if valid_owner:
+            # Standalone disclosure can receive a provenance-only owner without an index or library check.
+            try:
+                _check_manifest_fields(manifest)
+            except ValueError:
+                valid_owner = False
+        for artifact in manifest.artifacts:
+            path = storage_path(artifact.path, category_roots)
+            if not path.startswith(PHYSICAL_PREFIX):
+                continue
+            if valid_owner and artifact.format == "json" and artifact.role in LARGE_JSON_ROLES:
+                payloads.add(path)
+            else:
+                restricted.add(path)
+    return {p for p in payloads - restricted if not p.endswith(MANIFEST_SUFFIX) and not is_snapshot_path(p)}
+
+
 def _check_indexes(
     root: Path,
     report: TreeReport,
@@ -281,7 +314,6 @@ def _check_indexes(
     manifests: dict[str, Manifest] = {}
     category_roots = {name: ref.root for name, ref in dataset.categories.items()}
     documents = {index_rel}
-    payloads: set[str] = set()
     for category, ref in dataset.categories.items():
         index_path = storage_path(ref.index.path, category_roots)
         documents.add(index_path)
@@ -300,6 +332,7 @@ def _check_indexes(
             report.add("index-category", "category index identity mismatch", ref.index.path)
         for artifact in entries.support:  # files every selection of the category needs, pinned by this index
             artifact_path = storage_path(artifact.path, category_roots)
+            documents.add(artifact_path)
             try:
                 if artifact_path not in eligible:
                     raise ValueError(f"support artifact {artifact.path} must be a listed dataset payload file")
@@ -339,13 +372,7 @@ def _check_indexes(
             report.configurations += 1
             declared.add(path)
             declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
-            if manifest.category == "fpm":
-                payloads.update(
-                    storage_path(a.path, category_roots)
-                    for a in manifest.artifacts
-                    if a.format == "json" and a.role in LARGE_JSON_ROLES
-                )
-    return manifests, {p for p in payloads - documents if p.startswith(PHYSICAL_PREFIX)}
+    return manifests, _large_json_payloads(manifests.values(), category_roots, documents)
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -580,7 +607,7 @@ def validate_tree(
     for path in undeclared:
         report.add(
             "json-too-large",
-            "JSON exceeds the structured-content size limit and is not a declared FPM sidecar or provenance artifact",
+            "JSON exceeds the structured-content size limit and does not qualify for the FPM payload limit",
             path,
         )
     if undeclared:

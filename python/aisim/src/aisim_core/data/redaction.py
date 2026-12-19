@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify, configuration_id
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, catalog_files, read_catalog_coverage
 from aisim_core.data.e2e import (
     OBSERVATIONS_SCHEMA,
@@ -52,7 +52,7 @@ from aisim_core.data.e2e import (
     read_snapshot,
 )
 from aisim_core.data.eval import load_record, record_paths
-from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
+from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.hygiene import (
     MANIFEST_SUFFIX,
     CandidatePolicy,
@@ -61,7 +61,6 @@ from aisim_core.data.hygiene import (
     _unique_json_keys,
     bounded_json_bytes,
     checked_path,
-    is_snapshot_path,
     json_sidecar_value,
     oversized_snapshot,
     yaml_sidecar_value,
@@ -373,7 +372,7 @@ def _check_manifest(
     infx_ids: set[str],
     *,
     category_roots: Mapping[str, str] | None = None,
-    documents: set[str] | frozenset[str] = frozenset(),
+    large_json: set[str] | frozenset[str] = frozenset(),
 ) -> list[Finding]:
     out: list[Finding] = []
     body: E2eManifestBody | None = None
@@ -394,7 +393,7 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
-    from aisim_core.data.fpm_library import LARGE_JSON_ROLES, LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
+    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
 
     primary = None
     primary_table = None
@@ -407,12 +406,6 @@ def _check_manifest(
             a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts
         ):
             primary = next(a for a in manifest.artifacts if a.role == ROLE_LIBRARY)
-    # A standalone provenance-only owner may not have passed the index or library checks.
-    valid_fpm_owner = (
-        manifest.category == "fpm"
-        and manifest.purpose == "execution-profile"
-        and manifest.configuration_id == configuration_id(manifest.category, manifest.purpose, manifest.identity)
-    )
     for artifact in manifest.artifacts:
         suffixes = {"parquet": ".parquet", "json": ".json", "yaml": ".yaml", "gzip": ".gz"}
         if artifact.format not in suffixes or Path(artifact.path).suffix.lower() != suffixes[artifact.format]:
@@ -481,17 +474,8 @@ def _check_manifest(
                 continue
             out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
-            # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
             physical = path.relative_to(root).as_posix()
-            large = (
-                valid_fpm_owner
-                and physical.startswith(PHYSICAL_PREFIX)
-                and not physical.endswith(MANIFEST_SUFFIX)
-                and not is_snapshot_path(physical)
-                and physical not in documents
-                and artifact.role in LARGE_JSON_ROLES
-            )
-            limit = CandidatePolicy().max_payload_json_bytes if large else None
+            limit = CandidatePolicy().max_payload_json_bytes if physical in large_json else None
             out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar", limit=limit))
         elif artifact.format == "yaml":
             data = path.read_bytes()
@@ -936,7 +920,7 @@ def check_publishable(
     chosen = sorted(set(paths))
     loaded = dict(manifests or {})
     findings: list[Finding] = []
-    from aisim_core.data.mirror import DATA_ROOTS, list_tree, snapshot_documents
+    from aisim_core.data.mirror import DATA_ROOTS, _large_json_payloads, list_tree, snapshot_documents
 
     tree = list_tree(root)
     payload_paths = {f.path for f in tree if f.path.startswith(DATA_ROOTS)}
@@ -1004,6 +988,7 @@ def check_publishable(
                 checked_path(root, category_path)
                 category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
                 indexes[category_path] = category
+                documents.update(storage_path(a.path, category_roots) for a in category.support)
                 documents.update(storage_path(entry.manifest.path, category_roots) for entry in category.entries)
             for rel, index in indexes.items():
                 if rel in chosen_set:
@@ -1015,6 +1000,7 @@ def check_publishable(
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
+    large_json = _large_json_payloads(loaded.values(), category_roots, documents)
     for rel, manifest in sorted(loaded.items()):
         if rel in invalid:
             continue
@@ -1026,7 +1012,7 @@ def check_publishable(
         try:
             findings.extend(
                 _check_manifest(
-                    root, rel, manifest, policy, infx_ids, category_roots=category_roots, documents=documents
+                    root, rel, manifest, policy, infx_ids, category_roots=category_roots, large_json=large_json
                 )
             )
         except (OSError, ValidationError, ValueError, RecursionError) as exc:
