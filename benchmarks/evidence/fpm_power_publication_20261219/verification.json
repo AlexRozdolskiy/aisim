@@ -71,10 +71,10 @@
     }
   ],
   "python_repository": "https://github.com/ai-dynamo/aisim",
-  "python_checkout_revision": "81bb1be61f08a43cc32372220def1608cf5ed2db",
+  "python_checkout_revision": "9498004ca04063cae9d7ef477185dcbcb60a1798",
   "python_dirty_patch_sha256": null,
   "python_source_tree_clean": true,
-  "verifier_sha256": "0098daf4cb3f389c05f89245339987113113bf8912d65cd04a4100d3c1020869",
+  "verifier_sha256": "e06c34cd8377e8c10f147a2b17d4f48556ac875c9ad1d7c445463ce8e82a3e10",
   "raw_output": {
     "path": "readback.json",
     "sha256": "d40892a76abfea60f20c81ccd127c0f7ab53e64ec4715ca5135b8ab22283a276",
