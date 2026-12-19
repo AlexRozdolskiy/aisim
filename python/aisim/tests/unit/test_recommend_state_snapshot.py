@@ -11913,7 +11913,8 @@ def test_implicit_version_checks_fixed_block_geometry_consumers(tmp_path, synthe
 
 
 @pytest.mark.parametrize("requested", ["", "0.32.0"])
-def test_direct_saved_alias_uses_deployed_unknown_system(tmp_path, synthetic_alias_data, requested):
+@pytest.mark.parametrize("root_location", ["timing", "role"])
+def test_direct_saved_alias_uses_deployed_unknown_system(tmp_path, synthetic_alias_data, requested, root_location):
     from dataclasses import replace
 
     from aisim.runner import _materialize_engine_execution_spec
@@ -11932,8 +11933,11 @@ def test_direct_saved_alias_uses_deployed_unknown_system(tmp_path, synthetic_ali
     fitted = _planner("prefill", kinds=("prefill",), backend_version="current", synthetic_observations=True)
     snapshot = _moved(fitted, tmp_path, "unknown-system", include_perf_db=False)
     config = _snapshot_config(snapshot)
-    config["systems_paths"] = [str(synthetic_alias_data)]
+    root = _hardware_policy(tmp_path, "0.32.0")
     args = dict(spec.backend_deployment.prefill_engine_args)
+    config["systems_paths"] = [root] if root_location == "timing" else []
+    if root_location == "role":
+        args["systems_path"] = root
     args.update(timing_model={"type": "external", "provider": "aic", "config": config}, aic_system=_SYSTEM)
     direct = replace(
         spec, backend_deployment=replace(spec.backend_deployment, backend_version=requested, prefill_engine_args=args)
@@ -11945,6 +11949,12 @@ def test_direct_saved_alias_uses_deployed_unknown_system(tmp_path, synthetic_ali
         assert runner.run(direct).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+    # The timing identity still restores current, but this worker now
+    # resolves that alias differently from the ordinary decode worker.
+    Path(root, "query_versions.yaml").write_text("defaults: {vllm: {current: 0.26.0}}\n")
+    with pytest.raises(ValueError, match="one concrete backend_version|conflicts with BackendDeploymentSpec"):
+        _materialize_engine_execution_spec(direct, trace_block_size=16, record_per_request=False)
 
 
 @pytest.mark.parametrize("timing_kind", ["fixed", "polynomial"])

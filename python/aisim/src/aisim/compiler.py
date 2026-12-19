@@ -1103,7 +1103,9 @@ def _roles_with_afd_deployment(engine, *, workload):
 
                 from .sweeper.state_snapshot import afd_companion_version
 
-                config = _worker_timing_config(engine, worker, role)
+                # Compare the concrete request with the worker's hardware policy
+                # before restoring an alias from the staged timing dataset.
+                config = _worker_timing_config(engine, worker, role, restore_forest_alias=False)
                 config["backend_version"] = afd_companion_version(
                     config, roots=worker.timing.systems_paths or engine.systems_paths, role=role
                 )
@@ -1509,6 +1511,7 @@ def _worker_timing_config(
     *,
     vision: VisionPredictionConfig | None = None,
     version_inferred: bool = False,
+    restore_forest_alias: bool = True,
 ) -> dict[str, Any]:
     """Build the same canonical request for timing selection and geometry preflight."""
     from aisim_core.data.ensure import pin_from_environment
@@ -1643,7 +1646,11 @@ def _worker_timing_config(
         ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
         if ensured is not None:
             timing_config = omit_inactive_moe_controls(ensured.config)
-    if not saved and timing_config.get("backend_version") not in (None, "current", "previous", "next"):
+    if (
+        restore_forest_alias
+        and not saved
+        and timing_config.get("backend_version") not in (None, "current", "previous", "next")
+    ):
         from aisim_core.sdk.rust_engine_step import _frozen_bound_version
 
         from .sweeper.state_snapshot import resolve_hardware_version_alias

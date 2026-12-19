@@ -509,9 +509,13 @@ def _estimator_root_kwargs(search_space, role, backend):
         # Memory-only workers and restored snapshots use their own hardware.
         # Operation-data pins select timing sources, not these capacity roots.
         if paths is None and getattr(search_space, f"{role}_num_gpu_blocks") is not None:
-            # An explicitly sized companion needs hardware facts for topology,
-            # never a default operation-table download on an offline machine.
-            return {"systems_paths": list(policy_systems_paths(None, "current"))}
+            timing = getattr(search_space, f"{role}_timing_model") or {}
+            # A versionless external companion can use offline topology.
+            # Planner snapshots still need the selected dataset for transfer sizing.
+            if timing.get("type") in ("fixed", "polynomial") or (
+                timing.get("type") == "external" and (timing.get("config") or {}).get("backend_version") == "unknown"
+            ):
+                return {"systems_paths": list(policy_systems_paths(None, "current"))}
         return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})

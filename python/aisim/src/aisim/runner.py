@@ -1936,6 +1936,17 @@ def _materialize_engine_role(
             "timing model when nested rank capacity is inferred; set "
             "rank.num_gpu_blocks explicitly or use AIC timing"
         )
+
+    def version_roots(identity):
+        # Canonical capacity lowering can consume the flat deployment root
+        # before a fitted worker resolves its saved release spelling.
+        if roots := identity.get("systems_paths"):
+            return roots
+        for source in (identity, aic_timing_overrides, raw_config):
+            if (root := source.get("systems_path")) is not None:
+                return [root]
+        return None
+
     versionless_snapshot = False
     if deployment_backend_version:
 
@@ -1949,11 +1960,7 @@ def _materialize_engine_role(
             from .sweeper.forward_pass_estimator import resolve_systems_paths
 
             identity = timing_model.get("config", {}) if isinstance(timing_model, dict) else {}
-            roots = identity.get("systems_paths")
-            if roots is None and identity.get("systems_path") is not None:
-                roots = [identity["systems_path"]]
-            if roots is None and aic_timing_overrides.get("systems_path") is not None:
-                roots = [aic_timing_overrides["systems_path"]]
+            roots = version_roots(identity)
             from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
 
             frozen = is_frozen_forest(identity)
@@ -2331,7 +2338,7 @@ def _materialize_engine_role(
                 deployment_backend_version,
                 system=system if config.get("system") in (None, UNKNOWN_IDENTITY) else config["system"],
                 backend=backend,
-                roots=config.get("systems_paths"),
+                roots=version_roots(config),
                 role=role,
             )
     if shared_versions is not None and uses_aic_timing and deployment_backend_version:
