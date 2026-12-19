@@ -66,6 +66,7 @@ from aisim_core.data import (
     Manifest,
     _check_manifest,
     _check_manifest_fields,
+    _file,
     _verify,
     configuration_id,
 )
@@ -76,7 +77,7 @@ from aisim_core.data.evidence import EVIDENCE_ROOT, check_evidence
 from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
 from aisim_core.data.fpm_library import LARGE_JSON_ROLES
 from aisim_core.data.hygiene import (
-    MANIFEST_SUFFIX,
+    MANIFEST_SUFFIXES,
     CandidateFile,
     CandidatePolicy,
     Finding,
@@ -90,7 +91,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "22"
+VALIDATOR_VERSION = "23"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -287,7 +288,7 @@ def _is_payload_path(path: str) -> bool:
     return (
         path.startswith(PHYSICAL_PREFIX)
         and path.lower().endswith(".json")
-        and not path.endswith(MANIFEST_SUFFIX)
+        and not path.endswith(MANIFEST_SUFFIXES)
         and not is_snapshot_path(path)
     )
 
@@ -338,7 +339,7 @@ def _large_json_payloads(
         # Publication discovers conventional names too. An unindexed owner can narrow an existing
         # exception, but cannot authorize a large payload that no verified owner declared.
         for rel in available:
-            if not rel.endswith(MANIFEST_SUFFIX) or rel in owners:
+            if not rel.endswith(MANIFEST_SUFFIXES) or rel in owners:
                 continue
             try:
                 data = bounded_json_bytes(checked_path(root, rel))
@@ -420,6 +421,8 @@ def _check_indexes(
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
+                if category == "host-cost" and path != entry.manifest.path:
+                    raise ValueError("host-cost manifest must use a physical path in the category index")
                 if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
                 _verify(root, entry.manifest)
@@ -493,10 +496,21 @@ def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
 
 def snapshot_documents(root: Path, paths: Iterable[str]) -> set[str]:
     """Find snapshot schemas, preserving custom filenames without misclassifying JSON sidecars."""
+    category_roots = {}
+    index_path = root / CATALOG_DIR / "dataset.json"
+    if index_path.is_file():
+        try:
+            dataset = _read_document(index_path, DatasetIndex)
+            category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+        except (OSError, ValueError, RecursionError):
+            return set()  # The index checks report an invalid layout; no snapshot can be resolved safely.
     found = set()
     for rel in paths:
         if not rel.startswith("data/") or Path(rel).suffix.lower() != ".json":
             continue
+        # Snapshot readers resolve legacy FPM keys. Credit only the physical document they actually read,
+        # leaving a second on-disk file at the logical key to its own checks (or the orphan-file gate).
+        rel = storage_path(rel, category_roots)
         if is_snapshot_path(rel):
             found.add(rel)  # a malformed document at the conventional path must fail validation too
             continue
@@ -529,10 +543,15 @@ def _check_snapshots(
                 if manifest is None or manifest.configuration_id != member.configuration_id:
                     raise ValueError(f"snapshot member is not a verified configuration: {member.manifest_path}")
             verify_snapshot_members(root, members)
+            verified = {rel} | {
+                _file(root, a.path).relative_to(root).as_posix()
+                for a in (snapshot.members, snapshot.acquisition)
+                if a is not None
+            }
         except (ValueError, ValidationError, OSError) as exc:
             report.add("snapshot-invalid", str(exc).splitlines()[0], rel)
             continue
-        declared.update({rel, snapshot.members.path} | ({snapshot.acquisition.path} if snapshot.acquisition else set()))
+        declared.update(verified)
 
 
 def _check_schema_snapshots(root: Path, report: TreeReport, declared: set[str]) -> None:

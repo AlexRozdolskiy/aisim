@@ -32,7 +32,8 @@ from typing import Literal
 import yaml
 
 # Publication discovers these documents by name, even without an index entry.
-MANIFEST_SUFFIX = "/manifest.json"
+MANIFEST_NAMES = ("manifest.json", "aisim-manifest.json")
+MANIFEST_SUFFIXES = tuple(f"/{name}" for name in MANIFEST_NAMES)
 PARQUET_MAGIC = b"PAR1"
 LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
 # Executable and archive magics that never belong in a data candidate.

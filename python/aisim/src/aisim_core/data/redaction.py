@@ -54,7 +54,7 @@ from aisim_core.data.e2e import (
 from aisim_core.data.eval import load_record, record_paths
 from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.hygiene import (
-    MANIFEST_SUFFIX,
+    MANIFEST_SUFFIXES,
     CandidatePolicy,
     DuplicateJsonKeyError,
     Finding,
@@ -1031,7 +1031,7 @@ def check_publishable(
 
     # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
     supplied = set(loaded) | {storage_path(rel, category_roots) for rel in loaded}
-    discover = {storage_path(rel, category_roots) for rel in chosen if rel.endswith(MANIFEST_SUFFIX)}
+    discover = {storage_path(rel, category_roots) for rel in chosen if rel.endswith(MANIFEST_SUFFIXES)}
     if oversized:
         discover.update(indexed.keys() & chosen_set)
     for rel in sorted(discover - supplied):
@@ -1062,7 +1062,7 @@ def check_publishable(
     invalid = set()
     for rel, manifest in loaded.items():
         try:
-            if needs_owners and manifests and rel in manifests:
+            if (needs_owners or owner_selected(rel)) and manifests and rel in manifests:
                 # A preloaded model cannot establish the size or uniqueness of its source JSON.
                 source = discover_owner(storage_path(rel, category_roots))
                 if source != manifest:
@@ -1123,9 +1123,10 @@ def check_publishable(
             except (OSError, ValueError, RecursionError) as exc:
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
         # Match the snapshot documents declared by mirror._check_snapshots.
-        if rel in snapshots:
+        snapshot_rel = storage_path(rel, category_roots)
+        if snapshot_rel in snapshots:
             try:
-                findings.extend(_check_snapshot(root, rel, policy, payload_paths))
+                findings.extend(_check_snapshot(root, snapshot_rel, policy, payload_paths))
             except (OSError, ValidationError, ValueError, RecursionError) as exc:
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
         if rel in eval_records:

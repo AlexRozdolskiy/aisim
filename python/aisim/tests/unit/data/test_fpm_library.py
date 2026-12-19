@@ -2960,6 +2960,84 @@ def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile):
     assert report.ok and report.configurations == 1, report.errors
 
 
+@pytest.mark.parametrize("shadow", [False, True])
+def test_promotion_copies_verified_support_snapshot(tmp_path, json_limit_profile, shadow):
+    from aisim_core.data import Artifact
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import write_snapshot
+    from aisim_core.data.mirror import snapshot_documents, validate_tree
+    from aisim_core.data.promote import apply_promotion, plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import PUBLIC, _public, _request, _reviewers, _target
+
+    root = tmp_path / "mirror"
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    physical, logical = "data/fpm/old/snapshot.json", "data/old/snapshot.json"
+    write_snapshot(
+        root, physical, [], source_scope={"kind": "synthetic"},
+        selection_policy="synthetic empty membership", completeness="complete",
+    )  # fmt: skip
+    support = _artifact(root, physical, "lookup", "json", "aisim-e2e-input-snapshot/v1")
+    support["path"] = logical
+    register_manifests(root, [MANIFEST], REPO, support={"fpm": [Artifact.model_validate(support)]})
+    build_catalog(root)
+    if shadow:
+        (root / logical).parent.mkdir(parents=True)
+        (root / logical).write_text(json.dumps({"password": "fixture"}))
+    assert snapshot_documents(root, [physical, logical] if shadow else [physical]) == {physical}
+    public = validate_tree(root, repo=REPO, profile="public")
+    assert {f.path for f in public.errors if f.code == "orphan-file"} == ({logical} if shadow else set())
+    _public(root, "data/fpm", "data/old")
+    draft = plan_promotion(root, _request(root, ["data/fpm"], source_repo=REPO), _reviewers())
+    assert draft.content_ok and physical in draft.files and logical not in draft.files, draft.findings
+    approved = plan_promotion(root, _request(root, ["data/fpm"], draft, source_repo=REPO), _reviewers())
+    assert approved.ok, approved.findings
+    target = _target(tmp_path)
+    apply_promotion(approved, root, target)
+    assert (target / physical).read_bytes() == (root / physical).read_bytes()
+    assert not (target / logical).exists()
+    report = validate_tree(target, repo=PUBLIC, profile="public")
+    assert report.ok, report.errors
+    if shadow:
+        blocked = plan_promotion(root, _request(root, ["data/old"], source_repo=REPO), _reviewers())
+        assert any(f.code == "orphan-file" and f.path == logical for f in blocked.findings), blocked.findings
+
+
+@pytest.mark.parametrize("logical", [False, True])
+def test_host_cost_manifest_requires_a_physical_catalog_key(root, tmp_path, json_limit_profile, logical):
+    from aisim.data_validate import validate_local
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.host_cost import write_entry
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from tests.unit.data.test_host_cost import MODEL, _run_dir
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    original = write_entry(root, _run_dir(tmp_path), system="b300_sxm", model=MODEL, gpu_time=None)
+    physical = "data/fpm/other/aisim-manifest.json"
+    (root / physical).parent.mkdir()
+    (root / original).rename(root / physical)
+    register_manifests(root, [physical], REPO)
+    if logical:
+        index_rel = "catalog/host-cost.json"
+        category = json.loads((root / index_rel).read_text())
+        category["entries"][0]["manifest"]["path"] = "data/other/aisim-manifest.json"
+        (root / index_rel).write_text(json.dumps(category))
+        dataset = json.loads((root / "catalog/dataset.json").read_text())
+        dataset["categories"]["host-cost"]["index"] = _artifact(root, index_rel, "index", "json", "x")
+        (root / "catalog/dataset.json").write_text(json.dumps(dataset))
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert report.ok is not logical, report.errors
+        if logical:
+            assert any(
+                f.code == "manifest-invalid" and "host-cost manifest must use a physical path" in f.message
+                for f in report.errors
+            ), report.errors
+    local = validate_local(root)
+    assert local["ok"] is not logical, local
+
+
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_promotion_scans_selected_physical_file_outside_owner(root, json_limit_profile, sensitive):
     from aisim_core.data.promote import plan_promotion
@@ -2976,13 +3054,14 @@ def test_promotion_scans_selected_physical_file_outside_owner(root, json_limit_p
     assert any(f.code == "local-path" for f in plan.findings) is sensitive
 
 
+@pytest.mark.parametrize("filename", ["manifest.json", "aisim-manifest.json"])
 @pytest.mark.parametrize("mode", ["mirror", "public", "discovery", "owner"])
-def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monkeypatch, mode):
+def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monkeypatch, mode, filename):
     from aisim_core.data.hygiene import CandidatePolicy
     from aisim_core.data.mirror import validate_tree
     from aisim_core.data.redaction import check_publishable
 
-    path = "data/fpm/other/manifest.json"
+    path = f"data/fpm/other/{filename}"
     _declare_other_json(root, json_limit_profile, path)
     parse = Manifest.model_validate_json
 
@@ -3206,19 +3285,26 @@ def test_indexed_owner_suffix(root, json_limit_profile, case):
 
 
 @pytest.mark.parametrize("case", ["valid", "ambiguous", "oversized", "changed"])
-def test_standalone_owner_source(root, json_limit_profile, case):
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_standalone_owner_source(root, json_limit_profile, case, large, logical):
     from aisim_core.data import check_manifest
     from aisim_core.data.redaction import check_publishable
 
     _declare_other_json(root, json_limit_profile, "data/fpm/shared/launch.json", content={})
     owner = json.loads((root / MANIFEST).read_text())
+    if not large:
+        path = owner["artifacts"][-1]["path"]
+        (root / path).write_text("{}")
+        owner["artifacts"][-1] = _artifact(root, path, "fpm-provenance", "json", "unversioned")
     rel = "data/fpm/manifest.json"
     (root / rel).write_bytes(_owner_bytes(owner, case))
-    supplied = check_manifest(root, rel)
+    key = "data/manifest.json" if logical else rel
+    supplied = check_manifest(root, key)
     if case == "changed":
         (root / rel).write_text(json.dumps({**owner, "provenance": {"password": "fixture"}}))
-    findings = check_publishable(root, [rel], manifests={rel: supplied})
-    assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
+    findings = check_publishable(root, [rel], manifests={key: supplied})
+    assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", key)])
 
 
 @pytest.mark.parametrize("large", [False, True])
@@ -3395,8 +3481,9 @@ def test_discovered_owner_rejects_duplicate_roles(root, json_limit_profile, inde
     assert any(f.code == "document-invalid" and "duplicate JSON key" in f.message for f in findings), findings
 
 
+@pytest.mark.parametrize("filename", ["manifest.json", "aisim-manifest.json"])
 @pytest.mark.parametrize("restricted", [False, True])
-def test_unindexed_child_bounds_shared_json(root, json_limit_profile, restricted):
+def test_unindexed_child_bounds_shared_json(root, json_limit_profile, restricted, filename):
     from aisim_core.data.catalog import build_catalog
     from aisim_core.data.mirror import validate_tree
     from aisim_core.data.redaction import check_publishable
@@ -3407,7 +3494,7 @@ def test_unindexed_child_bounds_shared_json(root, json_limit_profile, restricted
     shared = dict(owner["artifacts"][-1])
     if restricted:
         shared["role"] = "measurement-provenance"
-    child = "data/fpm/child/manifest.json"
+    child = f"data/fpm/child/{filename}"
     (root / child).parent.mkdir()
     (root / child).write_text(json.dumps({**owner, "artifacts": [shared]}))
     owner["artifacts"].append(_artifact(root, child, "fpm-provenance", "json", "unversioned"))
@@ -3516,11 +3603,12 @@ def test_promotion_scans_moved_artifact_for_non_fpm_owner(tmp_path, json_limit_p
 
 
 @pytest.mark.parametrize("validation_profile", ["mirror", "public"])
+@pytest.mark.parametrize("filename", ["aisim-manifest.json", "indexed-owner.json"])
 @pytest.mark.parametrize("layout", ["physical", "logical", "logical-shadow"])
 @pytest.mark.parametrize("declaration_first", [False, True])
 @pytest.mark.parametrize("too_large", [False, True])
 def test_indexed_manifests_keep_document_limit(
-    root, json_limit_profile, monkeypatch, validation_profile, layout, declaration_first, too_large
+    root, json_limit_profile, monkeypatch, validation_profile, layout, declaration_first, too_large, filename
 ):
     from aisim_core.data import mirror, redaction
     from aisim_core.data.catalog import build_catalog
@@ -3530,7 +3618,7 @@ def test_indexed_manifests_keep_document_limit(
     make_entry(root, json_limit_profile, version=7)
     declaring = json.loads((root / MANIFEST).read_text())
     declaring["artifacts"] = [a for a in declaring["artifacts"] if a["role"] in PREDICTION_ROLES]
-    oversized_rel = "data/fpm/other/aisim-manifest.json"
+    oversized_rel = f"data/fpm/other/{filename}"
     oversized = root / oversized_rel
     oversized.parent.mkdir(parents=True)
     document = copy.deepcopy(declaring)
@@ -3600,8 +3688,12 @@ def test_indexed_manifests_keep_document_limit(
     )
     report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
     assert not report.ok
-    assert _codes(report, oversized_rel) == ["json-too-large", "manifest-invalid"]
-    assert report.configurations == 1
+    # Conventional manifest names fail the first preflight; custom indexed names fail before their loader.
+    conventional = filename == "aisim-manifest.json"
+    assert _codes(report, oversized_rel) == (
+        ["json-too-large"] if conventional else ["json-too-large", "manifest-invalid"]
+    )
+    assert report.configurations == (0 if conventional else 1)
 
 
 def _large_json_entry(root, profile, *, role="fpm-provenance", declare=True, text="measured", size=None):
@@ -3762,7 +3854,7 @@ def test_tree_validator_never_loads_an_oversized_fpm_manifest(root, json_limit_p
     _entry_catalog(root)
     monkeypatch.setattr(mirror, "_check_manifest_any", lambda *args: pytest.fail("read an oversized manifest"))
     report = mirror.validate_tree(root, repo=REPO)
-    assert _codes(report, MANIFEST) == ["json-too-large", "manifest-invalid"]
+    assert _codes(report, MANIFEST) == ["json-too-large"]  # Conventional names stop at the first preflight.
     assert report.configurations == 0
 
 

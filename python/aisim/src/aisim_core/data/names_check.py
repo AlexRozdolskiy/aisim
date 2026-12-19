@@ -17,10 +17,10 @@ from typing import Any
 
 from aisim_core.data import Manifest
 from aisim_core.data.e2e import load_e2e, name_findings_for_dataset
+from aisim_core.data.hygiene import MANIFEST_NAMES
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names import NameFinding, name_findings
 
-MANIFEST_NAMES = ("manifest.json", "aisim-manifest.json")
 MANIFEST_SCHEMA = "aisim-artifact-manifest/v1"
 _MANIFEST_SCHEMA_FAMILY = MANIFEST_SCHEMA.rpartition("/")[0] + "/"  # every envelope version, supported or not
 

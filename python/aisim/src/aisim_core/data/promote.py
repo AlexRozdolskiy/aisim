@@ -260,10 +260,13 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
             if reference is None:
                 continue
             index = CategoryIndex.model_validate_json(_verify(source, reference.index).read_bytes())
+            support = []
             for artifact in index.support:
-                _verify(source, artifact)
-            if index.support:
-                out[category] = list(index.support)
+                path = _verify(source, artifact).relative_to(source).as_posix()
+                # Selection, copying and target registration must use the same file that passed verification.
+                support.append(artifact.model_copy(update={"path": path}))
+            if support:
+                out[category] = support
         return out
     except (OSError, ValueError, ValidationError) as exc:  # a pinned support file that fails its digest
         raise PromotionError(f"category support is invalid: {str(exc).splitlines()[0]}") from exc
