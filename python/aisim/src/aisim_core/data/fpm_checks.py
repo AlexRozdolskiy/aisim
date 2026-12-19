@@ -194,6 +194,9 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     ):
         try:
             parquet = pq.ParquetFile(_file(root, library.path))
+            for name in ("power_w", "measurement_policy", "backend"):
+                if parquet.schema_arrow.names.count(name) != 1:
+                    raise ValueError(f"schema-8 requires exactly one {name} column")
             if not pa.types.is_float64(parquet.schema_arrow.field("power_w").type):
                 raise ValueError("power_w must be a nullable Parquet DOUBLE column")
             for batch in parquet.iter_batches(batch_size=4096, columns=["power_w", "measurement_policy", "backend"]):

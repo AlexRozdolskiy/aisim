@@ -4354,3 +4354,11 @@ def test_v8_effective_sidecar_rejects_nonstrings(policy):
     }
     with pytest.raises(FpmContractError, match="must be a string"):
         check_effective_measurement_policy(metadata)
+
+
+@pytest.mark.parametrize("column", ["power_w", "measurement_policy", "backend"])
+def test_v8_duplicate_power_contract_columns_report_finding(root, power_profile, column):
+    make_entry(root, power_profile, version=8)
+    _rewrite_v8_table(root, lambda table: table.append_column(column, table.column(column)))
+    findings = check_fpm_entry(root, MANIFEST)
+    assert any(f.code == "library-power" and "exactly one" in f.message for f in findings), findings
