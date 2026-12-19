@@ -186,9 +186,16 @@ install they run `restore --keep-existing --directory` on that wheel's own
 `model_configs` directory, which the step creates when the wheel has none: the
 files are added next to any file an older wheel ships and never replace one.
 The step that holds the secrets runs repository code only, not the evaluated
-wheel. Without the secrets the nightly and accuracy workflows continue and read
-the configurations from Hugging Face; the release qualification probes offline
-and fails for a wheel that distributes no configuration.
+wheel. Without the secrets the accuracy workflows continue and read the
+configurations from Hugging Face.
+
+The nightly FPE support matrix and release qualification set
+`AISIM_DATA_OFFLINE=1` for their probes, which also disables Hugging Face model
+configuration downloads. The probes require configurations supplied locally by
+the restored secret payload, already present in an older installed wheel, or
+already in the local model-file cache. Without the secrets, these workflows
+continue past the restore step, but probes fail if a required configuration is
+not available locally.
 
 Jobs on GitHub-hosted runners receive no secret. `rust-feature-modes` runs
 `aisim data fetch --category model-config` for the five public configurations
