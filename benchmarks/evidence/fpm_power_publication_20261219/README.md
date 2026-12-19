@@ -6,7 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 # Nine-profile FPM power publication
 
 This is a CPU-only publication/readback check, not a new GPU measurement.
-The [receipt](verification.json) records all nine packaged profile fetches and
+The [receipt](verification.json) hash-links the unchanged [verifier output](readback.json),
+records the exact clean Python source revision and native runtime identity,
+and records all nine packaged profile fetches and
 10,039 exact native power queries. Existing null-power rows and native fake-KV
 healing retain their existing semantics. The native extension was built from
 the merged revision recorded in the receipt; Python staging and validation

@@ -1,0 +1,65 @@
+[
+  {
+    "hardware": "h200_sxm",
+    "backend": "vllm",
+    "rows": 3227,
+    "exact_power_queries": 3116,
+    "passed": true
+  },
+  {
+    "hardware": "b200_sxm",
+    "backend": "vllm",
+    "rows": 3322,
+    "exact_power_queries": 3202,
+    "passed": true
+  },
+  {
+    "hardware": "gb200",
+    "backend": "vllm",
+    "rows": 3322,
+    "exact_power_queries": 3253,
+    "passed": true
+  },
+  {
+    "hardware": "h200_sxm",
+    "backend": "sglang",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  },
+  {
+    "hardware": "b200_sxm",
+    "backend": "sglang",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  },
+  {
+    "hardware": "gb200",
+    "backend": "sglang",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  },
+  {
+    "hardware": "h200_sxm",
+    "backend": "trtllm",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  },
+  {
+    "hardware": "b200_sxm",
+    "backend": "trtllm",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  },
+  {
+    "hardware": "gb200",
+    "backend": "trtllm",
+    "rows": 78,
+    "exact_power_queries": 78,
+    "passed": true
+  }
+]
