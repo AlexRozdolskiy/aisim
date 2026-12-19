@@ -2890,6 +2890,100 @@ def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monk
     assert "byte limit" in findings[0].message
 
 
+@pytest.mark.parametrize("extra", [0, 1])
+def test_custom_snapshot_keeps_document_limit_during_promotion(root, json_limit_profile, extra):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import SnapshotMember, load_e2e, write_configuration, write_snapshot
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from aisim_core.data.redaction import check_publishable
+    from tests.unit.data.test_mirror_promotion import _config, _public, _request, _reviewers
+
+    member = write_configuration(root, _config(), prefix="data")
+    members = [SnapshotMember.from_observation(o, member) for o in load_e2e(root, member).observations]
+    path = "data/fpm/other/frozen.json"
+    snapshot = write_snapshot(
+        root, path, members, source_scope={"kind": "synthetic"}, selection_policy="p", completeness="complete"
+    )
+    size = CandidatePolicy().max_json_bytes + extra
+    (root / path).write_bytes((root / path).read_bytes().ljust(size))
+    make_entry(root, json_limit_profile, version=7)
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [a for a in owner["artifacts"] if a["role"] in PREDICTION_ROLES]
+    owner["artifacts"].extend(
+        [_artifact(root, path, "fpm-provenance", "json", "unversioned"), snapshot.members.model_dump(by_alias=True)]
+    )
+    (root / MANIFEST).write_text(json.dumps(owner))
+    register_manifests(root, [MANIFEST, member], REPO)
+    build_catalog(root)
+    _public(root, "data/fpm")
+    plan = plan_promotion(root, _request(root, ["data/fpm"], source_repo=REPO), _reviewers())
+    expected = "source-json-too-large" if extra else "snapshot-spans"
+    assert expected in {f.code for f in plan.findings}, plan.findings
+    assert not plan.content_ok
+
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(owner)})
+    assert [(f.code, f.path) for f in findings] == ([("json-too-large", path)] if extra else [])
+
+
+def test_standalone_index_cannot_be_scanned_as_a_large_payload(root, json_limit_profile, monkeypatch):
+    from aisim_core.data import redaction
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    path = "data/fpm/other/index.json"
+    content = {"schema_version": "aisim-category-index/v1", "category": "e2e", "entries": []}
+    _declare_other_json(root, json_limit_profile, path, content=content)
+    owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+    # The bytes qualify as an ordinary payload until the dataset declares the logical index reference.
+    assert redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: owner}) == []
+    index = _artifact(root, path, "category-index", "json", "aisim-category-index/v1")
+    index["path"] = "data/other/index.json"
+    catalog = root / "catalog/dataset.json"
+    dataset = json.loads(catalog.read_text())
+    dataset["categories"]["e2e"] = {"root": "data/e2e", "index": index, "layout": "category"}
+    catalog.write_text(json.dumps(dataset))
+    parse = redaction.json_sidecar_value
+
+    def guarded_parse(data):
+        assert len(data) <= CandidatePolicy().max_json_bytes, "parsed an oversized category index"
+        return parse(data)
+
+    monkeypatch.setattr(redaction, "json_sidecar_value", guarded_parse)
+    findings = redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
+    assert any(f.code == "document-invalid" and f.path == "catalog/dataset.json" for f in findings)
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_promotion_scans_moved_artifact_for_non_fpm_owner(tmp_path, json_limit_profile, sensitive):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import INTERNAL_REPO
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import _op_mirror, _public, _request, _reviewers
+
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    make_entry(root, json_limit_profile, version=7)
+    fpm = json.loads((root / MANIFEST).read_text())
+    fpm["artifacts"] = [a for a in fpm["artifacts"] if a["role"] in PREDICTION_ROLES]
+    (root / MANIFEST).write_text(json.dumps(fpm))
+    physical, logical = "data/fpm/reports/launch.json", "data/reports/launch.json"
+    for path, dirty in ((physical, sensitive), (logical, not sensitive)):
+        (root / path).parent.mkdir(parents=True)
+        (root / path).write_text(json.dumps({"note": "/home/private/source" if dirty else "public"}))
+    artifact = _artifact(root, physical, "report", "json", "unversioned")
+    artifact["path"] = logical
+    owner = f"{directory}/manifest.json"
+    manifest = json.loads((root / owner).read_text())
+    manifest["artifacts"].append(artifact)
+    (root / owner).write_text(json.dumps(manifest))
+    register_manifests(root, [MANIFEST, owner], INTERNAL_REPO)
+    build_catalog(root)
+    _public(root, "data/fpm/reports")
+    plan = plan_promotion(root, _request(root, ["data/fpm/reports"]), _reviewers())
+    assert set(plan.files) == {physical}
+    assert plan.content_ok is not sensitive, plan.findings
+    assert any(f.code == "local-path" for f in plan.findings) is sensitive
+
+
 @pytest.mark.parametrize("validation_profile", ["mirror", "public"])
 @pytest.mark.parametrize("layout", ["physical", "logical", "logical-shadow"])
 @pytest.mark.parametrize("declaration_first", [False, True])
@@ -2944,6 +3038,9 @@ def test_indexed_manifests_keep_document_limit(
     dataset_path.write_text(json.dumps(dataset))
     build_catalog(root)
     write_snapshots(root / "catalog/schemas")
+    # A standalone check can select only the declaring owner. The other manifest is still a document.
+    findings = redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(declaring)})
+    assert [(f.code, f.path) for f in findings] == ([("document-invalid", MANIFEST)] if too_large else [])
     if not too_large:
         report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
         assert report.configurations == 2

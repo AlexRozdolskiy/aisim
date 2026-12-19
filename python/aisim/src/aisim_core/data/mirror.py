@@ -46,7 +46,6 @@ CLI: ``python -m aisim_core.data.mirror validate --root DIR [--repo ID]
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import hashlib
 import json
 import re
@@ -80,7 +79,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "15"
+VALIDATOR_VERSION = "16"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -614,7 +613,6 @@ def validate_tree(
         report.findings.append(finding)
     skip = report_paths_with_errors(report, "path-", "symlink")
     tree_policy = _tree_policy(())
-    payload_policy = dataclasses.replace(tree_policy, max_json_bytes=limits.max_payload_json_bytes)
     for f in listing:
         if f.is_symlink or f.path in skip:
             continue
@@ -630,7 +628,7 @@ def validate_tree(
         except OSError as exc:
             report.add("content-unreadable", str(exc).splitlines()[0], f.path)
             continue
-        report.findings.extend(check_content(payload_policy if f.path in large_json else tree_policy, f, head, tail))
+        report.findings.extend(check_content(tree_policy, f, head, tail, allow_large_json=f.path in large_json))
     for f in listing:
         if f.path.lower().endswith(".gz") and f.path not in gz_declared:
             report.add("undeclared-archive", "gzip file is not a declared provenance artifact", f.path)

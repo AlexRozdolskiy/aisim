@@ -62,6 +62,7 @@ from aisim_core.data.hygiene import (
     bounded_json_bytes,
     checked_path,
     json_sidecar_value,
+    oversized_snapshot,
     yaml_sidecar_value,
 )
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
@@ -315,7 +316,11 @@ def scan_json_file(
 
     ``limit`` widens the size bound for a declared FPM payload artifact. The scan itself is the same.
     """
-    return scan_value(json_sidecar_value(bounded_json_bytes(path, limit)), policy, rel, where)
+    data = bounded_json_bytes(path, limit)
+    value = json_sidecar_value(data)
+    if limit is not None and oversized_snapshot(value, len(data), CandidatePolicy().max_json_bytes):
+        return [Finding("json-too-large", "Snapshot exceeds the structured-content size limit", rel)]
+    return scan_value(value, policy, rel, where)
 
 
 def scan_yaml(data: bytes, policy: RedactionPolicy, path: str, where: str) -> list[Finding]:
@@ -360,7 +365,14 @@ def _is_native_phase_copy(source: pa.Table, library: pa.Table) -> bool:
 
 
 def _check_manifest(
-    root: Path, rel: str, manifest: Manifest, policy: RedactionPolicy, infx_ids: set[str]
+    root: Path,
+    rel: str,
+    manifest: Manifest,
+    policy: RedactionPolicy,
+    infx_ids: set[str],
+    *,
+    category_roots: Mapping[str, str] | None = None,
+    documents: set[str] | frozenset[str] = frozenset(),
 ) -> list[Finding]:
     out: list[Finding] = []
     body: E2eManifestBody | None = None
@@ -405,8 +417,8 @@ def _check_manifest(
             continue
         if artifact.format == "gzip" and not policy.allow_provenance_artifacts:
             out.append(Finding("provenance-withheld", "logs and raw output are withheld", artifact.path))
-        # Legacy keys can locate files in the unified FPM layout. Scan the exact bytes we verified.
-        if manifest.category == "fpm":
+        # Other categories can also own artifacts moved under data/fpm. Never scan a legacy shadow.
+        if manifest.category == "fpm" or storage_path(artifact.path, category_roots or {}) != artifact.path:
             try:
                 path = _verify(root, artifact)
             except (OSError, ValueError, pa.ArrowException) as exc:
@@ -468,6 +480,7 @@ def _check_manifest(
                 manifest.category == "fpm"
                 and physical.startswith(PHYSICAL_PREFIX)
                 and not physical.endswith(MANIFEST_SUFFIX)
+                and physical not in documents
                 and artifact.role in LARGE_JSON_ROLES
             )
             limit = CandidatePolicy().max_payload_json_bytes if large else None
@@ -969,6 +982,7 @@ def check_publishable(
     chosen_set = set(chosen)
     category_roots: dict[str, str] = {}
     index_rel = "catalog/dataset.json"
+    documents = {index_rel}
     if (root / index_rel).is_file():
         try:
             dataset = DatasetIndex.model_validate_json(bounded_json_bytes(checked_path(root, index_rel)))
@@ -976,10 +990,13 @@ def check_publishable(
             category_roots = {name: ref.root for name, ref in dataset.categories.items()}
             for ref in dataset.categories.values():
                 category_path = storage_path(ref.index.path, category_roots)
+                documents.add(category_path)
                 if category_path not in payload_paths:
                     raise ValueError("category index must be a listed dataset payload file")
                 checked_path(root, category_path)
-                indexes[category_path] = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
+                category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
+                indexes[category_path] = category
+                documents.update(storage_path(entry.manifest.path, category_roots) for entry in category.entries)
             for rel, index in indexes.items():
                 if rel in chosen_set:
                     findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
@@ -999,7 +1016,11 @@ def check_publishable(
         ):
             continue
         try:
-            findings.extend(_check_manifest(root, rel, manifest, policy, infx_ids))
+            findings.extend(
+                _check_manifest(
+                    root, rel, manifest, policy, infx_ids, category_roots=category_roots, documents=documents
+                )
+            )
         except (OSError, ValidationError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
     for rel in chosen:
