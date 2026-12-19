@@ -535,6 +535,15 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
 
 
+def _capacity_root_kwargs(search_space, role, backend):
+    roots = _estimator_root_kwargs(search_space, role, backend)
+    if _uses_worker_hardware(search_space, role) or _frozen_estimator(search_space, role):
+        from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+        roots = {"systems_paths": hardware_capacity_paths(search_space.hardware_sku_for(role), roots["systems_paths"])}
+    return roots
+
+
 def _role_runtime(
     search_space, backend: str, role: str, *, for_capacity: bool = False
 ) -> tuple[int, int, float, int | None]:
@@ -1203,6 +1212,7 @@ def _heterogeneous_disagg_configs(
     # estimator's actual release after resolving external timing.
     if (
         backend_version is None
+        and not any(_capacity_peer(search_space, role) is not None for role in role_hardware)
         and not deferred_peer
         and not _has_external_data_timing(search_space, role_hardware)
         and (
@@ -1232,11 +1242,12 @@ def _heterogeneous_disagg_configs(
         role_hardware["prefill"] == role_hardware["decode"]
         and search_space.hardware_paths_for("prefill") == search_space.hardware_paths_for("decode")
         and _uses_worker_hardware(search_space, "prefill") == _uses_worker_hardware(search_space, "decode")
+        and _frozen_estimator(search_space, "prefill") == _frozen_estimator(search_space, "decode")
     )
 
     @cache
     def resolved_roots(role):
-        return _estimator_root_kwargs(search_space, role, backend)
+        return _capacity_root_kwargs(search_space, role, backend)
 
     def role_roots(role):
         # Data roots resolve exactly as they do without role presets, whatever
@@ -1797,7 +1808,7 @@ def _legal_parallel_configs(
             else {}
         ),
         **_engine_memory_kwargs(search_space, role),
-        **_estimator_root_kwargs(search_space, role, backend),
+        **_capacity_root_kwargs(search_space, role, backend),
         **(
             {
                 "fpm_profile": search_space.fpm_profile,
@@ -1870,7 +1881,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         fixed_capacity_resolver=capacity_resolver,
         role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
         **_engine_memory_kwargs(space, role),
-        **_estimator_root_kwargs(space, role, backend),
+        **_capacity_root_kwargs(space, role, backend),
         **({"candidate_configs": candidates} if candidates else {}),
     )
     if deferred and (getattr(space, f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial"):

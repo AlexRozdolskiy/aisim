@@ -198,6 +198,10 @@ def _role_capacity_tokens(
         from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
 
         hardware = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
+        if state_snapshot_reference(resolved) is not None or is_frozen_forest(resolved):
+            from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+            paths = tuple(hardware_capacity_paths(hardware, paths))
         revision = _hardware_revision(hardware, paths)
         # With multiple roots a new exact table can change the selected
         # hardware even if neither the YAML nor the version policy changed.

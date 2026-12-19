@@ -824,6 +824,16 @@ def resolve_query_version(
     )
 
 
+def hardware_capacity_paths(system_name: str, systems_paths: Iterable[str]) -> list[str]:
+    """Pin memory sizing to ordered hardware lookup, independently of timing tables.
+
+    Callers resolve aliases with the full roots before narrowing to this path.
+    Keep missing-hardware inputs intact so the sizing consumer reports its usual error.
+    """
+    roots = list(systems_paths)
+    return next(([root] for root in roots if os.path.exists(os.path.join(root, f"{system_name}.yaml"))), roots)
+
+
 def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
     for systems_root in systems_paths:
         spec_path = os.path.join(systems_root, f"{system_name}.yaml")

@@ -239,7 +239,9 @@ def materialize_aic_num_gpu_blocks(
                 if resolved.get(name) is not None and not (name == "enable_eplb" and resolved[name] is False):
                     lowered[f"aic_{name}"] = resolved[name]
             if resolved["systems_paths"]:
-                lowered["systems_path"] = resolved["systems_paths"][0]
+                from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+                lowered["systems_path"] = hardware_capacity_paths(resolved["system"], resolved["systems_paths"])[0]
             for name, value in memory_fields.items():
                 if name in lowered and lowered[name] != value:
                     raise ValueError(f"{name} conflicts with canonical timing configuration")
@@ -325,7 +327,11 @@ def materialize_aic_num_gpu_blocks(
         if resolved_roots:
             # Native timing gives systems_paths precedence over systems_path;
             # canonical lowering has already pinned the selected root above.
-            capacity_systems_path = resolved_roots[0]
+            from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+            capacity_systems_path = hardware_capacity_paths(
+                lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM, resolved_roots
+            )[0]
 
     speculative_profile_kwargs = {}
     if lowered.get("aic_fpm_profile") is not None:

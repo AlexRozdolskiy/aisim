@@ -2634,9 +2634,17 @@ fn aic_capacity_kwargs<'py>(
             .collect()
     };
     if !roots.is_empty() {
-        // Python preflight uses the first resolved hardware root. Frozen
-        // timing has no operation-table selection that could override it.
-        kwargs.set_item("systems_path", &roots[0])?;
+        // Frozen timing does not select an operation root. Match ordered
+        // hardware lookup, including when an earlier root lacks this SKU.
+        let root = roots
+            .iter()
+            .find(|root| {
+                std::path::Path::new(root)
+                    .join(format!("{}.yaml", config.system))
+                    .exists()
+            })
+            .unwrap_or(&roots[0]);
+        kwargs.set_item("systems_path", root)?;
     } else {
         kwargs.set_item("systems_path", py.None())?;
     }
@@ -8682,6 +8690,36 @@ mod tests {
             };
             materialize_aic_capacity(&config, &mut role, true, |_, _| unreachable!()).unwrap();
         }
+    }
+
+    #[test]
+    fn capacity_kwargs_follow_ordered_hardware_roots() {
+        pyo3::Python::initialize();
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let mut config = aic_config();
+        config.backend_version = Some("0.32.0".into());
+        config.systems_paths = vec![first.clone(), second.clone()];
+        std::fs::write(second.join("test-system.yaml"), "gpu: {}\n").unwrap();
+        let role = aggregated_role(&ReplayEngineConfig::default());
+        Python::attach(|py| {
+            for expected in [&second, &first] {
+                let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+                assert_eq!(
+                    kwargs
+                        .get_item("systems_path")
+                        .unwrap()
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    expected.to_string_lossy()
+                );
+                std::fs::write(first.join("test-system.yaml"), "gpu: {}\n").unwrap();
+            }
+        });
     }
 
     #[test]

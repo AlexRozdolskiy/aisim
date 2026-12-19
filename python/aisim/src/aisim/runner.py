@@ -899,6 +899,12 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
 
             timing = worker["rank"]["timing_model"]["config"]
             requested = deployment.backend_version or None
+            if requested not in (None, "current", "previous", "next"):
+                # Compilation pinned the pool roots and release. Native AFD
+                # validates those pools; selecting a dataset here could replace
+                # them with an ambient pin while sizing a memory-only peer.
+                shared_versions[role] = requested
+                return worker
             pools = afd_pool_requests(
                 model=timing["model"],
                 backend=deployment.backend,

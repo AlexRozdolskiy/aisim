@@ -1189,32 +1189,34 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
         # for runs that name no roots; only a source the caller or environment names overrides them.
         return None
     ensured = ensure_data(payload, pin)
-    requested = payload.get("backend_version")
-    if (
-        requested in ("current", "previous", "next")
-        and ensured.config.get("backend_version") != requested
-        and _frozen_bound_version(payload) == requested
-    ):
+    bound = _frozen_bound_version(payload)
+    if bound in ("current", "previous", "next"):
         # Select the dataset by release, but let Core validate the exact
         # spelling bound into this artifact. Never mask a policy conflict.
         from aisim_core.data.ensure import DataConflictError
-        from aisim_core.sdk.perf_database import get_version_slots
+        from aisim_core.sdk.perf_database import get_version_slots, resolve_deployment_systems_paths
 
-        roots = payload.get("systems_paths") or payload.get("systems_path")
-        if roots:
-            from aisim_core.sdk.perf_database import resolve_deployment_systems_paths
-
+        selected = ensured.config["backend_version"]
+        # Exported configurations name a literal release. They must still
+        # check the artifact's bound alias on the original worker policy,
+        # before the selected dataset replaces those roots.
+        for roots in (payload.get("systems_paths") or payload.get("systems_path"), ensured.config.get("systems_paths")):
+            if not roots:
+                continue
             roots = resolve_deployment_systems_paths(roots)
             slots = get_version_slots(
-                payload["system"], payload["backend"], roots, snapshot_backed=True, include_next=requested == "next"
+                payload["system"], payload["backend"], roots, snapshot_backed=True, include_next=bound == "next"
             )
-            selected = ensured.config["backend_version"]
-            if slots and requested in slots and slots[requested] != selected:
+            if slots is not None and bound not in slots:
                 raise DataConflictError(
-                    f"frozen backend_version {requested!r} resolves to {slots[requested]!r}, "
+                    f"frozen backend_version {bound!r} has no {bound!r} version on the worker policy"
+                )
+            if slots is not None and slots[bound] != selected:
+                raise DataConflictError(
+                    f"frozen backend_version {bound!r} resolves to {slots[bound]!r}, "
                     f"but the dataset selects {selected!r}"
                 )
-        ensured.config["backend_version"] = requested
+        ensured.config["backend_version"] = bound
     return ensured
 
 

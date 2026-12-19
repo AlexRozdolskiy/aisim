@@ -116,7 +116,7 @@ def sample_capacity_version(sample: dict[str, Any], role: str, version: str, pee
             # Prefer the active snapshot's resolved release. A serialized
             # sample can omit the estimator or carry a stale peer instead.
             authored = peer_timing.get("config")
-            if state_snapshot_reference(authored) != state_snapshot_reference(peer_config):
+            if peer_config is None or state_snapshot_reference(authored) != state_snapshot_reference(peer_config):
                 peer_config = authored
         if peer_config and state_snapshot_reference(peer_config) is not None:
             saved = peer_config.get("backend_version")

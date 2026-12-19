@@ -490,8 +490,16 @@ def _deployment(
         if resolve_role_versions:
             from aisim_core.sdk.perf_database import get_version_slots
 
+            from .sweeper.state_snapshot import is_frozen_forest
+
             versions = {}
-            for role, worker in zip(("prefill", "decode"), workers, strict=True):
+            # Ordinary timing establishes an omitted release before a frozen
+            # identity is constructed or compared with the deployment.
+            ordered = sorted(
+                zip(("prefill", "decode"), workers, strict=True),
+                key=lambda item: item[1] is not None and is_frozen_forest(_worker_dataset_config(engine, item[1])),
+            )
+            for role, worker in ordered:
                 if worker is None or (
                     worker.timing.type != "default"
                     and (not memory_only_roles or not _needs_kv_geometry(engine, worker, role))
@@ -499,9 +507,25 @@ def _deployment(
                     continue
                 system = worker.hardware or engine.hardware
                 if worker.timing.type == "default":
-                    selected = _ready_timing_config(_worker_timing_config(engine, worker, role))
-                    if selected["backend_version"] != UNKNOWN_IDENTITY:
-                        versions[role] = selected["backend_version"]
+                    timing_engine = engine
+                    if is_frozen_forest(_worker_dataset_config(engine, worker)) and len(set(versions.values())) == 1:
+                        timing_engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+                    selected = _ready_timing_config(
+                        _worker_timing_config(timing_engine, worker, role, version_inferred=timing_engine is not engine)
+                    )
+                    version = selected["backend_version"]
+                    if version in {"current", "previous", "next"}:
+                        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                        version = resolve_hardware_version_alias(
+                            version,
+                            system=system,
+                            backend=engine.backend,
+                            roots=selected["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                            role=role,
+                        )
+                    if version not in (None, UNKNOWN_IDENTITY):
+                        versions[role] = version
                     worker = worker.model_copy(
                         update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
                     )
