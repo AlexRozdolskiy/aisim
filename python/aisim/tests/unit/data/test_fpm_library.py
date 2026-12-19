@@ -2890,6 +2890,51 @@ def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monk
     assert "byte limit" in findings[0].message
 
 
+@pytest.mark.parametrize("filename", ["snapshot.json", "SNAPSHOT.JSON"])
+@pytest.mark.parametrize("mode", ["promotion", "owner"])
+def test_named_snapshot_keeps_document_limit(root, json_limit_profile, monkeypatch, filename, mode):
+    from aisim_core.data import promote
+    from aisim_core.data.redaction import check_publishable
+    from tests.unit.data.test_mirror_promotion import _public, _request, _reviewers
+
+    path = f"data/fpm/other/{filename}"
+    _declare_other_json(root, json_limit_profile, path, content={"note": "launch"})
+    if mode == "promotion":
+        _public(root, "data/fpm/other")
+        request = _request(root, ["data/fpm/other"], source_repo=REPO)
+        monkeypatch.setattr(promote, "read_snapshot", lambda *args: pytest.fail("reopened oversized snapshot"))
+        plan = promote.plan_promotion(root, request, _reviewers())
+        assert any(f.code == "source-json-too-large" and f.path == path for f in plan.findings)
+        return
+    owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
+    assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+    assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong-id", "wrong-purpose"])
+def test_standalone_large_provenance_requires_valid_owner(root, json_limit_profile, case):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    path = "data/fpm/launch.json"
+    (root / path).write_bytes(b"{}".ljust(CandidatePolicy().max_json_bytes + 1))
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [_artifact(root, path, "fpm-provenance", "json", "unversioned")]
+    if case == "wrong-id":
+        owner["configuration_id"] = "cfg-" + "0" * 64
+    elif case == "wrong-purpose":
+        owner["purpose"] = "evaluation-record"
+        owner["configuration_id"] = configuration_id(
+            "fpm", owner["purpose"], Identity.model_validate(owner["identity"])
+        )
+    rel = "data/fpm/manifest.json"
+    (root / rel).write_text(json.dumps(owner))
+    findings = check_publishable(root, [rel])
+    assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
+
+
 @pytest.mark.parametrize("extra", [0, 1])
 def test_custom_snapshot_keeps_document_limit_during_promotion(root, json_limit_profile, extra):
     from aisim_core.data.catalog import build_catalog

@@ -35,6 +35,12 @@ def test_creator_allowlist_fails_closed():
     assert codes(check_creator(CandidatePolicy(), "alice")) == {"creator-not-allowed"}
 
 
+def test_candidate_policy_preserves_positional_root_restriction():
+    policy = CandidatePolicy(frozenset(), 100, 1_000_000, 100_000, 1000, ("data/",))
+    assert "path-root" in codes(check_listing(policy, [CandidateFile("catalog/a.json", 1)]))
+    assert policy.max_payload_json_bytes == CandidatePolicy().max_payload_json_bytes
+
+
 def test_listing_accepts_valid():
     assert check_listing(POLICY, [GOOD, PQ]) == []
 

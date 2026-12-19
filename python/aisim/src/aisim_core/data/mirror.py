@@ -75,11 +75,12 @@ from aisim_core.data.hygiene import (
     check_content,
     check_listing,
     checked_path,
+    is_snapshot_path,
 )
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "16"
+VALIDATOR_VERSION = "17"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -402,7 +403,7 @@ def snapshot_documents(root: Path, paths: Iterable[str]) -> set[str]:
     for rel in paths:
         if not rel.startswith("data/") or Path(rel).suffix.lower() != ".json":
             continue
-        if Path(rel).name.lower() == "snapshot.json":
+        if is_snapshot_path(rel):
             found.add(rel)  # a malformed document at the conventional path must fail validation too
             continue
         try:
@@ -559,6 +560,7 @@ def validate_tree(
         if file.path.startswith(PHYSICAL_PREFIX)
         and file.path.lower().endswith(".json")
         and not file.path.endswith(MANIFEST_SUFFIX)
+        and not is_snapshot_path(file.path)
         and file.size <= limits.max_payload_json_bytes
     )
     blocking = [file for file in oversized if file.path not in pending]

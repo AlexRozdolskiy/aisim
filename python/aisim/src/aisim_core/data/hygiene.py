@@ -59,12 +59,12 @@ class CandidatePolicy:
     max_total_bytes: int = 512 * 1024 * 1024
     max_file_bytes: int = 256 * 1024 * 1024
     max_json_bytes: int = 4 * 1024 * 1024
-    # A declared FPM sidecar or provenance artifact holds measured samples, so it gets a wider limit.
-    # The tree validator applies it only after a verified manifest names the file, and still parses it whole.
-    max_payload_json_bytes: int = 128 * 1024 * 1024
     allowed_roots: tuple[str, ...] = ("data/", "catalog/")
     allowed_suffixes: frozenset[str] = frozenset({".parquet", ".json"})
     max_path_length: int = 240
+    # A declared FPM sidecar or provenance artifact holds measured samples, so it gets a wider limit.
+    # The tree validator applies it only after a verified manifest names the file, and still parses it whole.
+    max_payload_json_bytes: int = 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -173,6 +173,11 @@ def check_listing(policy: CandidatePolicy, files: Iterable[CandidateFile]) -> li
         if f.is_lfs:
             out.append(Finding("lfs-pointer", "LFS pointers are not allowed; upload the content", f.path))
     return out
+
+
+def is_snapshot_path(path: str) -> bool:
+    """Snapshot discovery recognizes this filename even without a schema marker."""
+    return posixpath.basename(path).lower() == "snapshot.json"
 
 
 def oversized_snapshot(value: object, size: int, limit: int) -> bool:

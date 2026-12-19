@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify, configuration_id
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, catalog_files, read_catalog_coverage
 from aisim_core.data.e2e import (
     OBSERVATIONS_SCHEMA,
@@ -61,6 +61,7 @@ from aisim_core.data.hygiene import (
     _unique_json_keys,
     bounded_json_bytes,
     checked_path,
+    is_snapshot_path,
     json_sidecar_value,
     oversized_snapshot,
     yaml_sidecar_value,
@@ -406,6 +407,12 @@ def _check_manifest(
             a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts
         ):
             primary = next(a for a in manifest.artifacts if a.role == ROLE_LIBRARY)
+    # A standalone provenance-only owner may not have passed the index or library checks.
+    valid_fpm_owner = (
+        manifest.category == "fpm"
+        and manifest.purpose == "execution-profile"
+        and manifest.configuration_id == configuration_id(manifest.category, manifest.purpose, manifest.identity)
+    )
     for artifact in manifest.artifacts:
         suffixes = {"parquet": ".parquet", "json": ".json", "yaml": ".yaml", "gzip": ".gz"}
         if artifact.format not in suffixes or Path(artifact.path).suffix.lower() != suffixes[artifact.format]:
@@ -477,9 +484,10 @@ def _check_manifest(
             # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
             physical = path.relative_to(root).as_posix()
             large = (
-                manifest.category == "fpm"
+                valid_fpm_owner
                 and physical.startswith(PHYSICAL_PREFIX)
                 and not physical.endswith(MANIFEST_SUFFIX)
+                and not is_snapshot_path(physical)
                 and physical not in documents
                 and artifact.role in LARGE_JSON_ROLES
             )
