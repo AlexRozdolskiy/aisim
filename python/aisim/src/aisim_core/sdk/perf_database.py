@@ -2026,6 +2026,13 @@ def get_database(
         # Publication and withdrawal both change the underlying tables,
         # independently of eligibility for directory-less next.
         has_exact = bool(paths) and not is_incomplete
+        # Adding a family to an already measured release changes its operation
+        # tables and probe lanes even when the hardware YAML stays identical.
+        try:
+            data_revision = tuple(_file_revision(p) for p in sorted(paths)) if has_exact else ()
+        except FileNotFoundError:
+            # A publication was withdrawn during discovery.
+            continue
         with _DATABASE_CACHE_LOCK:
             backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
             cached = backend_cache.get(version)
@@ -2033,6 +2040,7 @@ def get_database(
                 getattr(cached, "system_spec", system_spec) != system_spec
                 or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
                 or getattr(cached, "_missing_exact_data", False) != (not has_exact)
+                or getattr(cached, "_data_revision", data_revision) != data_revision
             ):
                 _retire_database_views(backend_cache.pop(version))
 
@@ -2057,7 +2065,7 @@ def get_database(
                     database.dirless_next_load = False
                     # A withdrawn release can be republished at the same paths.
                     # Preserve independent tables for holders of the old view.
-                    database._data_revision = tuple(_file_revision(p) for p in sorted(paths))
+                    database._data_revision = data_revision
                     with _DATABASE_CACHE_LOCK:
                         databases_cache[cache_key][backend][version] = database
                     return database

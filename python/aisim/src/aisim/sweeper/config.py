@@ -980,10 +980,12 @@ class SearchSpace(BaseModel):
 
     def hardware_paths_for(self, role: str) -> list[str] | None:
         """Use the restored hardware for sizing without changing the caller's release policy."""
-        if role in self._external_snapshot_references:
+        # AFD can replace a validated companion without rebuilding its search space.
+        model = getattr(self, f"{role}_timing_model") or {}
+        timing = model.get("config")
+        if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
             from .state_snapshot import packed_systems_root
 
-            timing = getattr(self, f"{role}_timing_model")["config"]
             packed = packed_systems_root(timing.get("estimator_config"))
             if packed is not None:
                 return [packed]

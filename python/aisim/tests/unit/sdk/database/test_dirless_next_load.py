@@ -1148,3 +1148,48 @@ def test_withdrawn_previous_data_retires_exact_lookup_state(systems_root, config
     assert GEMM.supported_quant_modes(first) == {GEMMQuantMode.bfloat16}
     assert first.supported_quant_mode["gemm"] == ["bfloat16"]
     assert not GEMM.supported_quant_modes(missing)
+
+
+def test_operation_cache_ignores_retired_lease_after_reacquisition(systems_root):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+    from threading import Barrier
+
+    from aisim_core.sdk.operations import base
+    from aisim_core.sdk.operations.gemm import GEMM
+
+    database = pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root)
+    views = [copy(database) for _ in range(4)]
+    ready = Barrier(len(views))
+
+    def acquire(view):
+        ready.wait(timeout=5)
+        return GEMM._cache_key(view), view._operation_cache_lease
+
+    with ThreadPoolExecutor(max_workers=len(views)) as pool:
+        leases = list(pool.map(acquire, views))
+    key, owner = leases[0]
+    assert all(lease is owner for _, lease in leases)
+    GEMM.supported_quant_modes(views[0])
+    table = GEMM._data_cache[key]
+    # A finalizer queued for an earlier owner must leave the new lease intact.
+    base._release_operation_cache_key(key)
+    assert GEMM._data_cache[key] is table
+
+
+def test_exact_release_refreshes_after_family_publication(systems_root):
+    from aisim_core.sdk.operations.gemm import GEMM
+
+    def lookup():
+        return pdb.get_database_view(_ALPHA, "vllm", "current", systems_paths=systems_root)
+
+    old = lookup()
+    old_key = GEMM._cache_key(old)
+    assert lookup() is old
+    _write_gemm(Path(systems_root), _ALPHA, "1.0.0", family="attention")
+    updated = lookup()
+    assert updated is not old
+    assert lookup() is updated
+    assert updated._data_revision != old._data_revision
+    assert GEMM._cache_key(updated) != old_key
+    assert GEMM._cache_key(old) == old_key

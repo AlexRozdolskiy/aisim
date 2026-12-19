@@ -184,6 +184,15 @@ def _engine_args_payload(
         elif (paths := sample_systems_paths(sample, role)) is not None:
             from .forward_pass_estimator import resolve_systems_paths
 
+            if timing.get("type") in ("fixed", "polynomial"):
+                # The default hardware ships with AISim. A memory-only role
+                # must not stage operation data just to resolve this token.
+                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+                paths = [
+                    str(PACKAGED_SYSTEMS_DIR) if isinstance(path, str) and path.strip().lower() == "default" else path
+                    for path in paths
+                ]
             payload["systems_path"] = list(resolve_systems_paths(paths))
         if external_aic:
             config = timing.get("config")

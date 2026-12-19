@@ -1667,7 +1667,21 @@ def _worker_timing_config(
     timing_config = with_fpm_parquet_path(timing_config)
     if dataset_pinned:
         # Selection sees the user's library path, which staging keeps instead of supplying its own.
-        ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
+        from aisim_core.data.ensure import DataConflictError
+
+        request = with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False))
+        try:
+            ensured = _ensure_dataset(request, None)
+        except DataConflictError as exc:
+            # AFD validates a literal deployment against the frozen companion
+            # before restoring its alias. Keep the role in that validation error.
+            if not restore_forest_alias and engine.backend_version not in (None, "current", "previous", "next"):
+                from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+                bound = _frozen_bound_version(request)
+                if bound in ("current", "previous", "next"):
+                    raise ValueError(f"{role} snapshot records {bound!r}. {exc}") from exc
+            raise
         if ensured is not None:
             timing_config = omit_inactive_moe_controls(ensured.config)
     if (

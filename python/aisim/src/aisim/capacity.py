@@ -300,6 +300,15 @@ def materialize_aic_num_gpu_blocks(
             or ([capacity_systems_path] if isinstance(capacity_systems_path, str) else capacity_systems_path),
             role=lowered.get("worker_type", "aggregated"),
         )
+        # A restored alias is a timing identity, not a replacement for
+        # the concrete deployment version passed to this materializer.
+        deployment = raw.get("aic_backend_version") or raw.get("backend_version")
+        if deployment and deployment not in ("current", "previous", "next", UNKNOWN_IDENTITY):
+            if deployment != capacity_version:
+                raise ValueError(
+                    f"frozen backend version resolves to {capacity_version!r}, conflicts with deployment {deployment!r}"
+                )
+            capacity_version = deployment
     if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
         from aisim_core.sdk.perf_database import get_version_slots
 

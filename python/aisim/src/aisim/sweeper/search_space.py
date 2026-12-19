@@ -536,7 +536,10 @@ def _estimator_root_kwargs(search_space, role, backend):
 
 
 def _capacity_root_kwargs(search_space, role, backend):
-    roots = _estimator_root_kwargs(search_space, role, backend)
+    return _capacity_hardware_roots(search_space, role, _estimator_root_kwargs(search_space, role, backend))
+
+
+def _capacity_hardware_roots(search_space, role, roots):
     if _uses_worker_hardware(search_space, role) or _frozen_estimator(search_space, role):
         from aisim_core.sdk.perf_database import hardware_capacity_paths
 
@@ -638,7 +641,8 @@ def _frozen_estimator(space, role):
     return is_frozen_forest(space.role_estimator_controls.get(role, {})) or (
         timing.get("type") == "external"
         and timing.get("provider") == "aic"
-        and is_frozen_forest(timing.get("config", {}))
+        and isinstance(timing.get("config"), dict)
+        and is_frozen_forest(timing["config"])
     )
 
 
@@ -1242,20 +1246,22 @@ def _heterogeneous_disagg_configs(
         role_hardware["prefill"] == role_hardware["decode"]
         and search_space.hardware_paths_for("prefill") == search_space.hardware_paths_for("decode")
         and _uses_worker_hardware(search_space, "prefill") == _uses_worker_hardware(search_space, "decode")
-        and _frozen_estimator(search_space, "prefill") == _frozen_estimator(search_space, "decode")
     )
 
     @cache
     def resolved_roots(role):
-        return _capacity_root_kwargs(search_space, role, backend)
+        return _estimator_root_kwargs(search_space, role, backend)
 
+    @cache
     def role_roots(role):
         # Data roots resolve exactly as they do without role presets, whatever
         # the capacity or timing source: once, from the prefill role, when both
         # roles share hardware and roots (the single-call search), and per role
         # otherwise. Do not defer, skip or re-derive this per role: a selected
         # dataset, a saved source and the release default must keep one precedence.
-        return resolved_roots("prefill" if shared_roots else role)
+        roots = resolved_roots("prefill" if shared_roots else role)
+        # Only the worker's capacity lookup narrows those shared roots.
+        return _capacity_hardware_roots(search_space, role, roots)
 
     @cache
     def role_allocation_domains(role):

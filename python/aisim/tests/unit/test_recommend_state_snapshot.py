@@ -12299,3 +12299,107 @@ def test_review_afd_compiled_roots_survive_peer_sizing(tmp_path, synthetic_alias
     assert selected == [str(timing)]
     assert replayed.metrics["completed_requests"] == control.metrics["completed_requests"] == 8
     assert replayed.metrics["mean_tpot_ms"] == control.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_saved_snapshot_companion_default_is_hardware_only(
+    tmp_path, synthetic_alias_data, monkeypatch, timing, explicit
+):
+    from aisim.sweeper import build_backend_deployment
+    from aisim.sweeper.search import Sweeper
+
+    config = _external_companion_config(tmp_path, [synthetic_alias_data], "0.32.0")
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(config)
+    [candidate] = result.selected_candidates
+    sample = json.loads(json.dumps(candidate.config))
+    sample.pop("forward_pass_estimators")
+    if timing == "polynomial":
+        sample["decode_timing_model"] = {"type": timing}
+    if explicit:
+        sample["decode_num_gpu_blocks"] = 123
+    sample["decode_systems_paths"] = ["default"]
+    _switch_to_empty_cache(tmp_path, monkeypatch)
+    deployment = build_backend_deployment(sample, backend_version="0.32.0")
+    expected = 123 if explicit else candidate.config["decode_kv_capacity_tokens"] // _BLOCK
+    assert deployment.decode_engine_args["num_gpu_blocks"] == expected
+    if not explicit:
+        # The explicit default must not replace a higher-priority custom root.
+        root = tmp_path / "larger"
+        root.mkdir()
+        source = yaml.safe_load((synthetic_alias_data / f"{_SYSTEM}.yaml").read_text())
+        source["gpu"]["mem_capacity"] += 1024**3
+        (root / f"{_SYSTEM}.yaml").write_text(yaml.safe_dump(source))
+        sample["decode_systems_paths"] = [str(root), "default"]
+        custom = build_backend_deployment(sample, backend_version="0.32.0")
+        assert custom.decode_engine_args["num_gpu_blocks"] > expected
+
+
+def test_live_afd_timing_replaces_packed_external_snapshot(tmp_path, synthetic_alias_data):
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim.sweeper.state_snapshot import packed_systems_root
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    raw, _, timing = _synthetic_afd_request(tmp_path, synthetic_alias_data, snapshot_version="0.5.23")
+    engine = raw["engine"]
+    model = _calibrate(
+        _native(
+            "prefill",
+            model=engine["model"],
+            backend="sglang",
+            backend_version="0.5.23",
+            systems_paths=[str(timing)],
+            kv_block_size=1,
+        ),
+        "prefill",
+    )
+    path = _moved(model, tmp_path, "packed-prefill", include_perf_db=True)
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    engine["systems_paths"] = [str(timing)]
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    space = config.search_space
+    fields = space.model_dump()
+    fields["role_estimator_controls"].pop("prefill")
+    external = _snapshot_config(path)
+    fields["prefill_timing_model"] = {"type": "external", "provider": "aic", "config": external}
+    config.search_space = space = type(space).model_validate(fields)
+    packed = packed_systems_root(external["estimator_config"])
+    assert packed is not None
+    assert space.hardware_paths_for("prefill") == [packed]
+    space.prefill_timing_model = None
+    assert enumerate_branches(config)
+    assert space.hardware_paths_for("prefill") == [str(timing)]
+
+
+@pytest.mark.parametrize("version", ["0.26.0", "0.32.0"])
+def test_frozen_scalar_capacity_checks_concrete_deployment(tmp_path, synthetic_gemma_alias_data, version):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, "fixed")
+    timing = _external_op_config(
+        [str(hardware)], model=raw["engine"]["model"], worker_type="decode", **_frozen_role_controls(tmp_path, "decode")
+    )
+    path = tmp_path / "decode.json"
+    artifact = json.loads(path.read_text())
+    artifact["metadata"]["identity"] = RustForwardPassPerfModel.learned_identity(timing)
+    path.write_text(json.dumps(artifact))
+    payload = dict(
+        worker_type="decode",
+        aic_backend="vllm",
+        aic_model_path=raw["engine"]["model"],
+        aic_system=_SYSTEM,
+        aic_backend_version=version,
+        timing_model={"type": "external", "provider": "aic", "config": timing},
+        gpu_memory_utilization=0.03002,
+        max_num_batched_tokens=8192,
+        max_num_seqs=256,
+        block_size=16,
+    )
+    if version == "0.32.0":
+        with pytest.raises(ValueError, match="conflicts with deployment"):
+            materialize_aic_num_gpu_blocks(payload)
+    else:
+        sized = materialize_aic_num_gpu_blocks(payload)
+        assert sized["num_gpu_blocks"] == 269
+        assert sized["timing_model"]["config"]["backend_version"] == "current"
