@@ -72,6 +72,7 @@ A file under `data/fpm/` may reach 128 MiB (`max_payload_json_bytes`) when a ver
 A shared file keeps the 4 MiB limit if any owner fails these requirements or an index lists it as a support file.
 All owners must agree on the file size and SHA-256 digest, including owners discovered by the filename `manifest.json` outside the catalog.
 The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
+Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
 ## Integrity and observation versions

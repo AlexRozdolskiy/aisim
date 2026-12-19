@@ -980,6 +980,8 @@ def check_publishable(
             dataset = _read_document(checked_path(root, index_rel), DatasetIndex)
             indexes = {index_rel: dataset}
             category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+            # Callers may select a stored logical key or the physical file it resolves to.
+            chosen_set.update(storage_path(rel, category_roots) for rel in chosen)
             for ref in dataset.categories.values():
                 category_path = storage_path(ref.index.path, category_roots)
                 documents.add(category_path)
@@ -992,6 +994,8 @@ def check_publishable(
                 for entry in category.entries:
                     path = storage_path(entry.manifest.path, category_roots)
                     documents.add(path)
+                    if path in indexed:
+                        raise ValueError(f"duplicate resolved manifest path: {path}")
                     indexed[path] = (category.category, entry)
             for rel, index in indexes.items():
                 if rel in chosen_set:
@@ -1025,7 +1029,7 @@ def check_publishable(
 
     # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
     supplied = set(loaded) | {storage_path(rel, category_roots) for rel in loaded}
-    discover = {rel for rel in chosen if rel.endswith(MANIFEST_SUFFIX)}
+    discover = {storage_path(rel, category_roots) for rel in chosen if rel.endswith(MANIFEST_SUFFIX)}
     if oversized:
         discover.update(indexed.keys() & chosen_set)
     for rel in sorted(discover - supplied):
@@ -1041,7 +1045,9 @@ def check_publishable(
             owner_paths = {storage_path(a.path, category_roots) for a in owner.artifacts}
             if owner_selected(rel) or owner_paths & chosen_set:
                 selected.update(owner_paths & oversized)
-    if selected - documents - supplied:
+    # Reserved documents always retain the smaller limit. Only potential payloads need owner verification.
+    needs_owners = bool(selected - documents - supplied)
+    if needs_owners:
         for rel in sorted(indexed.keys() - supplied - discover):
             try:
                 owner = discover_owner(rel)
@@ -1054,6 +1060,12 @@ def check_publishable(
     invalid = set()
     for rel, manifest in loaded.items():
         try:
+            if needs_owners and manifests and rel in manifests:
+                # A preloaded model cannot establish the size or uniqueness of its source JSON.
+                source = discover_owner(storage_path(rel, category_roots))
+                if source != manifest:
+                    raise ValueError("preloaded manifest differs from its source")
+                loaded[rel] = source
             for artifact in manifest.artifacts:
                 checked_path(root, artifact.path)
             if manifest.category == "e2e":
@@ -1062,14 +1074,14 @@ def check_publishable(
                     _is_infx(observation.source_kind) for observation in configuration.observations
                 ):
                     infx_ids.add(manifest.configuration_id)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
             invalid.add(rel)
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (
         _large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized)
-        if selected and valid_indexes
+        if needs_owners and valid_indexes and not invalid
         else set()
     )
     for rel, manifest in sorted(loaded.items()):

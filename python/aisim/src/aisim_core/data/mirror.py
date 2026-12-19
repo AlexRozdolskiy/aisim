@@ -64,9 +64,9 @@ from aisim_core.data import (
     DatasetIndex,
     Entry,
     Manifest,
+    _check_manifest,
     _check_manifest_fields,
     _verify,
-    check_manifest,
     configuration_id,
 )
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, _write, build_catalog, catalog_files, known_system_specs
@@ -90,7 +90,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "20"
+VALIDATOR_VERSION = "21"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -254,16 +254,16 @@ def _read_json(root: Path, rel: str, model, report: TreeReport):
 
 
 def _check_manifest_any(root: Path, rel: str, category: str):
-    """Category-specific loader: the same code the evaluators use."""
+    """Bound and parse the indexed document regardless of suffix before category-specific checks."""
+    manifest = _read_document(root / rel, Manifest)
     if category == "e2e":
         return load_e2e(root, rel).manifest
     if category in ("op-latency", "fpm"):
-        return check_manifest(root, rel)
+        return _check_manifest(root, manifest)
     if category == "host-cost":
         from aisim_core.data.host_cost import check_entry
 
         return check_entry(root, rel)
-    manifest = Manifest.model_validate_json((root / rel).read_bytes())
     if manifest.configuration_id != configuration_id(manifest.category, manifest.purpose, manifest.identity):
         raise ValueError("configuration identity hash mismatch")
     for artifact in manifest.artifacts:
@@ -339,9 +339,13 @@ def _large_json_payloads(
             if not rel.endswith(MANIFEST_SUFFIX) or rel in owners:
                 continue
             try:
-                owner = _read_document(checked_path(root, rel), Manifest)
+                value = json_sidecar_value(bounded_json_bytes(checked_path(root, rel)))
+                # Legacy measurement and configuration files can also be named manifest.json.
+                if not isinstance(value, dict) or value.get("schema_version") != "aisim-artifact-manifest/v1":
+                    continue
+                owner = Manifest.model_validate(value)
             except (OSError, ValueError, RecursionError):
-                continue  # Legacy measurement and configuration files can also be named manifest.json.
+                return set()  # An unreadable owner could restrict any shared payload.
             classify(owner, can_grant=False)
     return payloads - restricted
 
@@ -408,7 +412,7 @@ def _check_indexes(
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
-                if path in oversized:  # the manifest loaders read the whole file
+                if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
                 _verify(root, entry.manifest)
                 manifest = _check_manifest_any(root, path, category)
@@ -416,7 +420,7 @@ def _check_indexes(
                 for artifact in manifest.artifacts:
                     if storage_path(artifact.path, category_roots) not in eligible:
                         raise ValueError(f"artifact {artifact.path} must be a listed dataset payload file")
-            except (ValueError, LoaderError, ValidationError, OSError) as exc:
+            except (ValueError, LoaderError, ValidationError, OSError, RecursionError) as exc:
                 report.add("manifest-invalid", str(exc).splitlines()[0], path)
                 continue
             manifests[path] = manifest
@@ -676,7 +680,7 @@ def validate_tree(
     _check_eval(root, report, declared)
     _check_snapshots(root, report, declared, manifests, eligible)
     _check_schema_snapshots(root, report, declared)
-    if not any(f.code == "index-integrity" for f in report.errors):
+    if not any(f.code in {"index-integrity", "manifest-invalid"} for f in report.errors):
         _check_catalog_drift(root, report, declared)
 
     evidence_findings, _ = check_evidence(root, [f.path for f in evidence if not f.is_symlink], manifests=manifests)

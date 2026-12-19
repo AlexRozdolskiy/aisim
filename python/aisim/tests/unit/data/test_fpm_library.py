@@ -2819,8 +2819,14 @@ def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, 
 
     # Standalone selection must scan the verified physical file even when a clean logical shadow exists.
     (root / support["path"]).write_text("{}")
-    findings = check_publishable(root, [support_path])
-    assert [(f.code, f.path) for f in findings] == (expected["support"] if sensitive == "support" else [])
+    for kind, selected in (
+        ("support", support_path),
+        ("support", support["path"]),
+        ("index", index_path),
+        ("index", index["path"]),
+    ):
+        findings = check_publishable(root, [selected])
+        assert [(f.code, f.path) for f in findings] == (expected[kind] if sensitive == kind else [])
 
 
 def _declare_other_json(root, profile, relative, *, content=None, logical=False):
@@ -3081,6 +3087,108 @@ def test_publication_scans_supplied_legacy_owner(root, json_limit_profile, large
     (root / physical).write_text(json.dumps(owner))
     findings = check_publishable(root, [physical], manifests={logical: check_manifest(root, logical)})
     assert {f.code for f in findings} == ({"local-path", "secret"} if sensitive else set())
+
+
+def _owner_bytes(owner, case):
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    text = json.dumps(owner)
+    if case == "ambiguous":
+        text = '{"provenance":{"password":"fixture"},' + text[1:]
+    if case == "oversized":
+        text = text.ljust(CandidatePolicy().max_json_bytes + 1)
+    return text.encode()
+
+
+@pytest.mark.parametrize("case", ["valid", "ambiguous", "oversized"])
+def test_indexed_owner_suffix(root, json_limit_profile, case):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+
+    _declare_other_json(root, json_limit_profile, "data/fpm/shared/launch.json", content={})
+    rel = "data/fpm/owner.gz"
+    (root / MANIFEST).rename(root / rel)
+    (root / rel).write_bytes(_owner_bytes(json.loads((root / rel).read_text()), case))
+    _entry_catalog(root, rel)
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        if case == "valid":
+            assert report.ok, report.errors
+        else:
+            assert "manifest-invalid" in _codes(report, rel), report.errors
+
+
+@pytest.mark.parametrize("case", ["valid", "ambiguous", "oversized", "changed"])
+def test_standalone_owner_source(root, json_limit_profile, case):
+    from aisim_core.data import check_manifest
+    from aisim_core.data.redaction import check_publishable
+
+    _declare_other_json(root, json_limit_profile, "data/fpm/shared/launch.json", content={})
+    owner = json.loads((root / MANIFEST).read_text())
+    rel = "data/fpm/manifest.json"
+    (root / rel).write_bytes(_owner_bytes(owner, case))
+    supplied = check_manifest(root, rel)
+    if case == "changed":
+        (root / rel).write_text(json.dumps({**owner, "provenance": {"password": "fixture"}}))
+    findings = check_publishable(root, [rel], manifests={rel: supplied})
+    assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_legacy_artifact_selection(root, json_limit_profile, large, sensitive):
+    from aisim_core.data import check_manifest
+    from aisim_core.data.redaction import check_publishable
+
+    physical, logical = "data/fpm/shared/launch.json", "data/shared/launch.json"
+    content = {"password": "fixture"} if sensitive else {"note": "public"}
+    _declare_other_json(root, json_limit_profile, physical, content=content, logical=True)
+    if not large:
+        data = json.dumps(content).encode()
+        (root / physical).write_bytes(data)
+        owner = json.loads((root / MANIFEST).read_text())
+        owner["artifacts"][-1].update(bytes=len(data), sha256=_sha(data))
+        (root / MANIFEST).write_text(json.dumps(owner))
+        _entry_catalog(root)
+    (root / logical).parent.mkdir()
+    (root / logical).write_text("{}")
+    supplied = check_manifest(root, MANIFEST)
+    for selected in (logical, physical):
+        findings = check_publishable(root, [selected], manifests={MANIFEST: supplied})
+        assert [(f.code, f.path) for f in findings] == ([("secret", logical)] if sensitive else [])
+
+
+@pytest.mark.parametrize("stale_first", [False, True])
+def test_duplicate_resolved_owner(root, json_limit_profile, stale_first):
+    from aisim_core.data.redaction import check_publishable
+
+    _declare_other_json(root, json_limit_profile, "data/fpm/shared/launch.json", content={})
+    rel = "catalog/fpm/index.json"
+    category = json.loads((root / rel).read_text())
+    stale = copy.deepcopy(category["entries"][0])
+    stale["manifest"].update(path=MANIFEST.replace("data/fpm/", "data/", 1), sha256="0" * 64)
+    category["entries"].insert(0 if stale_first else 1, stale)
+    (root / rel).write_text(json.dumps(category))
+    dataset = root / "catalog/dataset.json"
+    doc = json.loads(dataset.read_text())
+    doc["categories"]["fpm"]["index"] = _artifact(root, rel, "index", "json", "x")
+    dataset.write_text(json.dumps(doc))
+    assert any(f.code == "document-invalid" for f in check_publishable(root, [MANIFEST]))
+
+
+@pytest.mark.parametrize("case", ["valid", "oversized", "ambiguous", "legacy"])
+def test_unselected_owner_classification(root, json_limit_profile, case):
+    from aisim_core.data.redaction import check_publishable
+
+    _declare_other_json(root, json_limit_profile, "data/fpm/shared/launch.json", content={})
+    owner = json.loads((root / MANIFEST).read_text())
+    shared = dict(owner["artifacts"][-1], role="measurement-provenance")
+    child = root / "data/fpm/child/manifest.json"
+    child.parent.mkdir()
+    child.write_bytes(_owner_bytes({} if case == "legacy" else {**owner, "artifacts": [shared]}, case))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(owner)})
+    assert [(f.code, f.path) for f in findings] == ([] if case == "legacy" else [("document-invalid", MANIFEST)])
 
 
 @pytest.mark.parametrize("index", ["category", "dataset"])
@@ -3431,6 +3539,7 @@ def _publication_findings(root, *, roles):
     document = json.loads((root / MANIFEST).read_text())
     document["artifacts"] = [a for a in document["artifacts"] if a["role"] in roles]
     (root / MANIFEST).write_text(json.dumps(document))
+    _entry_catalog(root)
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
     return [(f.code, f.path) for f in findings], findings
 
