@@ -988,8 +988,9 @@ def check_publishable(
                 documents.add(category_path)
                 if category_path not in payload_paths:
                     raise ValueError("category index must be a listed dataset payload file")
-                checked_path(root, category_path)
-                category = _read_document(_verify(root, ref.index), CategoryIndex)
+                data = bounded_json_bytes(checked_path(root, category_path))
+                _verify(root, ref.index, data=data)
+                category = _parse_document(data, CategoryIndex)
                 if category.category != category_name:
                     raise ValueError("category index identity mismatch")
                 indexes[category_path] = category
@@ -1010,6 +1011,9 @@ def check_publishable(
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
             valid_indexes = False  # An invalid index cannot authorize the wider limit.
 
+    needs_owners = False
+    verified_owners: set[str] = set()
+
     def discover_owner(rel: str) -> Manifest:
         data = bounded_json_bytes(checked_path(root, rel))
         owner = _parse_document(data, Manifest)
@@ -1018,13 +1022,14 @@ def check_publishable(
         if (
             rel in indexed
             and oversized
-            and any(storage_path(a.path, category_roots) in oversized for a in owner.artifacts)
+            and (needs_owners or any(storage_path(a.path, category_roots) in oversized for a in owner.artifacts))
         ):
             category_name, entry = indexed[rel]
             if rel not in payload_paths:
                 raise ValueError("manifest must be a listed dataset payload file")
             _verify(root, entry.manifest, data=data)
             _check_index_identity(category_name, entry, owner)
+            verified_owners.add(rel)
         return owner
 
     def owner_selected(rel: str) -> bool:
@@ -1064,7 +1069,10 @@ def check_publishable(
     invalid = set()
     for rel, manifest in loaded.items():
         try:
-            if (needs_owners or owner_selected(rel)) and manifests and rel in manifests:
+            source_rel = storage_path(rel, category_roots)
+            if (needs_owners and source_rel in indexed and source_rel not in verified_owners) or (
+                (needs_owners or owner_selected(rel)) and manifests and rel in manifests
+            ):
                 # A preloaded model cannot establish the size or uniqueness of its source JSON.
                 source = discover_owner(storage_path(rel, category_roots))
                 if source != manifest:

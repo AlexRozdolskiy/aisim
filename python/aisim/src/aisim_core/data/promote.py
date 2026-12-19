@@ -52,6 +52,7 @@ from aisim_core.data import Artifact, CategoryIndex, CategoryReference, DatasetI
 from aisim_core.data.catalog import CATALOG_DIR, build_catalog
 from aisim_core.data.e2e import read_snapshot
 from aisim_core.data.eval import load_record, record_paths
+from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.hygiene import Finding, bounded_json_bytes, json_sidecar_value
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
@@ -466,6 +467,25 @@ def _dump(model: BaseModel) -> str:
     return json.dumps(model.model_dump(mode="json", by_alias=True), indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
+def _merge_support(artifacts: Iterable[Artifact], category_roots: Mapping[str, str]) -> list[Artifact]:
+    pinned: dict[str, Artifact] = {}
+    for artifact in artifacts:
+        path = storage_path(artifact.path, category_roots)
+        normalized = artifact.model_copy(update={"path": path})
+        if pinned.setdefault(path, normalized) != normalized:
+            raise PromotionError(f"conflicting support declarations for {path}")
+    return [pinned[k] for k in sorted(pinned)]
+
+
+def _category_index_path(category: str, categories: Mapping[str, CategoryReference]) -> str:
+    roots = {name: ref.root for name, ref in categories.items()}
+    if category in categories:
+        return storage_path(categories[category].index.path, roots)
+    reserved = {storage_path(ref.index.path, roots) for ref in categories.values()}
+    rel = f"{CATALOG_DIR}/{category}.json"
+    return f"{CATALOG_DIR}/{category}-index.json" if rel in reserved else rel
+
+
 def register_manifests(
     target: Path,
     manifest_paths: list[str],
@@ -487,22 +507,19 @@ def register_manifests(
         manifest = Manifest.model_validate_json((target / rel).read_bytes())
         by_category.setdefault(manifest.category, []).append((rel, manifest))
     categories = dict(dataset.categories)
+    category_roots = {name: ref.root for name, ref in categories.items()}
+    category_roots.update({name: f"data/{name}" for name in by_category if name not in category_roots})
     for category, items in sorted(by_category.items()):
-        if category in categories:
-            index_rel = categories[category].index.path
-        else:
-            reserved = {c.index.path for c in categories.values()}
-            index_rel = f"{CATALOG_DIR}/{category}.json"
-            if index_rel in reserved:  # another category already owns this path; never reuse it
-                index_rel = f"{CATALOG_DIR}/{category}-index.json"
+        index_rel = _category_index_path(category, categories)
         current = (
             CategoryIndex.model_validate_json((target / index_rel).read_bytes())
             if (target / index_rel).is_file()
             else None
         )
         existing = {e.configuration_id: e for e in current.entries} if current else {}
-        pinned = {a.path: a for a in (current.support if current else [])}
-        pinned.update({a.path: a for a in (support or {}).get(category, [])})
+        pinned = _merge_support(
+            [*(current.support if current else []), *(support or {}).get(category, [])], category_roots
+        )
         for rel, manifest in items:
             existing[manifest.configuration_id] = Entry(
                 configuration_id=manifest.configuration_id,
@@ -514,7 +531,7 @@ def register_manifests(
             schema_version="aisim-category-index/v1",
             category=category,  # type: ignore[arg-type]
             entries=[existing[k] for k in sorted(existing)],
-            support=[pinned[k] for k in sorted(pinned)],
+            support=pinned,
         )
         (target / index_rel).parent.mkdir(parents=True, exist_ok=True)
         (target / index_rel).write_text(_dump(index), encoding="utf-8")
@@ -602,13 +619,16 @@ def _apply_promotion(
     index_path = target / CATALOG_DIR / "dataset.json"
     _check_contained(target, list(plan.files) + [f"{CATALOG_DIR}/dataset.json"])
     categories = DatasetIndex.model_validate_json(index_path.read_bytes()).categories if index_path.is_file() else {}
-    index_paths = {ref.index.path for ref in categories.values()}
+    category_roots = {name: ref.root for name, ref in categories.items()}
+    category_roots.update({name: f"data/{name}" for name in promoted if name not in category_roots})
+    current_support = _category_support(target, promoted) if index_path.is_file() else {}
+    for category in promoted:
+        _merge_support([*current_support.get(category, []), *support.get(category, [])], category_roots)
+    index_paths = {storage_path(ref.index.path, category_roots) for ref in categories.values()}
     generated_indexes = {f"{CATALOG_DIR}/dataset.json"}
     for rel in plan.manifests:
         category = Manifest.model_validate_json((source / rel).read_bytes()).category
-        generated_indexes.add(
-            categories[category].index.path if category in categories else f"{CATALOG_DIR}/{category}.json"
-        )
+        generated_indexes.add(_category_index_path(category, categories))
     if overlap := generated_indexes & set(plan.files):
         raise PromotionError(f"generated indexes overlap approved files: {sorted(overlap)}")
     _check_contained(target, list(index_paths))

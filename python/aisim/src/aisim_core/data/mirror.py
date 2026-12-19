@@ -60,6 +60,7 @@ import pyarrow.parquet as pq
 from pydantic import ValidationError
 
 from aisim_core.data import (
+    Artifact,
     CategoryIndex,
     DatasetIndex,
     Entry,
@@ -91,7 +92,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "24"
+VALIDATOR_VERSION = "25"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -390,25 +391,44 @@ def _check_indexes(
         try:
             if index_path not in eligible:
                 raise ValueError("category index must be a listed dataset payload file")
-            _verify(root, ref.index)
+            try:
+                data = bounded_json_bytes(checked_path(root, index_path))
+            except ValueError as exc:
+                report.add("document-invalid", f"CategoryIndex: {str(exc).splitlines()[0]}", index_path)
+                indexes_valid = False
+                continue
+            _verify(root, ref.index, data=data)
         except (ValueError, OSError) as exc:
             report.add("index-integrity", str(exc), ref.index.path)
             indexes_valid = False
             continue
         declared.add(index_path)
-        entries = _read_json(root, index_path, CategoryIndex, report)
-        if entries is None:
+        try:
+            entries = _parse_document(data, CategoryIndex)
+        except (ValueError, RecursionError) as exc:
+            report.add("document-invalid", f"CategoryIndex: {str(exc).splitlines()[0]}", index_path)
             indexes_valid = False
             continue
         if entries.category != category:
             report.add("index-category", "category index identity mismatch", ref.index.path)
             indexes_valid = False
+        declarations: dict[str, tuple] = {}
+
+        def check_declaration(artifact: Artifact) -> None:
+            path = storage_path(artifact.path, category_roots)
+            # Match fetch._Planner._add, including aliases too small to need the FPM size exception.
+            fields = (artifact.sha256, artifact.bytes, artifact.format, artifact.artifact_schema, artifact.rows)
+            if declarations.setdefault(path, fields) != fields:
+                raise ValueError(f"conflicting digests or verification fields for {path}")
+
+        check_declaration(ref.index)
         for artifact in entries.support:  # files every selection of the category needs, pinned by this index
             artifact_path = storage_path(artifact.path, category_roots)
             documents.add(artifact_path)
             try:
                 if artifact_path not in eligible:
                     raise ValueError(f"support artifact {artifact.path} must be a listed dataset payload file")
+                check_declaration(artifact)
                 _verify(root, artifact)
             except (ValueError, OSError) as exc:
                 report.add("index-integrity", str(exc).splitlines()[0], artifact.path)
@@ -428,12 +448,14 @@ def _check_indexes(
                     raise ValueError("host-cost manifest must use a physical path in the category index")
                 if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
+                check_declaration(entry.manifest)
                 _verify(root, entry.manifest)
                 manifest = _check_manifest_any(root, path, category)
                 _check_index_identity(category, entry, manifest)
                 for artifact in manifest.artifacts:
                     if storage_path(artifact.path, category_roots) not in eligible:
                         raise ValueError(f"artifact {artifact.path} must be a listed dataset payload file")
+                    check_declaration(artifact)
             except (ValueError, LoaderError, ValidationError, OSError, RecursionError) as exc:
                 report.add("manifest-invalid", str(exc).splitlines()[0], path)
                 continue

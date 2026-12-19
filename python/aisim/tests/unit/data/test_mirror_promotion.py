@@ -2522,10 +2522,10 @@ def test_category_index_io_error_is_reported(tmp_path, monkeypatch):
     root, _ = _mirror(tmp_path)
     real = mirror._verify
 
-    def deny(root, artifact):
+    def deny(root, artifact, *, data=None):
         if artifact.path == "catalog/e2e.json":
             raise PermissionError("denied fixture index")
-        return real(root, artifact)
+        return real(root, artifact, data=data)
 
     monkeypatch.setattr(mirror, "_verify", deny)
     output = tmp_path / "report.json"
