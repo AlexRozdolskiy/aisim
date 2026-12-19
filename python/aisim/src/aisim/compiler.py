@@ -440,6 +440,7 @@ def _deployment(
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        memory_only_roles = all(peer is None or peer.timing.type in ("fixed", "polynomial") for peer in workers)
         if engine.backend_version is None:
             # A known snapshot release constrains the whole deployment before
             # catalog defaults or capacity estimates can choose another one.
@@ -455,7 +456,7 @@ def _deployment(
                 engine = engine.model_copy(update={"backend_version": snapshot_default})
         resolve_role_versions = engine.backend_version is None and any(
             worker is not None
-            and worker.timing.type == "default"
+            and (worker.timing.type == "default" or (memory_only_roles and worker.kv_cache.capacity.type != "fixed"))
             and (worker.hardware is not None or worker.timing.systems_paths is not None)
             for worker in workers
         )
@@ -487,11 +488,24 @@ def _deployment(
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
         if resolve_role_versions:
-            versions = {
-                role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
-                for role, worker in zip(("prefill", "decode"), workers, strict=True)
-                if worker is not None and worker.timing.type == "default"
-            }
+            from aisim_core.sdk.perf_database import get_version_slots
+
+            versions = {}
+            for role, worker in zip(("prefill", "decode"), workers, strict=True):
+                if worker is None or (
+                    worker.timing.type != "default"
+                    and (not memory_only_roles or worker.kv_cache.capacity.type == "fixed")
+                ):
+                    continue
+                system = worker.hardware or engine.hardware
+                slots = (
+                    get_version_slots(system, engine.backend, **root_kwargs[role], snapshot_backed=True)
+                    if worker.timing.type != "default"
+                    else None
+                )
+                versions[role] = (
+                    slots["current"] if slots else resolve_backend_version(system, engine.backend, **root_kwargs[role])
+                )
             if len(set(versions.values())) != 1:
                 raise ValueError(
                     "heterogeneous P/D hardware requires one common backend_version; "

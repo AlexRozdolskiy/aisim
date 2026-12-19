@@ -503,11 +503,19 @@ def _uses_worker_hardware(search_space, role):
 
 def _estimator_root_kwargs(search_space, role, backend):
     paths = search_space.hardware_paths_for(role)
-    from .forward_pass_estimator import resolve_systems_paths
+    from .forward_pass_estimator import policy_systems_paths, resolve_systems_paths
 
     if _uses_worker_hardware(search_space, role):
         # Memory-only workers and restored snapshots use their own hardware.
         # Operation-data pins select timing sources, not these capacity roots.
+        if (
+            paths is None
+            and getattr(search_space, f"{role}_num_gpu_blocks") is not None
+            and (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+        ):
+            # An explicitly sized companion needs hardware facts for topology,
+            # never a default operation-table download on an offline machine.
+            return {"systems_paths": list(policy_systems_paths(None, "current"))}
         return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})
@@ -617,13 +625,26 @@ def _prune_snapshot_branch(search_space, roles) -> bool:
 def _frozen_estimator(space, role):
     from .state_snapshot import is_frozen_forest
 
-    return is_frozen_forest(space.role_estimator_controls.get(role, {}))
+    timing = getattr(space, f"{role}_timing_model") or {}
+    return is_frozen_forest(space.role_estimator_controls.get(role, {})) or (
+        timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+        and is_frozen_forest(timing.get("config", {}))
+    )
 
 
 def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
     """Ordinary timing selects the roots/release before either pool is sized."""
     requested = search_space.requested_backend_version(backend)
     roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    if (
+        search_space.afd_roles
+        and role not in search_space.afd_roles
+        and getattr(search_space, f"{role}_num_gpu_blocks") is None
+        and (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+        and requested in (None, "current", "previous", "next")
+    ):
+        return True
     # An ordinary peer may select a pinned default even when the
     # memory-only worker has no local operation tables.
     if (
@@ -703,6 +724,12 @@ def _saved_capacity_version(search_space, role: str, backend: str) -> str | None
 def _capacity_version(search_space, role: str, requested: str | None, backend: str) -> str | None:
     # A validated snapshot supplies its release even when the referenced
     # root has no operation tables. A fixed or polynomial peer shares it.
+    if requested is None:
+        # A direct external forest may carry its own pin even when the search
+        # leaves the deployment version unset. Use it before shape pruning.
+        external = getattr(search_space, f"{role}_timing_model") or {}
+        if external.get("type") == "external" and external.get("provider") == "aic":
+            requested = external.get("config", {}).get("backend_version")
     if requested in ("current", "previous", "next"):
         # Explicit block counts need no release for shape filtering. Timing
         # and automatic transfer still resolve their own active roles later.
@@ -769,7 +796,11 @@ def _capacity_version(search_space, role: str, requested: str | None, backend: s
                 requested,
                 system=search_space.hardware_sku_for(source_role),
                 backend=backend,
-                roots=controls.get("systems_paths", search_space.systems_paths),
+                roots=(
+                    controls.get("systems_paths", search_space.systems_paths)
+                    if snapshot is not None
+                    else search_space.systems_paths_for(source_role)
+                ),
                 role=source_role,
                 prefill_fallback=fallback,
             )
@@ -1816,7 +1847,11 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         space.model_name,
         space.hardware_sku_for(role),
         backend=backend,
-        backend_version=_capacity_version(space, role, space.requested_backend_version(backend), backend),
+        backend_version=(
+            space.requested_backend_version(backend)
+            if deferred
+            else _capacity_version(space, role, space.requested_backend_version(backend), backend)
+        ),
         deployment_mode="agg",
         worker_type=role,
         gpu_budget=space.gpu_budget,
@@ -1830,7 +1865,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         **_estimator_root_kwargs(space, role, backend),
         **({"candidate_configs": candidates} if candidates else {}),
     )
-    if deferred:
+    if deferred and (getattr(space, f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial"):
         configs = _filter_ordinary_peer_capacity(
             space, backend, max_seq_len, configs, fixed_capacity_resolver, ordinary_role=role
         )

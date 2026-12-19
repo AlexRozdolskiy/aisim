@@ -684,8 +684,14 @@ class ForwardPassEstimatorResolver:
             spec = (resolved or {}).get(role)
             # Ordinary timing must agree on the root Core actually selected.
             # Fitted/snapshot timing can instead rely on hardware-only policy.
-            if spec is not None and state_snapshot_reference(spec.config) is None and spec.performance_data_root:
-                roots = (spec.performance_data_root,)
+            if (
+                spec is not None
+                and state_snapshot_reference(spec.config) is None
+                and (spec.performance_data_root or spec.config.get("systems_paths"))
+            ):
+                roots = (
+                    (spec.performance_data_root,) if spec.performance_data_root else tuple(spec.config["systems_paths"])
+                )
             else:
                 # Read the requested policy, rather than a snapshot's packed roots.
                 controls = space.role_estimator_controls.get(role, {})
@@ -1013,6 +1019,7 @@ class ForwardPassEstimatorResolver:
                 if space.state_snapshot_role(role) is not None
                 else resolve_systems_paths(space.systems_paths_for(role))
                 for role in roles
+                if (sample.get(f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial")
             ]
             roots.extend(
                 resolve_systems_paths((settings.get("timing") or {}).get("systems_paths") or space.systems_paths)

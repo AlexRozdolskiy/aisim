@@ -1084,6 +1084,7 @@ def _candidate_prediction(
         estimator.backend_version
         for estimator in deployment.forward_pass_estimators.values()
         if estimator.backend_version in {"current", "previous", "next"}
+        and state_snapshot_reference(estimator.config) is None
         and _frozen_bound_version(estimator.config) == estimator.backend_version
     }
     # AFD pools must replay the scored literal. The companion restores

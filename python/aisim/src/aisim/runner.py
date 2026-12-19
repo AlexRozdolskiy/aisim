@@ -973,7 +973,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             from .sweeper.state_snapshot import resolve_hardware_version_alias
 
             # With no deployment request, a worker pin takes precedence over its policy default.
-            capacity_version = version or raw.get("aic_backend_version") or raw.get("backend_version") or "current"
+            capacity_version = version or raw.get("aic_backend_version") or raw.get("backend_version")
             roots = raw.get("systems_path")
             policy = {
                 "system": raw.get("aic_system") or _DEFAULT_AIC_SYSTEM,
@@ -981,7 +981,20 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 "roots": [roots] if isinstance(roots, str) else roots,
                 "role": role,
             }
-            if capacity_version in ("current", "previous", "next"):
+            if capacity_version is None:
+                from aisim_core.sdk.perf_database import get_version_slots
+
+                from .sweeper.forward_pass_estimator import resolve_systems_paths
+                from .sweeper.kv_estimate import resolve_backend_version
+
+                roots = list(resolve_systems_paths(policy["roots"]))
+                slots = get_version_slots(policy["system"], deployment.backend, roots, snapshot_backed=True)
+                capacity_version = (
+                    slots["current"]
+                    if slots
+                    else resolve_backend_version(policy["system"], deployment.backend, systems_paths=roots)
+                )
+            elif capacity_version in ("current", "previous", "next"):
                 capacity_version = resolve_hardware_version_alias(capacity_version, **policy)
             raw = dict(raw)
             for name in ("aic_backend_version", "backend_version"):
@@ -1050,7 +1063,12 @@ def _materialize_engine_execution_spec(
             or deployment.backend_version in {"current", "previous", "next"}
             # Even a literal must come from the timing peer for memory-only capacity:
             # the local timing catalog may only contain unrelated releases.
-            or _memory_only_timing(raw_prefill) != _memory_only_timing(raw_decode)
+            or (
+                _memory_only_timing(raw_prefill) != _memory_only_timing(raw_decode)
+                and any(
+                    _memory_only_timing(raw) and raw.get("num_gpu_blocks") is None for raw in (raw_prefill, raw_decode)
+                )
+            )
         ):
             system = _standalone_forest_system(raw_prefill, deployment.backend_version)
             if (
@@ -1992,10 +2010,12 @@ def _materialize_engine_role(
         if uses_aic_timing:
             timing_config = timing_model.get("config") if isinstance(timing_model, dict) else None
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
+            from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
             from .sweeper.state_snapshot import saved_snapshot_config
 
             restore_alias = timing_backend_version in {"current", "previous", "next"} and (
-                is_frozen_forest(timing_config)
+                _frozen_bound_version(timing_config) == timing_backend_version
                 or saved_snapshot_config(timing_config.get("estimator_config")).get("backend_version")
                 == timing_backend_version
             )
@@ -2278,10 +2298,20 @@ def _materialize_engine_role(
                 "cuda_graph_reserved_bytes",
             )
         }
-        config = {name: value for name, value in timing["config"].items() if name not in memory_fields}
+        config = RustForwardPassPerfModel.normalize_replay_config(
+            {name: value for name, value in timing["config"].items() if name not in memory_fields}, role
+        )
         # Canonical capacity lowering already selected this identity. Legacy
         # flat roles with fixed blocks still need their ordinary default selected.
-        if config.get("backend_version") is None:
+        # Frozen/saved timing has no operation-root choice to repeat; preserve
+        # its validated restoration spelling without reloading the artifact.
+        from .sweeper.state_snapshot import state_snapshot_reference
+
+        if config.get("backend_version") is None or (
+            config.get("backend_version") in ("current", "previous", "next")
+            and not is_frozen_forest(config)
+            and state_snapshot_reference(config) is None
+        ):
             model = RustForwardPassPerfModel.best_available(config)
             try:
                 diagnostics = model.diagnostics()
@@ -2290,7 +2320,7 @@ def _materialize_engine_role(
             if diagnostics["readiness"] != "ready":
                 raise ValueError(unready_estimator_message(diagnostics))
             config = diagnostics["provenance"]["config"]
-            rank["timing_model"] = {**timing, "config": {**config, **memory_fields}}
+        rank["timing_model"] = {**timing, "config": {**config, **memory_fields}}
         deployment_backend_version = config.get("backend_version")
         if deployment_backend_version in ("current", "previous", "next"):
             from .sweeper.state_snapshot import resolve_hardware_version_alias
