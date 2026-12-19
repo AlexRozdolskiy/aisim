@@ -90,7 +90,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "19"
+VALIDATOR_VERSION = "20"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -240,10 +240,15 @@ def list_tree(root: Path) -> list[CandidateFile]:
     return out
 
 
+def _read_document(path: Path, model):
+    """Read bounded, unambiguous index or manifest bytes before using their declarations."""
+    return model.model_validate(json_sidecar_value(bounded_json_bytes(path)))
+
+
 def _read_json(root: Path, rel: str, model, report: TreeReport):
     try:
-        return model.model_validate_json(bounded_json_bytes(root / rel))
-    except (OSError, ValidationError, ValueError) as exc:
+        return _read_document(root / rel, model)
+    except (OSError, ValidationError, ValueError, RecursionError) as exc:
         report.add("document-invalid", f"{model.__name__}: {str(exc).splitlines()[0]}", rel)
         return None
 
@@ -264,11 +269,6 @@ def _check_manifest_any(root: Path, rel: str, category: str):
     for artifact in manifest.artifacts:
         _verify(root, artifact)
     return manifest
-
-
-def _read_discovered_manifest(path: Path) -> Manifest:
-    """Read a bounded, unambiguous owner declaration before using its artifact roles."""
-    return Manifest.model_validate(json_sidecar_value(bounded_json_bytes(path)))
 
 
 def _check_index_identity(category: str, entry: Entry, manifest: Manifest) -> None:
@@ -302,7 +302,9 @@ def _large_json_payloads(
     if not oversized:
         return set()
     payloads: set[str] = set()
-    restricted = documents | {storage_path(rel, category_roots) for rel in manifests}
+    owners = {storage_path(rel, category_roots) for rel in manifests}
+    restricted = documents | owners
+    pins: dict[str, tuple[int, str]] = {}
 
     def classify(manifest: Manifest, *, can_grant: bool) -> None:
         valid_owner = manifest.category == "fpm"
@@ -316,7 +318,14 @@ def _large_json_payloads(
             path = storage_path(artifact.path, category_roots)
             if path not in oversized:
                 continue
-            if not valid_owner or artifact.format != "json" or artifact.role not in LARGE_JSON_ROLES:
+            # A second owner must name the same verified bytes, including through a legacy key.
+            pin = (artifact.bytes, artifact.sha256)
+            if (
+                pins.setdefault(path, pin) != pin
+                or not valid_owner
+                or artifact.format != "json"
+                or artifact.role not in LARGE_JSON_ROLES
+            ):
                 restricted.add(path)
             elif can_grant:
                 payloads.add(path)
@@ -327,10 +336,10 @@ def _large_json_payloads(
         # Publication discovers conventional names too. An unindexed owner can narrow an existing
         # exception, but cannot authorize a large payload that no verified owner declared.
         for rel in available:
-            if not rel.endswith(MANIFEST_SUFFIX) or rel in manifests:
+            if not rel.endswith(MANIFEST_SUFFIX) or rel in owners:
                 continue
             try:
-                owner = _read_discovered_manifest(checked_path(root, rel))
+                owner = _read_document(checked_path(root, rel), Manifest)
             except (OSError, ValueError, RecursionError):
                 continue  # Legacy measurement and configuration files can also be named manifest.json.
             classify(owner, can_grant=False)

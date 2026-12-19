@@ -400,6 +400,15 @@ def _check_manifest(
     if manifest.category == "fpm" and any(a.role in {ROLE_LIBRARY, ROLE_METADATA} for a in manifest.artifacts):
         from aisim_core.data.fpm_checks import check_fpm_entry
 
+        # The library checker reads the whole metadata file before the disclosure scan.
+        for artifact in manifest.artifacts:
+            if artifact.role == ROLE_METADATA:
+                physical = storage_path(artifact.path, category_roots or {})
+                limits = CandidatePolicy()
+                limit = limits.max_payload_json_bytes if physical in large_json else limits.max_json_bytes
+                path = checked_path(root, physical)
+                if path.is_file() and path.stat().st_size > limit:
+                    raise ValueError(f"JSON exceeds the {limit}-byte limit")
         issues = check_fpm_entry(root, rel)
         out.extend(Finding(f.code, f.message, f.path) for f in issues)
         if not issues and any(
@@ -925,7 +934,7 @@ def check_publishable(
         _check_index_identity,
         _is_payload_path,
         _large_json_payloads,
-        _read_discovered_manifest,
+        _read_document,
         list_tree,
         snapshot_documents,
     )
@@ -963,11 +972,12 @@ def check_publishable(
     index_rel = "catalog/dataset.json"
     documents = {index_rel}
     indexed = {}
+    valid_indexes = True
     limit = CandidatePolicy().max_json_bytes
     oversized = {f.path for f in tree if f.size > limit and _is_payload_path(f.path)}
     if (root / index_rel).is_file():
         try:
-            dataset = DatasetIndex.model_validate_json(bounded_json_bytes(checked_path(root, index_rel)))
+            dataset = _read_document(checked_path(root, index_rel), DatasetIndex)
             indexes = {index_rel: dataset}
             category_roots = {name: ref.root for name, ref in dataset.categories.items()}
             for ref in dataset.categories.values():
@@ -976,7 +986,7 @@ def check_publishable(
                 if category_path not in payload_paths:
                     raise ValueError("category index must be a listed dataset payload file")
                 checked_path(root, category_path)
-                category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
+                category = _read_document(_verify(root, ref.index), CategoryIndex)
                 indexes[category_path] = category
                 documents.update(storage_path(a.path, category_roots) for a in category.support)
                 for entry in category.entries:
@@ -991,9 +1001,10 @@ def check_publishable(
                         findings.extend(_check_support(root, artifact, policy))
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
+            valid_indexes = False  # An invalid index cannot authorize the wider limit.
 
     def discover_owner(rel: str) -> Manifest:
-        owner = _read_discovered_manifest(checked_path(root, rel))
+        owner = _read_document(checked_path(root, rel), Manifest)
         # Disclosure scans can precede catalog refresh. Require the pin when using this owner
         # to classify a large payload, without suppressing findings in unrelated small files.
         if (
@@ -1008,8 +1019,12 @@ def check_publishable(
             _check_index_identity(category_name, entry, owner)
         return owner
 
+    def owner_selected(rel: str) -> bool:
+        # Preloaded keys may still be logical even when publication selects the physical file.
+        return rel in chosen_set or storage_path(rel, category_roots) in chosen_set
+
     # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
-    supplied = {storage_path(rel, category_roots) for rel in loaded}
+    supplied = set(loaded) | {storage_path(rel, category_roots) for rel in loaded}
     discover = {rel for rel in chosen if rel.endswith(MANIFEST_SUFFIX)}
     if oversized:
         discover.update(indexed.keys() & chosen_set)
@@ -1024,7 +1039,7 @@ def check_publishable(
     if oversized:
         for rel, owner in loaded.items():
             owner_paths = {storage_path(a.path, category_roots) for a in owner.artifacts}
-            if rel in chosen_set or owner_paths & chosen_set:
+            if owner_selected(rel) or owner_paths & chosen_set:
                 selected.update(owner_paths & oversized)
     if selected - documents - supplied:
         for rel in sorted(indexed.keys() - supplied - discover):
@@ -1053,13 +1068,15 @@ def check_publishable(
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (
-        _large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized) if selected else set()
+        _large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized)
+        if selected and valid_indexes
+        else set()
     )
     for rel, manifest in sorted(loaded.items()):
         if rel in invalid:
             continue
         # A promotion can select a moved artifact without selecting its owning manifest.
-        if rel not in chosen_set and not any(
+        if not owner_selected(rel) and not any(
             storage_path(a.path, category_roots) in chosen_set for a in manifest.artifacts
         ):
             continue
