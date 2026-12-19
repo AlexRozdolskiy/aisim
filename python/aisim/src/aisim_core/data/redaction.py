@@ -982,13 +982,15 @@ def check_publishable(
             category_roots = {name: ref.root for name, ref in dataset.categories.items()}
             # Callers may select a stored logical key or the physical file it resolves to.
             chosen_set.update(storage_path(rel, category_roots) for rel in chosen)
-            for ref in dataset.categories.values():
+            for category_name, ref in dataset.categories.items():
                 category_path = storage_path(ref.index.path, category_roots)
                 documents.add(category_path)
                 if category_path not in payload_paths:
                     raise ValueError("category index must be a listed dataset payload file")
                 checked_path(root, category_path)
                 category = _read_document(_verify(root, ref.index), CategoryIndex)
+                if category.category != category_name:
+                    raise ValueError("category index identity mismatch")
                 indexes[category_path] = category
                 documents.update(storage_path(a.path, category_roots) for a in category.support)
                 for entry in category.entries:

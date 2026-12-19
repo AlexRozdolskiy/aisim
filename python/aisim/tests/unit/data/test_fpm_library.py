@@ -2829,6 +2829,92 @@ def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, 
         assert [(f.code, f.path) for f in findings] == (expected[kind] if sensitive == kind else [])
 
 
+@pytest.mark.parametrize("validation_profile", ["mirror", "public"])
+@pytest.mark.parametrize("case", ["valid", "oversized", "duplicate-key", "invalid-dataset"])
+def test_tree_catalog_rebuild_requires_bounded_valid_indexes(tmp_path, monkeypatch, validation_profile, case):
+    from aisim_core.data import mirror
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.schemas import write_snapshots
+
+    root = tmp_path
+    index_path = "data/fpm/index.gz"
+    path = root / index_path
+    path.parent.mkdir(parents=True)
+    content = b'{"schema_version":"aisim-category-index/v1","category":"fpm","entries":[]}'
+    path.write_bytes(content)
+    (root / "catalog").mkdir()
+    dataset = {
+        "schema_version": "aisim-dataset-index/v1",
+        "dataset_id": REPO,
+        "categories": {"fpm": {"root": "data/fpm", "layout": "category"}},
+    }
+
+    def pin_index():
+        reference = _artifact(root, index_path, "index", "json", "aisim-category-index/v1")
+        reference["path"] = "data/index.gz"  # The consumer resolves this legacy key to the physical index.
+        dataset["categories"]["fpm"]["index"] = reference
+        (root / "catalog/dataset.json").write_text(json.dumps(dataset))
+
+    pin_index()
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    assert mirror.validate_tree(root, repo=REPO, profile=validation_profile).ok
+
+    limit = CandidatePolicy().max_json_bytes
+    if case in {"valid", "oversized"}:
+        path.write_bytes(content.ljust(limit + (case == "oversized")))
+    elif case == "duplicate-key":
+        path.write_bytes(content.replace(b'"category":"fpm"', b'"category":"fpm","category":"fpm"'))
+    pin_index()
+    if case == "invalid-dataset":
+        (root / "catalog/dataset.json").write_text("{")
+
+    read_bytes = Path.read_bytes
+
+    def bounded_read(path):
+        assert path != root / index_path or path.stat().st_size <= limit, "read the whole rejected category index"
+        return read_bytes(path)
+
+    rebuilds = []
+
+    def rebuild(*args, **kwargs):
+        rebuilds.append(True)
+        return build_catalog(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", bounded_read)
+    monkeypatch.setattr(mirror, "build_catalog", rebuild)
+    report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
+    assert bool(rebuilds) is (case == "valid")
+    if case == "valid":
+        assert report.ok, report.errors
+    else:
+        rejected = "catalog/dataset.json" if case == "invalid-dataset" else index_path
+        assert any(f.code == "document-invalid" and f.path == rejected for f in report.errors), report.errors
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_standalone_large_json_requires_dataset_category_match(root, json_limit_profile, preloaded):
+    from aisim_core.data.redaction import check_publishable
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+    manifests = {MANIFEST: owner} if preloaded else None
+    assert check_publishable(root, [MANIFEST], manifests=manifests) == []
+
+    path = root / "catalog/dataset.json"
+    dataset = json.loads(path.read_text())
+    dataset["categories"]["op-latency"] = dataset["categories"].pop("fpm")
+    path.write_text(json.dumps(dataset))
+
+    findings = check_publishable(root, [MANIFEST], manifests=manifests)
+    assert any(f.code == "document-invalid" and "category index identity mismatch" in f.message for f in findings), (
+        findings
+    )
+    if preloaded:  # A supplied owner is still scanned, but the invalid index cannot grant it a larger limit.
+        assert any(f.code == "document-invalid" and "byte limit" in f.message for f in findings), findings
+
+
 def _declare_other_json(root, profile, relative, *, content=None, logical=False):
     """Pin a large provenance file outside its owning entry. By default it is also a valid manifest."""
     from aisim_core.data.catalog import build_catalog
@@ -3177,7 +3263,7 @@ def test_duplicate_resolved_owner(root, json_limit_profile, stale_first):
     assert any(f.code == "document-invalid" for f in check_publishable(root, [MANIFEST]))
 
 
-@pytest.mark.parametrize("case", ["valid", "oversized", "ambiguous", "legacy"])
+@pytest.mark.parametrize("case", ["valid", "oversized", "ambiguous", "unsupported", "legacy", "legacy-schema"])
 def test_unselected_owner_classification(root, json_limit_profile, case):
     from aisim_core.data.redaction import check_publishable
 
@@ -3186,9 +3272,18 @@ def test_unselected_owner_classification(root, json_limit_profile, case):
     shared = dict(owner["artifacts"][-1], role="measurement-provenance")
     child = root / "data/fpm/child/manifest.json"
     child.parent.mkdir()
-    child.write_bytes(_owner_bytes({} if case == "legacy" else {**owner, "artifacts": [shared]}, case))
+    document = {**owner, "artifacts": [shared]}
+    if case == "unsupported":
+        document["schema_version"] = "aisim-artifact-manifest/v2"
+    elif case == "legacy":
+        document = {}
+    elif case == "legacy-schema":
+        document = {"schema_version": "legacy-measurements/v1"}
+    child.write_bytes(_owner_bytes(document, case))
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(owner)})
-    assert [(f.code, f.path) for f in findings] == ([] if case == "legacy" else [("document-invalid", MANIFEST)])
+    assert [(f.code, f.path) for f in findings] == (
+        [] if case in {"legacy", "legacy-schema"} else [("document-invalid", MANIFEST)]
+    )
 
 
 @pytest.mark.parametrize("index", ["category", "dataset"])

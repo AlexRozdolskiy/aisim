@@ -90,7 +90,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "21"
+VALIDATOR_VERSION = "22"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -242,7 +242,9 @@ def list_tree(root: Path) -> list[CandidateFile]:
 
 def _read_document(path: Path, model):
     """Read bounded, unambiguous index or manifest bytes before using their declarations."""
-    return model.model_validate(json_sidecar_value(bounded_json_bytes(path)))
+    data = bounded_json_bytes(path)
+    json_sidecar_value(data)
+    return model.model_validate_json(data)
 
 
 def _read_json(root: Path, rel: str, model, report: TreeReport):
@@ -339,11 +341,13 @@ def _large_json_payloads(
             if not rel.endswith(MANIFEST_SUFFIX) or rel in owners:
                 continue
             try:
-                value = json_sidecar_value(bounded_json_bytes(checked_path(root, rel)))
-                # Legacy measurement and configuration files can also be named manifest.json.
-                if not isinstance(value, dict) or value.get("schema_version") != "aisim-artifact-manifest/v1":
+                data = bounded_json_bytes(checked_path(root, rel))
+                value = json_sidecar_value(data)
+                # Ignore legacy files, but require a supported version for every AISim manifest.
+                schema = value.get("schema_version") if isinstance(value, dict) else None
+                if not isinstance(schema, str) or not schema.startswith("aisim-artifact-manifest/"):
                     continue
-                owner = Manifest.model_validate(value)
+                owner = Manifest.model_validate_json(data)
             except (OSError, ValueError, RecursionError):
                 return set()  # An unreadable owner could restrict any shared payload.
             classify(owner, can_grant=False)
@@ -356,8 +360,8 @@ def _check_indexes(
     declared: set[str],
     eligible: set[str],
     oversized: frozenset[str] = frozenset(),
-) -> tuple[dict[str, Manifest], set[str]]:
-    """Verify indexes and return manifests plus physical paths eligible for the JSON payload limit.
+) -> tuple[dict[str, Manifest], set[str], bool]:
+    """Return manifests, eligible JSON payload paths, and whether all indexes were verified and parsed.
 
     Indexed documents are reserved even when their validation fails; another entry cannot turn a manifest
     into an oversized payload. Resolve every reference by the same catalog rule as the manifest readers.
@@ -365,16 +369,17 @@ def _check_indexes(
     index_rel = f"{CATALOG_DIR}/dataset.json"
     if not (root / index_rel).is_file():
         report.add("dataset-index-missing", "catalog/dataset.json is missing", index_rel)
-        return {}, set()
+        return {}, set(), False
     dataset = _read_json(root, index_rel, DatasetIndex, report)
     if dataset is None:
-        return {}, set()
+        return {}, set(), False
     if report.repo is not None and dataset.dataset_id != report.repo:
         report.add("dataset-id-mismatch", f"dataset_id {dataset.dataset_id!r} is not {report.repo!r}", index_rel)
     declared.add(index_rel)
     manifests: dict[str, Manifest] = {}
     category_roots = {name: ref.root for name, ref in dataset.categories.items()}
     documents = {index_rel}
+    indexes_valid = True
     for category, ref in dataset.categories.items():
         index_path = storage_path(ref.index.path, category_roots)
         documents.add(index_path)
@@ -384,13 +389,16 @@ def _check_indexes(
             _verify(root, ref.index)
         except (ValueError, OSError) as exc:
             report.add("index-integrity", str(exc), ref.index.path)
+            indexes_valid = False
             continue
         declared.add(index_path)
         entries = _read_json(root, index_path, CategoryIndex, report)
         if entries is None:
+            indexes_valid = False
             continue
         if entries.category != category:
             report.add("index-category", "category index identity mismatch", ref.index.path)
+            indexes_valid = False
         for artifact in entries.support:  # files every selection of the category needs, pinned by this index
             artifact_path = storage_path(artifact.path, category_roots)
             documents.add(artifact_path)
@@ -427,7 +435,11 @@ def _check_indexes(
             report.configurations += 1
             declared.add(path)
             declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
-    return manifests, _large_json_payloads(root, manifests, category_roots, documents, eligible, oversized)
+    return (
+        manifests,
+        _large_json_payloads(root, manifests, category_roots, documents, eligible, oversized),
+        indexes_valid,
+    )
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -648,7 +660,7 @@ def validate_tree(
 
     declared: set[str] = set()
     eligible = {f.path for f in listing if not check_listing(_tree_policy(()), [f])}
-    manifests, payloads = _check_indexes(root, report, declared, eligible, pending)
+    manifests, payloads, indexes_valid = _check_indexes(root, report, declared, eligible, pending)
     report.manifests = manifests
     large_json = pending & payloads
     # Second half of the preflight: any other oversized JSON stops validation, as it did before the indexes loaded.
@@ -680,7 +692,7 @@ def validate_tree(
     _check_eval(root, report, declared)
     _check_snapshots(root, report, declared, manifests, eligible)
     _check_schema_snapshots(root, report, declared)
-    if not any(f.code in {"index-integrity", "manifest-invalid"} for f in report.errors):
+    if indexes_valid and not any(f.code in {"index-integrity", "manifest-invalid"} for f in report.errors):
         _check_catalog_drift(root, report, declared)
 
     evidence_findings, _ = check_evidence(root, [f.path for f in evidence if not f.is_symlink], manifests=manifests)

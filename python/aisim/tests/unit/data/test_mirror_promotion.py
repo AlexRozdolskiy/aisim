@@ -384,6 +384,87 @@ def test_promotion_follows_indexed_noncanonical_manifest_names(tmp_path, dirty):
         assert validate_tree(target, repo=PUBLIC, profile="public").ok
 
 
+@pytest.mark.parametrize("validation_profile", ["mirror", "public"])
+@pytest.mark.parametrize("nesting", [2, 210])
+def test_tree_manifest_json_nesting_matches_offline_fetch(tmp_path, validation_profile, nesting):
+    from aisim_core.data.fetch import Cache, IntegrityError, Selection, plan
+
+    cache = Cache(tmp_path / "cache")
+    revision = "c" * 40
+    root = cache.commit_root(PUBLIC, revision)
+    relative = "data/eval/fixture/manifest.json"
+    payload = root / "data/eval/fixture/note.json"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("{}")
+    identity = Identity(
+        hardware="h100_sxm",
+        framework="vllm",
+        framework_version="0.11.0",
+        operation_family=None,
+        model="synthetic/model",
+        effective_settings={},
+        unresolved_identity=None,
+    )
+    manifest = Manifest(
+        schema_version="aisim-artifact-manifest/v1",
+        category="eval",
+        purpose="evaluation-record",
+        configuration_id=configuration_id("eval", "evaluation-record", identity),
+        identity=identity,
+        requested_settings=None,
+        artifacts=[
+            Artifact(
+                artifact_id="note",
+                path=payload.relative_to(root).as_posix(),
+                role="note",
+                format="json",
+                schema="unversioned",
+                sha256=hashlib.sha256(payload.read_bytes()).hexdigest(),
+                bytes=payload.stat().st_size,
+            )
+        ],
+        provenance={},
+        evidence_gaps=[],
+    )
+    (root / relative).write_text(manifest.model_dump_json(by_alias=True))
+    register_manifests(root, [relative], PUBLIC)
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    assert validate_tree(root, repo=PUBLIC, profile=validation_profile).ok
+
+    value = 0
+    for _ in range(nesting):
+        value = [value]
+    document = manifest.model_dump(mode="json", by_alias=True)
+    document["provenance"]["extra"] = value
+    path = root / relative
+    path.write_text(json.dumps(document))
+    index_path = root / "catalog/eval.json"
+    index = json.loads(index_path.read_text())
+    index["entries"][0]["manifest"].update(
+        bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    index_path.write_text(json.dumps(index))
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_text())
+    dataset["categories"]["eval"]["index"].update(
+        bytes=index_path.stat().st_size, sha256=hashlib.sha256(index_path.read_bytes()).hexdigest()
+    )
+    dataset_path.write_text(json.dumps(dataset))
+
+    selection = Selection(category="eval", configuration_ids=(manifest.configuration_id,))
+    if nesting > 200:
+        with pytest.raises(IntegrityError, match="invalid Manifest"):
+            plan(selection, repo=PUBLIC, revision=revision, cache=cache, offline=True)
+    else:
+        assert not plan(selection, repo=PUBLIC, revision=revision, cache=cache, offline=True).missing
+    report = validate_tree(root, repo=PUBLIC, profile=validation_profile)
+    if nesting > 200:
+        assert any(f.code == "manifest-invalid" and f.path == relative for f in report.errors), report.errors
+    else:
+        assert report.ok, report.errors
+
+
 @pytest.mark.parametrize("origin", ["inferencex", "InferenceX-derived", "self-collected"])
 def test_visibility_origin_enforces_inferencex_disclosure(tmp_path, origin):
     root, manifests = _mirror(tmp_path)
