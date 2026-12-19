@@ -920,7 +920,15 @@ def check_publishable(
     chosen = sorted(set(paths))
     loaded = dict(manifests or {})
     findings: list[Finding] = []
-    from aisim_core.data.mirror import DATA_ROOTS, _large_json_payloads, list_tree, snapshot_documents
+    from aisim_core.data.mirror import (
+        DATA_ROOTS,
+        _check_index_identity,
+        _is_payload_path,
+        _large_json_payloads,
+        _read_discovered_manifest,
+        list_tree,
+        snapshot_documents,
+    )
 
     tree = list_tree(root)
     payload_paths = {f.path for f in tree if f.path.startswith(DATA_ROOTS)}
@@ -950,11 +958,82 @@ def check_publishable(
                 snapshot_members.setdefault(snapshot.snapshot_id, set()).update(m.configuration_id for m in members)
         return snapshot_members.get(snapshot_id)
 
-    for rel in chosen:
-        if rel.endswith(MANIFEST_SUFFIX) and rel not in loaded:
+    chosen_set = set(chosen)
+    category_roots: dict[str, str] = {}
+    index_rel = "catalog/dataset.json"
+    documents = {index_rel}
+    indexed = {}
+    limit = CandidatePolicy().max_json_bytes
+    oversized = {f.path for f in tree if f.size > limit and _is_payload_path(f.path)}
+    if (root / index_rel).is_file():
+        try:
+            dataset = DatasetIndex.model_validate_json(bounded_json_bytes(checked_path(root, index_rel)))
+            indexes = {index_rel: dataset}
+            category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+            for ref in dataset.categories.values():
+                category_path = storage_path(ref.index.path, category_roots)
+                documents.add(category_path)
+                if category_path not in payload_paths:
+                    raise ValueError("category index must be a listed dataset payload file")
+                checked_path(root, category_path)
+                category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
+                indexes[category_path] = category
+                documents.update(storage_path(a.path, category_roots) for a in category.support)
+                for entry in category.entries:
+                    path = storage_path(entry.manifest.path, category_roots)
+                    documents.add(path)
+                    indexed[path] = (category.category, entry)
+            for rel, index in indexes.items():
+                if rel in chosen_set:
+                    findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
+                for artifact in getattr(index, "support", ()):  # lookup tables no manifest declares
+                    if storage_path(artifact.path, category_roots) in chosen_set:
+                        findings.extend(_check_support(root, artifact, policy))
+        except (OSError, ValueError, RecursionError) as exc:
+            findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
+
+    def discover_owner(rel: str) -> Manifest:
+        owner = _read_discovered_manifest(checked_path(root, rel))
+        # Disclosure scans can precede catalog refresh. Require the pin when using this owner
+        # to classify a large payload, without suppressing findings in unrelated small files.
+        if (
+            rel in indexed
+            and oversized
+            and any(storage_path(a.path, category_roots) in oversized for a in owner.artifacts)
+        ):
+            category_name, entry = indexed[rel]
+            if rel not in payload_paths:
+                raise ValueError("manifest must be a listed dataset payload file")
+            _verify(root, entry.manifest)
+            _check_index_identity(category_name, entry, owner)
+        return owner
+
+    # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
+    supplied = {storage_path(rel, category_roots) for rel in loaded}
+    discover = {rel for rel in chosen if rel.endswith(MANIFEST_SUFFIX)}
+    if oversized:
+        discover.update(indexed.keys() & chosen_set)
+    for rel in sorted(discover - supplied):
+        try:
+            loaded[rel] = discover_owner(rel)
+        except (OSError, ValueError, RecursionError) as exc:
+            findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
+
+    # Only a selected large payload can require looking for additional, more restrictive owners.
+    selected = oversized & chosen_set
+    if oversized:
+        for rel, owner in loaded.items():
+            owner_paths = {storage_path(a.path, category_roots) for a in owner.artifacts}
+            if rel in chosen_set or owner_paths & chosen_set:
+                selected.update(owner_paths & oversized)
+    if selected - documents - supplied:
+        for rel in sorted(indexed.keys() - supplied - discover):
             try:
-                loaded[rel] = Manifest.model_validate_json(bounded_json_bytes(checked_path(root, rel)))
-            except (OSError, ValidationError, ValueError, RecursionError) as exc:
+                owner = discover_owner(rel)
+                # Scanning one file also checks its owner's siblings and their shared roles.
+                if any(storage_path(a.path, category_roots) in oversized for a in owner.artifacts):
+                    loaded[rel] = owner
+            except (OSError, ValueError, RecursionError) as exc:
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
     infx_ids = set()
     invalid = set()
@@ -971,36 +1050,11 @@ def check_publishable(
         except (ValueError, OSError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
             invalid.add(rel)
-    chosen_set = set(chosen)
-    category_roots: dict[str, str] = {}
-    index_rel = "catalog/dataset.json"
-    documents = {index_rel}
-    if (root / index_rel).is_file():
-        try:
-            dataset = DatasetIndex.model_validate_json(bounded_json_bytes(checked_path(root, index_rel)))
-            indexes = {index_rel: dataset}
-            category_roots = {name: ref.root for name, ref in dataset.categories.items()}
-            for ref in dataset.categories.values():
-                category_path = storage_path(ref.index.path, category_roots)
-                documents.add(category_path)
-                if category_path not in payload_paths:
-                    raise ValueError("category index must be a listed dataset payload file")
-                checked_path(root, category_path)
-                category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
-                indexes[category_path] = category
-                documents.update(storage_path(a.path, category_roots) for a in category.support)
-                documents.update(storage_path(entry.manifest.path, category_roots) for entry in category.entries)
-            for rel, index in indexes.items():
-                if rel in chosen_set:
-                    findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
-                for artifact in getattr(index, "support", ()):  # lookup tables no manifest declares
-                    if storage_path(artifact.path, category_roots) in chosen_set:
-                        findings.extend(_check_support(root, artifact, policy))
-        except (OSError, ValueError, RecursionError) as exc:
-            findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
-    large_json = _large_json_payloads(loaded.values(), category_roots, documents)
+    large_json = (
+        _large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized) if selected else set()
+    )
     for rel, manifest in sorted(loaded.items()):
         if rel in invalid:
             continue

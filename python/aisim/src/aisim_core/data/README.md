@@ -70,6 +70,7 @@ For JSON under `data/fpm/` between 4 and 128 MiB, the validator checks the index
 One exception covers measured samples that an FPM entry stores as JSON.
 A file under `data/fpm/` may reach 128 MiB (`max_payload_json_bytes`) when a verified FPM manifest declares it as a JSON artifact with the role `fpm-library-metadata` or `fpm-provenance`.
 A shared file keeps the 4 MiB limit if any owner fails these requirements or an index lists it as a support file.
+This includes owners discovered by the filename `manifest.json`, even when a catalog omits them.
 The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 

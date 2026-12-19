@@ -62,6 +62,7 @@ from pydantic import ValidationError
 from aisim_core.data import (
     CategoryIndex,
     DatasetIndex,
+    Entry,
     Manifest,
     _check_manifest_fields,
     _verify,
@@ -84,11 +85,12 @@ from aisim_core.data.hygiene import (
     check_listing,
     checked_path,
     is_snapshot_path,
+    json_sidecar_value,
 )
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "18"
+VALIDATOR_VERSION = "19"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -264,13 +266,45 @@ def _check_manifest_any(root: Path, rel: str, category: str):
     return manifest
 
 
+def _read_discovered_manifest(path: Path) -> Manifest:
+    """Read a bounded, unambiguous owner declaration before using its artifact roles."""
+    return Manifest.model_validate(json_sidecar_value(bounded_json_bytes(path)))
+
+
+def _check_index_identity(category: str, entry: Entry, manifest: Manifest) -> None:
+    if (manifest.category, manifest.configuration_id, manifest.identity, manifest.purpose) != (
+        category,
+        entry.configuration_id,
+        entry.identity,
+        entry.purpose,
+    ):
+        raise ValueError("catalog and manifest identity mismatch")
+
+
+def _is_payload_path(path: str) -> bool:
+    return (
+        path.startswith(PHYSICAL_PREFIX)
+        and path.lower().endswith(".json")
+        and not path.endswith(MANIFEST_SUFFIX)
+        and not is_snapshot_path(path)
+    )
+
+
 def _large_json_payloads(
-    manifests: Iterable[Manifest], category_roots: Mapping[str, str], documents: set[str]
+    root: Path,
+    manifests: Mapping[str, Manifest],
+    category_roots: Mapping[str, str],
+    documents: set[str],
+    available: set[str],
+    oversized: set[str] | frozenset[str],
 ) -> set[str]:
     """The strictest declaration wins, even when different keys refer to the same file."""
+    if not oversized:
+        return set()
     payloads: set[str] = set()
-    restricted = set(documents)
-    for manifest in manifests:
+    restricted = documents | {storage_path(rel, category_roots) for rel in manifests}
+
+    def classify(manifest: Manifest, *, can_grant: bool) -> None:
         valid_owner = manifest.category == "fpm"
         if valid_owner:
             # Standalone disclosure can receive a provenance-only owner without an index or library check.
@@ -280,13 +314,27 @@ def _large_json_payloads(
                 valid_owner = False
         for artifact in manifest.artifacts:
             path = storage_path(artifact.path, category_roots)
-            if not path.startswith(PHYSICAL_PREFIX):
+            if path not in oversized:
                 continue
-            if valid_owner and artifact.format == "json" and artifact.role in LARGE_JSON_ROLES:
-                payloads.add(path)
-            else:
+            if not valid_owner or artifact.format != "json" or artifact.role not in LARGE_JSON_ROLES:
                 restricted.add(path)
-    return {p for p in payloads - restricted if not p.endswith(MANIFEST_SUFFIX) and not is_snapshot_path(p)}
+            elif can_grant:
+                payloads.add(path)
+
+    for manifest in manifests.values():
+        classify(manifest, can_grant=True)
+    if payloads - restricted:
+        # Publication discovers conventional names too. An unindexed owner can narrow an existing
+        # exception, but cannot authorize a large payload that no verified owner declared.
+        for rel in available:
+            if not rel.endswith(MANIFEST_SUFFIX) or rel in manifests:
+                continue
+            try:
+                owner = _read_discovered_manifest(checked_path(root, rel))
+            except (OSError, ValueError, RecursionError):
+                continue  # Legacy measurement and configuration files can also be named manifest.json.
+            classify(owner, can_grant=False)
+    return payloads - restricted
 
 
 def _check_indexes(
@@ -355,13 +403,7 @@ def _check_indexes(
                     raise ValueError("manifest exceeds the structured-content size limit")
                 _verify(root, entry.manifest)
                 manifest = _check_manifest_any(root, path, category)
-                if (manifest.category, manifest.configuration_id, manifest.identity, manifest.purpose) != (
-                    category,
-                    entry.configuration_id,
-                    entry.identity,
-                    entry.purpose,
-                ):
-                    raise ValueError("catalog and manifest identity mismatch")
+                _check_index_identity(category, entry, manifest)
                 for artifact in manifest.artifacts:
                     if storage_path(artifact.path, category_roots) not in eligible:
                         raise ValueError(f"artifact {artifact.path} must be a listed dataset payload file")
@@ -372,7 +414,7 @@ def _check_indexes(
             report.configurations += 1
             declared.add(path)
             declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
-    return manifests, _large_json_payloads(manifests.values(), category_roots, documents)
+    return manifests, _large_json_payloads(root, manifests, category_roots, documents, eligible, oversized)
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -582,13 +624,7 @@ def validate_tree(
     # JSON in the FPM area may be a declared sidecar or provenance artifact with the wider payload limit. Only a
     # verified manifest can say so, so these files wait for the indexes, which never parse them as documents.
     pending = frozenset(
-        file.path
-        for file in oversized
-        if file.path.startswith(PHYSICAL_PREFIX)
-        and file.path.lower().endswith(".json")
-        and not file.path.endswith(MANIFEST_SUFFIX)
-        and not is_snapshot_path(file.path)
-        and file.size <= limits.max_payload_json_bytes
+        file.path for file in oversized if _is_payload_path(file.path) and file.size <= limits.max_payload_json_bytes
     )
     blocking = [file for file in oversized if file.path not in pending]
     for file in blocking:

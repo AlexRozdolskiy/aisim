@@ -2846,6 +2846,28 @@ def _declare_other_json(root, profile, relative, *, content=None, logical=False)
     write_snapshots(root / "catalog/schemas")
 
 
+def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile):
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import apply_promotion, plan_promotion
+    from tests.unit.data.test_mirror_promotion import PUBLIC, _public, _request, _reviewers, _target
+
+    root = tmp_path / "mirror"
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    assert (root / LARGE_JSON).stat().st_size > 4 * 1024 * 1024
+    _public(root, ENTRY)
+    draft = plan_promotion(root, _request(root, [ENTRY], source_repo=REPO), _reviewers())
+    assert draft.content_ok and LARGE_JSON in draft.files, draft.findings
+    request = _request(root, [ENTRY], draft, source_repo=REPO)
+    plan = plan_promotion(root, request, _reviewers())
+    assert plan.ok, plan.findings
+
+    target = _target(tmp_path)
+    apply_promotion(plan, root, target)
+    assert (target / LARGE_JSON).read_bytes() == (root / LARGE_JSON).read_bytes()
+    report = validate_tree(target, repo=PUBLIC, profile="public")
+    assert report.ok and report.configurations == 1, report.errors
+
+
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_promotion_scans_selected_physical_file_outside_owner(root, json_limit_profile, sensitive):
     from aisim_core.data.promote import plan_promotion
@@ -3026,6 +3048,97 @@ def test_shared_large_json_uses_strictest_owner_limit(root, json_limit_profile, 
         assert [(f.code, f.path) for f in report.errors] == ([] if allowed else [("json-too-large", path)])
     findings = check_publishable(root, [MANIFEST], manifests=owners)
     assert [(f.code, f.path) for f in findings] == ([] if allowed else [("document-invalid", MANIFEST)])
+    # Indexed owners can have custom filenames. Standalone callers may supply only one owner or none.
+    for supplied in (None, {MANIFEST: owners[MANIFEST]}):
+        findings = check_publishable(root, [*owners, path], manifests=supplied)
+        if allowed:
+            assert findings == []
+        else:
+            assert any(f.code == "document-invalid" and f.path == MANIFEST for f in findings), findings
+    # A selected owner may share its payload with a second, unselected indexed owner.
+    if other == "measurement-provenance":
+        findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: owners[MANIFEST]})
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_standalone_selection_scans_large_indexed_siblings(root, json_limit_profile, sensitive):
+    from aisim_core.data.redaction import check_publishable
+
+    selected, sibling = "data/fpm/shared/first.json", "data/fpm/shared/second.json"
+    _declare_other_json(root, json_limit_profile, selected, content={"note": "public"})
+    content = {"note": "/home/private/source" if sensitive else "public"}
+    (root / sibling).write_bytes(json.dumps(content).encode().ljust((root / selected).stat().st_size))
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"].append(_artifact(root, sibling, "fpm-provenance", "json", "unversioned"))
+    (root / MANIFEST).write_text(json.dumps(owner))
+    _entry_catalog(root)
+    findings = check_publishable(root, [selected])
+    assert [(f.code, f.path) for f in findings] == ([("local-path", sibling)] if sensitive else [])
+
+
+@pytest.mark.parametrize("layout", ["no-catalog", "legacy-key"])
+def test_preloaded_manifest_keeps_document_limit(root, json_limit_profile, layout):
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/other/aisim-manifest.json"
+    _declare_other_json(root, json_limit_profile, path)
+    second = path
+    if layout == "no-catalog":
+        (root / "catalog/dataset.json").unlink()
+    else:
+        second = "data/other/aisim-manifest.json"
+    owners = {
+        MANIFEST: Manifest.model_validate_json((root / MANIFEST).read_bytes()),
+        second: Manifest.model_validate_json((root / path).read_bytes()),
+    }
+    findings = check_publishable(root, [MANIFEST], manifests=owners)
+    assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+    assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_discovered_owner_rejects_duplicate_roles(root, json_limit_profile, indexed):
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={"note": "public"})
+    owner = MANIFEST if indexed else "data/fpm/manifest.json"
+    (root / owner).write_text(
+        (root / MANIFEST)
+        .read_text()
+        .replace('"role": "fpm-provenance"', '"role": "measurement-provenance", "role": "fpm-provenance"')
+    )
+    if indexed:
+        _entry_catalog(root)
+    findings = check_publishable(root, [owner, path])
+    assert any(f.code == "document-invalid" and "duplicate JSON key" in f.message for f in findings), findings
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_unindexed_child_bounds_shared_json(root, json_limit_profile, restricted):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={"note": "public"})
+    owner = json.loads((root / MANIFEST).read_text())
+    shared = dict(owner["artifacts"][-1])
+    if restricted:
+        shared["role"] = "measurement-provenance"
+    child = "data/fpm/child/manifest.json"
+    (root / child).parent.mkdir()
+    (root / child).write_text(json.dumps({**owner, "artifacts": [shared]}))
+    owner["artifacts"].append(_artifact(root, child, "fpm-provenance", "json", "unversioned"))
+    (root / MANIFEST).write_text(json.dumps(owner))
+    _entry_catalog(root)
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert [(f.code, f.path) for f in report.errors] == ([("json-too-large", path)] if restricted else [])
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(owner)})
+    assert [(f.code, f.path) for f in findings] == ([("document-invalid", MANIFEST)] if restricted else [])
 
 
 @pytest.mark.parametrize("extra", [0, 1])
