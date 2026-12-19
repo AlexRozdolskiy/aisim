@@ -331,7 +331,10 @@ class FpmLibraryRowV8(FpmLibraryRowV7):
 
     measurement_policy: PowerWindowPolicy
     power_w: float | None = Field(
-        gt=0, allow_inf_nan=False, description="Mean per-GPU power over the power window in watts; null when absent."
+        gt=0,
+        strict=True,
+        allow_inf_nan=False,
+        description="Mean per-GPU power over the power window in watts; null when absent.",
     )
 
     @model_validator(mode="after")
@@ -463,6 +466,8 @@ def check_effective_measurement_policy(
         if expected is not None and declared != expected:
             raise FpmContractError(f"FPM sidecar {name} {declared!r} differs from the requested {expected!r}")
     policy = metadata["measurement_policy"]
+    if not isinstance(policy, str):
+        raise FpmContractError("FPM sidecar measurement_policy must be a string")
     if metadata.get("schema_version") == 8:
         if policy not in POWER_WINDOW_BACKENDS or metadata["backend"] != POWER_WINDOW_BACKENDS[policy]:
             raise FpmContractError("FPM schema-8 power-window policy must match its producer backend")

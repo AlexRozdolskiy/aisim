@@ -202,7 +202,11 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
                     raise ValueError("power_w must be null or finite and greater than 0")
                 for row in batch.select(["measurement_policy", "backend"]).to_pylist():
                     policy = row["measurement_policy"]
-                    if policy not in POWER_WINDOW_BACKENDS or row["backend"] != POWER_WINDOW_BACKENDS[policy]:
+                    if (
+                        not isinstance(policy, str)
+                        or policy not in POWER_WINDOW_BACKENDS
+                        or row["backend"] != POWER_WINDOW_BACKENDS[policy]
+                    ):
                         raise ValueError("every schema-8 row must declare a measurement_policy matching its backend")
         except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-power", str(exc))

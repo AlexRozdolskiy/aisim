@@ -23,11 +23,11 @@ from aisim_core.data.fpm_checks import check_fpm_dataset, check_fpm_entry, check
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
     NATIVE_REQUIRED_COLUMNS,
-    POWER_WINDOW_BACKENDS,
     POWER_WINDOW_POLICY,
     PREDICTION_ROLES,
     FpmContractError,
     FpmLibraryMetadata,
+    FpmLibraryRowV8,
     FpmMeasurementManifest,
     FpmResourcesPendingError,
     check_effective_measurement_policy,
@@ -4231,7 +4231,15 @@ def power_profile(monkeypatch):
     return profile.__wrapped__(profile_dict.__wrapped__(None), monkeypatch)
 
 
-@pytest.mark.parametrize("policy,backend", POWER_WINDOW_BACKENDS.items())
+# Independent producer contract: do not derive expectations from the implementation map.
+POWER_PRODUCERS = (
+    ("dynamo_native_single_sample_power_window_v1", "vllm"),
+    ("sglbench_single_sample_power_window_v1", "sglang"),
+    ("trtllm_observer_single_sample_power_window_v1", "trtllm"),
+)
+
+
+@pytest.mark.parametrize("policy,backend", POWER_PRODUCERS)
 def test_v8_all_producer_policies_validate_and_stage(root, power_profile, tmp_path, policy, backend):
     make_entry(root, power_profile, version=8)
     parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
@@ -4268,7 +4276,7 @@ def test_v8_all_producer_policies_validate_and_stage(root, power_profile, tmp_pa
     loaded = FpmLoader().load(root, MANIFEST, output_dir=tmp_path / "loader-staged")
     assert loaded.kind == "library"
     assert loaded.config["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"]
-    wrong = next(p for p in POWER_WINDOW_BACKENDS if p != policy)
+    wrong = next(p for p, _ in POWER_PRODUCERS if p != policy)
     _rewrite_v8_table(
         root,
         lambda t: t.set_column(
@@ -4278,7 +4286,7 @@ def test_v8_all_producer_policies_validate_and_stage(root, power_profile, tmp_pa
     assert any(f.code == "library-power" for f in check_fpm_entry(root, MANIFEST))
 
 
-@pytest.mark.parametrize("policy,producer", POWER_WINDOW_BACKENDS.items())
+@pytest.mark.parametrize("policy,producer", POWER_PRODUCERS)
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
 def test_v8_sidecar_rejects_cross_backend_policy(tmp_path, policy, producer, backend):
     path = tmp_path / "metadata.json"
@@ -4302,3 +4310,47 @@ def test_v8_sidecar_rejects_cross_backend_policy(tmp_path, policy, producer, bac
     else:
         with pytest.raises(FpmContractError, match="producer backend"):
             read_library_metadata(path)
+
+
+@pytest.mark.parametrize("watts", [True, False, "500", "nan", [], {}, 0, -1, float("nan"), float("inf")])
+def test_v8_row_rejects_invalid_power_types_and_values(root, power_profile, watts):
+    make_entry(root, power_profile, version=8)
+    row = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet").to_pylist()[0]
+    row["power_w"] = watts
+    with pytest.raises(ValueError, match="power_w"):
+        FpmLibraryRowV8.model_validate(row)
+
+
+@pytest.mark.parametrize("watts", [None, 500, 500.5])
+def test_v8_row_accepts_numeric_or_absent_power(root, power_profile, watts):
+    make_entry(root, power_profile, version=8)
+    row = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet").to_pylist()[0]
+    row["power_w"] = watts
+    assert FpmLibraryRowV8.model_validate(row).power_w == watts
+
+
+@pytest.mark.parametrize("policy", [["dynamo_native_single_sample_power_window_v1"], {"name": "wrong"}, None, 3, True])
+def test_v8_malformed_policy_reports_finding(root, power_profile, policy):
+    make_entry(root, power_profile, version=8)
+    _rewrite_v8_table(
+        root,
+        lambda table: table.set_column(
+            table.column_names.index("measurement_policy"), "measurement_policy", pa.array([policy] * len(table))
+        ),
+    )
+    findings = check_fpm_entry(root, MANIFEST)
+    assert any(f.code == "library-power" for f in findings), findings
+
+
+@pytest.mark.parametrize("policy", [["wrong"], {"name": "wrong"}, 3, True])
+def test_v8_effective_sidecar_rejects_nonstrings(policy):
+    metadata = {
+        "schema_version": 8,
+        "measurement_policy": policy,
+        "coordinate_system": "iteration_totals_balanced_v1",
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "0.34.0",
+    }
+    with pytest.raises(FpmContractError, match="must be a string"):
+        check_effective_measurement_policy(metadata)
