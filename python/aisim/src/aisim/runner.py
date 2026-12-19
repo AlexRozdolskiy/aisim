@@ -988,7 +988,9 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 from .sweeper.kv_estimate import resolve_backend_version
 
                 roots = list(resolve_systems_paths(policy["roots"]))
-                slots = get_version_slots(policy["system"], deployment.backend, roots, snapshot_backed=True)
+                slots = get_version_slots(
+                    policy["system"], deployment.backend, roots, snapshot_backed=True, include_next=False
+                )
                 capacity_version = (
                     slots["current"]
                     if slots

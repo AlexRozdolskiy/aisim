@@ -2623,10 +2623,15 @@ fn aic_capacity_kwargs<'py>(
     // Frozen timing can bind an alias without selecting an operation-table
     // root. Size memory from its resolved dataset roots, independently of the
     // artifact spelling that canonical timing must retain.
-    let roots: Vec<_> = if let Some(root) = &config.systems_path {
-        vec![PathBuf::from(root)]
+    // The SDK accepts string roots and keys its fleet cache by that exact tuple.
+    let roots: Vec<String> = if let Some(root) = &config.systems_path {
+        vec![root.clone()]
     } else {
-        config.systems_paths.clone()
+        config
+            .systems_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
     };
     if !roots.is_empty() {
         kwargs.set_item("systems_path", &roots)?;

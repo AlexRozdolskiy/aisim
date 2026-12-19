@@ -11641,6 +11641,47 @@ def test_fixed_split_missing_policy_retains_measured_default(tmp_path, synthetic
             runner.close()
 
 
+@pytest.mark.parametrize("consumer", ["predict", "replay"])
+def test_implicit_fixed_split_does_not_pin_next(tmp_path, synthetic_gemma_alias_data, consumer):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+    from aisim_core.sdk import perf_database
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, "fixed")
+    _add_fleet_version(hardware, "0.26.0")
+    engine = raw["engine"]
+    engine.pop("backend_version", None)
+    for worker in engine["workers"].values():
+        worker["parallelism"].pop("preset")
+        worker.update(
+            hardware=_SYSTEM,
+            timing={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            kv_cache={"block_size": 16, "capacity": {"memory_fraction": 0.03002}},
+        )
+    if consumer == "replay":
+        # Keep compilation out of default selection until the direct replay.
+        engine["backend_version"] = "0.26.0"
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    assert spec.backend_deployment.backend_version == "0.26.0"
+    if consumer == "replay":
+        for args in (spec.backend_deployment.prefill_engine_args, spec.backend_deployment.decode_engine_args):
+            args.pop("num_gpu_blocks")
+            args.update(
+                aic_backend="vllm",
+                aic_system=_SYSTEM,
+                aic_model_path=engine["model"],
+                systems_path=str(hardware),
+                gpu_memory_utilization=0.03002,
+            )
+        spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version=""))
+        _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+
+    # Reading only the current policy must not freeze the fleet before its first explicit next lookup.
+    _add_fleet_version(hardware, "0.36.0")
+    assert perf_database.get_version_slots(_SYSTEM, "vllm", [str(hardware)])["next"] == "0.36.0"
+
+
 @pytest.mark.parametrize("capacity", ["fixed", "automatic"])
 def test_afd_fixed_companion_defers_to_local_pools(tmp_path, synthetic_alias_data, monkeypatch, capacity):
     from aisim_core.data import default_systems
@@ -11673,9 +11714,11 @@ def test_afd_fixed_companion_defers_to_local_pools(tmp_path, synthetic_alias_dat
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
-@pytest.mark.parametrize("bound", [False, True])
-def test_frozen_aggregate_native_capacity_keeps_selected_roots(tmp_path, synthetic_gemma_alias_data, bound):
-    raw, _, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+@pytest.mark.parametrize("bound, alias", [(False, "current"), (True, "current"), (True, "next")])
+def test_frozen_aggregate_native_capacity_keeps_selected_roots(tmp_path, synthetic_gemma_alias_data, bound, alias):
+    raw, hardware, ordinary = _ordinary_companion_request(tmp_path, "fixed")
+    if alias == "next":
+        ordinary = str(hardware)
     (Path(ordinary) / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.26.0}}\n")
     engine = raw["engine"]
     worker = engine["workers"]["decode"]
@@ -11689,9 +11732,7 @@ def test_frozen_aggregate_native_capacity_keeps_selected_roots(tmp_path, synthet
         timing={**controls, "systems_paths": [ordinary]},
         kv_cache={"block_size": 16, "capacity": {"memory_fraction": 0.03002}},
     )
-    engine.update(
-        mode="aggregated", backend_version="current", systems_paths=[ordinary], workers={"aggregated": worker}
-    )
+    engine.update(mode="aggregated", backend_version=alias, systems_paths=[ordinary], workers={"aggregated": worker})
     prediction = deepcopy({"engine": engine, "traffic": raw["traffic"]})
     prediction["engine"]["workers"]["aggregated"]["parallelism"].pop("preset", None)
     if bound:
@@ -11702,17 +11743,23 @@ def test_frozen_aggregate_native_capacity_keeps_selected_roots(tmp_path, synthet
             deployment.agg_engine_args["timing_model"]["config"], "aggregated"
         )
         identity = RustForwardPassPerfModel.learned_identity(config)
-        identity["backend_version"] = "current"
+        identity["backend_version"] = alias
         artifact["metadata"]["identity"] = identity
         path.write_text(json.dumps(artifact))
     from aisim.runner import _materialize_engine_execution_spec
 
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
     execution = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
-    assert execution["spec"]["engine"]["rank"]["num_gpu_blocks"] == 269
-    assert _replay(prediction).metrics["completed_requests"] == 8
+    rank = execution["spec"]["engine"]["rank"]
+    assert rank["num_gpu_blocks"] == 269
+    assert rank["timing_model"]["config"]["backend_version"] == (alias if bound else "0.26.0")
     [candidate] = _planner_run(raw).selected_candidates
     assert candidate.metrics["completed_requests"] == 8
+    if alias == "next":
+        # The first explicit next lookup pinned 0.26. A late fleet drop must not
+        # change that choice when native replay rematerializes automatic capacity.
+        _add_fleet_version(hardware, "0.32.0")
+    assert _replay(prediction).metrics["completed_requests"] == 8
     assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 

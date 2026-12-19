@@ -499,7 +499,9 @@ def _deployment(
                     continue
                 system = worker.hardware or engine.hardware
                 slots = (
-                    get_version_slots(system, engine.backend, **root_kwargs[role], snapshot_backed=True)
+                    get_version_slots(
+                        system, engine.backend, **root_kwargs[role], snapshot_backed=True, include_next=False
+                    )
                     if worker.timing.type != "default"
                     else None
                 )
