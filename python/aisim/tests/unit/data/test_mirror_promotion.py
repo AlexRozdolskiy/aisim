@@ -68,6 +68,7 @@ from aisim_core.data.redaction import (
     write_ledger,
 )
 from aisim_core.data.schemas import write_snapshots
+from tests.unit.data.test_fpm_library import json_limit_profile  # noqa: F401
 from tests.unit.data.test_op_publish import _build as build_op_fixture
 from tests.unit.data.test_op_publish import tree as op_source  # noqa: F401
 
@@ -878,6 +879,26 @@ def test_sample_configuration_is_promoted_by_copy_only_and_passes_public_validat
     assert entry["approved_by"] == ["alice"] and entry["source_commit"] == plan.request.source_commit
     # The source tree still validates as a mirror with its new ledger entry.
     assert validate_tree(root, repo=INTERNAL_REPO).ok
+
+
+def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile):  # noqa: F811
+    from tests.unit.data.test_fpm_library import ENTRY, LARGE_JSON, REPO, _declare_other_json
+
+    root = tmp_path / "mirror"
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    assert (root / LARGE_JSON).stat().st_size > 4 * 1024 * 1024
+    _public(root, ENTRY)
+    draft = plan_promotion(root, _request(root, [ENTRY], source_repo=REPO), _reviewers())
+    assert draft.content_ok and LARGE_JSON in draft.files, draft.findings
+    request = _request(root, [ENTRY], draft, source_repo=REPO)
+    plan = plan_promotion(root, request, _reviewers())
+    assert plan.ok, plan.findings
+
+    target = _target(tmp_path)
+    apply_promotion(plan, root, target)
+    assert (target / LARGE_JSON).read_bytes() == (root / LARGE_JSON).read_bytes()
+    report = validate_tree(target, repo=PUBLIC, profile="public")
+    assert report.ok and report.configurations == 1, report.errors
 
 
 def test_empty_promotion_source_cannot_bypass_cache_repository_identity(tmp_path):

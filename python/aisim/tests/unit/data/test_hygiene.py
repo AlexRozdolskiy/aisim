@@ -133,6 +133,15 @@ def test_content_parquet_and_json():
     assert "json-too-large" in codes(check_content(CandidatePolicy(max_json_bytes=1), ok, b"{}"))
 
 
+@pytest.mark.parametrize("extra", [0, 1])
+def test_contributor_candidate_keeps_four_mib_limit_for_fpm_json(extra):
+    policy = CandidatePolicy(allowed_creators=frozenset({"alice"}))
+    data = b"{}".ljust(4 * 1024 * 1024 + extra)
+    file = CandidateFile("data/fpm/fpm_forward_perf.metadata.json", len(data))
+    report = check_candidate(policy, "alice", [file], {file.path: (data, data[-4:])})
+    assert codes(report.findings) == ({"json-too-large"} if extra else set())
+
+
 def test_bounded_json_read_takes_a_wider_limit_only_when_given(tmp_path):
     policy = CandidatePolicy()
     assert policy.max_json_bytes < policy.max_payload_json_bytes

@@ -64,6 +64,7 @@ Increment `VALIDATOR_VERSION` in [mirror.py](mirror.py) when the policy changes.
 ## JSON and YAML size limits
 
 The tree validator parses every JSON and YAML file whole. The default limit is 4 MiB (`max_json_bytes` in [hygiene.py](hygiene.py)).
+Contributor candidate checks run before manifest verification, so all candidate JSON files keep the 4 MiB limit.
 For JSON under `data/fpm/` between 4 and 128 MiB, the validator checks the indexes before deciding whether the file qualifies for the exception below.
 
 One exception covers measured samples that an FPM entry stores as JSON.

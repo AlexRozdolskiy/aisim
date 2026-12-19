@@ -2746,6 +2746,7 @@ def test_dataset_check_reports_index_digest_and_entry_mismatches(root, profile):
 
 
 LARGE_JSON = f"{ENTRY}/fpm/provenance/launch-01.json"
+LARGE_METADATA = f"{ENTRY}/fpm/fpm_forward_perf.metadata.json"
 
 
 @pytest.fixture
@@ -3171,38 +3172,51 @@ def test_tree_validator_accepts_a_declared_large_fpm_json(root, json_limit_profi
     assert _codes(report, LARGE_JSON) == []
 
 
-def test_large_library_metadata_passes_tree_and_publication_checks(root, json_limit_profile):
+def _large_metadata_entry(root, profile):
     from aisim_core.data.hygiene import CandidatePolicy
-    from aisim_core.data.mirror import validate_tree
 
     limit = CandidatePolicy().max_json_bytes
-    make_entry(
-        root, json_limit_profile, version=7, with_measurements=True, sidecar_extra={"samples": [0] * (limit // 6)}
-    )
+    extra = {"note": "measured", "samples": [0] * (limit // 6)}
+    make_entry(root, profile, version=7, with_measurements=True, sidecar_extra=extra)
     (root / ENTRY / "manifest.json").write_bytes(b"{}")
-    sidecar = f"{ENTRY}/fpm/fpm_forward_perf.metadata.json"
-    assert (root / sidecar).stat().st_size > limit
+    size = (root / LARGE_METADATA).stat().st_size
+    assert size > limit
     _entry_catalog(root)
+    return size
+
+
+def test_large_library_metadata_passes_tree_and_publication_checks(root, json_limit_profile):
+    from aisim_core.data.mirror import validate_tree
+
+    _large_metadata_entry(root, json_limit_profile)
     report = validate_tree(root, repo=REPO)
     assert report.configurations == 1
-    assert _codes(report, sidecar) == []
+    assert _codes(report, LARGE_METADATA) == []
     found, _ = _publication_findings(root, roles=PREDICTION_ROLES)
     assert found == []
 
 
-def test_tree_validator_still_parses_a_declared_large_fpm_json(root, json_limit_profile):
+LARGE_JSON_CASES = [
+    pytest.param(LARGE_JSON, _large_json_entry, id="fpm-provenance"),
+    pytest.param(LARGE_METADATA, _large_metadata_entry, id="fpm-library-metadata"),
+]
+
+
+@pytest.mark.parametrize(("relative", "prepare"), LARGE_JSON_CASES)
+def test_tree_validator_still_parses_a_declared_large_fpm_json(root, json_limit_profile, relative, prepare):
     from aisim_core.data.mirror import validate_tree
 
-    _large_json_entry(root, json_limit_profile)
-    path = root / LARGE_JSON
+    prepare(root, json_limit_profile)
+    path = root / relative
     path.write_text(path.read_text().replace('"note": "measured"', '"note": NaN'))
     document = json.loads((root / MANIFEST).read_text())
-    document["artifacts"][-1].update(sha256=_sha(path.read_bytes()), bytes=path.stat().st_size)
+    artifact = next(a for a in document["artifacts"] if a["path"] == relative)
+    artifact.update(sha256=_sha(path.read_bytes()), bytes=path.stat().st_size)
     (root / MANIFEST).write_text(json.dumps(document))
     _entry_catalog(root)
     report = validate_tree(root, repo=REPO)
     assert report.configurations == 1
-    assert _codes(report, LARGE_JSON) == ["json-invalid"]
+    assert _codes(report, relative) == ["json-invalid"]
 
 
 @pytest.mark.parametrize("case", ["undeclared", "other-role", "other-category-root"])
@@ -3222,17 +3236,23 @@ def test_tree_validator_rejects_other_large_json(root, json_limit_profile, case)
     assert not any(f.code == "orphan-file" for f in report.findings)  # validation stopped at the size finding
 
 
-def test_tree_validator_bounds_a_declared_large_fpm_json(root, json_limit_profile, monkeypatch):
+@pytest.mark.parametrize(("relative", "prepare"), LARGE_JSON_CASES)
+def test_tree_validator_bounds_a_declared_large_fpm_json(root, json_limit_profile, monkeypatch, relative, prepare):
     import functools
 
-    from aisim_core.data import mirror
+    from aisim_core.data import mirror, redaction
     from aisim_core.data.hygiene import CandidatePolicy
 
-    size = _large_json_entry(root, json_limit_profile)
-    monkeypatch.setattr(mirror, "CandidatePolicy", functools.partial(CandidatePolicy, max_payload_json_bytes=size - 1))
+    size = prepare(root, json_limit_profile)
+    policy = functools.partial(CandidatePolicy, max_payload_json_bytes=size - 1)
+    monkeypatch.setattr(mirror, "CandidatePolicy", policy)
+    monkeypatch.setattr(redaction, "CandidatePolicy", policy)
     report = mirror.validate_tree(root, repo=REPO)
-    assert [(f.code, f.path) for f in report.errors] == [("json-too-large", LARGE_JSON)]
+    assert [(f.code, f.path) for f in report.errors] == [("json-too-large", relative)]
     assert report.configurations == 0
+    found, findings = _publication_findings(root, roles=(*PREDICTION_ROLES, "fpm-provenance"))
+    assert found == [("document-invalid", MANIFEST)]
+    assert f"{size - 1}-byte limit" in findings[0].message
 
 
 def test_tree_validator_never_loads_an_oversized_fpm_manifest(root, json_limit_profile, monkeypatch):
