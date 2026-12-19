@@ -34,7 +34,7 @@ from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
 from .sweeper.result import SweepResult
-from .sweeper.state_snapshot import is_frozen_forest, packed_systems_root, state_snapshot_reference
+from .sweeper.state_snapshot import packed_systems_root, state_snapshot_reference
 
 # Estimators fitted to forward-pass telemetry, which read no performance data.
 _FITTED_MODES = frozenset({"fpm_regression", "fpm_learned"})
@@ -1078,10 +1078,13 @@ def _candidate_prediction(
     if sample.get("aic_nextn"):
         engine["nextn"] = sample["aic_nextn"]
     raw_engine = source.engine.model_dump(mode="python", exclude_none=True)
+    from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
     forest_aliases = {
         estimator.backend_version
         for estimator in deployment.forward_pass_estimators.values()
-        if is_frozen_forest(estimator.config) and estimator.backend_version in {"current", "previous", "next"}
+        if estimator.backend_version in {"current", "previous", "next"}
+        and _frozen_bound_version(estimator.config) == estimator.backend_version
     }
     # AFD pools must replay the scored literal. The companion restores
     # its own artifact spelling after checking that concrete release.

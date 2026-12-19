@@ -1170,6 +1170,7 @@ def _heterogeneous_disagg_configs(
     # estimator's actual release after resolving external timing.
     if (
         backend_version is None
+        and not deferred_peer
         and not _has_external_data_timing(search_space, role_hardware)
         and (
             role_hardware["prefill"] != role_hardware["decode"]

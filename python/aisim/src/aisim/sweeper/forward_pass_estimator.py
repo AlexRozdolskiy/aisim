@@ -575,6 +575,10 @@ class ForwardPassEstimatorResolver:
                 )
             else:
                 legacy = "agg" if role == "aggregated" else role
+                if (getattr(space, f"{legacy}_timing_model") or {}).get("type") in ("fixed", "polynomial"):
+                    # Memory-only companions consume the A/F release; their
+                    # hardware policy cannot constrain timing selection.
+                    continue
                 if legacy in resolved and (
                     resolved[legacy].backend_version == UNKNOWN_IDENTITY
                     or requested in {None, "current", "previous", "next"}

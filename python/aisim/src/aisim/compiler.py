@@ -240,7 +240,7 @@ def _pin_estimator_version_aliases(
                     version,
                     system=worker.hardware or engine.hardware,
                     backend=deployment.backend,
-                    roots=worker.timing.systems_paths or engine.systems_paths,
+                    roots=resolved["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
                     role=role,
                 )
                 # Frozen artifacts bind this spelling into their identity.
@@ -454,7 +454,9 @@ def _deployment(
                 snapshot_default = saved.pop()
                 engine = engine.model_copy(update={"backend_version": snapshot_default})
         resolve_role_versions = engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            worker is not None
+            and worker.timing.type == "default"
+            and (worker.hardware is not None or worker.timing.systems_paths is not None)
             for worker in workers
         )
         root_kwargs = {}
@@ -488,7 +490,7 @@ def _deployment(
             versions = {
                 role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)
-                if worker is not None
+                if worker is not None and worker.timing.type == "default"
             }
             if len(set(versions.values())) != 1:
                 raise ValueError(
@@ -937,8 +939,10 @@ def _roles_with_afd_deployment(engine, *, workload):
     )
 
     def needs_policy(worker):
-        if is_afd_worker(worker) or worker.timing.type != "default":
+        if is_afd_worker(worker):
             return True
+        if worker.timing.type != "default":
+            return False
         timing = worker.timing
         if timing.systems_paths or engine.systems_paths:
             return True
@@ -1061,7 +1065,7 @@ def _roles_with_afd_deployment(engine, *, workload):
                     **meta,
                 )
             )
-        else:
+        elif worker.timing.type == "default":
             # A fitted snapshot can validate its alias without operation
             # tables. Resolve the A/F pools independently and compare below.
             snapshot_version = _snapshot_alias_version(engine, worker, role)
@@ -1626,6 +1630,20 @@ def _worker_timing_config(
     return timing_config
 
 
+def _ready_timing_config(config):
+    """Return the release and roots selected by the actual timing provider."""
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        diagnostics = model.diagnostics()
+    finally:
+        model.close()
+    if diagnostics["readiness"] != "ready":
+        raise ValueError(unready_estimator_message(diagnostics))
+    return diagnostics["provenance"]["config"]
+
+
 def _check_timing_peer_release(engine, peer, role, version):
     """Admit a literal on the timing worker before bypassing the memory worker's policy."""
     from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
@@ -1634,6 +1652,13 @@ def _check_timing_peer_release(engine, peer, role, version):
 
     config = _worker_timing_config(engine, peer, role)
     if is_frozen_forest(config):
+        return
+    if config.get("estimation_mode") == "fpm_interpolation":
+        # Let the library validate the requested release and the SDK enforce
+        # any applicable query policy before sizing a memory-only companion.
+        selected = _ready_timing_config(config)["backend_version"]
+        if selected != version:
+            raise ValueError(f"{role} interpolation selected {selected!r}, expected backend_version={version!r}")
         return
     # Core tries timing roots independently. A hardware-only first root
     # cannot veto the selected second root's release.
@@ -2132,20 +2157,12 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
         else:
             ordinary.append((role, worker))
     for ordinary_role, worker in ordinary:
-        from aisim_core.sdk import RustForwardPassPerfModel
-
         # Core tries each root independently. A combined policy lookup can
         # choose a release from a hardware-only root that timing skips.
-        model = RustForwardPassPerfModel.best_available(
+        resolved = _ready_timing_config(
             _worker_timing_config(engine, worker, ordinary_role, vision=vision if ordinary_role != "decode" else None)
         )
-        try:
-            diagnostics = model.diagnostics()
-        finally:
-            model.close()
-        if diagnostics["readiness"] != "ready":
-            raise ValueError(unready_estimator_message(diagnostics))
-        selected = diagnostics["provenance"]["config"]["backend_version"]
+        selected = resolved["backend_version"]
         if selected in {"current", "previous", "next"}:
             # A frozen forest can retain the request's alias. Resolve it on
             # that worker before a memory-only peer consumes the release.
@@ -2153,7 +2170,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
                 selected,
                 system=worker.hardware or engine.hardware,
                 backend=engine.backend,
-                roots=worker.timing.systems_paths or engine.systems_paths,
+                roots=resolved["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
                 role=ordinary_role,
             )
         if selected not in (None, UNKNOWN_IDENTITY):

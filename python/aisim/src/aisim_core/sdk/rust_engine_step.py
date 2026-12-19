@@ -1202,6 +1202,9 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
 
         roots = payload.get("systems_paths") or payload.get("systems_path")
         if roots:
+            from aisim_core.sdk.perf_database import resolve_deployment_systems_paths
+
+            roots = resolve_deployment_systems_paths(roots)
             slots = get_version_slots(
                 payload["system"], payload["backend"], roots, snapshot_backed=True, include_next=requested == "next"
             )

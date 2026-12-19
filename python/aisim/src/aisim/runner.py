@@ -885,6 +885,10 @@ def _standalone_forest_system(raw, alias):
     return raw.get("aic_system") if system in (None, UNKNOWN_IDENTITY) else system
 
 
+def _memory_only_timing(raw):
+    return (raw.get("timing_model") or {}).get("type") in ("fixed", "polynomial")
+
+
 def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions=None):
     if role in deployment.afd_roles:
         if "rank" in raw:
@@ -894,10 +898,11 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
             from .sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_selection
 
             timing = worker["rank"]["timing_model"]["config"]
+            requested = deployment.backend_version or None
             pools = afd_pool_requests(
                 model=timing["model"],
                 backend=deployment.backend,
-                version=deployment.backend_version,
+                version=requested,
                 topology={
                     **raw["afd"],
                     "a_system": worker["rank"]["afd"]["a_pool"]["system"],
@@ -912,16 +917,21 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                 attention_backend=timing.get("attention_backend"),
                 moe_kernel_source=timing.get("moe_kernel_source"),
             )
-            version, roots, _ = resolve_afd_selection(
-                deployment.backend, deployment.backend_version, (), pool_requests=pools
-            )
+            version, roots, _ = resolve_afd_selection(deployment.backend, requested, (), pool_requests=pools)
             timing["backend_version"] = version
             timing["estimator"] = {**timing["estimator"], "systems_paths": list(roots[0])}
             shared_versions[role] = version
         return worker
     version = deployment.backend_version
-    if shared_versions and (raw.get("timing_model") or {}).get("type") in ("fixed", "polynomial"):
-        versions = set(shared_versions.values()) - {None}
+    capacity_version = None
+    if shared_versions is not None and _memory_only_timing(raw):
+        # Only a timing-bearing peer supplies a release. Two memory-only
+        # workers must resolve and compare their own automatic geometry.
+        versions = {
+            selected
+            for peer, selected in shared_versions.items()
+            if selected is not None and not _memory_only_timing(getattr(deployment, f"{peer}_engine_args"))
+        }
         if len(versions) == 1:
             from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
 
@@ -953,7 +963,32 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
                             f"conflicts with BackendDeploymentSpec backend_version={peer!r}"
                         )
                 raw[name] = version
-    return _materialize_engine_role(
+        elif (
+            "rank" not in raw
+            and raw.get("num_gpu_blocks") is None
+            and raw.get("state_cache") is None
+            and raw.get("aic_backend") is not None
+        ):
+            from .capacity import _DEFAULT_AIC_SYSTEM
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            # With no deployment request, a worker pin takes precedence over its policy default.
+            capacity_version = version or raw.get("aic_backend_version") or raw.get("backend_version") or "current"
+            roots = raw.get("systems_path")
+            policy = {
+                "system": raw.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                "backend": deployment.backend,
+                "roots": [roots] if isinstance(roots, str) else roots,
+                "role": role,
+            }
+            if capacity_version in ("current", "previous", "next"):
+                capacity_version = resolve_hardware_version_alias(capacity_version, **policy)
+            raw = dict(raw)
+            for name in ("aic_backend_version", "backend_version"):
+                if raw.get(name) in ("current", "previous", "next"):
+                    raw[name] = resolve_hardware_version_alias(raw[name], **policy)
+            version = capacity_version
+    worker = _materialize_engine_role(
         deployment.backend,
         version,
         deployment.parallel_config,
@@ -962,6 +997,9 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         memory_diagnostics=memory_diagnostics,
         shared_versions=shared_versions,
     )
+    if capacity_version is not None:
+        shared_versions[role] = capacity_version
+    return worker
 
 
 def _materialize_engine_execution_spec(
@@ -1007,7 +1045,13 @@ def _materialize_engine_execution_spec(
         # Only skip joint release resolution when both frozen workers
         # can preserve the same alias without reading a hardware policy.
         shared_versions = None
-        if deployment.backend_version in {"current", "previous", "next"}:
+        if (
+            not deployment.backend_version
+            or deployment.backend_version in {"current", "previous", "next"}
+            # Even a literal must come from the timing peer for memory-only capacity:
+            # the local timing catalog may only contain unrelated releases.
+            or _memory_only_timing(raw_prefill) != _memory_only_timing(raw_decode)
+        ):
             system = _standalone_forest_system(raw_prefill, deployment.backend_version)
             if (
                 deployment.afd_roles
@@ -1019,7 +1063,7 @@ def _materialize_engine_execution_spec(
         # estimates capacity from its own hardware and that shared release.
         roles = [("prefill", raw_prefill), ("decode", raw_decode)]
         if shared_versions is not None:
-            roles.sort(key=lambda item: (item[1].get("timing_model") or {}).get("type") in ("fixed", "polynomial"))
+            roles.sort(key=lambda item: _memory_only_timing(item[1]))
         workers = {
             role: _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions)
             for role, raw in roles
@@ -1895,11 +1939,15 @@ def _materialize_engine_role(
             frozen = is_frozen_forest(identity)
             saved = saved_snapshot_config(identity.get("estimator_config"))
             if (
-                num_gpu_blocks_is_explicit
+                (
+                    num_gpu_blocks_is_explicit
+                    or (identity.get("deployment_limits") or {}).get("max_kv_tokens", UNKNOWN_IDENTITY)
+                    != UNKNOWN_IDENTITY
+                )
                 and saved.get("backend_version") == UNKNOWN_IDENTITY
                 and identity.get("backend_version") == UNKNOWN_IDENTITY
             ):
-                # No version-dependent sizing on this worker. Keep the
+                # Explicit or snapshot-recorded capacity needs no version-dependent sizing. Keep the
                 # snapshot identity unknown and let its peer resolve the alias.
                 versionless_snapshot = True
                 return value
@@ -2213,7 +2261,49 @@ def _materialize_engine_role(
     )
     # Check both releases even without a shared cache. Nested and explicit-ID
     # peers contribute their release but never have their layout rewritten.
+    if shared_versions is not None and uses_aic_timing and not deployment_backend_version:
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        from .estimator_readiness import unready_estimator_message
+
+        timing = rank["timing_model"]
+        memory_fields = {
+            name: value
+            for name, value in timing["config"].items()
+            if name
+            in (
+                "gpu_memory_utilization",
+                "mem_fraction_static",
+                "free_gpu_memory_fraction",
+                "cuda_graph_reserved_bytes",
+            )
+        }
+        config = {name: value for name, value in timing["config"].items() if name not in memory_fields}
+        # Canonical capacity lowering already selected this identity. Legacy
+        # flat roles with fixed blocks still need their ordinary default selected.
+        if config.get("backend_version") is None:
+            model = RustForwardPassPerfModel.best_available(config)
+            try:
+                diagnostics = model.diagnostics()
+            finally:
+                model.close()
+            if diagnostics["readiness"] != "ready":
+                raise ValueError(unready_estimator_message(diagnostics))
+            config = diagnostics["provenance"]["config"]
+            rank["timing_model"] = {**timing, "config": {**config, **memory_fields}}
+        deployment_backend_version = config.get("backend_version")
+        if deployment_backend_version in ("current", "previous", "next"):
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            deployment_backend_version = resolve_hardware_version_alias(
+                deployment_backend_version,
+                system=config.get("system", system),
+                backend=backend,
+                roots=config.get("systems_paths"),
+                role=role,
+            )
     if shared_versions is not None and uses_aic_timing and deployment_backend_version:
+        versionless_snapshot |= deployment_backend_version == UNKNOWN_IDENTITY
         if not versionless_snapshot:
             shared_versions[role] = deployment_backend_version
         elif generated:

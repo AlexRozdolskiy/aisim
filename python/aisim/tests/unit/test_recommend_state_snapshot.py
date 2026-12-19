@@ -4633,6 +4633,333 @@ def _frozen_role_controls(tmp_path, role):
     }
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_review_frozen_decode_uses_selected_pin(tmp_path, synthetic_gemma_alias_data, monkeypatch, bound):
+    from aisim_core.data import default_systems
+    from tests.unit.data.test_op_publish import _build
+
+    raw, _ = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    pinned = shutil.copytree(synthetic_gemma_alias_data, tmp_path / "pinned-systems")
+    (pinned / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: 0.26.0, previous: 0.30.0}}\noverrides: {}\n"
+    )
+    published = tmp_path / "published-pin"
+    _build(pinned, published)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    # The ambient default advertises 0.32, independently of the selected pin.
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(synthetic_gemma_alias_data))
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512)
+    engine.pop("kv_transfer")
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"memory_fraction": 0.03002}}
+    engine["workers"]["decode"]["timing"] = _frozen_role_controls(tmp_path, "decode")
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    if bound:
+        literal = deepcopy(prediction)
+        literal["engine"]["backend_version"] = "0.26.0"
+        deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(literal)).backend_deployment
+        identity = RustForwardPassPerfModel.learned_identity(deployment.decode_engine_args["timing_model"]["config"])
+        identity["backend_version"] = "current"
+        path = tmp_path / "decode.json"
+        artifact = json.loads(path.read_text())
+        artifact["metadata"]["identity"] = identity
+        path.write_text(json.dumps(artifact))
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == "0.26.0"
+    # The two-layer fixture uses 2,048 bytes/token at 0.26 versus 8,192 at 0.32.
+    assert deployment.prefill_engine_args["num_gpu_blocks"] == 269
+    assert _replay(prediction).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("policy", ["library", "restricted", "opt_in", "mismatch"])
+def test_review_interpolation_peer_admits_its_library_release(tmp_path, synthetic_alias_data, monkeypatch, policy):
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError
+    from tests.unit.sdk.test_fpm_forward import _median_pair_request
+
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    raw = _request(None, mode="disaggregated")
+    engine = raw["engine"]
+    config, _, _ = _median_pair_request(tmp_path, "vllm", model_path=engine["model"], version="0.32.0", tp=1)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+    root = Path(config.systems_paths[0])
+    if policy in {"restricted", "opt_in"}:
+        # The operation catalog lists only 0.30. The FPM library contains 0.32.
+        (root / "data" / "gb300" / "gemm" / "vllm" / "0.30.0").mkdir(parents=True)
+        (root / "query_versions.yaml").write_text("overrides: {gb300: {vllm: {current: 0.30.0}}}\n")
+    if policy == "opt_in":
+        monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    version = "0.26.0" if policy == "mismatch" else "0.32.0"
+    engine.update(backend="vllm", backend_version=version, hardware="gb300", systems_paths=[str(root)])
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"memory_fraction": 0.5}}
+    engine["workers"]["decode"]["timing"] = {
+        "estimation_mode": "fpm_interpolation",
+        "estimator_config": config.estimator_config,
+    }
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    engine["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    prediction = {"engine": engine, "traffic": raw["traffic"]}
+    if policy == "restricted":
+        with pytest.raises(ValueError, match="not a queryable version"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+        engine["workers"]["decode"]["timing"] = {"estimation_mode": "op_level"}
+        with pytest.raises(UnlistedQueryVersionError, match="0.32.0"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+        return
+    if policy == "mismatch":
+        with pytest.raises(PerfDataNotAvailableError, match="sidecar backend_version"):
+            prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+        return
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == "0.32.0"
+    assert deployment.prefill_engine_args["num_gpu_blocks"] > 0
+    timing = deployment.decode_engine_args["timing_model"]["config"]
+    model = RustForwardPassPerfModel.best_available(timing)
+    try:
+        # The fixture stores 7.125 ms at decode KV=512; no catalog lists 0.32.
+        assert model.estimate_forward_pass_time_ms([_rank(0, 1, 512)]) == 7.125
+    finally:
+        model.close()
+
+
+def test_review_unbound_forest_export_keeps_scored_release(tmp_path, synthetic_gemma_alias_data):
+    raw, hardware = _gemma_decode_request(tmp_path, "0.26.0", synthetic_observations=True)
+    engine = raw["engine"]
+    engine.update(backend_version="current", context_length=512, systems_paths=[str(hardware)])
+    engine.pop("kv_transfer")
+    raw["traffic"]["source"]["input_tokens"] = 384
+    for worker in engine["workers"].values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 256}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"memory_fraction": 0.03002}}
+    engine["workers"]["decode"]["timing"] = _frozen_role_controls(tmp_path, "decode")
+    engine["workers"]["decode"]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.26.0"
+    assert candidate.prediction_config["engine"]["backend_version"] == "0.26.0"
+    (hardware / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.32.0, previous: 0.26.0}}\n")
+    replay = _replay(candidate.prediction_config)
+    assert replay.metrics["completed_requests"] == candidate.metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("version", [None, "current", "0.5.23"])
+def test_review_afd_ignores_memory_only_policy(tmp_path, synthetic_alias_data, timing, version):
+    raw, hardware, measured = _synthetic_afd_request(tmp_path, synthetic_alias_data)
+    engine = raw["engine"]
+    engine.update(backend_version=version, systems_paths=[str(hardware), str(measured)])
+    prefill = engine["workers"]["prefill"]
+    prefill["timing"] = {"type": timing, **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {})}
+    prefill["kv_cache"]["capacity"] = {"memory_fraction": 0.5}
+    prediction = {"engine": deepcopy(engine), "traffic": raw["traffic"]}
+    prediction["engine"]["workers"]["prefill"]["parallelism"].pop("preset")
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    assert deployment.backend_version == "0.5.23"
+    assert _replay(prediction).metrics["completed_requests"] == 8
+    for name in ("n_a_nodes", "n_f_nodes"):
+        engine["workers"]["decode"]["afd"].pop(name)
+    [candidate] = _planner_run(raw).selected_candidates
+    assert candidate.config["backend_version"] == "0.5.23"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize("version", [None, "current", "0.32.0"])
+@pytest.mark.parametrize("local_tables", [False, True])
+def test_review_direct_omitted_release_sizes_memory_peer(
+    tmp_path, synthetic_gemma_alias_data, timing, version, local_tables
+):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, timing)
+    if local_tables:
+        # A fixed worker's unrelated 0.26 tables cannot disqualify the release used by decode.
+        _add_fleet_version(hardware, "0.26.0")
+    raw["traffic"]["source"]["input_tokens"] = 128
+    engine = raw["engine"]
+    engine["backend_version"] = "0.32.0"
+    for worker in engine["workers"].values():
+        worker["parallelism"].pop("preset")
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    prefill = spec.backend_deployment.prefill_engine_args
+    prefill.pop("num_gpu_blocks")
+    prefill.update(
+        aic_backend="vllm",
+        aic_system=_SYSTEM,
+        aic_model_path=engine["model"],
+        systems_path=str(hardware),
+        gpu_memory_utilization=0.03002,
+        max_num_batched_tokens=8192,
+        max_num_seqs=256,
+    )
+    decode = spec.backend_deployment.decode_engine_args["timing_model"]["config"]
+    decode.pop("backend_version")
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version=version or ""))
+    result = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+    assert result["spec"]["engine"]["prefill"]["rank"]["num_gpu_blocks"] == 19
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("timing", ["fixed", "polynomial"])
+@pytest.mark.parametrize(
+    "version, worker_pin, expected",
+    [
+        ("current", None, None),
+        ("", None, None),
+        ("0.32.0", None, 19),
+        ("0.26.0", None, 269),
+        ("", "0.32.0", 19),
+        ("", "0.26.0", 269),
+    ],
+)
+def test_review_direct_fixed_workers_compare_automatic_releases(tmp_path, timing, version, worker_pin, expected):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware = _gemma_decode_request(tmp_path, "0.32.0", synthetic_observations=True)
+    other = _hardware_policy(tmp_path, "0.26.0", previous="0.32.0")
+    engine = raw["engine"]
+    engine.update(backend_version="0.32.0", context_length=512)
+    engine.pop("kv_transfer")
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {key: value for key, value in _DECODE_SHAPE.items() if key != "preset"}
+        worker["timing"] = {"type": timing, **({"prefill_ms": 1.0, "decode_ms": 1.0} if timing == "fixed" else {})}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    for role, root in (("prefill", str(hardware)), ("decode", other)):
+        args = getattr(spec.backend_deployment, f"{role}_engine_args")
+        args.pop("num_gpu_blocks")
+        args.update(
+            aic_backend="vllm",
+            aic_system=_SYSTEM,
+            aic_model_path=engine["model"],
+            systems_path=root,
+            gpu_memory_utilization=0.03002,
+            max_num_batched_tokens=8192,
+            max_num_seqs=256,
+        )
+        if worker_pin:
+            args["aic_backend_version"] = worker_pin
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version=version))
+    if expected is None:
+        with pytest.raises(ValueError, match="one concrete backend_version|different backend versions"):
+            _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+    else:
+        result = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+        assert [result["spec"]["engine"][role]["rank"]["num_gpu_blocks"] for role in ("prefill", "decode")] == [
+            expected
+        ] * 2
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("version", ["", "current", "next", "0.32.0"])
+def test_review_direct_unknown_snapshot_recorded_capacity(tmp_path, synthetic_gemma_alias_data, explicit, version):
+    from dataclasses import replace
+
+    from aisim.runner import _materialize_engine_execution_spec
+
+    raw, hardware, _ = _ordinary_companion_request(tmp_path, "fixed")
+    engine = raw["engine"]
+    engine["backend_version"] = "0.32.0"
+    fitted = _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=engine["model"],
+        system=_SYSTEM,
+        backend_version="unknown",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        kv_block_size=16,
+        deployment_limits={"max_kv_tokens": 16384},
+        synthetic_observations=True,
+    )
+    snapshot = _moved(fitted, tmp_path, "unknown-prefill", include_perf_db=False)
+    prefill = engine["workers"]["prefill"]
+    prefill["timing"] = {
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+        "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+        "systems_paths": [str(hardware)],
+    }
+    for worker in engine["workers"].values():
+        worker["parallelism"].pop("preset")
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine, "traffic": raw["traffic"]}))
+    if not explicit:
+        spec.backend_deployment.prefill_engine_args.pop("num_gpu_blocks")
+    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend_version=version))
+    result = _materialize_engine_execution_spec(spec, trace_block_size=16, record_per_request=False)
+    assert result["spec"]["engine"]["prefill"]["rank"]["num_gpu_blocks"] == 1024
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("local_shadow", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_review_sdk_frozen_default_token_policy(tmp_path, synthetic_alias_data, monkeypatch, local_shadow, conflict):
+    from aisim_core.data import default_systems
+    from aisim_core.data.ensure import DataConflictError
+    from tests.unit.data.test_op_publish import _build
+
+    controls = _frozen_role_controls(tmp_path, "decode")
+    config = dict(
+        model=_MODEL,
+        system=_SYSTEM,
+        backend="vllm",
+        backend_version="current",
+        worker_type="decode",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+        systems_paths=[str(synthetic_alias_data)],
+        **controls,
+    )
+    identity = RustForwardPassPerfModel.learned_identity(config)
+    path = tmp_path / "decode.json"
+    artifact = json.loads(path.read_text())
+    artifact["metadata"]["identity"] = identity
+    path.write_text(json.dumps(artifact))
+    published = tmp_path / "sdk-pinned"
+    _build(synthetic_alias_data, published)
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL")
+    default = shutil.copytree(synthetic_alias_data, tmp_path / "actual-default")
+    if conflict:
+        (default / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0}}\n")
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(default))
+    monkeypatch.chdir(tmp_path)
+    if local_shadow:
+        shadow = shutil.copytree(synthetic_alias_data, tmp_path / "default")
+        (shadow / "query_versions.yaml").write_text("defaults: {vllm: {current: 0.30.0}}\n")
+    config["systems_paths"] = ["default"]
+    if conflict:
+        with pytest.raises(DataConflictError, match="frozen backend_version"):
+            RustForwardPassPerfModel.best_available(config)
+    else:
+        model = RustForwardPassPerfModel.best_available(config)
+        try:
+            assert model.diagnostics()["readiness"] == "ready"
+        finally:
+            model.close()
+
+
 @pytest.mark.parametrize("alias", ["current", "previous", "next"])
 @pytest.mark.parametrize("transfer", [False, True])
 def test_sdk_frozen_roles_keep_alias_without_operation_data(tmp_path, monkeypatch, alias, transfer):
@@ -10900,8 +11227,10 @@ def test_memory_only_worker_keeps_ordinary_peers_dataset_pin(tmp_path, synthetic
 
 @pytest.mark.parametrize("timing", ["fixed", "polynomial"])
 @pytest.mark.parametrize("fraction", [0.03002, 0.08])
+@pytest.mark.parametrize("named_default", [False, True])
+@pytest.mark.parametrize("named_hardware", [False, True])
 def test_memory_only_worker_uses_ordinary_default_release(
-    tmp_path, synthetic_gemma_alias_data, monkeypatch, timing, fraction
+    tmp_path, synthetic_gemma_alias_data, monkeypatch, timing, fraction, named_default, named_hardware
 ):
     from tests.unit.data.test_op_publish import _build
 
@@ -10924,8 +11253,14 @@ def test_memory_only_worker_uses_ordinary_default_release(
     if timing == "polynomial":
         workers["prefill"]["timing"] = {"type": timing}
     workers["decode"]["timing"] = {"estimation_mode": "op_level"}
+    if named_default:
+        workers["decode"]["timing"]["systems_paths"] = ["default"]
+    if named_hardware:
+        workers["prefill"]["hardware"] = _SYSTEM
     if fraction == 0.08:
-        [candidate] = _planner_run(raw).selected_candidates
+        result = _planner_run(raw)
+        assert len(result.selected_candidates) == 1, [(record.status, record.reason) for record in result.candidates]
+        [candidate] = result.selected_candidates
         assert candidate.config["backend_version"] == "0.32.0"
         assert (
             _replay(candidate.prediction_config).metrics["completed_requests"]
@@ -11100,7 +11435,7 @@ def test_direct_memory_only_peer_version(
         runner.close()
 
 
-@pytest.mark.parametrize("version", ["current", "0.5.23"])
+@pytest.mark.parametrize("version", ["", "current", "0.5.23"])
 def test_direct_afd_defaults_f_system_to_a_system(tmp_path, synthetic_alias_data, version):
     from dataclasses import replace
 
