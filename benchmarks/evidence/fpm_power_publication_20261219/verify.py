@@ -98,6 +98,7 @@ for rec in records:
                 checked += 1
     finally:
         model.close()
+    assert checked > 0, f"{hw}/{backend}: no measured-power comparisons performed"
     reports.append(dict(hardware=hw, backend=backend, rows=len(rows), exact_power_queries=checked, passed=True))
     print(reports[-1], flush=True)
 args.output.write_text(json.dumps(reports, indent=2) + "\n")

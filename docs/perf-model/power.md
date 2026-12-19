@@ -409,7 +409,7 @@ could not isolate their energy tightly enough to evaluate the separate
 ### Compare against captured B200 SXM and GB200 arrivals
 
 Use the environment above, then prepare and run each hardware case. The
-[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f3a67509673fafa379ccbda4192fc6085ea51d15)
+[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/aee22a4f3a91b45aad69a5bbb8a4d9e9afe95d7e/)
 covers both sets of profile files. The preparation script checks their hashes
 and reconstructs the three original request traces from relative submit times.
 

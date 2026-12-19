@@ -8,7 +8,7 @@ The single source is ``scripts/fpm_accuracy/dataset_pin.json``. ``--revision SHA
 (``systems/profiles/*/*hf_dataset.json``) and the collector recipes. A pin file that still points at the retired
 repository because its files do not exist at the migrated revision (``systems/dsv41_fpm_hf.json``) is left alone.
 ``--check`` fails when any consumer disagrees with the pin file; ``--require-set`` also fails while the pin is the
-all-zero placeholder. A README that links its profile's pinned revision (``REVISION_READMES``) moves with the pin.
+all-zero placeholder. Documentation that links its profile's pinned revision (``REVISION_READMES``) moves with the pin.
 """
 
 from __future__ import annotations
@@ -34,7 +34,11 @@ def consumers() -> list[Path]:
 
 def revision_readmes() -> dict[Path, Path]:
     return {
-        SYSTEMS / "profiles" / readme: SYSTEMS / "profiles" / manifest for readme, manifest in REVISION_READMES.items()
+        **{
+            SYSTEMS / "profiles" / readme: SYSTEMS / "profiles" / manifest
+            for readme, manifest in REVISION_READMES.items()
+        },
+        ROOT / "docs/perf-model/power.md": SYSTEMS / "profiles/qwen3_32b_fpm/hf_dataset.json",
     }
 
 

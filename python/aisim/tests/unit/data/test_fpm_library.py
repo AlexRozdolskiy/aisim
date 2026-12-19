@@ -4356,9 +4356,39 @@ def test_v8_effective_sidecar_rejects_nonstrings(policy):
         check_effective_measurement_policy(metadata)
 
 
-@pytest.mark.parametrize("column", ["power_w", "measurement_policy", "backend"])
-def test_v8_duplicate_power_contract_columns_report_finding(root, power_profile, column):
+@pytest.mark.parametrize(
+    "column",
+    [
+        "power_w",
+        "measurement_policy",
+        "backend",
+        "execution_profile",
+        "engram_residency",
+        "input_modality",
+        "batch_size",
+        "latency_ms",
+    ],
+)
+def test_v8_duplicate_contract_columns_report_finding(root, power_profile, column):
     make_entry(root, power_profile, version=8)
     _rewrite_v8_table(root, lambda table: table.append_column(column, table.column(column)))
     findings = check_fpm_entry(root, MANIFEST)
-    assert any(f.code == "library-power" and "exactly one" in f.message for f in findings), findings
+    assert any(f.code == "library-columns" and "duplicate" in f.message for f in findings), findings
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("policy,_backend", POWER_PRODUCERS)
+def test_legacy_rows_reject_power_window_policy(root, power_profile, version, policy, _backend):
+    make_entry(root, power_profile, version=version)
+    _rewrite_v8_table(
+        root,
+        lambda table: _with_column(table, "measurement_policy", [policy] * len(table)),
+    )
+    findings = check_fpm_entry(root, MANIFEST)
+    assert any(f.code == "library-measurement-policy" and "schema-8" in f.message for f in findings), findings
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_legacy_rows_keep_single_sample_policy(root, power_profile, version):
+    make_entry(root, power_profile, version=version)
+    assert check_fpm_entry(root, MANIFEST) == []
