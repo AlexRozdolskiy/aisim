@@ -1078,23 +1078,6 @@ def _candidate_prediction(
     if sample.get("aic_nextn"):
         engine["nextn"] = sample["aic_nextn"]
     raw_engine = source.engine.model_dump(mode="python", exclude_none=True)
-    from aisim_core.sdk.rust_engine_step import _frozen_bound_version
-
-    forest_aliases = {
-        estimator.backend_version
-        for estimator in deployment.forward_pass_estimators.values()
-        if estimator.backend_version in {"current", "previous", "next"}
-        and state_snapshot_reference(estimator.config) is None
-        and _frozen_bound_version(estimator.config) == estimator.backend_version
-    }
-    # AFD pools must replay the scored literal. The companion restores
-    # its own artifact spelling after checking that concrete release.
-    if forest_aliases and not deployment.has_afd:
-        if len(forest_aliases) != 1:
-            raise ValueError("cannot export frozen forests with different backend-version aliases")
-        # The artifact binds this spelling. Predict resolves and validates
-        # the deployment release separately before sizing or replay.
-        engine["backend_version"] = forest_aliases.pop()
     if deployment.forward_pass_estimators or deployment.has_afd:
         for name in (
             "database_mode",

@@ -103,6 +103,8 @@ def sample_capacity_version(sample: dict[str, Any], role: str, version: str, pee
         from .state_snapshot import saved_snapshot_config, state_snapshot_reference
 
         other = "decode" if role == "prefill" else "prefill"
+        if other in sample.get("afd_roles", {}):
+            return _companion_capacity_version(version, version) or version
         peer_timing = sample.get(f"{other}_timing_model")
         if peer_timing is not None:
             if not (

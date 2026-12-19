@@ -508,11 +508,7 @@ def _estimator_root_kwargs(search_space, role, backend):
     if _uses_worker_hardware(search_space, role):
         # Memory-only workers and restored snapshots use their own hardware.
         # Operation-data pins select timing sources, not these capacity roots.
-        if (
-            paths is None
-            and getattr(search_space, f"{role}_num_gpu_blocks") is not None
-            and (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
-        ):
+        if paths is None and getattr(search_space, f"{role}_num_gpu_blocks") is not None:
             # An explicitly sized companion needs hardware facts for topology,
             # never a default operation-table download on an offline machine.
             return {"systems_paths": list(policy_systems_paths(None, "current"))}
@@ -639,6 +635,8 @@ def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> b
     roles = ("agg",) if role == "agg" else ("prefill", "decode")
     if (
         search_space.afd_roles
+        and role in ("prefill", "decode")
+        and ("decode" if role == "prefill" else "prefill") in search_space.afd_roles
         and role not in search_space.afd_roles
         and getattr(search_space, f"{role}_num_gpu_blocks") is None
         and (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
@@ -1831,6 +1829,16 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
     runtime = _role_runtime(space, backend, role, for_capacity=True)
     capacity_resolver = fixed_capacity_resolver
     deferred = _defer_capacity_to_ordinary_peer(space, role, backend)
+    version = space.requested_backend_version(backend)
+    if (
+        not deferred
+        and role in ("prefill", "decode")
+        and ("decode" if role == "prefill" else "prefill") in space.afd_roles
+        and (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+    ):
+        from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+        version = _companion_capacity_version(version, version)
     if deferred:
         # Enumeration has not selected this worker's timing root yet. Keep
         # topology and explicit capacity bounds, then size automatic memory
@@ -1847,11 +1855,7 @@ def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_c
         space.model_name,
         space.hardware_sku_for(role),
         backend=backend,
-        backend_version=(
-            space.requested_backend_version(backend)
-            if deferred
-            else _capacity_version(space, role, space.requested_backend_version(backend), backend)
-        ),
+        backend_version=(version if deferred else _capacity_version(space, role, version, backend)),
         deployment_mode="agg",
         worker_type=role,
         gpu_budget=space.gpu_budget,
@@ -2191,6 +2195,56 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities, fixed_capa
             # Merge original domain ordinals to preserve stable P-major / D-minor ordering.
             for index in merge(*(buckets[g] for g in gpu_counts[start:stop])):
                 add(DisaggParallelConfig(prefill=prefill, decode=domains["decode"][index]))
+    if mode == "disagg":
+        # A memory-only companion borrows the selected A/F release. Resolve
+        # the active pair before an impossible branch consumes the trial budget.
+        deferred_roles = [
+            role
+            for role in ("prefill", "decode")
+            if role not in ss.afd_roles
+            and (getattr(ss, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            and _defer_capacity_to_ordinary_peer(ss, role, backend)
+        ]
+        if deferred_roles:
+            from .forward_pass_estimator import ForwardPassEstimatorResolver, UnreadyAFDPool
+            from .sample import unroll_sample
+
+            resolver = ForwardPassEstimatorResolver(ss)
+            selection = {name: values[0] for name, values in branch_knob_choices(ss, mode).items() if values}
+            selection.update(deployment_mode=mode, backend=backend)
+            fits = {}
+            releases = {}
+            selected_spaces = {}
+            for candidate in tuple(support):
+                pool = candidate.prefill if "prefill" in ss.afd_roles else candidate.decode
+                if pool not in releases:
+                    sample = unroll_sample(search_space=ss, selection=selection, parallel_config=candidate)
+                    try:
+                        releases[pool] = resolver.resolve_afd_version(sample, {})
+                    except UnreadyAFDPool:
+                        releases[pool] = None
+                version = releases[pool]
+                if version is None:
+                    # Missing timing does not prove insufficient capacity.
+                    continue
+                if version not in selected_spaces:
+                    selected_spaces[version] = _selected_capacity_space(ss, {}, version, backend=backend)
+                selected = selected_spaces[version]
+                for role in deferred_roles:
+                    ordinary = getattr(candidate, role)
+                    key = (role, ordinary, version)
+                    if key not in fits:
+                        try:
+                            fits[key] = bool(
+                                _ordinary_afd_configs(
+                                    selected, role, backend, max_seq_len, [ordinary], fixed_capacity_resolver
+                                )
+                            )
+                        except NoViableParallelConfig:
+                            fits[key] = False
+                    if not fits[key]:
+                        del support[candidate]
+                        break
     if not support:
         raise NoViableParallelConfig("no viable AFD role composition within GPU budget")
     knobs = branch_knob_choices(ss, mode)

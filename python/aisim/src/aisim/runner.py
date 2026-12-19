@@ -2016,11 +2016,11 @@ def _materialize_engine_role(
 
             from .sweeper.state_snapshot import saved_snapshot_config
 
-            restore_alias = timing_backend_version in {"current", "previous", "next"} and (
-                _frozen_bound_version(timing_config) == timing_backend_version
-                or saved_snapshot_config(timing_config.get("estimator_config")).get("backend_version")
-                == timing_backend_version
-            )
+            restore_alias = False
+            if timing_backend_version in {"current", "previous", "next"}:
+                saved = saved_snapshot_config(timing_config.get("estimator_config"))
+                bound_version = saved.get("backend_version") if saved else _frozen_bound_version(timing_config)
+                restore_alias = bound_version == timing_backend_version
             restoration_version = timing_backend_version
             timing_backend_version = resolved_version(timing_backend_version)
             if timing_backend_version is not None and not restore_alias:
@@ -2329,7 +2329,7 @@ def _materialize_engine_role(
 
             deployment_backend_version = resolve_hardware_version_alias(
                 deployment_backend_version,
-                system=config.get("system", system),
+                system=system if config.get("system") in (None, UNKNOWN_IDENTITY) else config["system"],
                 backend=backend,
                 roots=config.get("systems_paths"),
                 role=role,

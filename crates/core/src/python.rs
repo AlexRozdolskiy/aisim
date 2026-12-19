@@ -2634,7 +2634,9 @@ fn aic_capacity_kwargs<'py>(
             .collect()
     };
     if !roots.is_empty() {
-        kwargs.set_item("systems_path", &roots)?;
+        // Python preflight uses the first resolved hardware root. Frozen
+        // timing has no operation-table selection that could override it.
+        kwargs.set_item("systems_path", &roots[0])?;
     } else {
         kwargs.set_item("systems_path", py.None())?;
     }

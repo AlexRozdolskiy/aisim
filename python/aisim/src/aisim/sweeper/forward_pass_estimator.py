@@ -1004,6 +1004,27 @@ class ForwardPassEstimatorResolver:
         self._afd_candidate_policy = None
         space = self._search_space
         requested = space.requested_backend_version(sample["backend"])
+
+        def needs_policy(role):
+            timing = sample.get(f"{role}_timing_model") or {}
+            if timing.get("type") in ("fixed", "polynomial"):
+                return False
+            from .state_snapshot import saved_snapshot_config
+
+            config = timing.get("config") or {}
+            version = config.get("backend_version")
+            if version is None:
+                version = saved_snapshot_config(config.get("estimator_config")).get("backend_version")
+            return not (
+                version == UNKNOWN_IDENTITY
+                and sample.get(f"{role}_num_gpu_blocks") is not None
+                and not (role == "prefill" and sample.get("kv_transfer_bytes_per_token") == "auto")
+                and not (
+                    sample.get(f"{role}_native_host_offload") is not None
+                    and sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto"
+                )
+            )
+
         if roles and sample.get("afd_roles") and requested in (None, "current", "previous", "next"):
             roots = [
                 (
@@ -1019,7 +1040,7 @@ class ForwardPassEstimatorResolver:
                 if space.state_snapshot_role(role) is not None
                 else resolve_systems_paths(space.systems_paths_for(role))
                 for role in roles
-                if (sample.get(f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial")
+                if needs_policy(role)
             ]
             roots.extend(
                 resolve_systems_paths((settings.get("timing") or {}).get("systems_paths") or space.systems_paths)

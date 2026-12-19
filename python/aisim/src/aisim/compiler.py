@@ -456,9 +456,9 @@ def _deployment(
                 engine = engine.model_copy(update={"backend_version": snapshot_default})
         resolve_role_versions = engine.backend_version is None and any(
             worker is not None
-            and (worker.timing.type == "default" or (memory_only_roles and worker.kv_cache.capacity.type != "fixed"))
+            and (worker.timing.type == "default" or (memory_only_roles and _needs_kv_geometry(engine, worker, role)))
             and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
+            for role, worker in zip(("prefill", "decode"), workers, strict=True)
         )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
@@ -494,27 +494,33 @@ def _deployment(
             for role, worker in zip(("prefill", "decode"), workers, strict=True):
                 if worker is None or (
                     worker.timing.type != "default"
-                    and (not memory_only_roles or worker.kv_cache.capacity.type == "fixed")
+                    and (not memory_only_roles or not _needs_kv_geometry(engine, worker, role))
                 ):
                     continue
                 system = worker.hardware or engine.hardware
-                slots = (
-                    get_version_slots(
-                        system, engine.backend, **root_kwargs[role], snapshot_backed=True, include_next=False
+                if worker.timing.type == "default":
+                    selected = _ready_timing_config(_worker_timing_config(engine, worker, role))
+                    if selected["backend_version"] != UNKNOWN_IDENTITY:
+                        versions[role] = selected["backend_version"]
+                    worker = worker.model_copy(
+                        update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
                     )
-                    if worker.timing.type != "default"
-                    else None
+                    engine = engine.model_copy(update={"workers": engine.workers.model_copy(update={role: worker})})
+                    continue
+                slots = get_version_slots(
+                    system, engine.backend, **root_kwargs[role], snapshot_backed=True, include_next=False
                 )
                 versions[role] = (
                     slots["current"] if slots else resolve_backend_version(system, engine.backend, **root_kwargs[role])
                 )
-            if len(set(versions.values())) != 1:
+            if len(set(versions.values())) > 1:
                 raise ValueError(
                     "heterogeneous P/D hardware requires one common backend_version; "
                     f"latest versions for backend={engine.backend!r} are {versions}. "
                     "Set engine.backend_version to a version supported by both SKUs."
                 )
-            engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+            if versions:
+                engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
 
     vision: VisionPredictionConfig | None = None
 
@@ -1637,6 +1643,26 @@ def _worker_timing_config(
         ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
         if ensured is not None:
             timing_config = omit_inactive_moe_controls(ensured.config)
+    if not saved and timing_config.get("backend_version") not in (None, "current", "previous", "next"):
+        from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+        bound = _frozen_bound_version(timing_config)
+        if bound in {"current", "previous", "next"}:
+            selected = resolve_hardware_version_alias(
+                bound,
+                system=worker.hardware or engine.hardware,
+                backend=backend,
+                roots=timing_config.get("systems_paths") or timing.systems_paths or engine.systems_paths,
+                role=role,
+            )
+            if selected != timing_config["backend_version"]:
+                raise ValueError(
+                    f"{role} frozen backend version {bound!r} resolves to {selected!r}, "
+                    f"conflicts with deployment {timing_config['backend_version']!r}"
+                )
+            timing_config["backend_version"] = bound
     # Selection has finished. Native replay (including explicit state-cache paths) requires directories,
     # and a later environment/cache change must not select a different default dataset.
     if "default" in (timing_config.get("systems_paths") or ()):
@@ -1859,7 +1885,11 @@ def _worker_engine_args(
 
                     peer_role = "decode" if role == "prefill" else "prefill"
                     peer = getattr(engine.workers, peer_role)
-                    if peer is not None and not is_afd_worker(peer) and peer.timing.type == "default":
+                    if is_afd_worker(peer):
+                        # A/F selection has already admitted this release. The
+                        # companion's catalog supplies no timing for the pair.
+                        version = _companion_capacity_version(version, version)
+                    elif peer is not None and peer.timing.type == "default":
                         controls = peer.timing.estimator_config
                         saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
                         saved_version = saved.get("backend_version")
@@ -2118,6 +2148,18 @@ def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredict
     return dataset_config
 
 
+def _needs_kv_geometry(engine, worker, role) -> bool:
+    """Whether this worker consumes release-dependent automatic KV geometry."""
+    return (
+        worker.kv_cache.capacity.type != "fixed"
+        or (
+            worker.kv_cache.bytes_per_token == "auto"
+            and (worker.kv_cache.host_offload is not None or worker.kv_cache.hicache is not None)
+        )
+        or (role == "prefill" and engine.kv_transfer is not None and engine.kv_transfer.bytes_per_token == "auto")
+    )
+
+
 def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredictionConfig | None = None) -> str | None:
     """Use the validated release for shared transfer and both workers' caches.
 
@@ -2207,21 +2249,7 @@ def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredic
             role: getattr(engine.workers, role)
             for role in roles
             if getattr(engine.workers, role) is not None
-            and (
-                getattr(engine.workers, role).kv_cache.capacity.type != "fixed"
-                or (
-                    getattr(engine.workers, role).kv_cache.bytes_per_token == "auto"
-                    and (
-                        getattr(engine.workers, role).kv_cache.host_offload is not None
-                        or getattr(engine.workers, role).kv_cache.hicache is not None
-                    )
-                )
-                or (
-                    role == "prefill"
-                    and engine.kv_transfer is not None
-                    and engine.kv_transfer.bytes_per_token == "auto"
-                )
-            )
+            and _needs_kv_geometry(engine, getattr(engine.workers, role), role)
         }
     for role, worker in geometry_roles.items():
         if (
