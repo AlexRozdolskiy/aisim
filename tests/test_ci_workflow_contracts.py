@@ -4041,6 +4041,41 @@ def test_fpe_probes_restore_the_prepared_wheels_dataset_offline(workflow, produc
     assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
 
 
+@pytest.mark.parametrize("selected_has_pin", [False, True])
+def test_main_fpe_packs_only_when_the_selected_source_has_a_pin(tmp_path, selected_has_pin):
+    steps = _workflow("fpe-support-matrix.yml")["jobs"]["discover-shards"]["steps"]
+    discover = next(step for step in steps if step.get("id") == "shards")
+    # Give the tooling and selected checkouts opposite packaging layouts.
+    selected = tmp_path / "release-source/python/aisim"
+    selected.mkdir(parents=True)
+    pin = (selected if selected_has_pin else tmp_path / "python/aisim") / "src/aisim_core/data/op_latency_pin.json"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("{}")
+
+    scripts = tmp_path / "scripts"
+    (scripts / "fpe").mkdir(parents=True)
+    (scripts / "fpe/run_release_fpe.py").write_text("import sys\nassert sys.argv[1] == 'discover'\n")
+    for name in ("ci", "release"):
+        (scripts / name).symlink_to(REPOSITORY_ROOT / "scripts" / name, target_is_directory=True)
+    cache = tmp_path / "cache"
+    if selected_has_pin:
+        dataset = cache / "ai-dynamo__aisim-data" / "revision"
+        dataset.mkdir(parents=True)
+        (dataset / "table").write_bytes(b"data")
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["sh", "-e", "-c", discover["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "AISIM_DATA_CACHE": str(cache), "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "op-latency-data.tar").is_file() == selected_has_pin
+    assert output.read_text().splitlines() == (["has_dataset=true"] if selected_has_pin else [])
+
+
 def test_release_artifact_handoffs_cannot_mix_versions():
     import fnmatch
 
