@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _file, _verify
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, catalog_files, read_catalog_coverage
 from aisim_core.data.e2e import (
     OBSERVATIONS_SCHEMA,
@@ -508,13 +508,14 @@ def _check_support(root: Path, artifact: Artifact, policy: RedactionPolicy) -> l
         return [
             Finding("artifact-format", f"unsupported or mismatched support format: {artifact.format}", artifact.path)
         ]
-    # The catalog may retain a legacy key. Scan the same physical file whose digest we verified.
-    path = _verify(root, artifact)
+    # The catalog may retain a legacy key. Verify and scan one bounded read of the physical JSON file.
+    data = bounded_json_bytes(_file(root, artifact.path)) if artifact.format == "json" else None
+    path = _verify(root, artifact, data=data)
     rel = path.relative_to(root).as_posix()
     if artifact.format == "parquet":
         return _check_table_text(read_parquet(path, artifact.artifact_schema), rel, policy, "support column", path=path)
     if artifact.format == "json":
-        return scan_json_file(path, policy, rel, "support JSON")
+        return _scan_json_bytes(data, policy, rel, "support JSON")
     return scan_yaml(path.read_bytes(), policy, rel, "support YAML")
 
 

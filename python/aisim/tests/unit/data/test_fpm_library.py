@@ -2782,7 +2782,9 @@ def json_limit_profile(monkeypatch):
 
 @pytest.mark.parametrize("logical_index", [False, True])
 @pytest.mark.parametrize("sensitive", [None, "support", "index"])
-def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, sensitive):
+@pytest.mark.parametrize("replaced", [False, True])
+def test_publication_scans_moved_fpm_support_and_index(tmp_path, monkeypatch, logical_index, sensitive, replaced):
+    from aisim_core.data import redaction
     from aisim_core.data.catalog import build_catalog
     from aisim_core.data.mirror import validate_tree
     from aisim_core.data.redaction import check_publishable
@@ -2794,7 +2796,8 @@ def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, 
     support_path = "data/fpm/support.json"
     index_path = "data/fpm/index.json"
     content = {"password": "fixture"} if sensitive == "support" else {"note": "public"}
-    (root / support_path).write_text(json.dumps(content))
+    pinned = json.dumps(content).encode().ljust(32)
+    (root / support_path).write_bytes(pinned)
     support = _artifact(root, support_path, "lookup", "json", "unversioned")
     support["path"] = "data/support.json"
     if sensitive == "index":
@@ -2813,6 +2816,18 @@ def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, 
     build_catalog(root)
     write_snapshots(root / "catalog/schemas")
 
+    if replaced:
+        verify = redaction._verify
+        replacement = json.dumps({"note": "public"} if sensitive == "support" else {"password": "fixture"})
+
+        def replace_after_verify(root, artifact, *, data=None):
+            path = verify(root, artifact, data=data)
+            if path == root / support_path:
+                path.write_bytes(replacement.encode().ljust(len(pinned)))
+            return path
+
+        monkeypatch.setattr(redaction, "_verify", replace_after_verify)
+
     report = validate_tree(root, repo=REPO, profile="public")
     expected = {"support": [("secret", support_path)], "index": [("internal-host", index_path)]}
     assert [(f.code, f.path) for f in report.errors] == expected.get(sensitive, [])
@@ -2825,6 +2840,7 @@ def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, 
         ("index", index_path),
         ("index", index["path"]),
     ):
+        (root / support_path).write_bytes(pinned)
         findings = check_publishable(root, [selected])
         assert [(f.code, f.path) for f in findings] == (expected[kind] if sensitive == kind else [])
 

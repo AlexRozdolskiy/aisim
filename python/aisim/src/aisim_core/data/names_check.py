@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aisim_core.data import Manifest
+from aisim_core.data import Manifest, _file
 from aisim_core.data.e2e import load_e2e, name_findings_for_dataset
 from aisim_core.data.hygiene import MANIFEST_NAMES
 from aisim_core.data.loaders import LoaderError
@@ -94,11 +94,15 @@ def _dataset_root(path: Path, manifest: Manifest) -> Path:
     """The directory the manifest's artifact paths are relative to, found by walking up from the manifest.
 
     Artifact paths are dataset-root relative, so a manifest checked on its own or through a category directory
-    still resolves its tables.
+    still resolves its tables. Use the loader's catalog resolution for moved FPM keys too.
     """
     for candidate in (path.parent, *path.parent.parents):
-        if all(candidate.joinpath(*a.path.split("/")).is_file() for a in manifest.artifacts):
-            return candidate
+        try:
+            for artifact in manifest.artifacts:
+                _file(candidate, artifact.path)
+        except (OSError, ValueError):
+            continue
+        return candidate
     raise LoaderError(f"cannot find the dataset root that holds the artifacts of {path}")
 
 
