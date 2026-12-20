@@ -106,17 +106,34 @@ with no column yet).
 |---|---|---|
 | `record_sha256` | yes | Observation evidence revision, used by snapshot membership |
 | `raw_record_sha256` | no | Minor 2: digest of the raw record or summary when the evidence revision covers additional inputs; when absent, readers use `record_sha256` |
-| `observation_sha256` | no | Minor 3: version of the canonical observation fields (excluding the digest itself) and its persisted request rows in table order |
+| `observation_sha256` | no | Since minor 3, a version of the stored observation and its request rows in table order. The digest excludes itself. |
 
 The AIPerf converter binds the evidence revision to the summary, request records, observation metadata and log
 digest. Correcting a request changes snapshot membership even when the summary is unchanged. Raw-summary
 auditing uses `raw_record_sha256` separately.
 
-When present, `observation_sha256` is also part of snapshot membership (`SnapshotMember.observation_sha256`), and
-`write_snapshot` binds members whose configuration is available locally to the persisted observation. The
-configuration writer refreshes the digest from the rows it publishes, so edited requests change snapshot membership
-even when the raw summary is unchanged. Unversioned legacy observations and members keep their existing behavior
-and snapshot IDs.
+#### Observation versions and snapshot membership
+
+For versioned observations, the configuration writer checks the digest against the values Arrow will store.
+For extension fields on observations and requests, it omits null fields in mappings, including nested mappings,
+and treats integral numbers such as `1` and `1.0` as equal. Declared fields, list positions (including null
+elements), fractional values and request order still matter.
+
+When a member pins `observation_sha256`, the stored version must match the pin and the observation and its
+requests must reproduce it. If the normalized digest differs and the rows have extensions, verification also
+tries the extensions exactly as loaded, then omits null mapping fields while preserving numeric types.
+Republication keeps a version that still matches one of these representations. Otherwise it computes a new
+version from the stored values. Unversioned observations stay unversioned. Members without an observation
+version retain the record digest check.
+
+`write_snapshot` binds local members to the stored observation version and preserves their additional fields.
+It derives the snapshot ID from the membership table after Arrow has reconciled types and fields across rows.
+For example, a column containing `1` and `1.5` reads back as `1.0` and `1.5`.
+
+Some older writers computed versions before Arrow converted the rows. The stored values may no longer
+reproduce the original pin. If verification fails, preserve the original snapshot and consult the data owner
+before regenerating it from trusted inputs. Regeneration can change snapshot IDs and require updates to
+downstream references.
 
 ### Metrics (`aisim-e2e-metrics/v1`)
 
