@@ -3379,8 +3379,12 @@ def test_category_index_uses_verified_bytes(root, json_limit_profile, monkeypatc
     if mode == "mirror":
         report = mirror.TreeReport(repo=REPO, profile="mirror")
         tree = mirror.list_tree(root)
-        _, allowed, valid = mirror._check_indexes(root, report, set(), {f.path for f in tree}, frozenset({path}))
+        pins = {}
+        _, allowed, valid = mirror._check_indexes(
+            root, report, set(), {f.path for f in tree}, frozenset({path}), document_pins=pins
+        )
         assert valid and report.ok, report.errors
+        assert pins["catalog/fpm/index.json"] == (len(pinned), _sha(pinned))
         assert path not in allowed
     else:
         findings = check_publishable(root, [MANIFEST])
@@ -4460,6 +4464,46 @@ def _replace_before_content_pass(monkeypatch, path, replacement, limit):
         return result
 
     monkeypatch.setattr(mirror, "check_evidence", swap)
+
+
+@pytest.mark.parametrize("document", ["owner", "moved-owner", "category", "dataset"])
+@pytest.mark.parametrize("change", ["none", "same-size", "over-limit"])
+def test_content_pass_rechecks_large_json_authorization(root, json_limit_profile, monkeypatch, document, change):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+
+    _large_json_entry(root, json_limit_profile)
+    owner = MANIFEST
+    if document == "moved-owner":
+        owner = "data/fpm/custom.gz"
+        (root / MANIFEST).rename(root / owner)
+        reference = _artifact(root, owner, "manifest", "json", "aisim-artifact-manifest/v1")
+        reference["path"] = "data/custom.gz"
+        _entry_catalog(root, owner, manifest=reference)
+    build_catalog(root)
+    relative = {"dataset": "catalog/dataset.json", "category": "catalog/fpm/index.json"}.get(document, owner)
+    path = root / relative
+    original = path.read_bytes()
+    value = json.loads(original)
+    if document == "dataset":
+        value["categories"]["fpm"]["index"]["sha256"] = "0" * 64
+    elif document == "category":
+        value["entries"][0]["manifest"]["sha256"] = "0" * 64
+    else:
+        value["artifacts"][-1]["role"] = "measurement-provenance"
+    limit = CandidatePolicy().max_json_bytes
+    replacement = json.dumps(value, separators=(",", ":")).encode().ljust(len(original))
+    assert len(replacement) == len(original)
+    if change == "none":
+        replacement = original
+    elif change == "over-limit":
+        replacement = original.ljust(limit + 1)
+    _replace_before_content_pass(monkeypatch, path, replacement, limit)
+    report = validate_tree(root, repo=REPO)
+    expected = {"none": [], "same-size": ["hash-mismatch"], "over-limit": ["json-too-large"]}
+    assert _codes(report, relative) == expected[change], report.errors
+    assert report.ok == (change == "none"), report.errors
 
 
 @pytest.mark.parametrize(("relative", "prepare"), LARGE_JSON_CASES)
