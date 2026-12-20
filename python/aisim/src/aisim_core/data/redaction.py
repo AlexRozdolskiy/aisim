@@ -981,6 +981,7 @@ def check_publishable(
     category_roots: dict[str, str] = {}
     index_rel = "catalog/dataset.json"
     documents = {index_rel}
+    support = set()
     indexed = {}
     valid_indexes = True
     limit = CandidatePolicy().max_json_bytes
@@ -1003,7 +1004,7 @@ def check_publishable(
                 if category.category != category_name:
                     raise ValueError("category index identity mismatch")
                 indexes[category_path] = category
-                documents.update(storage_path(a.path, category_roots) for a in category.support)
+                support.update(storage_path(a.path, category_roots) for a in category.support)
                 for entry in category.entries:
                     path = storage_path(entry.manifest.path, category_roots)
                     documents.add(path)
@@ -1013,7 +1014,7 @@ def check_publishable(
             for rel, index in indexes.items():
                 if rel in chosen_set:
                     findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
-                for artifact in getattr(index, "support", ()):  # lookup tables no manifest declares
+                for artifact in getattr(index, "support", ()):
                     if storage_path(artifact.path, category_roots) in chosen_set:
                         findings.extend(_check_support(root, artifact, policy))
         except (OSError, ValueError, RecursionError) as exc:
@@ -1081,8 +1082,10 @@ def check_publishable(
         for rel, owner in loaded.items():
             if owner_selected(rel, owner):
                 selected.update(oversized.intersection(storage_path(a.path, category_roots) for a in owner.artifacts))
-    # Reserved documents always retain the smaller limit. Only potential payloads need owner verification.
-    needs_owners = bool(selected - documents - supplied)
+    # Support files can be manifest artifacts too. Keep them in owner discovery, but never
+    # grant them the larger payload limit.
+    reserved = documents | support
+    needs_owners = bool(selected - reserved - supplied)
     if needs_owners:
         for rel in sorted(indexed.keys() - supplied - discover - loaded.keys() - invalid):
             try:
@@ -1097,14 +1100,24 @@ def check_publishable(
     for rel, manifest in loaded.items():
         try:
             source_rel = storage_path(rel, category_roots)
+            preloaded = manifests is not None and rel in manifests
             if (needs_owners and source_rel in indexed and source_rel not in verified_owners) or (
-                manifests and rel in manifests and (needs_owners or owner_selected(rel, manifest))
+                preloaded and (needs_owners or owner_selected(rel, manifest))
             ):
                 # A preloaded model cannot establish the size or uniqueness of its source JSON.
                 source = discover_owner(source_rel)
                 if source != manifest:
                     raise ValueError("preloaded manifest differs from its source")
                 loaded[rel] = source
+            elif preloaded and selected_artifacts and source_rel in indexed:
+                # A selected artifact may have been added since preload. Compare current membership
+                # without requiring a catalog refresh for an unrelated, unselected owner.
+                try:
+                    current = _read_document(checked_path(root, source_rel), Manifest)
+                except (OSError, ValueError, RecursionError):
+                    current = None
+                if current is not None and owner_selected(rel, current):
+                    raise ValueError("preloaded manifest differs from its source")
             for artifact in manifest.artifacts:
                 checked_path(root, artifact.path)
             if manifest.category == "e2e":
@@ -1119,7 +1132,7 @@ def check_publishable(
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (
-        set(_large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized))
+        set(_large_json_payloads(root, loaded, category_roots, reserved, payload_paths, oversized))
         if needs_owners and valid_indexes and not invalid
         else set()
     )

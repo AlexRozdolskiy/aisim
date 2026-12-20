@@ -79,6 +79,32 @@ def test_standalone_small_artifact_selection_discovers_indexed_owner(tmp_path, c
         assert [(f.code, f.path) for f in findings] == ([("hash-mismatch", stored)] if changed else [])
 
 
+@pytest.mark.parametrize("logical", [False, True])
+def test_stale_preload_cannot_hide_newly_selected_artifact(tmp_path, logical):
+    from aisim_core.data import Manifest
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+
+    manifest, _, _ = _indexed_provenance(tmp_path, logical=logical)
+    old = Manifest.model_validate_json((tmp_path / manifest).read_bytes())
+    physical = "data/fpm/new.json"
+    stored = "data/new.json" if logical else physical
+    data = b'{"password":"synthetic-value"}'
+    (tmp_path / physical).write_bytes(data)
+    artifact = old.artifacts[0].model_copy(
+        update={"artifact_id": "new", "path": stored, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    )
+    current = old.model_copy(update={"artifacts": [*old.artifacts, artifact]})
+    (tmp_path / manifest).write_text(current.model_dump_json(by_alias=True))
+    register_manifests(tmp_path, [manifest], "org/dataset")
+    key = "data/custom-name.json" if logical else manifest
+    for selected in {physical, stored}:
+        for supplied in (None, {key: current}):
+            assert [f.code for f in check_publishable(tmp_path, [selected], manifests=supplied)] == ["secret"]
+        findings = check_publishable(tmp_path, [selected], manifests={key: old})
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", key)]
+
+
 def test_small_artifact_discovery_does_not_verify_unselected_large_owners(tmp_path):
     from aisim_core.data import Manifest, configuration_id
     from aisim_core.data.hygiene import CandidatePolicy

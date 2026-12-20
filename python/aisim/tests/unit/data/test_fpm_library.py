@@ -4466,6 +4466,33 @@ def _replace_before_content_pass(monkeypatch, path, replacement, limit):
     monkeypatch.setattr(mirror, "check_evidence", swap)
 
 
+@pytest.mark.parametrize("filename", ["manifest.json", "aisim-manifest.json"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_content_pass_rechecks_unindexed_owner(root, json_limit_profile, monkeypatch, filename, legacy):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+
+    _large_json_entry(root, json_limit_profile)
+    parent = json.loads((root / MANIFEST).read_text())
+    shared = dict(parent["artifacts"][-1])
+    child = f"data/fpm/child/{filename}"
+    (root / child).parent.mkdir()
+    owner = {**parent, "artifacts": [shared]}
+    original = b"{}" if legacy else json.dumps(owner).encode()
+    shared["role"] = "measurement-provenance"
+    replacement = json.dumps(owner).encode()
+    (root / child).write_bytes(original.ljust(len(replacement)))
+    parent["artifacts"].append(_artifact(root, child, "fpm-provenance", "json", "unversioned"))
+    (root / MANIFEST).write_text(json.dumps(parent))
+    _entry_catalog(root)
+    build_catalog(root)
+    assert validate_tree(root, repo=REPO).ok
+
+    _replace_before_content_pass(monkeypatch, root / child, replacement, CandidatePolicy().max_json_bytes)
+    assert _codes(validate_tree(root, repo=REPO), child) == ["hash-mismatch"]
+
+
 @pytest.mark.parametrize("document", ["owner", "moved-owner", "category", "dataset"])
 @pytest.mark.parametrize("change", ["none", "same-size", "over-limit"])
 def test_content_pass_rechecks_large_json_authorization(root, json_limit_profile, monkeypatch, document, change):

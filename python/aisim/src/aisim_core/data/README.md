@@ -72,7 +72,7 @@ A file under `data/fpm/` may reach 128 MiB (`max_payload_json_bytes`) when a ver
 A shared file keeps the 4 MiB limit if any owner fails these requirements or an index lists it as a support file.
 All owners must agree on the file size and SHA-256 digest, including owners discovered by the filenames `manifest.json` and `aisim-manifest.json` outside the catalog.
 The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
-For a large payload the validator rechecks the dataset index, category indexes and indexed manifests against the bytes used to grant the exception.
+For a large payload the validator rechecks the dataset index, category indexes, indexed manifests and conventional manifest files against the bytes used to grant the exception.
 Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
 Before granting the wider limit, disclosure checks each indexed owner's catalog pin against the exact manifest bytes it parsed.
 An unindexed owner has no catalog pin. Standalone disclosure still checks its manifest size and parses the JSON strictly.
@@ -81,7 +81,8 @@ If the tree validator has verified and parsed that owner but an artifact fails v
 The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
 It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
 When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
-Standalone disclosure discovers selected indexed manifests and artifact owners regardless of file size or manifest filename.
+Standalone disclosure discovers indexed owners of selected artifacts, including category support files, regardless of file size or manifest filename.
+It checks both current and preloaded declarations so a newly added artifact cannot escape its owner's disclosure policy.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
 ## Catalog paths and integrity

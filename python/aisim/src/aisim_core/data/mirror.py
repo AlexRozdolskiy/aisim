@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "31"
+VALIDATOR_VERSION = "32"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -296,6 +296,8 @@ def _large_json_payloads(
     documents: set[str],
     available: set[str],
     oversized: set[str] | frozenset[str],
+    *,
+    document_pins: dict[str, tuple[int, str]] | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Return size and digest pins for the payloads allowed by every declaration."""
     if not oversized:
@@ -339,6 +341,9 @@ def _large_json_payloads(
                 continue
             try:
                 data = bounded_json_bytes(checked_path(root, rel))
+                # Even a legacy file could be replaced by a restrictive owner before the content pass.
+                if document_pins is not None:
+                    document_pins.setdefault(rel, (len(data), hashlib.sha256(data).hexdigest()))
                 value = json_sidecar_value(data)
                 # Ignore legacy files, but require a supported version for every AISim manifest.
                 if not _is_aisim_envelope(value):
@@ -482,7 +487,13 @@ def _check_indexes(
     payloads = {}
     if indexes_valid and owners_known:
         payloads = _large_json_payloads(
-            root, manifests, category_roots, documents | invalid_payloads, eligible, oversized
+            root,
+            manifests,
+            category_roots,
+            documents | invalid_payloads,
+            eligible,
+            oversized,
+            document_pins=document_pins,
         )
     return manifests, payloads, indexes_valid
 

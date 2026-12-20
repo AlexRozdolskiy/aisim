@@ -869,14 +869,18 @@ def test_unredacted_run_url_image_digest_patch_and_logs_are_refused(tmp_path):
     assert "image-digest" in codes or "image-name" in codes
 
 
-def _request_row_codes(tmp_path, *, origin="self-collected", source="developer", policy=None):
-    root = tmp_path / "r"
-    root.mkdir(parents=True)
+def _write_requests(root, origin, source):
     body = _body(source=source).model_copy(update={"origin": origin})
     cfg = aiperf_to_configuration(_summary(), _records(), body, observation_id="dev:m", device_count=8)
     cfg = dataclasses.replace(cfg, observations=[o.model_copy(update=CLEAN) for o in cfg.observations], provenance=[])
     assert cfg.requests
-    path = write_configuration(root, cfg, prefix="data")
+    return write_configuration(root, cfg, prefix="data")
+
+
+def _request_row_codes(tmp_path, *, origin="self-collected", source="developer", policy=None):
+    root = tmp_path / "r"
+    root.mkdir(parents=True)
+    path = _write_requests(root, origin, source)
     files = [p.relative_to(root).as_posix() for p in (root / path).parent.iterdir()]
     kwargs = {} if policy is None else {"policy": policy}
     return {f.code for f in check_publishable(root, files, **kwargs)}
@@ -888,6 +892,29 @@ def test_request_rows_published_only_for_self_collected_non_infx(tmp_path):
     assert "request-rows" in _request_row_codes(tmp_path / "c", source="inferencex")
     strict = RedactionPolicy(allow_self_collected_request_rows=False)
     assert "request-rows" in _request_row_codes(tmp_path / "d", policy=strict)
+
+
+@pytest.mark.parametrize("origin", ["official", "self-collected"])
+def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    name = _write_requests(tmp_path, origin, "developer")
+    owner = Manifest.model_validate_json((tmp_path / name).read_bytes())
+    table = next(a for a in owner.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    physical = "data/fpm/requests.parquet"
+    (tmp_path / physical).parent.mkdir()
+    (tmp_path / table.path).rename(tmp_path / physical)
+    moved = table.model_copy(update={"path": "data/requests.parquet"})
+    owner = owner.model_copy(update={"artifacts": [moved if a == table else a for a in owner.artifacts]})
+    (tmp_path / name).write_text(owner.model_dump_json(by_alias=True))
+    register_manifests(tmp_path, [name], INTERNAL_REPO, support={"e2e": [moved]})
+    _fpm_catalog_layout(tmp_path, moved=True)
+    build_catalog(tmp_path)
+    assert validate_tree(tmp_path).ok
+
+    expected = ["request-rows"] if origin == "official" else []
+    for selected in (physical, moved.path):
+        assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
 
 
 def test_text_rules_cover_patch_image_and_secret_values():
