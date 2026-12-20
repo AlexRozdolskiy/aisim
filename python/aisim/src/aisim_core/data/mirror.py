@@ -591,12 +591,7 @@ def _check_schema_snapshots(root: Path, report: TreeReport, declared: set[str]) 
     declared.update(p.relative_to(root).as_posix() for p in directory.glob("*.json"))
 
 
-def _check_catalog_drift(root: Path, report: TreeReport, declared: set[str]) -> None:
-    coverage_rel = f"{CATALOG_DIR}/{COVERAGE_FILE}"
-    if (root / coverage_rel).is_file():
-        declared.add(coverage_rel)
-    existing = catalog_files(root)
-    declared.update(p.relative_to(root).as_posix() for p in existing)
+def _check_catalog_drift(root: Path, report: TreeReport, existing: list[Path]) -> None:
     if not existing:
         report.add("catalog-missing", "no catalog shards; regenerate with build_catalog", f"{CATALOG_DIR}/")
         return
@@ -736,8 +731,14 @@ def validate_tree(
     _check_eval(root, report, declared)
     _check_snapshots(root, report, declared, manifests, eligible)
     _check_schema_snapshots(root, report, declared)
+    # Catalog files are declared even when a rejected index or manifest makes rebuilding unsafe.
+    coverage_rel = f"{CATALOG_DIR}/{COVERAGE_FILE}"
+    if (root / coverage_rel).is_file():
+        declared.add(coverage_rel)
+    existing = catalog_files(root)
+    declared.update(p.relative_to(root).as_posix() for p in existing)
     if indexes_valid and not any(f.code in {"index-integrity", "manifest-invalid"} for f in report.errors):
-        _check_catalog_drift(root, report, declared)
+        _check_catalog_drift(root, report, existing)
 
     evidence_findings, _ = check_evidence(root, [f.path for f in evidence if not f.is_symlink], manifests=manifests)
     report.findings.extend(evidence_findings)

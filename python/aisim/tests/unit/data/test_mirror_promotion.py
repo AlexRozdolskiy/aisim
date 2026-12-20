@@ -555,6 +555,23 @@ def test_oversized_system_yaml_is_rejected_before_system_loaders(tmp_path, monke
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
+def test_invalid_manifest_skips_rebuild_but_keeps_catalog_declarations(tmp_path, monkeypatch, profile):
+    from aisim_core.data import mirror
+
+    root, (manifest,) = _mirror(tmp_path, repo=PUBLIC if profile == "public" else INTERNAL_REPO)
+    build_catalog(root, expected_models=["synthetic/missing-model"], expected_frameworks=["sglang"])
+    assert (root / "catalog/coverage.json").is_file()
+    assert validate_tree(root, profile=profile).ok
+    (root / manifest).write_bytes((root / manifest).read_bytes() + b" ")  # invalidate the index pin
+    (root / "catalog/unused.json").write_text("{}")
+    monkeypatch.setattr(mirror, "build_catalog", lambda *_a, **_kw: pytest.fail("rebuilt with an invalid manifest"))
+    report = validate_tree(root, profile=profile)
+    assert any(f.code == "manifest-invalid" and f.path == manifest for f in report.errors)
+    orphans = {f.path for f in report.findings if f.code == "orphan-file" and f.path and f.path.startswith("catalog/")}
+    assert orphans == {"catalog/unused.json"}
+
+
+@pytest.mark.parametrize("profile", ["mirror", "public"])
 def test_explicit_catalog_coverage_is_retained_for_rebuild_and_validation(tmp_path, profile):
     from aisim_core.data.catalog import Catalog
 
@@ -3478,6 +3495,7 @@ def test_system_publisher_bundle_is_admitted_narrowly(tmp_path):
 def test_catalog_drift_compares_ordered_data_and_schema(tmp_path, change):
     import pyarrow.parquet as pq
 
+    from aisim_core.data.catalog import catalog_files
     from aisim_core.data.mirror import TreeReport, _check_catalog_drift
 
     root, _ = _mirror(tmp_path)
@@ -3502,7 +3520,7 @@ def test_catalog_drift_compares_ordered_data_and_schema(tmp_path, change):
         stale.parent.mkdir(exist_ok=True)
         stale.write_bytes(shard.read_bytes())
     report = TreeReport(None, "mirror")
-    _check_catalog_drift(root, report, set())
+    _check_catalog_drift(root, report, catalog_files(root))
     assert bool(report.errors) is (change != "writer"), report.errors
 
 
