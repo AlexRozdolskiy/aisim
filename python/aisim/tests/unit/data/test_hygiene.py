@@ -4,6 +4,7 @@
 """Pure candidate-hygiene rules, tested with in-memory fixtures."""
 
 import dataclasses
+import json
 
 import pytest
 
@@ -15,6 +16,8 @@ from aisim_core.data.hygiene import (
     check_content,
     check_creator,
     check_listing,
+    is_snapshot_path,
+    oversized_snapshot,
 )
 
 pytestmark = pytest.mark.unit
@@ -270,3 +273,29 @@ def test_yaml_equals_key_is_a_plain_string_and_still_detects_duplicates():
     assert yaml_sidecar_value(b"=: enabled\n") == {"=": "enabled"}
     with pytest.raises(ValueError, match="duplicate YAML key"):
         yaml_sidecar_value(b'=: 1\n"=": 2\n')
+
+
+def test_large_json_override_excludes_yaml_and_snapshots():
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+
+    snapshot = json.dumps({"schema_version": SNAPSHOT_SCHEMA}).encode()
+    policy = CandidatePolicy(max_json_bytes=len(snapshot) - 1, max_payload_json_bytes=len(snapshot))
+    payload = b"{}".ljust(len(snapshot))
+    file = CandidateFile("data/fpm/custom.json", len(snapshot))
+    yaml = CandidateFile("data/fpm/custom.yaml", len(snapshot))
+    assert codes(check_content(policy, file, payload)) == {"json-too-large"}
+    assert not check_content(policy, file, payload, allow_large_json=True)
+    assert codes(check_content(policy, yaml, payload, allow_large_json=True)) == {"yaml-too-large"}
+    assert codes(check_content(policy, file, snapshot, allow_large_json=True)) == {"json-too-large"}
+
+
+def test_snapshot_filename_and_document_size_boundaries():
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+
+    assert is_snapshot_path("data/fpm/Snapshot.JSON")
+    assert not is_snapshot_path("data/fpm/not-snapshot.json")
+    document = {"schema_version": SNAPSHOT_SCHEMA}
+    assert not oversized_snapshot(document, 100, 100)
+    assert oversized_snapshot(document, 101, 100)
+    assert not oversized_snapshot({"schema_version": "other/v1"}, 101, 100)
+    assert not oversized_snapshot([document], 101, 100)

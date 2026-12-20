@@ -3,6 +3,7 @@
 """Unit checks for the disclosure scanner's credential, name and URL rules."""
 
 import hashlib
+import json
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -122,6 +123,21 @@ def test_aggregate_text_rejects_urls_but_keeps_plain_status():
     assert not check_disclosure([row])
     row["status"] = "See https://benchmark.example/report"
     assert "not-aggregate" in {f.code for f in check_disclosure([row])}
+
+
+def test_scan_json_file_explicit_limit_keeps_snapshot_bound(tmp_path):
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    path = tmp_path / "custom.json"
+    limit = CandidatePolicy().max_json_bytes + 1
+    path.write_bytes(b"{}".ljust(limit))
+    assert not scan_json_file(path, DEFAULT_POLICY, path.name, "sidecar", limit=limit)
+    with pytest.raises(ValueError, match="byte limit"):
+        scan_json_file(path, DEFAULT_POLICY, path.name, "sidecar", limit=limit - 1)
+    path.write_bytes(json.dumps({"schema_version": SNAPSHOT_SCHEMA}).encode().ljust(limit))
+    findings = scan_json_file(path, DEFAULT_POLICY, path.name, "sidecar", limit=limit)
+    assert {f.code for f in findings} == {"json-too-large"}
 
 
 def test_repeated_key_sidecar_is_refused_not_scanned_as_last_value(tmp_path):

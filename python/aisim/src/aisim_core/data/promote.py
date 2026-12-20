@@ -53,10 +53,12 @@ from aisim_core.data.catalog import CATALOG_DIR, build_catalog
 from aisim_core.data.e2e import read_snapshot
 from aisim_core.data.eval import load_record, record_paths
 from aisim_core.data.fpm_layout import storage_path
-from aisim_core.data.hygiene import Finding, bounded_json_bytes, json_sidecar_value
+from aisim_core.data.hygiene import Finding, bounded_json_bytes, checked_path, json_sidecar_value
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
     NEVER_PROMOTED,
+    _parse_document,
+    _read_document,
     list_tree,
     snapshot_documents,
     validate_tree,
@@ -244,6 +246,22 @@ def _check_selected_files(source: Path, commit: str, files: Iterable[str]) -> No
         raise PromotionError("source must be a readable Git checkout") from exc
 
 
+def _read_category_index(
+    root: Path, category: str, relative: str, reference: CategoryReference | None
+) -> CategoryIndex:
+    """Verify the same bounded bytes we parse, including indexes outside the catalog directory."""
+    try:
+        data = bounded_json_bytes(checked_path(root, relative))
+        if reference is not None:
+            _verify(root, reference.index, data=data)
+        index = _parse_document(data, CategoryIndex)
+        if index.category != category:
+            raise ValueError(f"expected category {category}, got {index.category}")
+        return index
+    except (OSError, ValueError, RecursionError) as exc:
+        raise PromotionError(f"invalid category index {relative}: {str(exc).splitlines()[0]}") from exc
+
+
 def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list[Artifact]]:
     """The digest-pinned ``support`` files of the categories' source indexes.
 
@@ -254,13 +272,14 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
     if not wanted:
         return {}
     try:
-        dataset = DatasetIndex.model_validate_json(bounded_json_bytes(source / CATALOG_DIR / "dataset.json"))
+        dataset = _read_document(source / CATALOG_DIR / "dataset.json", DatasetIndex)
         out: dict[str, list[Artifact]] = {}
         for category in wanted:
             reference = dataset.categories.get(category)
             if reference is None:
                 continue
-            index = CategoryIndex.model_validate_json(_verify(source, reference.index).read_bytes())
+            relative = _category_index_path(category, dataset.categories)
+            index = _read_category_index(source, category, relative, reference)
             support: dict[str, Artifact] = {}
             for artifact in index.support:
                 path = _verify(source, artifact).relative_to(source).as_posix()
@@ -271,7 +290,7 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
             if support:
                 out[category] = list(support.values())
         return out
-    except (OSError, ValueError, ValidationError) as exc:  # a pinned support file that fails its digest
+    except (OSError, ValueError, RecursionError) as exc:
         raise PromotionError(f"category support is invalid: {str(exc).splitlines()[0]}") from exc
 
 
@@ -477,6 +496,17 @@ def _merge_support(artifacts: Iterable[Artifact], category_roots: Mapping[str, s
     return [pinned[k] for k in sorted(pinned)]
 
 
+def _promotion_roots(categories: Mapping[str, CategoryReference], promoted: Iterable[str]) -> dict[str, str]:
+    current = {name: ref.root for name, ref in categories.items()}
+    roots = {**current, **{name: f"data/{name}" for name in promoted if name not in current}}
+    # Adding the first moved FPM category can change the physical path of another category's index.
+    # Registration and rollback must address the same files throughout the transaction.
+    for ref in categories.values():
+        if storage_path(ref.index.path, current) != storage_path(ref.index.path, roots):
+            raise PromotionError(f"promotion would remap existing category index: {ref.index.path}")
+    return roots
+
+
 def _category_index_path(category: str, categories: Mapping[str, CategoryReference]) -> str:
     roots = {name: ref.root for name, ref in categories.items()}
     if category in categories:
@@ -498,7 +528,7 @@ def register_manifests(
     """
     index_path = target / CATALOG_DIR / "dataset.json"
     dataset = (
-        DatasetIndex.model_validate_json(index_path.read_bytes())
+        _read_document(index_path, DatasetIndex)
         if index_path.is_file()
         else DatasetIndex(schema_version="aisim-dataset-index/v1", dataset_id=dataset_id, categories={})
     )
@@ -507,13 +537,12 @@ def register_manifests(
         manifest = Manifest.model_validate_json((target / rel).read_bytes())
         by_category.setdefault(manifest.category, []).append((rel, manifest))
     categories = dict(dataset.categories)
-    category_roots = {name: ref.root for name, ref in categories.items()}
-    category_roots.update({name: f"data/{name}" for name in by_category if name not in category_roots})
+    category_roots = _promotion_roots(categories, by_category)
     for category, items in sorted(by_category.items()):
         index_rel = _category_index_path(category, categories)
         current = (
-            CategoryIndex.model_validate_json((target / index_rel).read_bytes())
-            if (target / index_rel).is_file()
+            _read_category_index(target, category, index_rel, categories.get(category))
+            if category in categories or (target / index_rel).is_file()
             else None
         )
         existing = {e.configuration_id: e for e in current.entries} if current else {}
@@ -618,9 +647,8 @@ def _apply_promotion(
                 raise PromotionError(f"category support is outside the approved file selection: {artifact.path}")
     index_path = target / CATALOG_DIR / "dataset.json"
     _check_contained(target, list(plan.files) + [f"{CATALOG_DIR}/dataset.json"])
-    categories = DatasetIndex.model_validate_json(index_path.read_bytes()).categories if index_path.is_file() else {}
-    category_roots = {name: ref.root for name, ref in categories.items()}
-    category_roots.update({name: f"data/{name}" for name in promoted if name not in category_roots})
+    categories = _read_document(index_path, DatasetIndex).categories if index_path.is_file() else {}
+    category_roots = _promotion_roots(categories, promoted)
     current_support = _category_support(target, promoted) if index_path.is_file() else {}
     for category in promoted:
         _merge_support([*current_support.get(category, []), *support.get(category, [])], category_roots)

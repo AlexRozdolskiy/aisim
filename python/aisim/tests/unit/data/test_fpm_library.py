@@ -2992,7 +2992,41 @@ def _write_pinned_category(root, category, relative="catalog/fpm/index.json"):
     dataset_path.write_text(json.dumps(dataset))
 
 
-@pytest.mark.parametrize("outcome", ["success", "conflict", "rollback"])
+def test_first_fpm_promotion_refuses_to_remap_existing_category_index(tmp_path, json_limit_profile):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import write_configuration
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import PromotionError, apply_promotion, plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import PUBLIC, _config, _mirror, _public, _request, _reviewers
+
+    source = tmp_path / "mirror"
+    _declare_other_json(source, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    new = write_configuration(source, _config("synthetic/new-model"), prefix="data")
+    register_manifests(source, [new], REPO)
+    build_catalog(source)
+    directories = ["data/fpm", "data/e2e"]
+    _public(source, *directories)
+    draft = plan_promotion(source, _request(source, directories, source_repo=REPO), _reviewers())
+    approved = plan_promotion(source, _request(source, directories, draft, source_repo=REPO), _reviewers())
+    assert approved.ok, approved.findings
+
+    prior = tmp_path / "prior"
+    prior.mkdir()
+    target, _ = _mirror(prior, repo=PUBLIC, dev=("synthetic/prior-model",))
+    shared = "data/shared-index.json"
+    (target / "catalog/e2e.json").rename(target / shared)
+    path = target / "catalog/dataset.json"
+    dataset = json.loads(path.read_text())
+    dataset["categories"]["e2e"]["index"]["path"] = shared
+    path.write_text(json.dumps(dataset))
+    assert validate_tree(target, repo=PUBLIC, profile="public").ok
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    with pytest.raises(PromotionError, match="remap existing category index: data/shared-index.json"):
+        apply_promotion(approved, source, target)
+    assert {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("outcome", ["success", "conflict", "rollback", "oversized", "duplicate", "stale"])
 @pytest.mark.parametrize("moved_index", [False, True])
 def test_promotion_into_populated_fpm_target(tmp_path, json_limit_profile, monkeypatch, outcome, moved_index):
     from aisim_core.data import Artifact, promote
@@ -3037,7 +3071,39 @@ def test_promotion_into_populated_fpm_target(tmp_path, json_limit_profile, monke
     draft = plan_promotion(source, _request(source, ["data/fpm"], source_repo=REPO), _reviewers())
     approved = plan_promotion(source, _request(source, ["data/fpm"], draft, source_repo=REPO), _reviewers())
     assert approved.ok, approved.findings
+    invalid = {"oversized": "byte limit", "duplicate": "duplicate JSON key", "stale": "integrity mismatch"}
+    if outcome in invalid:
+        from aisim_core.data.hygiene import CandidatePolicy
+
+        index = target / ("data/fpm/index.json" if moved_index else "catalog/fpm/index.json")
+        data = index.read_bytes()
+        if outcome == "oversized":
+            data = data.ljust(CandidatePolicy().max_json_bytes + 1)
+        elif outcome == "duplicate":
+            data = b'{"support": [], ' + data[1:]
+        else:
+            data += b" "
+        index.write_bytes(data)
+        if outcome != "stale":
+            dataset["categories"]["fpm"]["index"].update(bytes=len(data), sha256=_sha(data))
+            (target / "catalog/dataset.json").write_text(json.dumps(dataset))
     before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    if outcome in invalid:
+        original_read = Path.read_bytes
+
+        def guard(path):
+            assert path != index, "unbounded target index read"
+            return original_read(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", guard)
+            patch.setattr(promote, "_snapshot", lambda *_: pytest.fail("target preflight accepted an invalid index"))
+            with pytest.raises(PromotionError, match=invalid[outcome]):
+                apply_promotion(approved, source, target)
+            with pytest.raises(PromotionError, match=invalid[outcome]):
+                register_manifests(target, [existing], PUBLIC)
+        assert {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
+        return
     if outcome != "success":
         if outcome == "rollback":
 
