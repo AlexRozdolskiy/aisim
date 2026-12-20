@@ -53,7 +53,7 @@ from aisim_core.data.catalog import CATALOG_DIR, build_catalog
 from aisim_core.data.e2e import read_snapshot
 from aisim_core.data.eval import load_record, record_paths
 from aisim_core.data.fpm_layout import storage_path
-from aisim_core.data.hygiene import Finding, bounded_json_bytes, checked_path, json_sidecar_value
+from aisim_core.data.hygiene import CandidatePolicy, Finding, bounded_json_bytes, checked_path, json_sidecar_value
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
     NEVER_PROMOTED,
@@ -585,7 +585,13 @@ def _index_paths(target: Path, index_paths: Iterable[str] = ()) -> set[Path]:
 
 
 def _snapshot(target: Path, index_paths: Iterable[str] = ()) -> dict[str, bytes]:
-    return {p.relative_to(target).as_posix(): p.read_bytes() for p in _index_paths(target, index_paths)}
+    indexes = {*index_paths, f"{CATALOG_DIR}/dataset.json"}
+    return {
+        p.relative_to(target).as_posix(): (
+            bounded_json_bytes(p) if p.relative_to(target).as_posix() in indexes else p.read_bytes()
+        )
+        for p in _index_paths(target, indexes)
+    }
 
 
 def apply_promotion(
@@ -661,6 +667,11 @@ def _apply_promotion(
         raise PromotionError(f"generated indexes overlap approved files: {sorted(overlap)}")
     _check_contained(target, list(index_paths))
     _check_catalog_unlinked(target)  # before any write: a link into an outside directory must stay untouched
+    limit = CandidatePolicy().max_json_bytes
+    for rel in sorted(index_paths):
+        path = checked_path(target, rel)
+        if path.is_file() and path.stat().st_size > limit:
+            raise PromotionError(f"invalid category index {rel}: JSON exceeds the {limit}-byte limit")
     before = _snapshot(target, index_paths)
     added: list[Path] = []
     created_dirs: list[Path] = []
@@ -756,7 +767,7 @@ def _apply_promotion(
         for rel, data in sorted(before.items()):
             restored = target / rel
             try:
-                if restored.is_file() and restored.read_bytes() == data:
+                if restored.is_file() and _sha(restored) == hashlib.sha256(data).hexdigest():
                     continue
                 restored.parent.mkdir(parents=True, exist_ok=True)
                 restored.write_bytes(data)

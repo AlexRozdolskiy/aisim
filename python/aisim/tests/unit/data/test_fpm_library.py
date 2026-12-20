@@ -3732,7 +3732,10 @@ def test_duplicate_resolved_owner(root, json_limit_profile, stale_first):
     assert any(f.code == "document-invalid" for f in check_publishable(root, [MANIFEST]))
 
 
-@pytest.mark.parametrize("case", ["valid", "oversized", "ambiguous", "unsupported", "legacy", "legacy-schema"])
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "oversized", "ambiguous", "unsupported", "missing-version", "numeric-version", "legacy", "legacy-schema"],
+)
 def test_unselected_owner_classification(root, json_limit_profile, case):
     from aisim_core.data.redaction import check_publishable
 
@@ -3744,6 +3747,10 @@ def test_unselected_owner_classification(root, json_limit_profile, case):
     document = {**owner, "artifacts": [shared]}
     if case == "unsupported":
         document["schema_version"] = "aisim-artifact-manifest/v2"
+    elif case == "missing-version":
+        document.pop("schema_version")
+    elif case == "numeric-version":
+        document["schema_version"] = 1
     elif case == "legacy":
         document = {}
     elif case == "legacy-schema":
@@ -3753,6 +3760,78 @@ def test_unselected_owner_classification(root, json_limit_profile, case):
     assert [(f.code, f.path) for f in findings] == (
         [] if case in {"legacy", "legacy-schema"} else [("document-invalid", MANIFEST)]
     )
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_tree_verifies_the_owner_bytes_it_parses(root, json_limit_profile, monkeypatch, changed):
+    from aisim_core.data import mirror
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={})
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"][-1]["role"] = "measurement-provenance"
+    (root / MANIFEST).write_text(json.dumps(owner))
+    _entry_catalog(root)
+    if changed:
+        owner["artifacts"][-1]["role"] = "fpm-provenance"
+    replacement = json.dumps(owner).encode()
+    read = mirror.bounded_json_bytes
+
+    def read_owner(file, *args):
+        return replacement if file == root / MANIFEST else read(file, *args)
+
+    monkeypatch.setattr(mirror, "bounded_json_bytes", read_owner)
+    report = mirror.validate_tree(root, repo=REPO)
+    assert report.configurations == (0 if changed else 1)
+    if changed:
+        assert any(
+            f.code == "manifest-invalid" and f.path == MANIFEST and "artifact integrity mismatch" in f.message
+            for f in report.errors
+        ), report.errors
+    else:
+        assert _codes(report, path) == ["json-too-large"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("mode", ["standalone", "public"])
+def test_publication_verifies_the_json_bytes_it_scans(root, json_limit_profile, monkeypatch, changed, mode):
+    from aisim_core.data import mirror, redaction
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={"password": "synthetic"} if changed else {})
+    clean = b"{}".ljust((root / path).stat().st_size)
+    read = redaction.bounded_json_bytes
+
+    def read_payload(file, *args):
+        return clean if file == root / path else read(file, *args)
+
+    monkeypatch.setattr(redaction, "bounded_json_bytes", read_payload)
+    findings = (
+        redaction.check_publishable(root, [MANIFEST])
+        if mode == "standalone"
+        else mirror.validate_tree(root, repo=REPO, profile="public").errors
+    )
+    assert [(f.code, f.path) for f in findings] == ([("hash-mismatch", path)] if changed else [])
+    if changed:
+        assert "artifact integrity mismatch" in findings[0].message
+
+
+@pytest.mark.parametrize("version", [None, 1])
+def test_malformed_unindexed_owner_bounds_shared_json(root, json_limit_profile, version):
+    from aisim_core.data.mirror import validate_tree
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={})
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [dict(owner["artifacts"][-1], role="measurement-provenance")]
+    if version is None:
+        owner.pop("schema_version")
+    else:
+        owner["schema_version"] = version
+    child = root / "data/fpm/child/manifest.json"
+    child.parent.mkdir()
+    child.write_text(json.dumps(owner))
+    assert _codes(validate_tree(root, repo=REPO), path) == ["json-too-large"]
 
 
 @pytest.mark.parametrize("index", ["category", "dataset"])

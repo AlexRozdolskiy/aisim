@@ -3680,6 +3680,74 @@ def test_promotion_preserves_noncanonical_category_index(tmp_path, monkeypatch, 
     assert (target / manifests[0]).is_file()
 
 
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("too_large", [False, True])
+def test_promotion_bounds_unrelated_target_index_before_snapshot(tmp_path, monkeypatch, logical, too_large):
+    from aisim_core.data import CategoryIndex, CategoryReference, DatasetIndex, promote
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    root, _, plan = _approved(tmp_path)
+    target = _target(tmp_path)
+    relative = "data/fpm/eval.json"
+    custom = target / relative
+    custom.parent.mkdir(parents=True)
+    data = (
+        CategoryIndex(schema_version="aisim-category-index/v1", category="eval", entries=[])
+        .model_dump_json(by_alias=True)
+        .encode()
+    )
+    custom.write_bytes(data.ljust(CandidatePolicy().max_json_bytes + int(too_large)))
+    artifact = promote._artifact(target, relative, "aisim-category-index/v1")
+    if logical:
+        artifact = artifact.model_copy(update={"path": "data/eval.json"})
+    categories = {"eval": CategoryReference(root="eval", index=artifact, layout="category")}
+    dataset = target / "catalog/dataset.json"
+    dataset.parent.mkdir()
+    fpm_index = target / "catalog/fpm.json"
+    fpm_index.write_text(
+        CategoryIndex(schema_version="aisim-category-index/v1", category="fpm", entries=[]).model_dump_json(
+            by_alias=True
+        )
+    )
+    # Resolving legacy keys uses the FPM root even when the referenced index belongs to eval.
+    categories["fpm"] = CategoryReference(
+        root="data/fpm",
+        index=promote._artifact(target, "catalog/fpm.json", "aisim-category-index/v1"),
+        layout="category",
+    )
+    dataset.write_text(
+        DatasetIndex(schema_version="aisim-dataset-index/v1", dataset_id=PUBLIC, categories=categories).model_dump_json(
+            by_alias=True
+        )
+    )
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    snapshot = promote._snapshot
+    reached = False
+
+    def checked_snapshot(*args):
+        nonlocal reached
+        assert not too_large, "snapshotted an oversized unrelated category index"
+        reached = True
+        return snapshot(*args)
+
+    monkeypatch.setattr(promote, "_snapshot", checked_snapshot)
+
+    # Stop immediately after the snapshot in the boundary case; exercise rollback without writing payloads.
+    def stop_after_snapshot(*args):
+        raise RuntimeError("after snapshot")
+
+    monkeypatch.setattr(promote, "register_manifests", stop_after_snapshot)
+    if too_large:
+        with pytest.raises(PromotionError, match="4194304-byte limit"):
+            apply_promotion(plan, root, target, write_ledger=False)
+        assert not reached
+    else:
+        with pytest.raises(RuntimeError, match="after snapshot"):
+            apply_promotion(plan, root, target, write_ledger=False)
+        assert reached
+    assert {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
+
+
 def test_evidence_duplicate_keys_are_rejected(tmp_path):
     root, _ = _mirror(tmp_path)
     directory = _evidence(root)

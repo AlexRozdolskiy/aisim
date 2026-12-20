@@ -316,7 +316,13 @@ def scan_json_file(
 
     ``limit`` widens the size bound for a declared FPM payload artifact. The scan itself is the same.
     """
-    data = bounded_json_bytes(path, limit)
+    return _scan_json_bytes(bounded_json_bytes(path, limit), policy, rel, where, limit=limit)
+
+
+def _scan_json_bytes(
+    data: bytes, policy: RedactionPolicy, rel: str, where: str, *, limit: int | None = None
+) -> list[Finding]:
+    """Parse and scan the same bounded bytes that the caller verified."""
     value = json_sidecar_value(data)
     if limit is not None and oversized_snapshot(value, len(data), CandidatePolicy().max_json_bytes):
         return [Finding("json-too-large", "Snapshot exceeds the structured-content size limit", rel)]
@@ -427,9 +433,14 @@ def _check_manifest(
         if artifact.format == "gzip" and not policy.allow_provenance_artifacts:
             out.append(Finding("provenance-withheld", "logs and raw output are withheld", artifact.path))
         # Other categories can also own artifacts moved under data/fpm. Never scan a legacy shadow.
-        if manifest.category == "fpm" or storage_path(artifact.path, category_roots or {}) != artifact.path:
+        physical = storage_path(artifact.path, category_roots or {})
+        limit = CandidatePolicy().max_payload_json_bytes if physical in large_json else None
+        data = None
+        if artifact.format == "json" or manifest.category == "fpm" or physical != artifact.path:
+            if artifact.format == "json":
+                data = bounded_json_bytes(checked_path(root, physical), limit)
             try:
-                path = _verify(root, artifact)
+                path = _verify(root, artifact, data=data)
             except (OSError, ValueError, pa.ArrowException) as exc:
                 message = f"{artifact.role}: {exc}"
                 if not any(f.code == "hash-mismatch" and f.message == message for f in out):
@@ -483,9 +494,7 @@ def _check_manifest(
                 continue
             out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
-            physical = path.relative_to(root).as_posix()
-            limit = CandidatePolicy().max_payload_json_bytes if physical in large_json else None
-            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar", limit=limit))
+            out.extend(_scan_json_bytes(data, policy, artifact.path, "JSON sidecar", limit=limit))
         elif artifact.format == "yaml":
             data = path.read_bytes()
             out.extend(scan_yaml(data, policy, artifact.path, "YAML sidecar"))

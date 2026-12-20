@@ -90,9 +90,10 @@ from aisim_core.data.hygiene import (
     json_sidecar_value,
 )
 from aisim_core.data.loaders import LoaderError
+from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "25"
+VALIDATOR_VERSION = "26"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -260,9 +261,11 @@ def _read_json(root: Path, rel: str, model, report: TreeReport):
         return None
 
 
-def _check_manifest_any(root: Path, rel: str, category: str):
+def _check_manifest_any(root: Path, rel: str, category: str, reference: Artifact):
     """Bound and parse the indexed document regardless of suffix before category-specific checks."""
-    manifest = _read_document(root / rel, Manifest)
+    data = bounded_json_bytes(checked_path(root, rel))
+    _verify(root, reference, data=data)
+    manifest = _parse_document(data, Manifest)
     if category == "e2e":
         return load_e2e(root, rel).manifest
     if category in ("op-latency", "fpm"):
@@ -349,8 +352,7 @@ def _large_json_payloads(
                 data = bounded_json_bytes(checked_path(root, rel))
                 value = json_sidecar_value(data)
                 # Ignore legacy files, but require a supported version for every AISim manifest.
-                schema = value.get("schema_version") if isinstance(value, dict) else None
-                if not isinstance(schema, str) or not schema.startswith("aisim-artifact-manifest/"):
+                if not _is_aisim_envelope(value):
                     continue
                 owner = Manifest.model_validate_json(data)
             except (OSError, ValueError, RecursionError):
@@ -449,8 +451,7 @@ def _check_indexes(
                 if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
                 check_declaration(entry.manifest)
-                _verify(root, entry.manifest)
-                manifest = _check_manifest_any(root, path, category)
+                manifest = _check_manifest_any(root, path, category, entry.manifest)
                 _check_index_identity(category, entry, manifest)
                 for artifact in manifest.artifacts:
                     if storage_path(artifact.path, category_roots) not in eligible:
