@@ -4391,6 +4391,75 @@ LARGE_JSON_CASES = [
 ]
 
 
+def _replace_before_content_pass(monkeypatch, path, replacement, limit):
+    from aisim_core.data import mirror
+
+    check, original_open = mirror.check_evidence, Path.open
+
+    def guard_open(file, *args, **kwargs):
+        stream = original_open(file, *args, **kwargs)
+        if file == path:
+            read = stream.read
+
+            def bounded(amount=-1):
+                assert 0 <= amount <= limit + 1, "unbounded structured content read"
+                return read(amount)
+
+            stream.read = bounded
+        return stream
+
+    def swap(*args, **kwargs):
+        result = check(*args, **kwargs)
+        path.write_bytes(replacement)
+        monkeypatch.setattr(Path, "open", guard_open)
+        return result
+
+    monkeypatch.setattr(mirror, "check_evidence", swap)
+
+
+@pytest.mark.parametrize(("relative", "prepare"), LARGE_JSON_CASES)
+@pytest.mark.parametrize("change", ["none", "same-size", "growth", "over-limit"])
+def test_content_pass_verifies_the_large_json_it_parses(
+    root, json_limit_profile, monkeypatch, relative, prepare, change
+):
+    import functools
+
+    from aisim_core.data import mirror
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    size = prepare(root, json_limit_profile)
+    path = root / relative
+    limit = size + 1
+    monkeypatch.setattr(mirror, "CandidatePolicy", functools.partial(CandidatePolicy, max_payload_json_bytes=limit))
+    if change != "none":
+        extra = {"same-size": 0, "growth": 1, "over-limit": 2}[change]
+        _replace_before_content_pass(monkeypatch, path, b"{}".ljust(size + extra), limit)
+    report = mirror.validate_tree(root, repo=REPO)
+    expected = {
+        "none": [],
+        "same-size": ["hash-mismatch"],
+        "growth": ["content-changed"],
+        "over-limit": ["json-too-large"],
+    }
+    assert _codes(report, relative) == expected[change]
+
+
+@pytest.mark.parametrize("kind", ["json", "yaml"])
+def test_content_pass_bounds_structured_files_that_grew(tmp_path, monkeypatch, kind):
+    from aisim_core.data import mirror
+    from aisim_core.data.hygiene import CandidatePolicy
+    from tests.unit.data.test_mirror_promotion import _mirror
+
+    root, _ = _mirror(tmp_path)
+    relative = f"data/extra.{kind}"
+    path = root / relative
+    path.write_text("{}")
+    limit = CandidatePolicy().max_json_bytes
+    _replace_before_content_pass(monkeypatch, path, b"{}".ljust(limit + 1), limit)
+    report = mirror.validate_tree(root)
+    assert f"{kind}-too-large" in _codes(report, relative)
+
+
 @pytest.mark.parametrize(("relative", "prepare"), LARGE_JSON_CASES)
 def test_tree_validator_still_parses_a_declared_large_fpm_json(root, json_limit_profile, relative, prepare):
     from aisim_core.data.mirror import validate_tree

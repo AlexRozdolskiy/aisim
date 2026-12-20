@@ -304,10 +304,10 @@ def _large_json_payloads(
     documents: set[str],
     available: set[str],
     oversized: set[str] | frozenset[str],
-) -> set[str]:
-    """The strictest declaration wins, even when different keys refer to the same file."""
+) -> dict[str, tuple[int, str]]:
+    """Return size and digest pins for the payloads allowed by every declaration."""
     if not oversized:
-        return set()
+        return {}
     payloads: set[str] = set()
     owners = {storage_path(rel, category_roots) for rel in manifests}
     restricted = documents | owners
@@ -353,9 +353,9 @@ def _large_json_payloads(
                     continue
                 owner = Manifest.model_validate_json(data)
             except (OSError, ValueError, RecursionError):
-                return set()  # An unreadable owner could restrict any shared payload.
+                return {}  # An unreadable owner could restrict any shared payload.
             classify(owner, can_grant=False)
-    return payloads - restricted
+    return {path: pins[path] for path in payloads - restricted}
 
 
 def _check_indexes(
@@ -364,8 +364,8 @@ def _check_indexes(
     declared: set[str],
     eligible: set[str],
     oversized: frozenset[str] = frozenset(),
-) -> tuple[dict[str, Manifest], set[str], bool]:
-    """Return manifests, eligible JSON payload paths, and whether all indexes were verified and parsed.
+) -> tuple[dict[str, Manifest], dict[str, tuple[int, str]], bool]:
+    """Return manifests, eligible JSON payload pins, and whether all indexes were verified and parsed.
 
     Indexed documents are reserved even when their validation fails; another entry cannot turn a manifest
     into an oversized payload. Resolve every reference by the same catalog rule as the manifest readers.
@@ -373,10 +373,10 @@ def _check_indexes(
     index_rel = f"{CATALOG_DIR}/dataset.json"
     if not (root / index_rel).is_file():
         report.add("dataset-index-missing", "catalog/dataset.json is missing", index_rel)
-        return {}, set(), False
+        return {}, {}, False
     dataset = _read_json(root, index_rel, DatasetIndex, report)
     if dataset is None:
-        return {}, set(), False
+        return {}, {}, False
     if report.repo is not None and dataset.dataset_id != report.repo:
         report.add("dataset-id-mismatch", f"dataset_id {dataset.dataset_id!r} is not {report.repo!r}", index_rel)
     declared.add(index_rel)
@@ -475,7 +475,7 @@ def _check_indexes(
             report.configurations += 1
             declared.add(path)
             declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
-    payloads = set()
+    payloads = {}
     if indexes_valid and owners_known:
         payloads = _large_json_payloads(
             root, manifests, category_roots, documents | invalid_payloads, eligible, oversized
@@ -636,6 +636,37 @@ def _check_catalog_drift(root: Path, report: TreeReport, existing: list[Path]) -
             report.add("catalog-drift", "catalog shard differs from the data; regenerate the catalog", name)
 
 
+def _check_file_content(
+    root: Path, file: CandidateFile, policy: CandidatePolicy, pin: tuple[int, str] | None
+) -> list[Finding]:
+    """Recheck the bytes about to be parsed. The checkout can change after listing and verification."""
+    suffix = Path(file.path).suffix.lower()
+    try:
+        path = checked_path(root, file.path)
+        if suffix in {".json", ".yaml"}:
+            limit = policy.max_payload_json_bytes if pin is not None else policy.max_json_bytes
+            try:
+                head = bounded_json_bytes(path, limit)
+            except ValueError:
+                kind = suffix[1:]
+                return [Finding(f"{kind}-too-large", f"{kind.upper()} over {limit} bytes", file.path)]
+            if len(head) != file.size:
+                return [Finding("content-changed", "file size changed since listing", file.path)]
+            if pin is not None and (len(head), hashlib.sha256(head).hexdigest()) != pin:
+                return [Finding("hash-mismatch", "payload differs from the verified manifest pin", file.path)]
+            tail = head[-4:]
+        else:
+            with path.open("rb") as handle:
+                head = handle.read(file.size if file.size <= policy.max_json_bytes else 16)
+                tail = head[-4:]
+                if suffix == ".parquet" and file.size > len(head):
+                    handle.seek(-4, 2)
+                    tail = handle.read(4)
+    except (OSError, ValueError) as exc:
+        return [Finding("content-unreadable", str(exc).splitlines()[0], file.path)]
+    return check_content(policy, file, head, tail, allow_large_json=pin is not None)
+
+
 def validate_tree(
     root: str | Path,
     *,
@@ -714,9 +745,8 @@ def validate_tree(
     eligible = {f.path for f in listing if not check_listing(_tree_policy(()), [f])}
     manifests, payloads, indexes_valid = _check_indexes(root, report, declared, eligible, pending)
     report.manifests = manifests
-    large_json = pending & payloads
     # Second half of the preflight: any other oversized JSON stops validation, as it did before the indexes loaded.
-    undeclared = sorted(pending - large_json)
+    undeclared = sorted(pending - payloads.keys())
     for path in undeclared:
         report.add(
             "json-too-large",
@@ -764,19 +794,7 @@ def validate_tree(
     for f in listing:
         if f.is_symlink or f.path in skip:
             continue
-        try:
-            whole = f.size <= limits.max_json_bytes or f.path in large_json
-            data = (root / f.path).read_bytes() if whole else None
-            head = data if data is not None else (root / f.path).open("rb").read(16)
-            tail = data[-4:] if data is not None else b""
-            if data is None and f.path.lower().endswith(".parquet"):
-                with (root / f.path).open("rb") as handle:
-                    handle.seek(-4, 2)
-                    tail = handle.read(4)
-        except OSError as exc:
-            report.add("content-unreadable", str(exc).splitlines()[0], f.path)
-            continue
-        report.findings.extend(check_content(tree_policy, f, head, tail, allow_large_json=f.path in large_json))
+        report.findings.extend(_check_file_content(root, f, tree_policy, payloads.get(f.path)))
     for f in listing:
         if f.path.lower().endswith(".gz") and f.path not in gz_declared:
             report.add("undeclared-archive", "gzip file is not a declared provenance artifact", f.path)

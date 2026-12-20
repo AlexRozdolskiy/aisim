@@ -1103,7 +1103,7 @@ def check_publishable(
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (
-        _large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized)
+        set(_large_json_payloads(root, loaded, category_roots, documents, payload_paths, oversized))
         if needs_owners and valid_indexes and not invalid
         else set()
     )
