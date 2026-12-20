@@ -1265,6 +1265,93 @@ def _snapshot_mirror(tmp_path, *, source_scope=None, selection_policy="synthetic
     return root, directories
 
 
+def _fpm_catalog_layout(root, moved):
+    index = root / "catalog/fpm.json"
+    data = b'{"schema_version":"aisim-category-index/v1","category":"fpm","entries":[]}'
+    index.write_bytes(data)
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    dataset["categories"]["fpm"] = {
+        "root": "data/fpm" if moved else "data",
+        "layout": "category",
+        "index": Artifact(
+            artifact_id="fpm-index", path="catalog/fpm.json", role="index", format="json",
+            schema="aisim-category-index/v1", sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+        ).model_dump(by_alias=True),
+    }  # fmt: skip
+    dataset_path.write_text(json.dumps(dataset))
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, logical):
+    from aisim_core.data.e2e import read_snapshot, verify_snapshot_members
+
+    root, manifests = _mirror(tmp_path)
+    physical = "data/fpm/old/manifest.json" if moved else "data/old/manifest.json"
+    destination = root / physical
+    destination.parent.mkdir(parents=True)
+    (root / manifests[0]).rename(destination)
+    register_manifests(root, [physical], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved)
+    stored = "data/old/manifest.json" if logical else physical
+    observation = load_e2e(root, stored).observations[0]
+    snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
+    write_snapshot(
+        root,
+        snapshot_path,
+        [SnapshotMember.from_observation(observation, stored)],
+        source_scope={"kind": "synthetic"},
+        selection_policy="synthetic",
+        completeness="complete",
+    )
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    _, members = read_snapshot(root, snapshot_path)
+    verify_snapshot_members(root, members)
+    assert members[0].manifest_path == stored
+    before = destination.read_bytes(), (root / snapshot_path).read_bytes()
+
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        assert report.ok, report.errors
+        assert set(report.manifests) == {physical}
+    assert before == (destination.read_bytes(), (root / snapshot_path).read_bytes())
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, logical):
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    manifest_path = f"{directory}/manifest.json"
+    original = _manifest_sidecar(
+        root,
+        manifest_path,
+        "collection_meta.yaml",
+        b"schema_version: 1\n",
+        "yaml",
+        "collection-meta",
+        "aisim-collection-meta/v1",
+    )
+    physical = "data/fpm/old/collection_meta.yaml" if moved else "data/old/collection_meta.yaml"
+    (root / physical).parent.mkdir(parents=True)
+    (root / original).rename(root / physical)
+    manifest = json.loads((root / manifest_path).read_bytes())
+    manifest["artifacts"][-1]["path"] = "data/old/collection_meta.yaml" if logical else physical
+    (root / manifest_path).write_text(json.dumps(manifest))
+    register_manifests(root, [manifest_path], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved)
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    shutil.rmtree(root / "mirror")
+    before = (root / manifest_path).read_bytes()
+
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        assert report.ok, report.errors
+    assert before == (root / manifest_path).read_bytes()
+
+
 @pytest.mark.parametrize(
     ("location", "column"),
     [

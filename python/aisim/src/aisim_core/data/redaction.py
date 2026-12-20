@@ -932,7 +932,7 @@ def check_publishable(
     """Content-check ``paths`` (repository-relative) for publication. Empty list means publishable.
 
     ``manifests`` maps manifest path to a manifest already loaded by the caller; manifests
-    among ``paths`` that are missing from it are read here.
+    selected directly or through an artifact that are missing from it are discovered here.
     """
     root = Path(root)
     chosen = sorted(set(paths))
@@ -1052,8 +1052,7 @@ def check_publishable(
     # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
     supplied = set(loaded) | {storage_path(rel, category_roots) for rel in loaded}
     discover = {storage_path(rel, category_roots) for rel in chosen if rel.endswith(MANIFEST_SUFFIXES)}
-    if oversized:
-        discover.update(indexed.keys() & chosen_set)
+    discover.update(indexed.keys() & chosen_set)
     invalid = set()
     for rel in sorted(discover - supplied):
         try:
@@ -1061,6 +1060,19 @@ def check_publishable(
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
             if rel in indexed:
+                invalid.add(rel)
+
+    # Finding the owner of a selected artifact is independent of the size allowance. The index only
+    # lists manifests, so inspect their bounded declarations even when every selected file is small.
+    selected_artifacts = {storage_path(rel, category_roots) for rel in chosen} - documents - supplied - discover
+    if selected_artifacts:
+        for rel in sorted(indexed.keys() - supplied - discover):
+            try:
+                owner = _read_document(checked_path(root, rel), Manifest)
+                if owner_selected(rel, owner):
+                    loaded[rel] = owner
+            except (OSError, ValueError, RecursionError) as exc:
+                findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
                 invalid.add(rel)
 
     # Only a selected large payload can require looking for additional, more restrictive owners.
@@ -1072,7 +1084,7 @@ def check_publishable(
     # Reserved documents always retain the smaller limit. Only potential payloads need owner verification.
     needs_owners = bool(selected - documents - supplied)
     if needs_owners:
-        for rel in sorted(indexed.keys() - supplied - discover):
+        for rel in sorted(indexed.keys() - supplied - discover - loaded.keys() - invalid):
             try:
                 owner = discover_owner(rel)
                 # Scanning one file also checks its owner's siblings and their shared roles.

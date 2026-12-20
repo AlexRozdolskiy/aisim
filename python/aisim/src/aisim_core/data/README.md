@@ -80,6 +80,7 @@ If the tree validator has verified and parsed that owner but an artifact fails v
 The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
 It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
 When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
+Standalone disclosure discovers selected indexed manifests and artifact owners regardless of file size or manifest filename.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
 ## Catalog paths and integrity
@@ -94,7 +95,8 @@ Promotion copies and registers category support at its verified physical path. W
 declarations resolve to the same path in a category, all other fields must match. Promotion registers identical
 declarations once and rejects conflicts before copying files.
 Promotion rejects a new category layout if it would move an existing category index.
-Snapshot discovery declares only the physical files it checks. A separate file at a legacy key must pass its own
+Snapshot discovery, snapshot member verification and operation YAML sidecar declarations use the resolved physical paths,
+while preserving stored keys and identities. A separate file at a legacy key must pass its own
 checks or is rejected as an orphan.
 Host-cost manifest entries must use physical catalog paths, as required by the host-cost loader.
 

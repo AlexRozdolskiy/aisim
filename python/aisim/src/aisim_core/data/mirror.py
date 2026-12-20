@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "29"
+VALIDATOR_VERSION = "30"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -576,8 +576,8 @@ def _check_snapshots(
             # A fresh checkout only has the dataset payload: tables outside it (e.g. under .git) cannot be loaded.
             snapshot, members = read_snapshot(root, rel, payload=eligible)
             for member in members:
-                checked_path(root, member.manifest_path)
-                manifest = manifests.get(member.manifest_path)
+                physical = _file(root, member.manifest_path).relative_to(root).as_posix()
+                manifest = manifests.get(physical)
                 if manifest is None or manifest.configuration_id != member.configuration_id:
                     raise ValueError(f"snapshot member is not a verified configuration: {member.manifest_path}")
             verify_snapshot_members(root, members)
@@ -758,7 +758,7 @@ def validate_tree(
     system_files = _check_system_bundles(root, report)
     declared.update(system_files)
     yaml_sidecars = {
-        artifact.path
+        _file(root, artifact.path).relative_to(root).as_posix()
         for manifest in manifests.values()
         if manifest.category == "op-latency"
         for artifact in manifest.artifacts

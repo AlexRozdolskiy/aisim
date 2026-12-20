@@ -18,6 +18,94 @@ _REPORT_URL = "https://www.nvidia.com/en-us/support/submit-security-vulnerabilit
 _PGP_URL = "https://www.nvidia.com/en-us/security/pgp-key/"
 
 
+def _indexed_provenance(root, *, logical, size=2, sensitive=False):
+    from aisim_core.data import Artifact, Identity, Manifest, configuration_id
+    from aisim_core.data.promote import register_manifests
+
+    physical = "data/fpm/launch.json"
+    path = root / physical
+    path.parent.mkdir(parents=True)
+    data = b"{}" + b" " * (size - 2)
+    path.write_bytes(data)
+    identity = Identity(
+        hardware="h200_sxm", framework="vllm", framework_version="synthetic", model="synthetic/model",
+        operation_family=None, effective_settings={}, unresolved_identity=None,
+    )  # fmt: skip
+    stored = physical.replace("data/fpm/", "data/", 1) if logical else physical
+    owner = Manifest(
+        schema_version="aisim-artifact-manifest/v1", category="fpm", purpose="execution-profile",
+        configuration_id=configuration_id("fpm", "execution-profile", identity), identity=identity,
+        requested_settings=None,
+        artifacts=[Artifact(
+            artifact_id="launch", path=stored, role="fpm-provenance", format="json", schema="unversioned",
+            sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+        )],
+        provenance={"password": "synthetic-value"} if sensitive else {}, evidence_gaps=[],
+    )  # fmt: skip
+    manifest_path = "data/fpm/custom-name.json"
+    (root / manifest_path).write_text(owner.model_dump_json(by_alias=True))
+    register_manifests(root, [manifest_path], "org/dataset")
+    return manifest_path, physical, stored
+
+
+@pytest.mark.parametrize("unrelated_large", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_standalone_selected_custom_owner_does_not_depend_on_size(tmp_path, unrelated_large, logical):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    manifest, _, _ = _indexed_provenance(tmp_path, logical=logical, sensitive=True)
+    if unrelated_large:
+        (tmp_path / "data/fpm/unrelated.json").write_bytes(b" " * (CandidatePolicy().max_json_bytes + 1))
+    selected = manifest.replace("data/fpm/", "data/", 1) if logical else manifest
+    findings = check_publishable(tmp_path, [selected])
+    assert [(f.code, f.path) for f in findings] == [("secret", manifest)]
+
+
+@pytest.mark.parametrize("changed", [None, "replaced", "truncated"])
+@pytest.mark.parametrize("logical", [False, True])
+def test_standalone_small_artifact_selection_discovers_indexed_owner(tmp_path, changed, logical):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    limit = CandidatePolicy().max_json_bytes
+    _, physical, stored = _indexed_provenance(tmp_path, logical=logical, size=limit + (changed == "truncated"))
+    if changed:
+        # Both mutations leave valid JSON exactly at the ordinary limit; verify size and digest pins.
+        value = b"[]" if changed == "replaced" else b"{}"
+        (tmp_path / physical).write_bytes(value + b" " * (limit - 2))
+    for selected in {physical, stored}:
+        findings = check_publishable(tmp_path, [selected])
+        assert [(f.code, f.path) for f in findings] == ([("hash-mismatch", stored)] if changed else [])
+
+
+def test_small_artifact_discovery_does_not_verify_unselected_large_owners(tmp_path):
+    from aisim_core.data import Manifest, configuration_id
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+
+    manifest, selected, _ = _indexed_provenance(tmp_path, logical=False)
+    owner = Manifest.model_validate_json((tmp_path / manifest).read_bytes())
+    data = b"{}" + b" " * CandidatePolicy().max_json_bytes
+    large = "data/fpm/unselected.json"
+    (tmp_path / large).write_bytes(data)
+    artifact = owner.artifacts[0].model_copy(
+        update={"path": large, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    )
+    identity = owner.identity.model_copy(update={"model": "synthetic/unselected"})
+    other = owner.model_copy(update={
+        "identity": identity, "configuration_id": configuration_id("fpm", owner.purpose, identity),
+        "artifacts": [artifact],
+    })  # fmt: skip
+    other_path = tmp_path / "data/fpm/other-owner.json"
+    other_path.write_text(other.model_dump_json(by_alias=True))
+    register_manifests(tmp_path, [other_path.relative_to(tmp_path).as_posix()], "org/dataset")
+    other_path.write_text(other.model_dump_json(by_alias=True) + " ")  # pending catalog refresh
+
+    assert check_publishable(tmp_path, [selected]) == []
+
+
 @pytest.mark.parametrize("url", [_REPORT_URL, _PGP_URL, _REPORT_URL.rstrip("/"), _PGP_URL.rstrip("/")])
 def test_public_security_endpoints_are_allowed(url):
     assert not scan_value(url, DEFAULT_POLICY, "README.md", "metadata")
