@@ -1085,14 +1085,24 @@ def check_publishable(
             if rel in indexed:
                 invalid.add(rel)
 
-    # Finding every owner of a selected artifact is independent of the size allowance. Conventional
-    # manifests outside the index and selection can restrict a shared file too. Inspect their bounded
-    # declarations even when every selected file is small; one permissive owner cannot authorize a table.
-    # Documents (including manifests) can themselves be another manifest's artifact.
-    # Their document size limit does not exempt them from that owner's integrity checks.
+    # A selected manifest implicitly selects its E2E tables. Look up every other owner of
+    # those tables even when callers selected only the manifest or supplied a partial map.
+    tables = {
+        storage_path(a.path, category_roots)
+        for rel, owner in loaded.items()
+        if owner_selected(rel, owner)
+        for a in owner.artifacts
+        if a.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}
+    }
+    chosen_set.update(tables)
     selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
-        candidates = indexed.keys() | {f.path for f in tree if f.path.endswith(MANIFEST_SUFFIXES)}
+        # Indexed owners may themselves refer to a selected manifest. For a direct artifact
+        # selection or a shared table also find conventional owners outside the index.
+        # For FPM manifest-only checks _large_json_payloads handles unindexed restrictions.
+        candidates = set(indexed)
+        if tables or selected_artifacts - supplied - discover:
+            candidates.update(f.path for f in tree if f.path.endswith(MANIFEST_SUFFIXES))
         for rel in sorted(candidates - supplied - discover):
             try:
                 data = bounded_json_bytes(checked_path(root, rel))
@@ -1116,6 +1126,13 @@ def check_publishable(
     reserved = documents | support
     needs_owners = bool(selected - reserved - supplied)
     if needs_owners:
+        # A directly selected file with no owner never reaches _check_manifest.
+        unclaimed = (selected_artifacts & oversized) - reserved - supplied
+        if unclaimed:
+            for owner in loaded.values():
+                unclaimed.difference_update(storage_path(a.path, category_roots) for a in owner.artifacts)
+            for rel in sorted(unclaimed):
+                findings.append(Finding("document-invalid", f"JSON exceeds the {limit}-byte limit", rel))
         for rel in sorted(indexed.keys() - supplied - discover - loaded.keys() - invalid):
             try:
                 owner = discover_owner(rel)
@@ -1131,12 +1148,17 @@ def check_publishable(
         try:
             source_rel = storage_path(rel, category_roots)
             preloaded = manifests is not None and rel in manifests
-            if (needs_owners and source_rel in indexed and source_rel not in verified_owners) or (
-                preloaded and (needs_owners or owner_selected(rel, manifest))
-            ):
+            # A conventional file at a legacy path can shadow an already verified physical owner.
+            # A grant for that physical path applies only to the same parsed declaration.
+            verify_source = (
+                needs_owners and source_rel in indexed and (source_rel != rel or source_rel not in verified_owners)
+            )
+            if verify_source or (preloaded and (needs_owners or owner_selected(rel, manifest))):
                 # A preloaded model cannot establish the size or uniqueness of its source JSON.
                 source = discover_owner(source_rel)
                 if source != manifest:
+                    if not preloaded:
+                        raise ValueError("manifest differs from its indexed source")
                     raise ValueError("preloaded manifest differs from its source")
                 loaded[rel] = source
             elif preloaded and selected_artifacts:
@@ -1175,7 +1197,11 @@ def check_publishable(
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (
-        set(_large_json_payloads(root, loaded, category_roots, reserved, payload_paths, oversized))
+        set(
+            _large_json_payloads(
+                root, loaded, category_roots, reserved, payload_paths, oversized, verified_owners=verified_owners
+            )
+        )
         if needs_owners and valid_indexes and not invalid
         else set()
     )

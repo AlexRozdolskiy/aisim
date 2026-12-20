@@ -1313,27 +1313,7 @@ def test_disclosure_scans_moved_fpm_bytes(root, json_limit_profile, sensitive, l
         if large_sidecar:
             (root / manifest["artifacts"][1]["path"]).write_text("{}")
     (root / MANIFEST).write_text(json.dumps(manifest))
-    index = "data/fpm/index.json"
-    (root / index).write_text(
-        json.dumps({"schema_version": "aisim-category-index/v1", "category": "fpm", "entries": []})
-    )
-    catalog = root / "catalog/dataset.json"
-    catalog.parent.mkdir(exist_ok=True)
-    catalog.write_text(
-        json.dumps(
-            {
-                "schema_version": "aisim-dataset-index/v1",
-                "dataset_id": "org/test",
-                "categories": {
-                    "fpm": {
-                        "root": "data/fpm",
-                        "layout": "category",
-                        "index": _artifact(root, index, "category-index", "json", "aisim-category-index/v1"),
-                    }
-                },
-            }
-        )
-    )
+    _entry_catalog(root)
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
     if sensitive:
         artifact = manifest["artifacts"][1 if large_sidecar else 0]
@@ -3545,6 +3525,58 @@ def test_named_snapshot_keeps_document_limit(root, json_limit_profile, monkeypat
     assert "byte limit" in findings[0].message
 
 
+@pytest.mark.parametrize("catalog", ["missing", "unindexed", "indexed"])
+@pytest.mark.parametrize("selection", ["owner", "payload"])
+def test_only_indexed_owners_grant_large_provenance(root, json_limit_profile, catalog, selection):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    path = "data/fpm/launch.json"
+    (root / path).write_bytes(b"{}".ljust(5 * 1024 * 1024))
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [_artifact(root, path, "fpm-provenance", "json", "unversioned")]
+    rel = "data/fpm/manifest.json"
+    (root / rel).write_text(json.dumps(owner))
+    indexed = catalog == "indexed"
+    if catalog != "missing":
+        _entry_catalog(root, rel if indexed else MANIFEST)
+    for preloaded in (None, {rel: Manifest.model_validate(owner)}):
+        findings = check_publishable(root, [path if selection == "payload" else rel], manifests=preloaded)
+        assert [(f.code, f.path) for f in findings] == ([] if indexed else [("document-invalid", rel)])
+        if not indexed:
+            assert "byte limit" in findings[0].message
+
+
+def test_unindexed_shadow_cannot_borrow_a_verified_owner(root, json_limit_profile):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    source = json.loads((root / MANIFEST).read_text())
+    for directory, name in (("data/fpm/zz", "indexed"), ("data/zz", "shadow")):
+        payload = f"data/fpm/{name}.json"
+        (root / payload).write_bytes(b"{}".ljust(5 * 1024 * 1024))
+        owner = {**source, "artifacts": [_artifact(root, payload, "fpm-provenance", "json", "unversioned")]}
+        (root / directory).mkdir(parents=True)
+        (root / directory / "manifest.json").write_text(json.dumps(owner))
+    physical = "data/fpm/zz/manifest.json"
+    _entry_catalog(root, physical)
+    assert not check_publishable(root, [physical])
+    findings = check_publishable(root, [physical, "data/fpm/shadow.json"])
+    assert any(f.code == "document-invalid" and f.path == "data/zz/manifest.json" for f in findings)
+
+
+def test_oversized_selected_json_needs_an_owner(tmp_path):
+    from aisim_core.data.redaction import check_publishable
+
+    rel = "data/fpm/orphan.json"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}".ljust(5 * 1024 * 1024))
+    findings = check_publishable(tmp_path, [rel])
+    assert [(f.code, f.path) for f in findings] == [("document-invalid", rel)]
+    assert "byte limit" in findings[0].message
+
+
 @pytest.mark.parametrize("case", ["valid", "wrong-id", "wrong-purpose"])
 def test_standalone_large_provenance_requires_valid_owner(root, json_limit_profile, case):
     from aisim_core.data.hygiene import CandidatePolicy
@@ -3564,6 +3596,7 @@ def test_standalone_large_provenance_requires_valid_owner(root, json_limit_profi
         )
     rel = "data/fpm/manifest.json"
     (root / rel).write_text(json.dumps(owner))
+    _entry_catalog(root, rel)
     findings = check_publishable(root, [rel])
     assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
 
@@ -3593,6 +3626,7 @@ def test_standalone_duplicate_owner_fields_keep_document_limit(root, json_limit_
             check_manifest(root, rel)
     else:
         check_manifest(root, rel)
+    _entry_catalog(root, rel)
     findings = check_publishable(root, [rel])
     assert [(f.code, f.path) for f in findings] == ([("document-invalid", rel)] if field else [])
 
@@ -4729,6 +4763,7 @@ def test_publication_requires_fpm_path_for_large_provenance(root, json_limit_pro
     document = json.loads((root / MANIFEST).read_text())
     document["artifacts"] = [_artifact(root, rel, "fpm-provenance", "json", "unversioned")]
     (root / MANIFEST).write_text(json.dumps(document))
+    _entry_catalog(root)
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
     if directory == "data/fpm":
         assert findings == []

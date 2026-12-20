@@ -526,16 +526,33 @@ class RequestRow(_Record):
     attrs: str | None = None  # canonical JSON text: think time, dependency IDs, worker ID, ...
 
 
-def _observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow]) -> str:
+def _digest_extension(value: Any) -> Any:
+    # Arrow fills absent struct fields with null and widens integers in mixed numeric columns.
+    # Null list elements are positional. Only omit null mapping fields inside extensions.
+    if isinstance(value, dict):
+        return {k: _digest_extension(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_digest_extension(v) for v in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _observation_sha256(
+    observation: ObservationRow, requests: Sequence[RequestRow], *, normalize_extensions: bool = True
+) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
 
     def content(row: ObservationRow | RequestRow) -> dict[str, Any]:
-        # Arrow adds null extension columns to other rows when an observation is appended. An absent
-        # extension and a null extension carry the same information; neither may change an existing pin.
-        excluded = {name for name, value in (row.model_extra or {}).items() if value is None}
-        if isinstance(row, ObservationRow):
-            excluded.add("observation_sha256")
-        return row.model_dump(exclude=excluded)
+        fields = row.model_dump(exclude={"observation_sha256"} if isinstance(row, ObservationRow) else None)
+        if not normalize_extensions:
+            return fields
+        for key in row.model_extra or {}:
+            if fields[key] is None:
+                del fields[key]
+            else:
+                fields[key] = _digest_extension(fields[key])
+        return fields
 
     try:
         return _sha(
@@ -1510,7 +1527,12 @@ def _verify_configuration_members(root: Path, path: str, members: Sequence[Snaps
         ):
             raise ValueError(f"snapshot member does not match configuration contents: {member.observation_id}")
         if member.observation_sha256 is not None:
-            current = _observation_sha256(observation, requests.get(member.observation_id, []))
+            rows = requests.get(member.observation_id, [])
+            current = _observation_sha256(observation, rows)
+            # Older writers included explicit null fields and integral floats. Recompute their exact
+            # representation too, never accepting the stored pin without verifying the request rows.
+            if current != member.observation_sha256 and (observation.model_extra or any(r.model_extra for r in rows)):
+                current = _observation_sha256(observation, rows, normalize_extensions=False)
             if member.observation_sha256 != observation.observation_sha256 or member.observation_sha256 != current:
                 raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 

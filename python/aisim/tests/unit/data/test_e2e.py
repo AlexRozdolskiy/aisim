@@ -1144,12 +1144,27 @@ def test_snapshot_versions_use_persisted_extension_fields(tmp_path, table_name, 
 
 
 @pytest.mark.parametrize("table_name", ["observations", "requests"])
-def test_appending_sparse_extensions_preserves_existing_snapshot(tmp_path, table_name):
+@pytest.mark.parametrize(
+    "before, appended, stored, correction",
+    [
+        (None, "second-only", None, "first-changed"),
+        ({"x": 1}, {"y": 2}, {"x": 1, "y": None}, {"x": 3}),
+        ([None, {"x": 1}], [{"y": 2}], [None, {"x": 1, "y": None}], [{"x": 1}, None]),
+        (1, 1.5, 1.0, 1.25),
+    ],
+    ids=["column", "struct", "list", "number"],
+)
+def test_appending_sparse_extensions_preserves_existing_snapshot(
+    tmp_path, table_name, before, appended, stored, correction
+):
     from aisim_core.data.e2e import verify_snapshot_members
     from aisim_core.data.mirror import validate_tree
     from aisim_core.data.promote import register_manifests
 
     first = _dev_config()
+    original_rows = getattr(first, table_name)
+    if before is not None:
+        original_rows[0] = original_rows[0].model_copy(update={"source_extension": before})
     manifest = write_configuration(tmp_path, first, prefix="data")
     original = load_e2e(tmp_path, manifest).observations[0]
     snapshot = write_snapshot(
@@ -1165,7 +1180,7 @@ def test_appending_sparse_extensions_preserves_existing_snapshot(tmp_path, table
         _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
     )
     rows = getattr(second, table_name)
-    rows[0] = rows[0].model_copy(update={"source_extension": "second-only"})
+    rows[0] = rows[0].model_copy(update={"source_extension": appended})
     combined = replace(
         first,
         observations=[*first.observations, *second.observations],
@@ -1174,7 +1189,10 @@ def test_appending_sparse_extensions_preserves_existing_snapshot(tmp_path, table
     )
     assert write_configuration(tmp_path, combined, prefix="data") == manifest
     loaded = load_e2e(tmp_path, manifest)
-    assert getattr(loaded, table_name)[0].model_extra["source_extension"] is None
+    value = getattr(loaded, table_name)[0].model_extra["source_extension"]
+    assert value == stored
+    if isinstance(stored, float):
+        assert isinstance(value, float)
     assert loaded.observations[0].observation_sha256 == original.observation_sha256
     verify_snapshot_members(tmp_path, members)
     current, _ = read_snapshot(tmp_path, "data/e2e/pinned.json")
@@ -1183,6 +1201,66 @@ def test_appending_sparse_extensions_preserves_existing_snapshot(tmp_path, table
     for profile in ("mirror", "public"):
         report = validate_tree(tmp_path, profile=profile)
         assert not [f for f in report.errors if f.code == "snapshot-invalid"]
+
+    # A genuine correction (including a moved null list element) must still invalidate the pin.
+    rows = getattr(combined, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": correction})
+    write_configuration(tmp_path, combined, prefix="data")
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        verify_snapshot_members(tmp_path, members)
+
+
+def test_digest_normalizes_only_equivalent_extension_values():
+    from aisim_core.data.e2e import _observation_sha256
+
+    cfg = _dev_config()
+    observation = cfg.observations[0]
+
+    def digest(value):
+        row = observation.model_copy(update={"source_extension": value})
+        return _observation_sha256(row, cfg.requests)
+
+    assert digest({"a": [1, None, {"b": 2}]}) == digest({"a": [1.0, None, {"b": 2.0, "c": None}]})
+    assert digest({"a": [1, None]}) != digest({"a": [None, 1]})
+    assert digest(None) == _observation_sha256(observation, cfg.requests)
+    values = (None, False, 0, True, 1, 1.25, "", {}, [], [None], 2**53, 2**53 + 1)
+    assert len({digest(v) for v in values}) == len(values)
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extra", [None, 1.0])
+def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, monkeypatch, table_name, extra):
+    from aisim_core.data import e2e
+
+    cfg = _dev_config()
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extra})
+
+    def legacy_digest(observation, requests):
+        # Reproduce the digest in the old writer without relying on the new normalization.
+        return e2e._sha(
+            e2e._canonical(
+                {
+                    "observation": observation.model_dump(exclude={"observation_sha256"}),
+                    "requests": [r.model_dump() for r in requests],
+                }
+            )
+        )
+
+    with monkeypatch.context() as writer:
+        writer.setattr(e2e, "_observation_sha256", legacy_digest)
+        manifest = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, manifest)
+    obs = loaded.observations[0]
+    member = SnapshotMember.from_observation(obs, manifest)
+    assert member.observation_sha256 != e2e._observation_sha256(obs, loaded.requests)
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    # Leave the stored digest and member untouched while changing a request.
+    loaded.requests[0] = loaded.requests[0].model_copy(update={"ttft_ms": 999.0})
+    monkeypatch.setattr(e2e, "load_e2e", lambda root, path: loaded)
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, [member])
 
 
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():

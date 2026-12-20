@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "36"
+VALIDATOR_VERSION = "37"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -297,6 +297,7 @@ def _large_json_payloads(
     available: set[str],
     oversized: set[str] | frozenset[str],
     *,
+    verified_owners: set[str],
     document_pins: dict[str, tuple[int, str]] | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Return size and digest pins for the payloads allowed by every declaration."""
@@ -331,8 +332,8 @@ def _large_json_payloads(
             elif can_grant:
                 payloads.add(path)
 
-    for manifest in manifests.values():
-        classify(manifest, can_grant=True)
+    for rel, manifest in manifests.items():
+        classify(manifest, can_grant=storage_path(rel, category_roots) in verified_owners)
     if payloads - restricted:
         # Publication discovers conventional names too. An unindexed owner can narrow an existing
         # exception, but cannot authorize a large payload that no verified owner declared.
@@ -493,6 +494,7 @@ def _check_indexes(
             documents | invalid_payloads,
             eligible,
             oversized,
+            verified_owners=set(manifests),
             document_pins=document_pins,
         )
     return manifests, payloads, indexes_valid

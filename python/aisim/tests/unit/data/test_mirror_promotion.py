@@ -978,7 +978,9 @@ def test_unselected_unindexed_owner_restricts_shared_request_promotion(tmp_path,
     build_catalog(root)
     assert validate_tree(root).ok
     expected = {"infx-aggregates-only", "request-rows"}
-    assert expected <= {f.code for f in check_publishable(root, [physical], manifests={selected[0]: selected[1]})}
+    for key in (physical, selected[0]):
+        for preloaded in (None, {selected[0]: selected[1]}):
+            assert expected <= {f.code for f in check_publishable(root, [key], manifests=preloaded)}
 
     directory = Path(selected[0]).parent.as_posix()
     _public(root, directory, "data/fpm")

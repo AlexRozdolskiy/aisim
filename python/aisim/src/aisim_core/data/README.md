@@ -75,7 +75,7 @@ The validator still verifies its digest, parses it strictly and, in the public p
 For a large payload the validator rechecks the dataset index, category indexes, indexed manifests and conventional manifest files against the bytes used to grant the exception.
 Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
 Before granting the wider limit, disclosure checks each indexed owner's catalog pin against the exact manifest bytes it parsed.
-An unindexed owner has no catalog pin. Standalone disclosure still checks its manifest size and parses the JSON strictly.
+An unindexed owner can restrict a shared file but cannot grant the larger size limit. Standalone disclosure still checks its manifest size and parses the JSON strictly.
 If an indexed owner cannot be read, verified or parsed, no payload can qualify for the larger limit.
 If the tree validator has verified and parsed that owner but an artifact fails validation, only that owner's files lose the exception.
 The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
@@ -122,10 +122,13 @@ retain their snapshot IDs.
 Snapshot member verification checks every non-null observation digest against both the stored observation version
 and a digest recomputed from the loaded observation and its request rows in persisted order, including configurations
 reached through moved catalog paths. Historical members without it retain record-digest verification.
-Null extension columns are omitted from both the writer's and verifier's digest inputs, so appending another
-observation with a new extension column leaves an unchanged observation's pin intact. Non-null extension values
-and request order remain part of the digest. Historical versioned snapshots whose digests used a different
-pre-storage representation can still require regeneration from trusted source rows and coordinated reference updates.
+The writer and verifier omit null extension fields, including fields inside nested records, and hash integral
+extension numbers such as 1 and 1.0 identically. Appending another observation can add null fields or widen
+numeric types in Arrow without changing the first observation's pin. Declared fields, list positions (including
+null elements), non-integral values and request order remain part of the digest. When a historical pin differs, verification also recomputes the
+older representation with all extension fields exactly as loaded. Both checks require the stored version to
+match the pin. If neither representation reproduces it, preserve the originals and consult the data owner before
+regenerating from trusted source rows and updating downstream references.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication
