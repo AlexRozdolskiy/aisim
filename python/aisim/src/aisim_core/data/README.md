@@ -98,6 +98,10 @@ Promotion copies and registers category support at its verified physical path. W
 declarations resolve to the same path in a category, all other fields must match. Promotion registers identical
 declarations once and rejects conflicts before copying files.
 Promotion rejects a new category layout if it would move an existing category index.
+E2E request and observation support tables require a verified E2E configuration owner under the default disclosure policy.
+Only an owner's source policy can establish the self-collected request-row exception; the explicit
+`allow_request_rows` override also permits ownerless request tables. Observation support tables receive the same
+withheld-provenance checks as manifest artifacts, including at moved physical paths.
 Snapshot discovery, snapshot member verification and operation YAML sidecar declarations use the resolved physical paths,
 while preserving stored keys and identities. A separate file at a legacy key must pass its own
 checks or is rejected as an orphan.
@@ -111,8 +115,9 @@ E2E schema minor 3 adds an optional `observation_sha256` to observations and sna
 `SnapshotMember.from_observation(observation, manifest_path)` for external membership; `write_snapshot` also binds
 members to locally available observations, rejecting mismatched versions. Historical members without the new digest
 retain their snapshot IDs.
-Snapshot member verification checks every non-null observation digest against the loaded observation, including
-configurations reached through moved catalog paths. Historical members without it retain record-digest verification.
+Snapshot member verification checks every non-null observation digest against both the stored observation version
+and a digest recomputed from the loaded observation and its request rows in persisted order, including configurations
+reached through moved catalog paths. Historical members without it retain record-digest verification.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication

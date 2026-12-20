@@ -513,6 +513,10 @@ def _check_support(root: Path, artifact: Artifact, policy: RedactionPolicy) -> l
     path = _verify(root, artifact, data=data)
     rel = path.relative_to(root).as_posix()
     if artifact.format == "parquet":
+        if artifact.artifact_schema == OBSERVATIONS_SCHEMA:
+            return _check_observations(path, rel, policy)
+        if artifact.artifact_schema == REQUESTS_SCHEMA:
+            return _check_requests(path, rel, policy)
         return _check_table_text(read_parquet(path, artifact.artifact_schema), rel, policy, "support column", path=path)
     if artifact.format == "json":
         return _scan_json_bytes(data, policy, rel, "support JSON")
@@ -982,6 +986,7 @@ def check_publishable(
     index_rel = "catalog/dataset.json"
     documents = {index_rel}
     support = set()
+    restricted_support: set[tuple[str, str]] = set()
     indexed = {}
     valid_indexes = True
     limit = CandidatePolicy().max_json_bytes
@@ -1015,8 +1020,11 @@ def check_publishable(
                 if rel in chosen_set:
                     findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
                 for artifact in getattr(index, "support", ()):
-                    if storage_path(artifact.path, category_roots) in chosen_set:
+                    physical = storage_path(artifact.path, category_roots)
+                    if physical in chosen_set:
                         findings.extend(_check_support(root, artifact, policy))
+                        if artifact.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}:
+                            restricted_support.add((physical, artifact.artifact_schema))
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
             valid_indexes = False  # An invalid index cannot authorize the wider limit.
@@ -1099,6 +1107,7 @@ def check_publishable(
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
                 invalid.add(rel)
     infx_ids = set()
+    e2e_owned: set[tuple[str, str]] = set()
     for rel, manifest in loaded.items():
         try:
             source_rel = storage_path(rel, category_roots)
@@ -1126,9 +1135,22 @@ def check_publishable(
                     _is_infx(observation.source_kind) for observation in configuration.observations
                 ):
                     infx_ids.add(manifest.configuration_id)
+                # Only a successfully loaded E2E configuration establishes ownership and the
+                # self-collected exception. A support declaration alone carries no source policy.
+                e2e_owned.update(
+                    (storage_path(a.path, category_roots), a.artifact_schema)
+                    for a in configuration.manifest.artifacts
+                    if a.format == "parquet"
+                )
         except (ValueError, OSError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
             invalid.add(rel)
+    for physical, schema in sorted(restricted_support - e2e_owned):
+        if schema == REQUESTS_SCHEMA:
+            if not _request_rows_allowed(None, policy):
+                findings.append(Finding("request-rows", "per-request rows require a verified E2E owner", physical))
+        else:
+            findings.append(Finding("e2e-owner", "observation rows require a verified E2E owner", physical))
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     large_json = (

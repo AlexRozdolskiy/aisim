@@ -1468,20 +1468,26 @@ def read_snapshot(
 
 def verify_snapshot_members(root: Path, members: Sequence[SnapshotMember]) -> None:
     """Verify that every member still reaches the exact observation it pins."""
-    by_path: dict[str, tuple[str, dict[str, ObservationRow]]] = {}
+    by_path: dict[str, tuple[str, dict[str, ObservationRow], dict[str, list[RequestRow]]]] = {}
     for member in members:
         if member.manifest_path not in by_path:
             data = load_e2e(root, member.manifest_path)
+            requests: dict[str, list[RequestRow]] = {}
+            for row in data.requests:
+                requests.setdefault(row.observation_id, []).append(row)
             by_path[member.manifest_path] = (
                 data.manifest.configuration_id,
                 {o.observation_id: o for o in data.observations},
+                requests,
             )
-        cid, observations = by_path[member.manifest_path]
+        cid, observations, requests = by_path[member.manifest_path]
         observation = observations.get(member.observation_id)
         if cid != member.configuration_id or observation is None or observation.record_sha256 != member.record_sha256:
             raise ValueError(f"snapshot member does not match configuration contents: {member.observation_id}")
-        if member.observation_sha256 is not None and member.observation_sha256 != observation.observation_sha256:
-            raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
+        if member.observation_sha256 is not None:
+            current = _observation_sha256(observation, requests.get(member.observation_id, []))
+            if member.observation_sha256 != observation.observation_sha256 or member.observation_sha256 != current:
+                raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 
 
 # --------------------------------------------------------------------------- InferenceX converter

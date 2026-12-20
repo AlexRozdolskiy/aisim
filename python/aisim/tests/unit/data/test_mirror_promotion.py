@@ -917,6 +917,62 @@ def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
         assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
 
 
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("kind", ["requests", "observations", "observations-clean"])
+def test_moved_support_only_e2e_tables_cannot_bypass_disclosure(tmp_path, logical, kind):
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA, rows_to_table
+
+    root, manifests = _mirror(tmp_path)
+    configuration = aiperf_to_configuration(
+        _summary(), _records(), _body().model_copy(update={"origin": "official"}),
+        observation_id="official:unowned", device_count=8,
+    )  # fmt: skip
+    if kind == "requests":
+        schema, rows = REQUESTS_SCHEMA, configuration.requests
+        expected = {"request-rows"}
+    else:
+        schema = OBSERVATIONS_SCHEMA
+        rows = [o.model_copy(update=CLEAN) for o in configuration.observations]
+        expected = {"e2e-owner"}
+        if kind == "observations":
+            rows[0] = rows[0].model_copy(update={"raw_artifact_id": "withheld-raw"})
+            expected.add("provenance-withheld")
+    physical = f"data/fpm/{kind}.parquet"
+    path = write_parquet(rows_to_table(schema, rows), root / physical, schema)
+    support = Artifact(
+        artifact_id=kind, path=f"data/{kind}.parquet" if logical else physical,
+        role=f"e2e-{kind}", format="parquet", schema=schema,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size, rows=len(rows),
+    )  # fmt: skip
+    register_manifests(root, manifests, INTERNAL_REPO, support={"e2e": [support]})
+    _fpm_catalog_layout(root, moved=True)
+    build_catalog(root)
+    assert validate_tree(root).ok  # valid private data; no manifest claims the support table
+    for selected in (physical, support.path):
+        findings = check_publishable(root, [selected])
+        assert expected <= {f.code for f in findings}
+        assert all(f.path == physical for f in findings)
+    if kind == "requests":
+        assert not check_publishable(root, [physical], policy=RedactionPolicy(allow_request_rows=True))
+
+    public = tmp_path / "public-copy"
+    shutil.copytree(root, public)
+    report = validate_tree(public, profile="public")
+    assert expected <= {f.code for f in report.errors}
+
+    _public(root, "data/e2e", "data/fpm")
+    request = _request(root, ["data/e2e"])
+    draft = plan_promotion(root, request, _reviewers())
+    assert physical in draft.files  # category support is automatically added to the selection
+    assert not draft.content_ok and expected <= {f.code for f in draft.findings}
+    approved = plan_promotion(root, _request(root, ["data/e2e"], draft), _reviewers())
+    target = _target(tmp_path)
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    with pytest.raises(PromotionError, match="not approved"):
+        apply_promotion(approved, root, target)
+    assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+
 def test_text_rules_cover_patch_image_and_secret_values():
     from aisim_core.data.redaction import DEFAULT_POLICY, scan_value
 
@@ -1348,9 +1404,15 @@ def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, 
 
 @pytest.mark.parametrize("logical", [False, True])
 @pytest.mark.parametrize("versioned", [False, True])
-@pytest.mark.parametrize("changed", [False, True])
-def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versioned, changed):
-    from aisim_core.data.e2e import read_snapshot, verify_snapshot_members
+@pytest.mark.parametrize("change", ["unchanged", "republish", "requests-only", "request-order"])
+def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versioned, change):
+    from aisim_core.data.e2e import (
+        REQUESTS_SCHEMA,
+        _observation_sha256,
+        read_snapshot,
+        rows_to_table,
+        verify_snapshot_members,
+    )
 
     root = tmp_path / "mirror"
     configuration = _config(clean=False)
@@ -1380,7 +1442,7 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
         )  # fmt: skip
     _, members = read_snapshot(root, snapshot_path)
     assert members[0].observation_sha256 == (observation.observation_sha256 if versioned else None)
-    if changed:
+    if change == "republish":
         previous = Manifest.model_validate_json(destination.read_bytes())
         assert configuration.requests[0].ttft_ms == 100
         configuration.requests[0] = configuration.requests[0].model_copy(update={"ttft_ms": 200.0})
@@ -1393,6 +1455,28 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
         current = load_e2e(root, stored).observations[0]
         assert current.record_sha256 == observation.record_sha256
         assert current.observation_sha256 != observation.observation_sha256
+    elif change in {"requests-only", "request-order"}:
+        manifest = Manifest.model_validate_json(destination.read_bytes())
+        artifact = next(a for a in manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+        requests = list(configuration.requests)
+        if change == "requests-only":
+            assert requests[0].ttft_ms == 100
+            requests[0] = requests[0].model_copy(update={"ttft_ms": 200.0})
+        else:
+            requests.reverse()  # the digest binds persisted order, not a sorted request set
+        path = write_parquet(rows_to_table(REQUESTS_SCHEMA, requests), root / artifact.path, REQUESTS_SCHEMA)
+        updated = artifact.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
+        )
+        manifest = manifest.model_copy(
+            update={"artifacts": [updated if a == artifact else a for a in manifest.artifacts]}
+        )
+        destination.write_text(manifest.model_dump_json(by_alias=True))
+        register_manifests(root, [physical], INTERNAL_REPO)
+        loaded = load_e2e(root, stored)
+        assert loaded.observations[0] == observation  # both persisted versions remain stale
+        assert _observation_sha256(observation, loaded.requests) != members[0].observation_sha256
+    changed = change != "unchanged"
     build_catalog(root)
     write_snapshots(root / "catalog/schemas")
     if changed and versioned:

@@ -995,6 +995,30 @@ def test_aiperf_request_corrections_version_snapshots_without_changing_raw_audit
     assert ids[0] != ids[1]
 
 
+def test_snapshot_verification_groups_interleaved_requests_in_persisted_order(tmp_path):
+    from aisim_core.data.e2e import verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    combined = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[row for pair in zip(first.requests, second.requests, strict=True) for row in pair],
+    )
+    manifest = write_configuration(tmp_path, combined)
+    loaded = load_e2e(tmp_path, manifest)
+    assert len(loaded.observations) == 2 and len(loaded.requests) == 4
+    assert [r.observation_id for r in loaded.requests] == [
+        o.observation_id for _ in range(2) for o in loaded.observations
+    ]
+    members = [SnapshotMember.from_observation(o, manifest) for o in loaded.observations]
+    verify_snapshot_members(tmp_path, members)
+    verify_snapshot_members(tmp_path, members[:1])  # another observation's rows cannot enter this digest
+
+
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():
     import hashlib
 
