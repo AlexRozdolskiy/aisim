@@ -1054,7 +1054,7 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
     ``prefix`` (e.g. ``"data"``) is prepended to the configuration directory, so
     every path stays relative to the dataset root. Artifacts use immutable generation paths; only the manifest
     is replaced. Older generations remain available for readers that already opened their manifests.
-    Existing observation versions are refreshed from the rows being published;
+    Existing observation versions are refreshed from the persisted table representation;
     the caller's objects are left untouched. Legacy unversioned rows stay unversioned.
     """
     root = Path(root)
@@ -1076,8 +1076,12 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
         stray = {r.observation_id for r in rows} - known
         if stray:
             raise ValueError(f"rows reference unknown observations: {sorted(stray)}")
+    # Columnar storage fills absent extension fields with null and may coerce inferred types.
+    # Hash the same representation the reader verifies, across each complete table before grouping by observation.
+    observations = table_to_rows(OBSERVATIONS_SCHEMA, rows_to_table(OBSERVATIONS_SCHEMA, data.observations))
+    requests = table_to_rows(REQUESTS_SCHEMA, rows_to_table(REQUESTS_SCHEMA, data.requests))
     requests_by_observation: dict[str, list[RequestRow]] = {}
-    for request in data.requests:
+    for request in requests:
         requests_by_observation.setdefault(request.observation_id, []).append(request)
     observations = [
         o.model_copy(
@@ -1085,7 +1089,7 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
         )
         if o.observation_sha256 is not None
         else o
-        for o in data.observations
+        for o in observations
     ]
     # Everything is built in a staging directory first: a failure after the tables (an oversize raw artifact, say)
     # must leave an existing configuration readable, so published files are replaced only once all succeeded.
@@ -1098,10 +1102,8 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
             _write_table(stage, generation, "observations", OBSERVATIONS_SCHEMA, observations, "e2e-observations"),
             _write_table(stage, generation, "metrics", METRICS_SCHEMA, data.metrics, "e2e-metrics"),
         ]
-        if data.requests:
-            artifacts.append(
-                _write_table(stage, generation, "requests", REQUESTS_SCHEMA, data.requests, "e2e-requests")
-            )
+        if requests:
+            artifacts.append(_write_table(stage, generation, "requests", REQUESTS_SCHEMA, requests, "e2e-requests"))
         if data.series:
             artifacts.append(_write_table(stage, generation, "series", SERIES_SCHEMA, data.series, "e2e-series"))
         infos = list(body.provenance_artifacts)

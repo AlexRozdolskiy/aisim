@@ -1019,6 +1019,52 @@ def test_snapshot_verification_groups_interleaved_requests_in_persisted_order(tm
     verify_snapshot_members(tmp_path, members[:1])  # another observation's rows cannot enter this digest
 
 
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extension_value", ["source-specific", {"phase": "profile"}, [1, 2.5]])
+def test_snapshot_versions_use_persisted_extension_fields(tmp_path, table_name, extension_value):
+    from aisim_core.data.e2e import verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    cfg = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extension_value})
+    original_observations = [o.model_dump() for o in cfg.observations]
+    original_requests = [r.model_dump() for r in cfg.requests]
+
+    manifest = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, manifest)
+    stored_rows = getattr(loaded, table_name)
+    assert stored_rows[0].model_extra["source_extension"] == extension_value
+    assert all(row.model_extra["source_extension"] is None for row in stored_rows[1:])
+    assert [o.model_dump() for o in cfg.observations] == original_observations
+    assert [r.model_dump() for r in cfg.requests] == original_requests
+    assert all(o.observation_sha256 is not None for o in loaded.observations)
+    write_snapshot(
+        tmp_path,
+        "extensions.json",
+        [SnapshotMember.from_observation(o, manifest) for o in loaded.observations],
+        source_scope={"kind": "test"},
+        selection_policy="all",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "extensions.json")
+    verify_snapshot_members(tmp_path, members)
+    write_configuration(tmp_path, cfg)
+    verify_snapshot_members(tmp_path, members)
+    rows[0] = rows[0].model_copy(update={"source_extension": "corrected"})
+    write_configuration(tmp_path, cfg)
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        verify_snapshot_members(tmp_path, members)
+
+
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():
     import hashlib
 
