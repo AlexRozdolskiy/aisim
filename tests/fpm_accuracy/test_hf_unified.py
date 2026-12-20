@@ -390,8 +390,8 @@ class _FakeTransport:
 
 
 @pytest.mark.parametrize("source", ["local", "hub"])
-@pytest.mark.parametrize("mismatch", ["undeclared", "ambiguous", "sha256", "bytes"])
-def test_fpm_sidecar_must_match_its_envelope(tmp_path, monkeypatch, source, mismatch):
+@pytest.mark.parametrize("case", ["undeclared", "ambiguous", "physical", "sha256", "bytes"])
+def test_fpm_sidecar_must_match_its_envelope(tmp_path, monkeypatch, source, case):
     _, unified = _legacy_and_unified(tmp_path)
     envelope_path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
     envelope = json.loads(envelope_path.read_text())
@@ -399,9 +399,9 @@ def test_fpm_sidecar_must_match_its_envelope(tmp_path, monkeypatch, source, mism
     leaf = next(a for a in envelope["artifacts"] if a["role"] == "legacy-configuration-manifest")
     leaf_path = unified / leaf["path"]
     document = json.loads(leaf_path.read_text())
-    if mismatch in {"undeclared", "ambiguous"}:
+    if case in {"undeclared", "ambiguous", "physical"}:
         data = (unified / metadata["path"]).read_bytes()
-        if mismatch == "ambiguous":
+        if case in {"ambiguous", "physical"}:
             metadata["path"] = "data/fpm/e2e/other/meta.json"
             declared = unified / metadata["path"]
             declared.parent.mkdir(parents=True)
@@ -423,23 +423,30 @@ def test_fpm_sidecar_must_match_its_envelope(tmp_path, monkeypatch, source, mism
                 "bytes": alternate.stat().st_size,
             }
         )
-        document["fpm"][0]["metadata_path"] = sidecar
+        document["fpm"][0]["metadata_path"] = metadata["path"] if case == "physical" else sidecar
         leaf_path.write_text(json.dumps(document))
         leaf.update(sha256=hashlib.sha256(leaf_path.read_bytes()).hexdigest(), bytes=leaf_path.stat().st_size)
     else:
-        metadata[mismatch] = "0" * 64 if mismatch == "sha256" else metadata["bytes"] + 1
+        metadata[case] = "0" * 64 if case == "sha256" else metadata["bytes"] + 1
     envelope_path.write_text(json.dumps(envelope))
     _refresh_index_hashes(unified)
     _FakeTransport.root, _FakeTransport.opened = unified, []
     monkeypatch.setattr(dataset_module, "HfTransport", _FakeTransport)
-    with pytest.raises(
-        DataError, match="not declared|ambiguous FPM path|mismatch|differs from its envelope|size .* != declared"
-    ):
+
+    def load_case():
         if source == "local":
             reader = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
         else:
             reader = HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
-        reader.measurement_case(CONFIGURATION_PATH)
+        return reader.measurement_case(CONFIGURATION_PATH)
+
+    if case == "physical":
+        artifact = load_case().fpm_artifacts[0]
+        assert artifact.metadata_path == metadata["path"]
+        assert artifact.metadata_sha256 == metadata["sha256"]
+    else:
+        with pytest.raises(DataError, match="not declared|mismatch|differs from its envelope|size .* != declared"):
+            load_case()
 
 
 def test_fpm_sidecar_pin_survives_reader_initialization(tmp_path):

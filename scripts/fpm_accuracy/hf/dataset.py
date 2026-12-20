@@ -318,8 +318,10 @@ class HfDataset:
                 for a in envelope.artifacts
                 if a.role == "fpm-library"
             }
+            # Compare the paths the reader opens. A physical FPM sidecar can have a
+            # legacy spelling that points at a different category.
             metadata = {
-                _logical_fpm_path(a.path, self._category_roots): (a.sha256, a.bytes)
+                self._physical(a.path): (a.sha256, a.bytes)
                 for a in envelope.artifacts
                 if a.role == "fpm-library-metadata"
             }
@@ -332,7 +334,7 @@ class HfDataset:
                         raise DataError(f"FPM library {library} is not declared by envelope {entry.manifest.path}")
                     if declared != value.get("sha256"):
                         raise DataError(f"leaf {leaf.path} FPM library {library} digest differs from its envelope")
-                    sidecar = _logical_fpm_path(_required_str(value, "metadata_path", leaf.path), self._category_roots)
+                    sidecar = self._physical(_required_str(value, "metadata_path", leaf.path))
                     if sidecar not in metadata:
                         raise DataError(f"FPM metadata {sidecar} is not declared by envelope {entry.manifest.path}")
             for value in document.get("history") or ():
@@ -638,7 +640,7 @@ class HfDataset:
         local_metadata_path = self._safe_path(metadata_path)
         metadata_sha256 = _content_sha256(local_metadata_path)
         if self.layout == "unified" and manifest_path in self._metadata_pins:
-            key = _logical_fpm_path(metadata_path, self._category_roots)
+            key = self._physical(metadata_path)
             pin = self._metadata_pins[manifest_path].get(key)
             if pin is None or pin != (metadata_sha256, local_metadata_path.stat().st_size):
                 raise DataError(f"FPM metadata {metadata_path} differs from its envelope")
