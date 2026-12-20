@@ -1346,6 +1346,68 @@ def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, 
     assert before == (destination.read_bytes(), (root / snapshot_path).read_bytes())
 
 
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versioned, changed):
+    from aisim_core.data.e2e import read_snapshot, verify_snapshot_members
+
+    root = tmp_path / "mirror"
+    configuration = _config(clean=False)
+    configuration = dataclasses.replace(
+        configuration,
+        observations=[o.model_copy(update=CLEAN) for o in configuration.observations],
+        provenance=[],
+    )
+    original = write_configuration(root, configuration, prefix="data")
+    physical = "data/fpm/old/manifest.json"
+    destination = root / physical
+    destination.parent.mkdir(parents=True)
+    (root / original).rename(destination)
+    register_manifests(root, [physical], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved=True)
+    stored = "data/old/manifest.json" if logical else physical
+    observation = load_e2e(root, stored).observations[0]
+    member = SnapshotMember.from_observation(observation, stored)
+    if not versioned:
+        member = member.model_copy(update={"observation_sha256": None})
+    snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
+    # Historical membership can omit the additive digest, even for a versioned observation.
+    with _unbound_membership(root, physical) if not versioned else contextlib.nullcontext():
+        write_snapshot(
+            root, snapshot_path, [member], source_scope={"kind": "synthetic"},
+            selection_policy="synthetic", completeness="complete",
+        )  # fmt: skip
+    _, members = read_snapshot(root, snapshot_path)
+    assert members[0].observation_sha256 == (observation.observation_sha256 if versioned else None)
+    if changed:
+        previous = Manifest.model_validate_json(destination.read_bytes())
+        assert configuration.requests[0].ttft_ms == 100
+        configuration.requests[0] = configuration.requests[0].model_copy(update={"ttft_ms": 200.0})
+        assert write_configuration(root, configuration, prefix="data") == original
+        (root / original).replace(destination)
+        # The republished configuration no longer owns its earlier immutable generation.
+        for artifact in previous.artifacts:
+            (root / artifact.path).unlink()
+        register_manifests(root, [physical], INTERNAL_REPO)
+        current = load_e2e(root, stored).observations[0]
+        assert current.record_sha256 == observation.record_sha256
+        assert current.observation_sha256 != observation.observation_sha256
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    if changed and versioned:
+        with pytest.raises(ValueError, match="snapshot member"):
+            verify_snapshot_members(root, members)
+    else:
+        verify_snapshot_members(root, members)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        if changed and versioned:
+            assert ("snapshot-invalid", snapshot_path) in [(f.code, f.path) for f in report.errors]
+        else:
+            assert report.ok, report.errors
+
+
 @pytest.mark.parametrize("moved", [False, True])
 @pytest.mark.parametrize("logical", [False, True])
 def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, logical):

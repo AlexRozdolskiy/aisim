@@ -1065,7 +1065,9 @@ def check_publishable(
 
     # Finding the owner of a selected artifact is independent of the size allowance. The index only
     # lists manifests, so inspect their bounded declarations even when every selected file is small.
-    selected_artifacts = {storage_path(rel, category_roots) for rel in chosen} - documents - supplied - discover
+    # Documents (including manifests) can themselves be another manifest's artifact.
+    # Their document size limit does not exempt them from that owner's integrity checks.
+    selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
         for rel in sorted(indexed.keys() - supplied - discover):
             try:
@@ -1112,11 +1114,9 @@ def check_publishable(
             elif preloaded and selected_artifacts and source_rel in indexed:
                 # A selected artifact may have been added since preload. Compare current membership
                 # without requiring a catalog refresh for an unrelated, unselected owner.
-                try:
-                    current = _read_document(checked_path(root, source_rel), Manifest)
-                except (OSError, ValueError, RecursionError):
-                    current = None
-                if current is not None and owner_selected(rel, current):
+                # An unreadable current declaration leaves membership unresolved, not unrelated.
+                current = _read_document(checked_path(root, source_rel), Manifest)
+                if owner_selected(rel, current):
                     raise ValueError("preloaded manifest differs from its source")
             for artifact in manifest.artifacts:
                 checked_path(root, artifact.path)

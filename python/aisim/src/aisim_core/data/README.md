@@ -81,8 +81,9 @@ If the tree validator has verified and parsed that owner but an artifact fails v
 The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
 It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
 When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
-Standalone disclosure discovers indexed owners of selected artifacts, including category support files, regardless of file size or manifest filename.
+Standalone disclosure discovers indexed owners of selected artifacts, including category support files and manifests owned by other manifests, regardless of file size or manifest filename.
 It checks both current and preloaded declarations so a newly added artifact cannot escape its owner's disclosure policy.
+An unreadable current declaration leaves membership unresolved and fails the check, including when the preloaded declaration does not list the selected file.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
 ## Catalog paths and integrity
@@ -110,6 +111,8 @@ E2E schema minor 3 adds an optional `observation_sha256` to observations and sna
 `SnapshotMember.from_observation(observation, manifest_path)` for external membership; `write_snapshot` also binds
 members to locally available observations, rejecting mismatched versions. Historical members without the new digest
 retain their snapshot IDs.
+Snapshot member verification checks every non-null observation digest against the loaded observation, including
+configurations reached through moved catalog paths. Historical members without it retain record-digest verification.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication

@@ -80,7 +80,8 @@ def test_standalone_small_artifact_selection_discovers_indexed_owner(tmp_path, c
 
 
 @pytest.mark.parametrize("logical", [False, True])
-def test_stale_preload_cannot_hide_newly_selected_artifact(tmp_path, logical):
+@pytest.mark.parametrize("invalid_source", [False, True])
+def test_stale_preload_cannot_hide_newly_selected_artifact(tmp_path, logical, invalid_source):
     from aisim_core.data import Manifest
     from aisim_core.data.promote import register_manifests
     from aisim_core.data.redaction import check_publishable
@@ -95,14 +96,50 @@ def test_stale_preload_cannot_hide_newly_selected_artifact(tmp_path, logical):
         update={"artifact_id": "new", "path": stored, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     )
     current = old.model_copy(update={"artifacts": [*old.artifacts, artifact]})
-    (tmp_path / manifest).write_text(current.model_dump_json(by_alias=True))
+    document = current.model_dump_json(by_alias=True)
+    if invalid_source:
+        document = '{"artifacts":[],' + document[1:]
+    (tmp_path / manifest).write_text(document)
     register_manifests(tmp_path, [manifest], "org/dataset")
     key = "data/custom-name.json" if logical else manifest
     for selected in {physical, stored}:
         for supplied in (None, {key: current}):
-            assert [f.code for f in check_publishable(tmp_path, [selected], manifests=supplied)] == ["secret"]
+            expected = "document-invalid" if invalid_source else "secret"
+            assert [f.code for f in check_publishable(tmp_path, [selected], manifests=supplied)] == [expected]
         findings = check_publishable(tmp_path, [selected], manifests={key: old})
         assert [(f.code, f.path) for f in findings] == [("document-invalid", key)]
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_selected_indexed_manifest_discovers_its_other_owner(tmp_path, logical, changed):
+    from aisim_core.data import Manifest, configuration_id
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+
+    manifest, _, _ = _indexed_provenance(tmp_path, logical=logical)
+    path = tmp_path / manifest
+    document = path.read_bytes()
+    owner = Manifest.model_validate_json(document)
+    stored = manifest.replace("data/fpm/", "data/", 1) if logical else manifest
+    identity = owner.identity.model_copy(update={"model": "synthetic/other-owner"})
+    other = owner.model_copy(update={
+        "identity": identity, "configuration_id": configuration_id("fpm", owner.purpose, identity),
+        "artifacts": [owner.artifacts[0].model_copy(update={
+            "path": stored, "bytes": len(document), "sha256": hashlib.sha256(document).hexdigest(),
+            "artifact_schema": "aisim-artifact-manifest/v1",
+        })],
+    })  # fmt: skip
+    other_path = "data/fpm/other-owner.json"
+    (tmp_path / other_path).write_text(other.model_dump_json(by_alias=True))
+    register_manifests(tmp_path, [other_path], "org/dataset")
+    if changed:
+        path.write_bytes(document + b" ")
+        register_manifests(tmp_path, [manifest], "org/dataset")
+    for selected in {manifest, stored}:
+        for supplied in (None, {stored: owner}, {stored: owner, other_path: other}):
+            findings = check_publishable(tmp_path, [selected], manifests=supplied)
+            assert [(f.code, f.path) for f in findings] == ([("hash-mismatch", stored)] if changed else [])
 
 
 def test_small_artifact_discovery_does_not_verify_unselected_large_owners(tmp_path):

@@ -3511,7 +3511,11 @@ def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monk
         return
     if mode == "discovery":
         findings = check_publishable(root, [path])
-        assert [(f.code, f.path) for f in findings] == [("document-invalid", path)]
+        # Selecting a manifest also discovers the owner that declares it as an artifact.
+        assert [(f.code, f.path) for f in findings] == [
+            ("document-invalid", path),
+            ("document-invalid", MANIFEST),
+        ]
     else:
         owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
         findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
@@ -3765,7 +3769,12 @@ def test_small_artifact_selection_rechecks_preloaded_owner(root, json_limit_prof
 
     unrelated = "data/fpm/unrelated.json"
     (root / unrelated).write_text("{}")
-    assert check_publishable(root, [unrelated], manifests=supplied) == []
+    findings = check_publishable(root, [unrelated], manifests=supplied)
+    # An unreadable current owner cannot establish that the file is unrelated.
+    # A parseable edit that leaves membership unchanged still permits the selection.
+    assert [(f.code, f.path) for f in findings] == (
+        [("document-invalid", key)] if case in {"ambiguous", "oversized"} else []
+    )
     for selected in (LARGE_METADATA, LARGE_METADATA.replace("data/fpm/", "data/", 1)):
         findings = check_publishable(root, [selected], manifests=supplied)
         assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", key)])
@@ -4253,7 +4262,11 @@ def test_indexed_manifests_keep_document_limit(
     write_snapshots(root / "catalog/schemas")
     # A standalone check can select only the declaring owner. The other manifest is still a document.
     findings = redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(declaring)})
-    assert [(f.code, f.path) for f in findings] == ([("document-invalid", MANIFEST)] if too_large else [])
+    # Reverse discovery cannot rule out the oversized document as an owner of the selection.
+    # Report both that unresolved membership and the selected owner's oversized artifact.
+    assert [(f.code, f.path) for f in findings] == (
+        [("document-invalid", oversized_rel), ("document-invalid", MANIFEST)] if too_large else []
+    )
     if not too_large:
         report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
         assert report.configurations == 2
