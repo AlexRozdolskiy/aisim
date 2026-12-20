@@ -468,6 +468,46 @@ def test_snapshot_round_trip_and_tamper(tmp_path):
         read_snapshot(tmp_path, "snap.json")
 
 
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((1, 1.5), [1.0, 1.5]),
+        (({"a": 1}, {"b": 2}), [{"a": 1, "b": None}, {"a": None, "b": 2}]),
+    ],
+)
+def test_snapshot_id_uses_persisted_member_extensions(tmp_path, values, expected):
+    from aisim_core.data.e2e import snapshot_id, verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    cfg = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    path = write_configuration(tmp_path, cfg)
+    rows = sorted(load_e2e(tmp_path, path).observations, key=lambda o: o.observation_id)
+    members = [
+        SnapshotMember.from_observation(row, path).model_copy(update={"source_extension": value})
+        for row, value in zip(rows, values, strict=True)
+    ]
+    members[0] = members[0].model_copy(update={"label": "original"})
+    snapshot = write_snapshot(
+        tmp_path, "snap.json", members, source_scope={}, selection_policy="all", completeness="complete"
+    )
+    loaded, stored = read_snapshot(tmp_path, "snap.json")
+    assert loaded.snapshot_id == snapshot.snapshot_id == snapshot_id(stored, {}, "all")
+    assert [m.source_extension for m in stored] == expected
+    assert [m.label for m in stored] == ["original", None]
+    assert [m.observation_sha256 for m in stored] == [row.observation_sha256 for row in rows]
+    verify_snapshot_members(tmp_path, stored)
+    changed = stored[0].model_copy(update={"label": "updated"})
+    assert snapshot_id([changed, stored[1]], {}, "all") != snapshot.snapshot_id
+
+
 def test_loader_refuses_foreign_table_schema(tmp_path):
     from aisim_core.data.loaders import E2eLoader
 

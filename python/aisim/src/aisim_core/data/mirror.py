@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "39"
+VALIDATOR_VERSION = "40"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.

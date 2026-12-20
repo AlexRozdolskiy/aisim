@@ -1434,10 +1434,12 @@ def write_snapshot(
                 raise ValueError(f"snapshot observation version differs: {member.observation_id}")
             member = member.model_copy(update={"observation_sha256": actual.observation_sha256})
         bound.append(member)
-    members = bound
-    ordered = sorted(members, key=lambda m: (m.configuration_id, m.observation_id))
+    ordered = sorted(bound, key=lambda m: (m.configuration_id, m.observation_id))
     if len({m.observation_id for m in ordered}) != len(ordered):
         raise ValueError("duplicate observation in snapshot membership")
+    # Arrow can widen mixed numbers or fill missing struct fields across the member batch.
+    # Hash the values readers will see, including extensions preserved during local binding.
+    ordered = table_to_rows(SNAPSHOT_MEMBERS_SCHEMA, rows_to_table(SNAPSHOT_MEMBERS_SCHEMA, ordered))
     # Tables are named after the document, so sibling snapshots never overwrite each other's frozen members.
     stem = Path(path).stem
     root.mkdir(parents=True, exist_ok=True)

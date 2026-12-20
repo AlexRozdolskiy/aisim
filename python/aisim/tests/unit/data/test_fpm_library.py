@@ -3625,22 +3625,27 @@ def test_only_indexed_owners_grant_large_provenance(root, json_limit_profile, ca
             assert "byte limit" in findings[0].message
 
 
-def test_unindexed_shadow_cannot_borrow_a_verified_owner(root, json_limit_profile):
+@pytest.mark.parametrize("large", [False, True])
+def test_unindexed_shadow_cannot_borrow_a_verified_owner(root, json_limit_profile, large):
     from aisim_core.data.redaction import check_publishable
 
     make_entry(root, json_limit_profile, version=7)
     source = json.loads((root / MANIFEST).read_text())
     for directory, name in (("data/fpm/zz", "indexed"), ("data/zz", "shadow")):
         payload = f"data/fpm/{name}.json"
-        (root / payload).write_bytes(b"{}".ljust(5 * 1024 * 1024))
+        (root / payload).write_bytes(b"{}".ljust(5 * 1024 * 1024) if large else b"{}")
         owner = {**source, "artifacts": [_artifact(root, payload, "fpm-provenance", "json", "unversioned")]}
+        if name == "shadow":
+            owner["provenance"] = {"password": "synthetic-value"}
         (root / directory).mkdir(parents=True)
         (root / directory / "manifest.json").write_text(json.dumps(owner))
     physical = "data/fpm/zz/manifest.json"
     _entry_catalog(root, physical)
     assert not check_publishable(root, [physical])
+    assert not check_publishable(root, [physical, "data/fpm/indexed.json"])
     findings = check_publishable(root, [physical, "data/fpm/shadow.json"])
-    assert any(f.code == "document-invalid" and f.path == "data/zz/manifest.json" for f in findings)
+    expected = "document-invalid" if large else "secret"
+    assert any(f.code == expected and f.path == "data/zz/manifest.json" for f in findings)
 
 
 def test_oversized_selected_json_needs_an_owner(tmp_path):

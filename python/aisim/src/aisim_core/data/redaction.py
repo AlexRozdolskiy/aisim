@@ -1116,7 +1116,7 @@ def check_publishable(
                 # A physical selection does not select a separate file shadowing its logical key.
                 # New reverse-discovered owners must declare an artifact in the selection.
                 related = any(storage_path(a.path, category_roots) in chosen_set for a in owner.artifacts)
-                if related or ((rel in indexed or direct_artifacts) and owner_selected(rel, owner)):
+                if related or (rel in indexed and owner_selected(rel, owner)):
                     loaded[rel] = owner
             except (OSError, ValueError, RecursionError) as exc:
                 if rel not in indexed and not direct_artifacts and selected_large_owner:
