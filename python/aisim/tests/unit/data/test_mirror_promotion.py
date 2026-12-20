@@ -1843,6 +1843,21 @@ def test_evidence_is_never_promoted(tmp_path):
     assert "selection-root" in {f.code for f in plan.findings}
 
 
+@pytest.mark.parametrize("name", ["manifest.json", "aisim-manifest.json"])
+def test_private_evidence_manifest_names_do_not_block_unrelated_promotion(tmp_path, name):
+    root, directory = _promotable(tmp_path)
+    _evidence(root, {name: b"{}".ljust(5 * 1024 * 1024)})
+    assert validate_tree(root, repo=INTERNAL_REPO).ok
+
+    draft = plan_promotion(root, _request(root, [directory]), _reviewers())
+    assert draft.content_ok, draft.findings
+    assert all(not path.startswith("evidence/") for path in draft.files)
+    approved = plan_promotion(root, _request(root, [directory], draft), _reviewers())
+    target = _target(tmp_path)
+    apply_promotion(approved, root, target)
+    assert validate_tree(target, repo=PUBLIC, profile="public").ok
+
+
 def test_eval_record_scoring_infx_truth_is_aggregates_only(tmp_path):
     root = tmp_path / "m"
     root.mkdir()

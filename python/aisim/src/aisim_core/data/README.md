@@ -83,6 +83,7 @@ It reads the metadata sidecar once and uses the same bounded bytes for digest ve
 When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
 Standalone disclosure discovers indexed owners of selected artifacts, including category support files and manifests owned by other manifests, regardless of file size or manifest filename.
 It also discovers conventional `manifest.json` and `aisim-manifest.json` owners outside the index and selection.
+That discovery stays within dataset payload roots; private `evidence/` blobs are hash-checked by the mirror and cannot block an unrelated public selection.
 Every matching owner's disclosure policy applies before shared request rows can use the self-collected exception.
 It checks both current and preloaded declarations so a newly added artifact cannot escape its owner's disclosure policy.
 An unreadable current declaration leaves membership unresolved and fails the check, including when the preloaded declaration does not list the selected file.
@@ -125,10 +126,12 @@ reached through moved catalog paths. Historical members without it retain record
 The writer and verifier omit null extension fields, including fields inside nested records, and hash integral
 extension numbers such as 1 and 1.0 identically. Appending another observation can add null fields or widen
 numeric types in Arrow without changing the first observation's pin. Declared fields, list positions (including
-null elements), non-integral values and request order remain part of the digest. When a historical pin differs, verification also recomputes the
-older representation with all extension fields exactly as loaded. Both checks require the stored version to
-match the pin. If neither representation reproduces it, preserve the originals and consult the data owner before
-regenerating from trusted source rows and updating downstream references.
+null elements), non-integral values and request order remain part of the digest. When a historical pin differs,
+verification also tries the older representation with all extension fields exactly as loaded, then a representation
+omitting null extension fields while preserving numeric types for raw caller pins with sparse integral floats.
+Every representation includes request rows in persisted order and requires the stored version to match the pin.
+If none reproduces the pin, preserve the originals and consult the data owner before regenerating from trusted
+source rows and updating downstream references.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication

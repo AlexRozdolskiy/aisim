@@ -1263,6 +1263,84 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, mon
         e2e.verify_snapshot_members(tmp_path, [member])
 
 
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extension", [1.0, {"x": 1.0}, [None, {"x": 1.0}]])
+@pytest.mark.parametrize("tamper", ["value", "order"])
+def test_legacy_snapshot_hashed_before_arrow_fills_sparse_float_extensions(
+    tmp_path, monkeypatch, table_name, extension, tamper
+):
+    from aisim_core.data import e2e
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+
+    cfg = _dev_config()
+    if table_name == "observations":
+        second = aiperf_to_configuration(
+            _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+        )
+        second.observations[0] = second.observations[0].model_copy(update={"another_extension": "second-only"})
+        cfg = replace(
+            cfg,
+            observations=[*cfg.observations, *second.observations],
+            metrics=[*cfg.metrics, *second.metrics],
+            requests=[*cfg.requests, *second.requests],
+        )
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extension})
+    # The base writer hashed caller rows, BEFORE Arrow filled missing extension fields.
+    # Compute those pins independently; patch only their persistence by the newer writer.
+    pins = {
+        o.observation_id: hashlib.sha256(
+            json.dumps(
+                {
+                    "observation": o.model_dump(exclude={"observation_sha256"}),
+                    "requests": [r.model_dump() for r in cfg.requests if r.observation_id == o.observation_id],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
+        for o in cfg.observations
+    }
+
+    def persist_legacy():
+        with monkeypatch.context() as writer:
+            writer.setattr(e2e, "_observation_sha256", lambda observation, requests: pins[observation.observation_id])
+            return write_configuration(tmp_path, cfg, prefix="data")
+
+    manifest = persist_legacy()
+    loaded = load_e2e(tmp_path, manifest)
+    observation = loaded.observations[0]
+    requests = [r for r in loaded.requests if r.observation_id == observation.observation_id]
+    pin = pins[observation.observation_id]
+    assert pin != e2e._observation_sha256(observation, requests)
+    assert pin != e2e._observation_sha256(observation, requests, normalize_extensions=False)
+    snapshot = write_snapshot(
+        tmp_path,
+        "data/e2e/legacy-sparse.json",
+        [SnapshotMember.from_observation(observation, manifest)],
+        source_scope={"kind": "test"},
+        selection_policy="first",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "data/e2e/legacy-sparse.json")
+    e2e.verify_snapshot_members(tmp_path, members)
+    register_manifests(tmp_path, [manifest], "synthetic/legacy-test")
+    for profile in ("mirror", "public"):
+        report = validate_tree(tmp_path, profile=profile)
+        assert not [f for f in report.errors if f.code == "snapshot-invalid"]
+    assert read_snapshot(tmp_path, "data/e2e/legacy-sparse.json")[0].snapshot_id == snapshot.snapshot_id
+
+    if tamper == "value":
+        rows[0] = rows[0].model_copy(update={"source_extension": 9.0})
+    else:
+        cfg.requests[0], cfg.requests[1] = cfg.requests[1], cfg.requests[0]
+    persist_legacy()  # Refresh artifact pins, retaining the old observation and snapshot pins.
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, members)
+
+
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():
     import hashlib
 

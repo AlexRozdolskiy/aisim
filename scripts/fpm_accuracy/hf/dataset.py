@@ -30,7 +30,7 @@ from aisim_core.data.fetch import (
     fetch,
     load_category_index,
 )
-from aisim_core.data.fpm_layout import logical_path, physical_path
+from aisim_core.data.fpm_layout import logical_path, storage_path
 from aisim_core.data.loaders import FpmLoader
 from scripts.fpm_accuracy.contract import HF_REPO, LEGACY_HF_REPO, strict_json
 from scripts.fpm_accuracy.exceptions import ConfigurationError, DataError
@@ -152,6 +152,7 @@ class HfDataset:
         # ``unified``: catalog/dataset.json + envelope manifests under data/fpm/ (logical paths inside the
         # moved files are mapped to physical ones). ``legacy``: catalog/index.json, paths used as written.
         self.layout = "unified" if (self.root / UNIFIED_CATALOG).is_file() else "legacy"
+        self._category_roots: dict[str, str] = {}
         self._measurement_hashes: dict[str, dict[str, str]] = {}
         if self.layout == "unified":
             self._index = self._unified_index(configuration_ids)
@@ -267,6 +268,7 @@ class HfDataset:
             raise DataError(
                 f"HF catalog dataset_id {dataset.dataset_id!r} does not match requested repo {self.repo_id!r}"
             )
+        self._category_roots = {name: ref.root for name, ref in dataset.categories.items()}
         reference = dataset.categories.get("fpm")
         if reference is None:
             raise DataError("HF dataset has no fpm category")
@@ -282,6 +284,8 @@ class HfDataset:
             raise ConfigurationError(f"unknown FPM configuration IDs: {sorted(wanted - known)}")
         current: list[str] = []
         history: dict[str, str] = {}
+        # Logical and physical references to the same file must agree, regardless of order.
+        pins: dict[str, tuple[str, int]] = {}
         for entry in index.entries:
             if wanted is not None and entry.configuration_id not in wanted:
                 continue
@@ -294,24 +298,28 @@ class HfDataset:
             if len(leaves) != 1:
                 raise DataError(f"envelope {entry.manifest.path} must declare one {_LEGACY_LEAF_ROLE} artifact")
             leaf = leaves[0]
-            self._verify_file(self._safe_path(leaf.path), leaf.sha256, description=leaf.path)
-            logical = logical_path(leaf.path)
-            try:
-                self._measurement_hashes[logical] = {
-                    logical_path(artifact.path): artifact.sha256
-                    for artifact in envelope.artifacts
-                    if artifact.role.startswith("measurement-")
-                }
-            except ValueError as exc:
-                raise DataError(
-                    f"envelope {entry.manifest.path} declares a measurement file outside the FPM layout"
-                ) from exc
+            for artifact in envelope.artifacts:
+                physical = self._physical(artifact.path)
+                pin = (artifact.sha256, artifact.bytes)
+                if pins.setdefault(physical, pin) != pin:
+                    raise DataError(f"conflicting FPM declarations for {physical}")
+            logical = _logical_fpm_path(leaf.path, self._category_roots)
+            self._verify_file(self._safe_path(logical), leaf.sha256, description=leaf.path)
+            self._measurement_hashes[logical] = {
+                _logical_fpm_path(artifact.path, self._category_roots): artifact.sha256
+                for artifact in envelope.artifacts
+                if artifact.role.startswith("measurement-")
+            }
             current.append(logical)
             document = self._read_json(logical)
-            libraries = {logical_path(a.path): a.sha256 for a in envelope.artifacts if a.role == "fpm-library"}
+            libraries = {
+                _logical_fpm_path(a.path, self._category_roots): a.sha256
+                for a in envelope.artifacts
+                if a.role == "fpm-library"
+            }
             for value in document.get("fpm") or ():
                 if isinstance(value, Mapping) and isinstance(value.get("path"), str):
-                    library = PurePosixPath(value["path"]).as_posix()
+                    library = _logical_fpm_path(value["path"], self._category_roots)
                     declared = libraries.get(library)
                     if declared is None:
                         raise DataError(f"FPM library {library} is not declared by envelope {entry.manifest.path}")
@@ -1143,15 +1151,17 @@ class HfDataset:
         """A measurement file's leaf-pinned digest must equal the one its authenticated envelope declares."""
         if self.layout != "unified":
             return
-        declared = self._measurement_hashes.get(leaf_path, {}).get(PurePosixPath(relative).as_posix())
+        declared = self._measurement_hashes.get(_logical_fpm_path(leaf_path, self._category_roots), {}).get(
+            _logical_fpm_path(relative, self._category_roots)
+        )
         if declared is not None and declared != sha256:
             raise DataError(f"leaf {leaf_path} measurement file {relative} digest differs from its envelope")
 
     def _physical(self, relative: str) -> str:
         """Repository path of a dataset path; the moved files still embed the legacy ``data/`` spelling."""
         normalized = PurePosixPath(relative).as_posix()  # "./data/x" names the same file as "data/x"
-        if self.layout == "unified" and normalized.startswith("data/"):
-            return physical_path(normalized)
+        if self.layout == "unified":
+            return storage_path(normalized, self._category_roots)
         return relative
 
     def _provenance_url(self, relative: str) -> str:
@@ -1159,9 +1169,23 @@ class HfDataset:
         return f"https://huggingface.co/datasets/{self.repo_id}/blob/{self.revision}/{physical}"
 
 
+def _logical_fpm_path(path: str, category_roots: Mapping[str, str] | None = None) -> str:
+    """Return the logical key only when it resolves back to the declared file."""
+    roots = {"fpm": "data/fpm"} if category_roots is None else category_roots
+    physical = storage_path(PurePosixPath(path).as_posix(), roots)
+    try:
+        key = logical_path(physical)
+    except ValueError as exc:
+        raise DataError(f"path outside the FPM layout: {path}") from exc
+    # Stripping data/fpm/ can expose another category root or a second fpm/ prefix.
+    if storage_path(key, roots) != physical:
+        raise DataError(f"ambiguous FPM path: {path}")
+    return key
+
+
 def _entry_configuration_path(entry: Entry) -> str:
     """Logical ``configuration_path`` of a catalog entry (the envelope's directory)."""
-    return logical_path(entry.manifest.path.rsplit("/", 1)[0])
+    return _logical_fpm_path(entry.manifest.path.rsplit("/", 1)[0])
 
 
 def _select_entries(
@@ -1203,7 +1227,8 @@ def _select_ids_from_local(
         raise ConfigurationError("configuration selection needs the unified FPM layout")
     dataset = DatasetIndex.model_validate_json((root / UNIFIED_CATALOG).read_bytes())
     reference = dataset.categories["fpm"]
-    index = CategoryIndex.model_validate_json((root / reference.index.path).read_bytes())
+    category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    index = CategoryIndex.model_validate_json((root / storage_path(reference.index.path, category_roots)).read_bytes())
     entries = _select_entries(index, models, hardware, configuration_paths)
     if not entries:
         raise ConfigurationError("no FPM configuration matches the requested selection")

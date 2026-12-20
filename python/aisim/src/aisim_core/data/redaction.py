@@ -1102,7 +1102,7 @@ def check_publishable(
         # For FPM manifest-only checks _large_json_payloads handles unindexed restrictions.
         candidates = set(indexed)
         if tables or selected_artifacts - supplied - discover:
-            candidates.update(f.path for f in tree if f.path.endswith(MANIFEST_SUFFIXES))
+            candidates.update(path for path in payload_paths if path.endswith(MANIFEST_SUFFIXES))
         for rel in sorted(candidates - supplied - discover):
             try:
                 data = bounded_json_bytes(checked_path(root, rel))

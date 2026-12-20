@@ -526,20 +526,24 @@ class RequestRow(_Record):
     attrs: str | None = None  # canonical JSON text: think time, dependency IDs, worker ID, ...
 
 
-def _digest_extension(value: Any) -> Any:
+def _digest_extension(value: Any, *, normalize_numbers: bool = True) -> Any:
     # Arrow fills absent struct fields with null and widens integers in mixed numeric columns.
     # Null list elements are positional. Only omit null mapping fields inside extensions.
     if isinstance(value, dict):
-        return {k: _digest_extension(v) for k, v in value.items() if v is not None}
+        return {k: _digest_extension(v, normalize_numbers=normalize_numbers) for k, v in value.items() if v is not None}
     if isinstance(value, list):
-        return [_digest_extension(v) for v in value]
-    if isinstance(value, float) and value.is_integer():
+        return [_digest_extension(v, normalize_numbers=normalize_numbers) for v in value]
+    if normalize_numbers and isinstance(value, float) and value.is_integer():
         return int(value)
     return value
 
 
 def _observation_sha256(
-    observation: ObservationRow, requests: Sequence[RequestRow], *, normalize_extensions: bool = True
+    observation: ObservationRow,
+    requests: Sequence[RequestRow],
+    *,
+    normalize_extensions: bool = True,
+    normalize_extension_numbers: bool = True,
 ) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
 
@@ -551,7 +555,7 @@ def _observation_sha256(
             if fields[key] is None:
                 del fields[key]
             else:
-                fields[key] = _digest_extension(fields[key])
+                fields[key] = _digest_extension(fields[key], normalize_numbers=normalize_extension_numbers)
         return fields
 
     try:
@@ -1533,6 +1537,10 @@ def _verify_configuration_members(root: Path, path: str, members: Sequence[Snaps
             # representation too, never accepting the stored pin without verifying the request rows.
             if current != member.observation_sha256 and (observation.model_extra or any(r.model_extra for r in rows)):
                 current = _observation_sha256(observation, rows, normalize_extensions=False)
+                if current != member.observation_sha256:
+                    # A raw caller digest can retain integral floats while omitting fields that Arrow
+                    # later null-filled. Treat null removal independently from numeric normalization.
+                    current = _observation_sha256(observation, rows, normalize_extension_numbers=False)
             if member.observation_sha256 != observation.observation_sha256 or member.observation_sha256 != current:
                 raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 
