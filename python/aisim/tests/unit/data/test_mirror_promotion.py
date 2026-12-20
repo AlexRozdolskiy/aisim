@@ -973,6 +973,86 @@ def test_moved_support_only_e2e_tables_cannot_bypass_disclosure(tmp_path, logica
     assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("preload", ["none", "current", "stale"])
+def test_unindexed_preload_cannot_credit_new_request_support(tmp_path, logical, preload):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    root, manifests = _mirror(tmp_path, dev=("synthetic/indexed",))
+    name = _write_requests(root, "official", "developer")
+    stale = Manifest.model_validate_json((root / name).read_bytes())
+    table = next(a for a in stale.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    physical = "data/fpm/requests.parquet"
+    (root / physical).parent.mkdir()
+    (root / table.path).rename(root / physical)
+    moved = table.model_copy(update={"path": "data/requests.parquet"})
+    current = stale.model_copy(update={"artifacts": [moved if a == table else a for a in stale.artifacts]})
+    (root / name).write_text(current.model_dump_json(by_alias=True))
+    # The supplied official owner is deliberately outside the index, as allowed by standalone disclosure.
+    register_manifests(root, manifests, INTERNAL_REPO, support={"e2e": [moved]})
+    _fpm_catalog_layout(root, moved=True)
+    supplied = None if preload == "none" else {name: stale if preload == "stale" else current}
+    findings = check_publishable(root, [moved.path if logical else physical], manifests=supplied)
+    assert "request-rows" in {f.code for f in findings}
+    if preload == "stale":
+        assert any(f.code == "document-invalid" and f.path == name for f in findings)
+
+
+@pytest.mark.parametrize("logical", [False, True])
+def test_inferencex_observations_in_non_e2e_manifest_block_promotion(tmp_path, logical):
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA, rows_to_table
+
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    (configuration,) = inferencex_to_configurations([_infx()])
+    rows = [o.model_copy(update=CLEAN) for o in configuration.observations]
+    physical = "data/fpm/archive/observations.parquet"
+    path = write_parquet(rows_to_table(OBSERVATIONS_SCHEMA, rows), root / physical, OBSERVATIONS_SCHEMA)
+    artifact = Artifact(
+        artifact_id="observations", path=physical, role="e2e-observations", format="parquet",
+        schema=OBSERVATIONS_SCHEMA, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        bytes=path.stat().st_size, rows=len(rows),
+    )  # fmt: skip
+    old = root / directory / "manifest.json"
+    owner = Manifest.model_validate_json(old.read_bytes())
+    owner = owner.model_copy(update={"artifacts": [*owner.artifacts, artifact]})
+    manifest = "data/fpm/archive/manifest.json"
+    (root / manifest).write_text(owner.model_dump_json(by_alias=True))
+    old.unlink()
+    _fpm_catalog_layout(root, moved=True)
+    stored = "data/archive/manifest.json" if logical else manifest
+    register_manifests(root, [manifest], INTERNAL_REPO)
+    if logical:
+        category_path = root / "catalog/op-latency.json"
+        category = json.loads(category_path.read_bytes())
+        category["entries"][0]["manifest"]["path"] = stored
+        category_path.write_text(json.dumps(category))
+        dataset_path = root / "catalog/dataset.json"
+        dataset = json.loads(dataset_path.read_bytes())
+        dataset["categories"]["op-latency"]["index"].update(
+            sha256=hashlib.sha256(category_path.read_bytes()).hexdigest(), bytes=category_path.stat().st_size
+        )
+        dataset_path.write_text(json.dumps(dataset))
+    _fpm_catalog_layout(root, moved=True)
+    build_catalog(root)
+    assert validate_tree(root).ok
+    assert any(f.code == "infx-aggregates-only" and f.path == physical for f in check_publishable(root, [stored]))
+    relaxed = RedactionPolicy(inferencex_disclosure="point-level")
+    assert not check_publishable(root, [stored], policy=relaxed)
+    _public(root, directory, "data/fpm/archive")
+    draft = plan_promotion(root, _request(root, [directory, "data/fpm/archive"]), _reviewers())
+    assert not draft.content_ok
+    assert any(f.code == "infx-aggregates-only" and f.path == physical for f in draft.findings)
+    approved = plan_promotion(root, _request(root, [directory, "data/fpm/archive"], draft), _reviewers())
+    target = _target(tmp_path)
+    with pytest.raises(PromotionError, match="not approved"):
+        apply_promotion(approved, root, target)
+    assert not list(target.iterdir())
+    shutil.rmtree(root / "mirror")
+    assert any(
+        f.code == "infx-aggregates-only" and f.path == physical for f in validate_tree(root, profile="public").errors
+    )
+
+
 def test_text_rules_cover_patch_image_and_secret_values():
     from aisim_core.data.redaction import DEFAULT_POLICY, scan_value
 
@@ -1403,9 +1483,9 @@ def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, 
 
 
 @pytest.mark.parametrize("logical", [False, True])
-@pytest.mark.parametrize("versioned", [False, True])
-@pytest.mark.parametrize("change", ["unchanged", "republish", "requests-only", "request-order"])
-def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versioned, change):
+@pytest.mark.parametrize("membership", ["historical", "explicit", "bind-local"])
+@pytest.mark.parametrize("change", ["unchanged", "republish", "requests-only", "request-order", "binary-extension"])
+def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, membership, change):
     from aisim_core.data.e2e import (
         REQUESTS_SCHEMA,
         _observation_sha256,
@@ -1431,7 +1511,8 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
     stored = "data/old/manifest.json" if logical else physical
     observation = load_e2e(root, stored).observations[0]
     member = SnapshotMember.from_observation(observation, stored)
-    if not versioned:
+    versioned = membership != "historical"
+    if membership != "explicit":
         member = member.model_copy(update={"observation_sha256": None})
     snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
     # Historical membership can omit the additive digest, even for a versioned observation.
@@ -1455,15 +1536,17 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
         current = load_e2e(root, stored).observations[0]
         assert current.record_sha256 == observation.record_sha256
         assert current.observation_sha256 != observation.observation_sha256
-    elif change in {"requests-only", "request-order"}:
+    elif change in {"requests-only", "request-order", "binary-extension"}:
         manifest = Manifest.model_validate_json(destination.read_bytes())
         artifact = next(a for a in manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
         requests = list(configuration.requests)
         if change == "requests-only":
             assert requests[0].ttft_ms == 100
             requests[0] = requests[0].model_copy(update={"ttft_ms": 200.0})
-        else:
+        elif change == "request-order":
             requests.reverse()  # the digest binds persisted order, not a sorted request set
+        else:
+            requests[0] = requests[0].model_copy(update={"source_extension": b"synthetic"})
         path = write_parquet(rows_to_table(REQUESTS_SCHEMA, requests), root / artifact.path, REQUESTS_SCHEMA)
         updated = artifact.model_copy(
             update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
@@ -1475,12 +1558,18 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
         register_manifests(root, [physical], INTERNAL_REPO)
         loaded = load_e2e(root, stored)
         assert loaded.observations[0] == observation  # both persisted versions remain stale
-        assert _observation_sha256(observation, loaded.requests) != members[0].observation_sha256
+        if change == "binary-extension":
+            with pytest.raises(ValueError, match="dev:synthetic/model-a: unsupported digest representation"):
+                _observation_sha256(observation, loaded.requests)
+        else:
+            assert _observation_sha256(observation, loaded.requests) != members[0].observation_sha256
     changed = change != "unchanged"
     build_catalog(root)
     write_snapshots(root / "catalog/schemas")
     if changed and versioned:
-        with pytest.raises(ValueError, match="snapshot member"):
+        with pytest.raises(
+            ValueError, match="unsupported digest representation" if change == "binary-extension" else "snapshot member"
+        ):
             verify_snapshot_members(root, members)
     else:
         verify_snapshot_members(root, members)
@@ -1488,6 +1577,11 @@ def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, versione
         report = validate_tree(root, profile=profile)
         if changed and versioned:
             assert ("snapshot-invalid", snapshot_path) in [(f.code, f.path) for f in report.errors]
+            if change == "binary-extension":
+                assert any(
+                    f.code == "snapshot-invalid" and "unsupported digest representation" in f.message
+                    for f in report.errors
+                )
         else:
             assert report.ok, report.errors
 

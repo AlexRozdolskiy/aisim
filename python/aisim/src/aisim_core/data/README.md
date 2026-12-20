@@ -102,7 +102,9 @@ E2E request and observation support tables require a verified E2E configuration 
 Only an owner's source policy can establish the self-collected request-row exception; the explicit
 `allow_request_rows` override also permits ownerless request tables. Observation support tables receive the same
 withheld-provenance checks as manifest artifacts, including at moved physical paths.
-Snapshot discovery, snapshot member verification and operation YAML sidecar declarations use the resolved physical paths,
+Under the default aggregates-only policy, every observation table needs a nonempty text source on each row.
+InferenceX observations remain restricted even when another category declares the table.
+Snapshot discovery, local member binding, verification and operation YAML sidecar declarations use the resolved physical paths,
 while preserving stored keys and identities. A separate file at a legacy key must pass its own
 checks or is rejected as an orphan.
 Host-cost manifest entries must use physical catalog paths, as required by the host-cost loader.

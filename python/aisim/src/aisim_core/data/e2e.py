@@ -75,11 +75,13 @@ from aisim_core.data import (
     Manifest,
     _file,
     _relative,
+    _storage_path,
     _verified_bytes,
     _verify,
     configuration_id,
     path_component,
 )
+from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
 from aisim_core.data.loaders import E2eLoader, E2eTables, LoaderError
 from aisim_core.data.names import NameFinding, canonical_name, canonical_unit, name_findings, normalize, split_framework
 from aisim_core.data.parquet import read_parquet, write_parquet
@@ -526,14 +528,17 @@ class RequestRow(_Record):
 
 def _observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow]) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
-    return _sha(
-        _canonical(
-            {
-                "observation": observation.model_dump(exclude={"observation_sha256"}),
-                "requests": [row.model_dump() for row in requests],
-            }
+    try:
+        return _sha(
+            _canonical(
+                {
+                    "observation": observation.model_dump(exclude={"observation_sha256"}),
+                    "requests": [row.model_dump() for row in requests],
+                }
+            )
         )
-    )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"observation {observation.observation_id}: unsupported digest representation: {exc}") from exc
 
 
 class SeriesRow(_Record):
@@ -1325,7 +1330,9 @@ def snapshot_id(members: Sequence[SnapshotMember], source_scope: Mapping[str, An
 
 def _snapshot_observations(root: Path, manifest_path: str) -> dict[str, ObservationRow]:
     """Read only verified observation metadata; snapshot binding never needs request tables or logs."""
-    manifest = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
+    data = bounded_json_bytes(_file(root, manifest_path))
+    json_sidecar_value(data)
+    manifest = Manifest.model_validate_json(data)
     body = body_from_manifest(manifest)
     if (
         manifest.category != "e2e"
@@ -1362,15 +1369,15 @@ def write_snapshot(
     """
     root = Path(root)
     _destination(root, path)
-    directory = str(Path(path).parent)
+    directory = Path(path).parent.as_posix()
     # Bind members whose configuration manifest is present under ``root`` to the full version of that observation,
     # also for callers that supplied only ``record_sha256``. External membership can be built with
     # ``SnapshotMember.from_observation`` without copying the source artifacts here.
     observed: dict[str, dict[str, ObservationRow]] = {}
     bound = []
     for member in members:
-        _relative(member.manifest_path)
-        if (root / member.manifest_path).is_file():
+        physical = _storage_path(root, member.manifest_path)
+        if (root / physical).is_file():
             if member.manifest_path not in observed:
                 observed[member.manifest_path] = _snapshot_observations(root, member.manifest_path)
             observation = observed[member.manifest_path].get(member.observation_id)
@@ -1470,21 +1477,28 @@ def read_snapshot(
 
 def verify_snapshot_members(root: Path, members: Sequence[SnapshotMember]) -> None:
     """Verify that every member still reaches the exact observation it pins."""
-    by_path: dict[str, tuple[str, dict[str, ObservationRow], dict[str, list[RequestRow]]]] = {}
+    by_path: dict[str, list[SnapshotMember]] = {}
     for member in members:
-        if member.manifest_path not in by_path:
-            data = load_e2e(root, member.manifest_path)
-            requests: dict[str, list[RequestRow]] = {}
-            for row in data.requests:
-                requests.setdefault(row.observation_id, []).append(row)
-            by_path[member.manifest_path] = (
-                data.manifest.configuration_id,
-                {o.observation_id: o for o in data.observations},
-                requests,
-            )
-        cid, observations, requests = by_path[member.manifest_path]
+        by_path.setdefault(member.manifest_path, []).append(member)
+    for path, configuration_members in by_path.items():
+        # Release tables and request rows before opening the next configuration. Only membership spans the snapshot.
+        _verify_configuration_members(root, path, configuration_members)
+
+
+def _verify_configuration_members(root: Path, path: str, members: Sequence[SnapshotMember]) -> None:
+    data = load_e2e(root, path)
+    observations = {o.observation_id: o for o in data.observations}
+    requests: dict[str, list[RequestRow]] = {}
+    if any(member.observation_sha256 is not None for member in members):
+        for row in data.requests:
+            requests.setdefault(row.observation_id, []).append(row)
+    for member in members:
         observation = observations.get(member.observation_id)
-        if cid != member.configuration_id or observation is None or observation.record_sha256 != member.record_sha256:
+        if (
+            data.manifest.configuration_id != member.configuration_id
+            or observation is None
+            or observation.record_sha256 != member.record_sha256
+        ):
             raise ValueError(f"snapshot member does not match configuration contents: {member.observation_id}")
         if member.observation_sha256 is not None:
             current = _observation_sha256(observation, requests.get(member.observation_id, []))

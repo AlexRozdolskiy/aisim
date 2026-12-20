@@ -410,6 +410,36 @@ def test_provenance_manifest_mismatch_detected(tmp_path):
 # ---------------------------------------------------------------- snapshot
 
 
+@pytest.mark.parametrize("document", ["catalog", "manifest"])
+@pytest.mark.parametrize("malformed", ["duplicate", "oversized"])
+def test_snapshot_binding_checks_only_required_documents(tmp_path, document, malformed):
+    from aisim_core.data.hygiene import CandidatePolicy, DuplicateJsonKeyError
+
+    catalog = tmp_path / "catalog/dataset.json"
+    catalog.parent.mkdir()
+    logical = "data/old/manifest.json"
+    canonical = "data/e2e/local/manifest.json"
+    path = catalog if document == "catalog" else tmp_path / canonical
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if malformed == "duplicate":
+        path.write_text('{"categories": {}, "categories": {}}')
+    else:
+        path.write_bytes(b"{}" + b" " * (CandidatePolicy().max_json_bytes - 1))
+    observation = _dev_config().observations[0]
+    member = SnapshotMember.from_observation(observation, logical if document == "catalog" else canonical)
+    kwargs = {"source_scope": {"kind": "test"}, "selection_policy": "all", "completeness": "complete"}
+    if malformed == "duplicate":
+        with pytest.raises(DuplicateJsonKeyError):
+            write_snapshot(tmp_path, "invalid.json", [member], **kwargs)
+    else:
+        with pytest.raises(ValueError, match="byte limit"):
+            write_snapshot(tmp_path, "invalid.json", [member], **kwargs)
+    assert not (tmp_path / "invalid.json").exists()
+    external = member.model_copy(update={"manifest_path": "data/e2e/external/manifest.json"})
+    write_snapshot(tmp_path, "external.json", [external], **kwargs)
+    assert read_snapshot(tmp_path, "external.json")[1] == [external]
+
+
 def test_snapshot_round_trip_and_tamper(tmp_path):
     members = [
         SnapshotMember(
@@ -1017,6 +1047,54 @@ def test_snapshot_verification_groups_interleaved_requests_in_persisted_order(tm
     members = [SnapshotMember.from_observation(o, manifest) for o in loaded.observations]
     verify_snapshot_members(tmp_path, members)
     verify_snapshot_members(tmp_path, members[:1])  # another observation's rows cannot enter this digest
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_snapshot_verification_releases_each_configuration_before_loading_next(tmp_path, monkeypatch, versioned):
+    import gc
+    import weakref
+
+    from aisim_core.data import e2e
+
+    by_configuration = []
+    for index in range(3):
+        body = _dev_body().model_copy(update={"model_id": f"test-model-{index}"})
+        configurations = [
+            aiperf_to_configuration(
+                _aiperf_summary(), _aiperf_records(), body, observation_id=f"dev:{index}:{sample}", device_count=8
+            )
+            for sample in range(2)
+        ]
+        data = replace(
+            configurations[0],
+            observations=[o for cfg in configurations for o in cfg.observations],
+            metrics=[m for cfg in configurations for m in cfg.metrics],
+            requests=[r for cfg in configurations for r in cfg.requests],
+        )
+        path = write_configuration(tmp_path, data)
+        observations = load_e2e(tmp_path, path).observations
+        members = [SnapshotMember.from_observation(o, path) for o in observations]
+        if not versioned:
+            members = [m.model_copy(update={"observation_sha256": None}) for m in members]
+        by_configuration.append(members)
+    # Nonadjacent members of each configuration must share one load without retaining other configurations.
+    members = [m for group in zip(*by_configuration, strict=True) for m in group]
+    load = e2e.load_e2e
+    calls, live_requests = [], []
+
+    def tracked_load(*args, **kwargs):
+        gc.collect()
+        assert not any(ref() is not None for ref in live_requests), "retained requests from another configuration"
+        loaded = load(*args, **kwargs)
+        live_requests.extend(weakref.ref(row) for row in loaded.requests)
+        calls.append(args[1])
+        return loaded
+
+    monkeypatch.setattr(e2e, "load_e2e", tracked_load)
+    e2e.verify_snapshot_members(tmp_path, members)
+    assert calls == [group[0].manifest_path for group in by_configuration]
+    gc.collect()
+    assert not any(ref() is not None for ref in live_requests)
 
 
 @pytest.mark.parametrize("table_name", ["observations", "requests"])

@@ -357,3 +357,25 @@ def test_cluster_hosts_job_ids_and_local_paths_are_refused(value, code):
 )
 def test_public_identifiers_and_dataset_paths_pass(value):
     assert not scan_value(value, DEFAULT_POLICY, "p", "w")
+
+
+@pytest.mark.parametrize("source", ["missing", None, "", "  ", b"inferencex", 23, "developer", "inferencex"])
+def test_observation_disclosure_requires_a_text_source(tmp_path, source):
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA
+    from aisim_core.data.parquet import write_parquet
+    from aisim_core.data.redaction import RedactionPolicy, _check_observations
+
+    columns = {"observation_id": ["synthetic"]}
+    if source != "missing":
+        columns["source_kind"] = [source]
+    rel = "observations.parquet"
+    path = write_parquet(pa.table(columns), tmp_path / rel, OBSERVATIONS_SCHEMA)
+    findings = _check_observations(path, rel, RedactionPolicy())
+    if source == "developer":
+        assert not findings
+    elif source == "inferencex":
+        assert [(f.code, f.path) for f in findings] == [("infx-aggregates-only", rel)]
+        assert not _check_observations(path, rel, RedactionPolicy(inferencex_disclosure="point-level"))
+    else:
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", rel)]
+        assert "source_kind" in findings[0].message

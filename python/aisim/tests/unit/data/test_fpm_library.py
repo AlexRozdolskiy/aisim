@@ -4062,8 +4062,11 @@ def test_preloaded_manifest_keeps_document_limit(root, json_limit_profile, layou
         second: Manifest.model_validate_json((root / path).read_bytes()),
     }
     findings = check_publishable(root, [MANIFEST], manifests=owners)
-    assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
-    assert "byte limit" in findings[0].message
+    # Membership checks now inspect supplied unindexed owners too. Reject the oversized source and its owner.
+    assert sorted((f.code, f.path) for f in findings) == sorted(
+        [("document-invalid", MANIFEST), ("document-invalid", second)]
+    )
+    assert all("byte limit" in f.message for f in findings)
 
 
 @pytest.mark.parametrize("indexed", [False, True])

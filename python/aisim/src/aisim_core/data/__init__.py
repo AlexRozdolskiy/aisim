@@ -228,7 +228,7 @@ def _plain_file(root: Path, relative: str) -> Path:
     return path
 
 
-def _file(root: Path, relative: str) -> Path:
+def _storage_path(root: Path, relative: str) -> str:
     # Moved FPM manifests retain logical legacy keys. Resolve only storage locations; manifest bytes and
     # configuration/case/observation identities stay untouched. Canonical category paths need no catalog read.
     _relative(relative)
@@ -237,9 +237,17 @@ def _file(root: Path, relative: str) -> Path:
         and not relative.startswith((PHYSICAL_PREFIX, *OTHER_CATEGORY_PREFIXES))
         and (root / "catalog/dataset.json").exists()
     ):
-        index = DatasetIndex.model_validate_json(_plain_file(root, "catalog/dataset.json").read_bytes())
-        relative = storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
-    return _plain_file(root, relative)
+        from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
+
+        data = bounded_json_bytes(_plain_file(root, "catalog/dataset.json"))
+        json_sidecar_value(data)
+        index = DatasetIndex.model_validate_json(data)
+        return storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
+    return relative
+
+
+def _file(root: Path, relative: str) -> Path:
+    return _plain_file(root, _storage_path(root, relative))
 
 
 def _verify(root: Path, artifact: Artifact, *, data: bytes | None = None) -> Path:

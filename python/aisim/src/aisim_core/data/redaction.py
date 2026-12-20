@@ -526,6 +526,19 @@ def _check_support(root: Path, artifact: Artifact, policy: RedactionPolicy) -> l
 def _check_observations(path: Path, rel: str, policy: RedactionPolicy) -> list[Finding]:
     table: pa.Table = read_parquet(path, OBSERVATIONS_SCHEMA)
     out: list[Finding] = []
+    # Observation tables can be declared by any manifest category, not just an E2E owner.
+    if policy.inferencex_disclosure == "aggregates-only":
+        if table.column_names.count("source_kind") != 1:
+            return [Finding("document-invalid", "observation table requires a source_kind column", rel)]
+        sources = table.column("source_kind").to_pylist()
+        if any(not isinstance(source, str) or not source.strip() for source in sources):
+            return [Finding("document-invalid", "observation source_kind must be a nonempty string", rel)]
+        if any(_is_infx(source) for source in sources):
+            out.append(
+                Finding(
+                    "infx-aggregates-only", "InferenceX observation rows are not published; publish aggregates", rel
+                )
+            )
     for name in table.column_names:
         values = [v for v in table.column(name).to_pylist() if v not in (None, "", REDACTED)]
         if not values:
@@ -1120,10 +1133,10 @@ def check_publishable(
                 if source != manifest:
                     raise ValueError("preloaded manifest differs from its source")
                 loaded[rel] = source
-            elif preloaded and selected_artifacts and source_rel in indexed:
+            elif preloaded and selected_artifacts:
                 # A selected artifact may have been added since preload. Compare current membership
                 # without requiring a catalog refresh for an unrelated, unselected owner.
-                # An unreadable current declaration leaves membership unresolved, not unrelated.
+                # Unindexed sources count too: an unreadable declaration leaves membership unresolved, not unrelated.
                 current = _read_document(checked_path(root, source_rel), Manifest)
                 if owner_selected(rel, current):
                     raise ValueError("preloaded manifest differs from its source")
@@ -1131,6 +1144,8 @@ def check_publishable(
                 checked_path(root, artifact.path)
             if manifest.category == "e2e":
                 configuration = load_e2e(root, rel)
+                if configuration.manifest != manifest:
+                    raise ValueError("E2E ownership declaration differs from its source")
                 if _is_infx(configuration.body.source_kind) or any(
                     _is_infx(observation.source_kind) for observation in configuration.observations
                 ):
