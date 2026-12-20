@@ -403,19 +403,18 @@ def _check_manifest(
 
     primary = None
     primary_table = None
+    sidecar = None
+    sidecar_data = None
     if manifest.category == "fpm" and any(a.role in {ROLE_LIBRARY, ROLE_METADATA} for a in manifest.artifacts):
-        from aisim_core.data.fpm_checks import check_fpm_entry
+        from aisim_core.data.fpm_checks import _check_fpm_manifest
 
-        # The library checker reads the whole metadata file before the disclosure scan.
-        for artifact in manifest.artifacts:
-            if artifact.role == ROLE_METADATA:
-                physical = storage_path(artifact.path, category_roots or {})
-                limits = CandidatePolicy()
-                limit = limits.max_payload_json_bytes if physical in large_json else limits.max_json_bytes
-                path = checked_path(root, physical)
-                if path.is_file() and path.stat().st_size > limit:
-                    raise ValueError(f"JSON exceeds the {limit}-byte limit")
-        issues = check_fpm_entry(root, rel)
+        # Use one bounded read for the library contract, its digest and the disclosure scan.
+        sidecar = next((a for a in manifest.artifacts if a.role == ROLE_METADATA), None)
+        if sidecar is not None:
+            physical = storage_path(sidecar.path, category_roots or {})
+            limit = CandidatePolicy().max_payload_json_bytes if physical in large_json else None
+            sidecar_data = bounded_json_bytes(checked_path(root, physical), limit)
+        issues = _check_fpm_manifest(root, rel, manifest, sidecar_data=sidecar_data)
         out.extend(Finding(f.code, f.message, f.path) for f in issues)
         if not issues and any(
             a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts
@@ -438,7 +437,7 @@ def _check_manifest(
         data = None
         if artifact.format == "json" or manifest.category == "fpm" or physical != artifact.path:
             if artifact.format == "json":
-                data = bounded_json_bytes(checked_path(root, physical), limit)
+                data = sidecar_data if artifact is sidecar else bounded_json_bytes(checked_path(root, physical), limit)
             try:
                 path = _verify(root, artifact, data=data)
             except (OSError, ValueError, pa.ArrowException) as exc:
@@ -1050,11 +1049,14 @@ def check_publishable(
     discover = {storage_path(rel, category_roots) for rel in chosen if rel.endswith(MANIFEST_SUFFIXES)}
     if oversized:
         discover.update(indexed.keys() & chosen_set)
+    invalid = set()
     for rel in sorted(discover - supplied):
         try:
             loaded[rel] = discover_owner(rel)
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
+            if rel in indexed:
+                invalid.add(rel)
 
     # Only a selected large payload can require looking for additional, more restrictive owners.
     selected = oversized & chosen_set
@@ -1074,8 +1076,8 @@ def check_publishable(
                     loaded[rel] = owner
             except (OSError, ValueError, RecursionError) as exc:
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
+                invalid.add(rel)
     infx_ids = set()
-    invalid = set()
     for rel, manifest in loaded.items():
         try:
             source_rel = storage_path(rel, category_roots)

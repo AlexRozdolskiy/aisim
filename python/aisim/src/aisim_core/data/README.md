@@ -75,6 +75,10 @@ The validator still verifies its digest, parses it strictly and, in the public p
 Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
 Before granting the wider limit, disclosure checks each indexed owner's catalog pin against the exact manifest bytes it parsed.
 An unindexed owner has no catalog pin. Standalone disclosure still checks its manifest size and parses the JSON strictly.
+If an indexed owner cannot be read, verified or parsed, no payload can qualify for the larger limit.
+If the tree validator has verified and parsed that owner but an artifact fails validation, only that owner's files lose the exception.
+The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
+It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
 Selected preloaded manifests must match their bounded source document even when all their artifacts are small.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 

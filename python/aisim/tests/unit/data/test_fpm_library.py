@@ -3228,6 +3228,89 @@ def test_standalone_verifies_owner_that_denies_shared_payload(root, json_limit_p
     assert any(f.code == "document-invalid" and f.path == rel and "integrity mismatch" in f.message for f in findings)
 
 
+@pytest.mark.parametrize("category", ["e2e", "host-cost"])
+def test_category_loader_must_return_the_pinned_owner(root, tmp_path, json_limit_profile, monkeypatch, category):
+    from types import SimpleNamespace
+
+    from aisim_core.data import host_cost, mirror
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import write_configuration
+    from aisim_core.data.promote import register_manifests
+    from tests.unit.data.test_host_cost import MODEL, _run_dir
+    from tests.unit.data.test_mirror_promotion import _config
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
+    if category == "e2e":
+        rel = write_configuration(root, _config("synthetic/other"), prefix="data")
+    else:
+        rel = host_cost.write_entry(root, _run_dir(tmp_path), system="b300_sxm", model=MODEL, gpu_time=None)
+    register_manifests(root, [rel], REPO)
+    build_catalog(root)
+    assert mirror.validate_tree(root, repo=REPO).ok
+    owner = Manifest.model_validate_json((root / rel).read_bytes())
+    changed = owner.model_copy(update={"provenance": {"variant": "replacement"}})
+    if category == "e2e":
+        monkeypatch.setattr(mirror, "load_e2e", lambda *_: SimpleNamespace(manifest=changed))
+    else:
+        monkeypatch.setattr(host_cost, "check_entry", lambda *_: changed)
+    report = mirror.validate_tree(root, repo=REPO)
+    assert _codes(report, rel) == ["manifest-invalid"]
+    assert _codes(report, LARGE_JSON) == []  # the verified owner does not declare this file
+
+
+@pytest.mark.parametrize(
+    ("failure", "consumer"),
+    [
+        ("stale", "selected"),
+        ("stale", "discovered"),
+        ("unreadable", "selected"),
+        ("unreadable", "discovered"),
+        ("stale", "mirror"),
+        ("unreadable", "mirror"),
+        ("shared-artifact", "mirror"),
+        ("unrelated-artifact", "mirror"),
+    ],
+)
+def test_failed_indexed_owner_limits_only_known_shared_payloads(root, json_limit_profile, failure, consumer):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/shared/launch.json"
+    _declare_other_json(root, json_limit_profile, path, content={})
+    parent = json.loads((root / MANIFEST).read_text())
+    child = copy.deepcopy(parent)
+    child["identity"]["effective_settings"]["fixture_variant"] = "child"
+    child["configuration_id"] = configuration_id("fpm", child["purpose"], Identity.model_validate(child["identity"]))
+    small = "data/fpm/child-note.json"
+    (root / small).write_text("{}")
+    child["artifacts"] = [_artifact(root, small, "fpm-provenance", "json", "unversioned")]
+    if failure != "unrelated-artifact":
+        child["artifacts"].append({**parent["artifacts"][-1], "path": "data/shared/launch.json"})
+    rel = "data/fpm/child.json"
+    (root / rel).write_text(json.dumps(child))
+    register_manifests(root, [MANIFEST, rel], REPO)
+    assert not check_publishable(root, [MANIFEST])
+    if failure == "stale":
+        (root / rel).write_text(json.dumps(child) + " ")
+    elif failure == "unreadable":
+        (root / rel).write_text("{")
+    else:
+        # The manifest is still pinned and readable, but its small sibling now fails verification.
+        (root / small).write_text("[]")
+    if consumer == "mirror":
+        report = validate_tree(root, repo=REPO)
+        assert any(f.code == "manifest-invalid" and f.path == rel for f in report.errors)
+        assert _codes(report, path) == ([] if failure == "unrelated-artifact" else ["json-too-large"])
+    else:
+        findings = check_publishable(root, [MANIFEST, rel] if consumer == "selected" else [MANIFEST])
+        assert any(f.code == "document-invalid" and f.path == rel for f in findings)
+        assert any(
+            f.path == MANIFEST and f"{CandidatePolicy().max_json_bytes}-byte limit" in f.message for f in findings
+        ), findings
+
+
 def test_standalone_small_owner_allows_catalog_refresh(root, json_limit_profile):
     from aisim_core.data.promote import register_manifests
     from aisim_core.data.redaction import check_publishable
@@ -4232,6 +4315,65 @@ def _large_metadata_entry(root, profile):
     return size
 
 
+@pytest.mark.parametrize("document", ["manifest", "sidecar"])
+def test_fpm_entry_rejects_ambiguous_json_at_the_physical_path(root, json_limit_profile, document):
+    make_entry(root, json_limit_profile, version=7)
+    manifest = root / MANIFEST
+    if document == "manifest":
+        manifest.write_bytes(b'{"category":"fpm",' + manifest.read_bytes()[1:])
+    else:
+        sidecar = root / LARGE_METADATA
+        data = b'{"schema_version":7,' + sidecar.read_bytes()[1:]
+        sidecar.write_bytes(data)
+        owner = json.loads(manifest.read_text())
+        descriptor = next(a for a in owner["artifacts"] if a["role"] == "fpm-library-metadata")
+        descriptor.update(path=LARGE_METADATA.replace("data/fpm/", "data/", 1), bytes=len(data), sha256=_sha(data))
+        manifest.write_text(json.dumps(owner))
+        _entry_catalog(root)
+    findings = check_fpm_entry(root, MANIFEST)
+    assert [f.code for f in findings] == [f"invalid-{document}"]
+    assert "duplicate" in findings[0].message
+    if document == "sidecar":
+        assert str(sidecar) in findings[0].message
+
+
+@pytest.mark.parametrize("publication", [False, True])
+def test_fpm_sidecar_parser_uses_the_verified_bytes(root, json_limit_profile, monkeypatch, publication):
+    from aisim_core.data import fpm_checks
+
+    _large_metadata_entry(root, json_limit_profile)
+    path = root / LARGE_METADATA
+    original = path.read_bytes()
+    verify = fpm_checks._verify
+    verified_data = []
+    reads = 0
+    open_file = Path.open
+
+    def track(file, *args, **kwargs):
+        nonlocal reads
+        if file == path and kwargs.get("mode", args[0] if args else "r").startswith("r"):
+            reads += 1
+        return open_file(file, *args, **kwargs)
+
+    def replace_after_check(root, artifact, *, data=None):
+        verified = verify(root, artifact, data=data)
+        if verified == path:
+            verified_data.append(data)
+            # A concurrently replaced file must never supply the metadata or the disclosure content.
+            path.write_bytes(b"{}")
+        return verified
+
+    monkeypatch.setattr(Path, "open", track)
+    monkeypatch.setattr(fpm_checks, "_verify", replace_after_check)
+    if publication:
+        findings, _ = _publication_findings(root, roles=PREDICTION_ROLES)
+    else:
+        findings = check_fpm_entry(root, MANIFEST)
+    assert not findings
+    assert verified_data == [original]
+    assert reads == 1
+
+
 def test_large_library_metadata_passes_tree_and_publication_checks(root, json_limit_profile):
     from aisim_core.data.mirror import validate_tree
 
@@ -4294,16 +4436,49 @@ def test_tree_validator_bounds_a_declared_large_fpm_json(root, json_limit_profil
     policy = functools.partial(CandidatePolicy, max_payload_json_bytes=size - 1)
     monkeypatch.setattr(mirror, "CandidatePolicy", policy)
     monkeypatch.setattr(redaction, "CandidatePolicy", policy)
+    oversized = root / relative
+    payload = oversized.read_bytes()
+    open_file, loads = Path.open, json.loads
+
+    def guard_open(path, *args, **kwargs):
+        stream = open_file(path, *args, **kwargs)
+        if path == oversized:
+            read = stream.read
+
+            def bounded(amount=-1):
+                # Path.read_bytes and Path.read_text also call read() without a bound.
+                assert 0 <= amount <= size, "unbounded read of the rejected payload"
+                return read(amount)
+
+            stream.read = bounded
+        return stream
+
+    def guard_parse(data, *args, **kwargs):
+        if len(data) == size:
+            assert (data.encode() if isinstance(data, str) else data) != payload, "parsed the rejected payload"
+        return loads(data, *args, **kwargs)
+
+    def guard_whole_read(reader):
+        def guarded(path, *args, **kwargs):
+            assert path != oversized, "whole read of the rejected payload"
+            return reader(path, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(Path, "read_bytes", guard_whole_read(Path.read_bytes))
+    monkeypatch.setattr(Path, "read_text", guard_whole_read(Path.read_text))
+    monkeypatch.setattr(Path, "open", guard_open)
+    monkeypatch.setattr(json, "loads", guard_parse)
     report = mirror.validate_tree(root, repo=REPO)
     assert [(f.code, f.path) for f in report.errors] == [("json-too-large", relative)]
     assert report.configurations == 0
-    read_text = Path.read_text
+    if relative == LARGE_METADATA:
+        from aisim_core.data import fpm_checks
 
-    def guarded_read(path, *args, **kwargs):
-        assert path != root / relative, "parsed an oversized metadata file"
-        return read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", guarded_read)
+        monkeypatch.setattr(fpm_checks, "CandidatePolicy", policy, raising=False)
+        issues = check_fpm_entry(root, MANIFEST)
+        assert [f.code for f in issues] == ["invalid-sidecar"]
+        assert f"{size - 1}-byte limit" in issues[0].message
     found, findings = _publication_findings(root, roles=(*PREDICTION_ROLES, "fpm-provenance"))
     assert found == [("document-invalid", MANIFEST)]
     assert f"{size - 1}-byte limit" in findings[0].message

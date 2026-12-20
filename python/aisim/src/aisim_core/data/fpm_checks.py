@@ -44,6 +44,8 @@ from aisim_core.data.fpm_library import (
     read_library_metadata,
     recover_reconstructed_metadata,
 )
+from aisim_core.data.hygiene import CandidatePolicy, bounded_json_bytes
+from aisim_core.data.mirror import _is_payload_path, _read_document
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
 ROLE_LEGACY_PROFILE = "fpm-profile"
@@ -66,13 +68,28 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     ``include_measurements``; a default fetch does not download them.
     """
     root = Path(root)
+    try:
+        manifest = _read_document(_file(root, manifest_path), Manifest)
+    except (OSError, ValueError, RecursionError) as exc:
+        return [FpmFinding("invalid-manifest", manifest_path, str(exc).splitlines()[0])]
+    return _check_fpm_manifest(root, manifest_path, manifest, include_measurements=include_measurements)
+
+
+def _check_fpm_manifest(
+    root: Path,
+    manifest_path: str,
+    manifest: Manifest,
+    *,
+    include_measurements: bool = False,
+    sidecar_data: bytes | None = None,
+) -> list[FpmFinding]:
+    """Check a parsed manifest, accepting a bounded sidecar read from the disclosure caller."""
     found: list[FpmFinding] = []
 
     def add(code: str, message: str) -> None:
         found.append(FpmFinding(code, manifest_path, message))
 
     try:
-        manifest = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
         expected_id = configuration_id(manifest.category, manifest.purpose, manifest.identity)
     except (OSError, ValueError, ValidationError) as exc:
         return [FpmFinding("invalid-manifest", manifest_path, str(exc).splitlines()[0])]
@@ -138,9 +155,21 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     checked = [library, sidecar]
     if include_measurements:
         checked += [a for role in EVALUATION_ROLES for a in by_role.get(role, [])]
+    sidecar_path = None
     for artifact in checked:
         try:
-            verified = _verify(root, artifact)
+            if artifact is sidecar and sidecar_data is None:
+                path = _file(root, artifact.path)
+                payload = artifact.format == "json" and _is_payload_path(path.relative_to(root).as_posix())
+                limit = CandidatePolicy().max_payload_json_bytes if payload else None
+                try:
+                    sidecar_data = bounded_json_bytes(path, limit)
+                except ValueError as exc:
+                    add("invalid-sidecar", f"{path}: {exc}")
+                    return found
+            verified = _verify(root, artifact, data=sidecar_data if artifact is sidecar else None)
+            if artifact is sidecar:
+                sidecar_path = verified
         except (OSError, ValueError) as exc:
             add("hash-mismatch", f"{artifact.role}: {exc}")
             continue
@@ -149,7 +178,7 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
                 _check_measurement_manifest(verified, artifact.format)
             except (OSError, ValueError) as exc:
                 add("invalid-measurement-manifest", str(exc))
-    if any(f.code == "hash-mismatch" for f in found):
+    if sidecar_path is None or any(f.code == "hash-mismatch" for f in found):
         return found
     try:
         columns = set(pq.ParquetFile(_file(root, library.path)).schema_arrow.names)
@@ -197,8 +226,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
         except (OSError, ValueError) as exc:
             add("library-latency", str(exc))
     try:
-        metadata = read_library_metadata(_file(root, sidecar.path))
-    except (FpmContractError, ValueError) as exc:
+        metadata = read_library_metadata(sidecar_path, data=sidecar_data)
+    except (FpmContractError, ValueError, RecursionError) as exc:
         add("invalid-sidecar", str(exc))
         return found
     if library.artifact_schema != f"aic_fpm_forward_perf/v{metadata['schema_version']}":

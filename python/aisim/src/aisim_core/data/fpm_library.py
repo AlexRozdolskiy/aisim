@@ -341,11 +341,11 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def read_library_metadata(path: Path) -> dict[str, Any]:
-    """Read a sidecar strictly and check the library schema name, version and ``resources``."""
+def read_library_metadata(path: Path, *, data: bytes | None = None) -> dict[str, Any]:
+    """Read a sidecar strictly, using verified ``data`` when supplied and ``path`` for diagnostics."""
     try:
         raw = json.loads(
-            Path(path).read_text(encoding="utf-8"),
+            data.decode("utf-8") if data is not None else Path(path).read_text(encoding="utf-8"),
             parse_constant=_reject_constant,
             parse_float=_reject_nonfinite_float,
             object_pairs_hook=_reject_duplicate_keys,

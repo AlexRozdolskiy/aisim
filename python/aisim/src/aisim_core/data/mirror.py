@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "26"
+VALIDATOR_VERSION = "27"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -261,11 +261,8 @@ def _read_json(root: Path, rel: str, model, report: TreeReport):
         return None
 
 
-def _check_manifest_any(root: Path, rel: str, category: str, reference: Artifact):
-    """Bound and parse the indexed document regardless of suffix before category-specific checks."""
-    data = bounded_json_bytes(checked_path(root, rel))
-    _verify(root, reference, data=data)
-    manifest = _parse_document(data, Manifest)
+def _check_manifest_any(root: Path, rel: str, category: str, manifest: Manifest):
+    """Check a pinned, strictly parsed manifest against its category's artifact contract."""
     if category == "e2e":
         return load_e2e(root, rel).manifest
     if category in ("op-latency", "fpm"):
@@ -387,6 +384,8 @@ def _check_indexes(
     category_roots = {name: ref.root for name, ref in dataset.categories.items()}
     documents = {index_rel}
     indexes_valid = True
+    owners_known = True
+    invalid_payloads: set[str] = set()
     for category, ref in dataset.categories.items():
         index_path = storage_path(ref.index.path, category_roots)
         documents.add(index_path)
@@ -443,6 +442,7 @@ def _check_indexes(
             if entry.configuration_id in seen:
                 report.add("duplicate-configuration", entry.configuration_id, path)
             seen.add(entry.configuration_id)
+            owner = None
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
@@ -451,7 +451,12 @@ def _check_indexes(
                 if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
                 check_declaration(entry.manifest)
-                manifest = _check_manifest_any(root, path, category, entry.manifest)
+                data = bounded_json_bytes(checked_path(root, path))
+                _verify(root, entry.manifest, data=data)
+                owner = _parse_document(data, Manifest)
+                manifest = _check_manifest_any(root, path, category, owner)
+                if manifest != owner:
+                    raise ValueError("category loader returned a different manifest from the pinned owner")
                 _check_index_identity(category, entry, manifest)
                 for artifact in manifest.artifacts:
                     if storage_path(artifact.path, category_roots) not in eligible:
@@ -459,16 +464,23 @@ def _check_indexes(
                     check_declaration(artifact)
             except (ValueError, LoaderError, ValidationError, OSError, RecursionError) as exc:
                 report.add("manifest-invalid", str(exc).splitlines()[0], path)
+                # An unknown owner could restrict any payload. Once its pinned declarations are
+                # known, an artifact failure can only disqualify files declared by that owner.
+                if owner is None:
+                    owners_known = False
+                elif oversized:
+                    invalid_payloads.update(storage_path(a.path, category_roots) for a in owner.artifacts)
                 continue
             manifests[path] = manifest
             report.configurations += 1
             declared.add(path)
             declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
-    return (
-        manifests,
-        _large_json_payloads(root, manifests, category_roots, documents, eligible, oversized),
-        indexes_valid,
-    )
+    payloads = set()
+    if indexes_valid and owners_known:
+        payloads = _large_json_payloads(
+            root, manifests, category_roots, documents | invalid_payloads, eligible, oversized
+        )
+    return manifests, payloads, indexes_valid
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
