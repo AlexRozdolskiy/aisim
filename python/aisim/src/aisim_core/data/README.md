@@ -107,7 +107,7 @@ Only an owner's source policy can establish the self-collected request-row excep
 withheld-provenance checks as manifest artifacts, including at moved physical paths.
 Under the default aggregates-only policy, every observation table needs a nonempty text source on each row.
 InferenceX observations remain restricted even when another category declares the table.
-Snapshot discovery, local member binding, verification and operation YAML sidecar declarations use the resolved physical paths,
+Snapshot discovery, table payload membership, local member binding, verification and operation YAML sidecar declarations use the resolved physical paths,
 while preserving stored keys and identities. A separate file at a legacy key must pass its own
 checks or is rejected as an orphan.
 Host-cost manifest entries must use physical catalog paths, as required by the host-cost loader.
@@ -118,18 +118,20 @@ E2E schema minor 3 adds an optional `observation_sha256` to observations and sna
 `raw_record_sha256` as the raw-summary audit digest, `record_sha256` as the evidence revision, and uses
 `observation_sha256` for the full observation and request records. Use
 `SnapshotMember.from_observation(observation, manifest_path)` for external membership; `write_snapshot` also binds
-members to locally available observations, rejecting mismatched versions. Historical members without the new digest
+members to locally available observations, rejecting mismatched versions and preserving member extension fields. Historical members without the new digest
 retain their snapshot IDs.
 Snapshot member verification checks every non-null observation digest against both the stored observation version
 and a digest recomputed from the loaded observation and its request rows in persisted order, including configurations
 reached through moved catalog paths. Historical members without it retain record-digest verification.
-The writer and verifier omit null extension fields, including fields inside nested records, and hash integral
+New observation digests omit null extension fields, including fields inside nested records, and hash integral
 extension numbers such as 1 and 1.0 identically. Appending another observation can add null fields or widen
 numeric types in Arrow without changing the first observation's pin. Declared fields, list positions (including
 null elements), non-integral values and request order remain part of the digest. When a historical pin differs,
 verification also tries the older representation with all extension fields exactly as loaded, then a representation
 omitting null extension fields while preserving numeric types for raw caller pins with sparse integral floats.
 Every representation includes request rows in persisted order and requires the stored version to match the pin.
+Republication retains an existing observation digest when it still verifies against a supported persisted
+representation; corrected contents receive a fresh digest. Appending observations therefore preserves those valid legacy pins.
 If none reproduces the pin, preserve the originals and consult the data owner before regenerating from trusted
 source rows and updating downstream references.
 

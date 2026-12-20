@@ -1229,14 +1229,15 @@ def test_digest_normalizes_only_equivalent_extension_values():
 
 @pytest.mark.parametrize("table_name", ["observations", "requests"])
 @pytest.mark.parametrize("extra", [None, 1.0])
-def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, monkeypatch, table_name, extra):
+@pytest.mark.parametrize("append", [False, True])
+def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, monkeypatch, table_name, extra, append):
     from aisim_core.data import e2e
 
     cfg = _dev_config()
     rows = getattr(cfg, table_name)
     rows[0] = rows[0].model_copy(update={"source_extension": extra})
 
-    def legacy_digest(observation, requests):
+    def legacy_digest(observation, requests, **_kwargs):
         # Reproduce the digest in the old writer without relying on the new normalization.
         return e2e._sha(
             e2e._canonical(
@@ -1255,6 +1256,26 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, mon
     member = SnapshotMember.from_observation(obs, manifest)
     assert member.observation_sha256 != e2e._observation_sha256(obs, loaded.requests)
     e2e.verify_snapshot_members(tmp_path, [member])
+
+    snapshot = write_snapshot(
+        tmp_path, "legacy.json", [member], source_scope={}, selection_policy="all", completeness="complete"
+    )
+    republished = replace(cfg, observations=loaded.observations, requests=loaded.requests)
+    if append:
+        added = _dev_config()
+        added.observations[0] = added.observations[0].model_copy(update={"observation_id": "dev:2"})
+        added.requests = [r.model_copy(update={"observation_id": "dev:2"}) for r in added.requests]
+        republished = replace(
+            republished,
+            observations=[*republished.observations, *added.observations],
+            requests=[*republished.requests, *added.requests],
+        )
+    assert write_configuration(tmp_path, republished) == manifest
+    current, members = read_snapshot(tmp_path, "legacy.json")
+    assert current.snapshot_id == snapshot.snapshot_id
+    e2e.verify_snapshot_members(tmp_path, members)
+    loaded = load_e2e(tmp_path, manifest)
+    assert loaded.observations[0].observation_sha256 == member.observation_sha256
 
     # Leave the stored digest and member untouched while changing a request.
     loaded.requests[0] = loaded.requests[0].model_copy(update={"ttft_ms": 999.0})
@@ -1306,7 +1327,9 @@ def test_legacy_snapshot_hashed_before_arrow_fills_sparse_float_extensions(
 
     def persist_legacy():
         with monkeypatch.context() as writer:
-            writer.setattr(e2e, "_observation_sha256", lambda observation, requests: pins[observation.observation_id])
+            writer.setattr(
+                e2e, "_observation_sha256", lambda observation, requests, **_kwargs: pins[observation.observation_id]
+            )
             return write_configuration(tmp_path, cfg, prefix="data")
 
     manifest = persist_legacy()

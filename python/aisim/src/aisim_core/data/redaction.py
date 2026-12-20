@@ -1097,21 +1097,32 @@ def check_publishable(
     chosen_set.update(tables)
     selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
-        # Indexed owners may themselves refer to a selected manifest. For a direct artifact
-        # selection or a shared table also find conventional owners outside the index.
-        # For FPM manifest-only checks _large_json_payloads handles unindexed restrictions.
+        # Both indexed and conventional owners may themselves refer to a selected manifest.
+        direct_artifacts = bool(tables or selected_artifacts - supplied - discover)
+        large_files = {f.path for f in tree if f.size > limit}
+        selected_large_owner = any(
+            owner_selected(rel, owner)
+            and any(a.format == "json" and storage_path(a.path, category_roots) in large_files for a in owner.artifacts)
+            for rel, owner in loaded.items()
+        )
         candidates = set(indexed)
-        if tables or selected_artifacts - supplied - discover:
-            candidates.update(path for path in payload_paths if path.endswith(MANIFEST_SUFFIXES))
+        candidates.update(path for path in payload_paths if path.endswith(MANIFEST_SUFFIXES))
         for rel in sorted(candidates - supplied - discover):
             try:
                 data = bounded_json_bytes(checked_path(root, rel))
                 if rel not in indexed and not _is_aisim_envelope(json_sidecar_value(data)):
                     continue  # Other manifest formats cannot declare AISim ownership.
                 owner = _parse_document(data, Manifest)
-                if owner_selected(rel, owner):
+                # A physical selection does not select a separate file shadowing its logical key.
+                # New reverse-discovered owners must declare an artifact in the selection.
+                related = any(storage_path(a.path, category_roots) in chosen_set for a in owner.artifacts)
+                if related or ((rel in indexed or direct_artifacts) and owner_selected(rel, owner)):
                     loaded[rel] = owner
             except (OSError, ValueError, RecursionError) as exc:
+                if rel not in indexed and not direct_artifacts and selected_large_owner:
+                    # Large artifacts either retain the document bound or require the classifier
+                    # to recheck conventional owners. Both paths report failure on the selected owner.
+                    continue
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
                 invalid.add(rel)
 

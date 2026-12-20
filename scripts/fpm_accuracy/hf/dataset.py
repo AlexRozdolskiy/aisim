@@ -154,6 +154,7 @@ class HfDataset:
         self.layout = "unified" if (self.root / UNIFIED_CATALOG).is_file() else "legacy"
         self._category_roots: dict[str, str] = {}
         self._measurement_hashes: dict[str, dict[str, str]] = {}
+        self._metadata_pins: dict[str, dict[str, tuple[str, int]]] = {}
         if self.layout == "unified":
             self._index = self._unified_index(configuration_ids)
         else:
@@ -317,6 +318,12 @@ class HfDataset:
                 for a in envelope.artifacts
                 if a.role == "fpm-library"
             }
+            metadata = {
+                _logical_fpm_path(a.path, self._category_roots): (a.sha256, a.bytes)
+                for a in envelope.artifacts
+                if a.role == "fpm-library-metadata"
+            }
+            self._metadata_pins[logical] = metadata
             for value in document.get("fpm") or ():
                 if isinstance(value, Mapping) and isinstance(value.get("path"), str):
                     library = _logical_fpm_path(value["path"], self._category_roots)
@@ -325,6 +332,9 @@ class HfDataset:
                         raise DataError(f"FPM library {library} is not declared by envelope {entry.manifest.path}")
                     if declared != value.get("sha256"):
                         raise DataError(f"leaf {leaf.path} FPM library {library} digest differs from its envelope")
+                    sidecar = _logical_fpm_path(_required_str(value, "metadata_path", leaf.path), self._category_roots)
+                    if sidecar not in metadata:
+                        raise DataError(f"FPM metadata {sidecar} is not declared by envelope {entry.manifest.path}")
             for value in document.get("history") or ():
                 if isinstance(value, Mapping) and isinstance(value.get("manifest_path"), str):
                     history[value["manifest_path"]] = str(value.get("manifest_sha256"))
@@ -626,6 +636,12 @@ class HfDataset:
         path = _required_str(value, "path", manifest_path)
         metadata_path = _required_str(value, "metadata_path", manifest_path)
         local_metadata_path = self._safe_path(metadata_path)
+        metadata_sha256 = _content_sha256(local_metadata_path)
+        if self.layout == "unified" and manifest_path in self._metadata_pins:
+            key = _logical_fpm_path(metadata_path, self._category_roots)
+            pin = self._metadata_pins[manifest_path].get(key)
+            if pin is None or pin != (metadata_sha256, local_metadata_path.stat().st_size):
+                raise DataError(f"FPM metadata {metadata_path} differs from its envelope")
         phases = value.get("phases")
         if not isinstance(phases, list) or not phases or not all(isinstance(phase, str) for phase in phases):
             raise DataError(f"configuration manifest {manifest_path} contains invalid FPM phases")
@@ -639,7 +655,7 @@ class HfDataset:
             path=path,
             metadata_path=metadata_path,
             sha256=_required_sha256(value, "sha256", manifest_path),
-            metadata_sha256=_content_sha256(local_metadata_path),
+            metadata_sha256=metadata_sha256,
             role=role,
             phases=tuple(phases),
             row_count=_required_positive_int(value, "row_count", manifest_path),

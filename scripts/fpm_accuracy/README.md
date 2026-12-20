@@ -84,6 +84,8 @@ configurations (`--model`, `--hardware`, `--configuration`; all current ones by 
 envelopes' files, hash-verified, into `AISIM_DATA_CACHE`. Artifacts of role `fpm-provenance` (source archives and logs, 75 % of the
 FPM bytes) are not read by any evaluation and are not fetched. Trust chain: dataset index, category index, envelope
 `aisim-manifest.json`, legacy `manifest.json`, then the measurement and FPM hashes it names, as before.
+For unified catalog entries, each FPM metadata path must resolve to a declared `fpm-library-metadata` sidecar, whose size and digest
+are checked against the envelope. Ambiguous logical mappings are rejected before loading a case.
 
 The moved files still embed the legacy `data/<model>/...` spelling, so `configuration_path`, the configuration identity
 (`configuration_path@snapshot_id`) and observation IDs keep their pre-move values, and `HfDataset` maps them to the physical

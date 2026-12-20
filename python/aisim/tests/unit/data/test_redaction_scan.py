@@ -112,7 +112,8 @@ def test_stale_preload_cannot_hide_newly_selected_artifact(tmp_path, logical, in
 
 @pytest.mark.parametrize("logical", [False, True])
 @pytest.mark.parametrize("changed", [False, True])
-def test_selected_indexed_manifest_discovers_its_other_owner(tmp_path, logical, changed):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_selected_indexed_manifest_discovers_its_other_owner(tmp_path, logical, changed, indexed):
     from aisim_core.data import Manifest, configuration_id
     from aisim_core.data.promote import register_manifests
     from aisim_core.data.redaction import check_publishable
@@ -130,9 +131,11 @@ def test_selected_indexed_manifest_discovers_its_other_owner(tmp_path, logical, 
             "artifact_schema": "aisim-artifact-manifest/v1",
         })],
     })  # fmt: skip
-    other_path = "data/fpm/other-owner.json"
+    other_path = "data/fpm/other-owner.json" if indexed else "data/fpm/other/manifest.json"
+    (tmp_path / other_path).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / other_path).write_text(other.model_dump_json(by_alias=True))
-    register_manifests(tmp_path, [other_path], "org/dataset")
+    if indexed:
+        register_manifests(tmp_path, [other_path], "org/dataset")
     if changed:
         path.write_bytes(document + b" ")
         register_manifests(tmp_path, [manifest], "org/dataset")

@@ -3417,6 +3417,84 @@ def test_promotion_copies_verified_support_snapshot(tmp_path, json_limit_profile
         assert any(f.code == "orphan-file" and f.path == logical for f in blocked.findings), blocked.findings
 
 
+def test_snapshot_binding_preserves_extensions_for_moved_manifest(root, json_limit_profile):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import SnapshotMember, load_e2e, read_snapshot, write_configuration, write_snapshot
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from tests.unit.data.test_mirror_promotion import _config
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
+    original = write_configuration(root, _config(), prefix="data")
+    physical, logical = "data/fpm/old/manifest.json", "data/old/manifest.json"
+    (root / physical).parent.mkdir()
+    (root / original).rename(root / physical)
+    register_manifests(root, [MANIFEST, physical], REPO)
+    observation = load_e2e(root, physical).observations[0]
+    ids = []
+    for label in ("first", "second"):
+        member = SnapshotMember.from_observation(observation, logical).model_copy(update={"future_label": label})
+        path = f"data/e2e/{label}.json"
+        snapshot = write_snapshot(
+            root, path, [member], source_scope={}, selection_policy="all", completeness="complete"
+        )
+        loaded, members = read_snapshot(root, path)
+        assert members == [member]
+        assert members[0].model_extra == {"future_label": label}
+        assert loaded.snapshot_id == snapshot.snapshot_id
+        ids.append(snapshot.snapshot_id)
+    assert ids[0] != ids[1]
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert report.ok, report.errors
+
+
+def test_moved_snapshot_tables_use_physical_payload_membership(root, json_limit_profile):
+    from aisim_core.data import Artifact
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import (
+        SnapshotAcquisition,
+        SnapshotMember,
+        load_e2e,
+        read_snapshot,
+        write_configuration,
+        write_snapshot,
+    )
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import check_publishable
+    from tests.unit.data.test_mirror_promotion import _config
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
+    manifest = write_configuration(root, _config(), prefix="data")
+    member = SnapshotMember.from_observation(load_e2e(root, manifest).observations[0], manifest)
+    logical, physical = "data/old/snapshot.json", "data/fpm/old/snapshot.json"
+    snapshot = write_snapshot(
+        root,
+        logical,
+        [member],
+        source_scope={},
+        selection_policy="all",
+        completeness="complete",
+        acquisition=[SnapshotAcquisition(observation_id=member.observation_id)],
+    )
+    (root / "data/old").rename(root / "data/fpm/old")
+    support = Artifact.model_validate(_artifact(root, physical, "lookup", "json", "aisim-e2e-input-snapshot/v1"))
+    register_manifests(root, [MANIFEST, manifest], REPO, support={"fpm": [support]})
+    assert read_snapshot(root, logical) == (snapshot, [member])
+    tables = {a.path.replace("data/", "data/fpm/", 1) for a in (snapshot.members, snapshot.acquisition)}
+    assert read_snapshot(root, physical, payload=tables) == (snapshot, [member])
+    for missing in tables:
+        with pytest.raises(ValueError, match="must be a listed dataset payload file"):
+            read_snapshot(root, physical, payload=tables - {missing})
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert report.ok, report.errors
+    assert check_publishable(root, [physical]) == []
+
+
 @pytest.mark.parametrize("logical", [False, True])
 def test_host_cost_manifest_requires_a_physical_catalog_key(root, tmp_path, json_limit_profile, logical):
     from aisim.data_validate import validate_local

@@ -571,6 +571,19 @@ def _observation_sha256(
         raise ValueError(f"observation {observation.observation_id}: unsupported digest representation: {exc}") from exc
 
 
+def _matches_observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow], digest: str) -> bool:
+    """Verify a pin against current content using the supported persisted representations."""
+    if digest == _observation_sha256(observation, requests):
+        return True
+    if observation.model_extra or any(row.model_extra for row in requests):
+        # Older writers retained explicit nulls and integral floats. Null removal and numeric
+        # normalization are independent because Arrow may fill absent extension fields.
+        return digest == _observation_sha256(
+            observation, requests, normalize_extensions=False
+        ) or digest == _observation_sha256(observation, requests, normalize_extension_numbers=False)
+    return False
+
+
 class SeriesRow(_Record):
     """One interval of a server-side time series (running requests, KV use, ...).
 
@@ -1089,8 +1102,8 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
     ``prefix`` (e.g. ``"data"``) is prepended to the configuration directory, so
     every path stays relative to the dataset root. Artifacts use immutable generation paths; only the manifest
     is replaced. Older generations remain available for readers that already opened their manifests.
-    Existing observation versions are refreshed from the persisted table representation;
-    the caller's objects are left untouched. Legacy unversioned rows stay unversioned.
+    Existing observation versions are retained when they still verify, otherwise refreshed from the persisted
+    table representation; the caller's objects are left untouched. Legacy unversioned rows stay unversioned.
     """
     root = Path(root)
     body = data.body
@@ -1123,6 +1136,7 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
             update={"observation_sha256": _observation_sha256(o, requests_by_observation.get(o.observation_id, []))}
         )
         if o.observation_sha256 is not None
+        and not _matches_observation_sha256(o, requests_by_observation.get(o.observation_id, []), o.observation_sha256)
         else o
         for o in observations
     ]
@@ -1418,7 +1432,7 @@ def write_snapshot(
                 raise ValueError(f"snapshot observation differs: {member.observation_id}")
             if member.observation_sha256 is not None and member.observation_sha256 != actual.observation_sha256:
                 raise ValueError(f"snapshot observation version differs: {member.observation_id}")
-            member = actual
+            member = member.model_copy(update={"observation_sha256": actual.observation_sha256})
         bound.append(member)
     members = bound
     ordered = sorted(members, key=lambda m: (m.configuration_id, m.observation_id))
@@ -1484,7 +1498,7 @@ def read_snapshot(
     root = Path(root)
     snapshot = E2eInputSnapshot.model_validate_json(_file(root, path).read_bytes())
     for table in (snapshot.members, snapshot.acquisition):
-        if payload is not None and table is not None and table.path not in payload:
+        if payload is not None and table is not None and _storage_path(root, table.path) not in payload:
             raise ValueError(f"snapshot table {table.path} must be a listed dataset payload file")
     # Parse the bytes that passed the integrity check: a table replaced after it must not be read unverified.
     members = table_to_rows(
@@ -1532,16 +1546,9 @@ def _verify_configuration_members(root: Path, path: str, members: Sequence[Snaps
             raise ValueError(f"snapshot member does not match configuration contents: {member.observation_id}")
         if member.observation_sha256 is not None:
             rows = requests.get(member.observation_id, [])
-            current = _observation_sha256(observation, rows)
-            # Older writers included explicit null fields and integral floats. Recompute their exact
-            # representation too, never accepting the stored pin without verifying the request rows.
-            if current != member.observation_sha256 and (observation.model_extra or any(r.model_extra for r in rows)):
-                current = _observation_sha256(observation, rows, normalize_extensions=False)
-                if current != member.observation_sha256:
-                    # A raw caller digest can retain integral floats while omitting fields that Arrow
-                    # later null-filled. Treat null removal independently from numeric normalization.
-                    current = _observation_sha256(observation, rows, normalize_extension_numbers=False)
-            if member.observation_sha256 != observation.observation_sha256 or member.observation_sha256 != current:
+            if member.observation_sha256 != observation.observation_sha256 or not _matches_observation_sha256(
+                observation, rows, member.observation_sha256
+            ):
                 raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 
 
