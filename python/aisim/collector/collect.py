@@ -6549,7 +6549,8 @@ def main():
         "--model-cases",
         type=str,
         default=None,
-        help="Optional path to a model cases YAML file. Defaults to collector/cases/models/<architecture>_cases.yaml.",
+        help="Optional path to a model cases YAML file. The collector plans ops and expands "
+        "model_case_values from this file. Defaults to collector/cases/models/<architecture>_cases.yaml.",
     )
     parser.add_argument(
         "--include-long-context",
@@ -6700,6 +6701,9 @@ def main():
         )
         if case_plan.model_path:
             os.environ["COLLECTOR_MODEL_PATH"] = case_plan.model_path
+        from collector.case_generator import publish_model_cases_selection
+
+        publish_model_cases_selection(case_plan.model_cases_paths if args.model_cases else None)
 
         planned_ops = case_plan.ops
         if args.ops is None:
@@ -6755,6 +6759,9 @@ def main():
             return
     else:
         os.environ.pop("COLLECTOR_MODEL_PATH", None)
+        from collector.case_generator import publish_model_cases_selection
+
+        publish_model_cases_selection(None)
 
     # helper.get_sm_version lets AIS_SM stand in for a missing GPU when enumerating cases;
     # under a collection it would dispatch and label every case for that SM instead.

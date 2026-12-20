@@ -147,6 +147,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if case_plan.model_path:
             os.environ["COLLECTOR_MODEL_PATH"] = case_plan.model_path
+        from collector.case_generator import publish_model_cases_selection
+
+        publish_model_cases_selection(case_plan.model_cases_paths if args.model_cases else None)
         if args.plan_only:
             plan, _generator_overrides = resolve_inputs(args, case_plan)
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))

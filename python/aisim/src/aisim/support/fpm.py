@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
 from contextlib import nullcontext
@@ -230,6 +231,11 @@ def _resolve_execution(command: list[str], *, preview_request: SupportRequest | 
             sm_version=args.sm,
             model_cases_path=args.model_cases,
         )
+        from collector.case_generator import publish_model_cases_selection
+
+        if case_plan.model_path:
+            os.environ["COLLECTOR_MODEL_PATH"] = case_plan.model_path
+        publish_model_cases_selection(case_plan.model_cases_paths if args.model_cases else None)
         if preview_request is None:
             resolved = resolve_run_inputs(args, case_plan, smoke_all_cells=True)
         else:

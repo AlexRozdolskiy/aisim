@@ -447,12 +447,14 @@ def get_attention_shapes(phase: str) -> dict[tuple[int, int, int, int], tuple[At
     A shape keeps all of its owners, the base grid's first. Under a model-path
     filter, the model's own profiles replace the base grid.
     """
-    return _attention_shapes(phase, _SKIPPED_MODELS.get(), _get_model_path_filter())
+    return _attention_shapes(phase, _SKIPPED_MODELS.get(), _get_model_path_filter(), _model_cases_cache_key())
 
 
 @functools.lru_cache(maxsize=8)
-def _attention_shapes(phase: str, _skipped: frozenset[str], _model_path: str | None) -> dict:
-    # The arguments only key the cache: _model_case_values reads both itself.
+def _attention_shapes(
+    phase: str, _skipped: frozenset[str], _model_path: str | None, _model_cases: tuple[str, ...]
+) -> dict:
+    # The arguments only key the cache: _model_case_values reads the same inputs.
     if phase not in {"context", "generation"}:
         raise ValueError(f"Unknown attention phase: {phase}")
     specs = get_shared_base_op_case_specs(f"attention_{phase}")
@@ -567,16 +569,77 @@ def without_models(architectures: Iterable[str]):
         _SKIPPED_MODELS.reset(token)
 
 
-@functools.lru_cache(maxsize=1)
-def _load_model_cases_data() -> tuple[dict, ...]:
+COLLECTOR_MODEL_CASES_ENV = "COLLECTOR_MODEL_CASES"
+
+
+def _selected_model_case_paths() -> tuple[str, ...]:
+    """Return the model case files this process should expand.
+
+    ``COLLECTOR_MODEL_CASES`` is set by ``collect.py --model-cases``. Without
+    it, generation keeps reading the built-in registry so ``--model-path`` and
+    ``--model-cases-full`` stay unchanged.
+    """
+    raw = os.environ.get(COLLECTOR_MODEL_CASES_ENV, "").strip()
+    if not raw:
+        return tuple(str(path) for path in sorted(MODEL_CASES_DIR.glob("*_cases.yaml")))
+    paths = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        path = Path(part).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"{COLLECTOR_MODEL_CASES_ENV} path does not exist: {path}")
+        paths.append(str(path))
+    if not paths:
+        raise ValueError(f"{COLLECTOR_MODEL_CASES_ENV} is set but names no files")
+    return tuple(paths)
+
+
+def _model_cases_cache_key() -> tuple[str, ...]:
+    return _selected_model_case_paths()
+
+
+@functools.lru_cache(maxsize=8)
+def _load_model_cases_data_cached(paths: tuple[str, ...]) -> tuple[dict, ...]:
     data = []
-    for path in sorted(MODEL_CASES_DIR.glob("*_cases.yaml")):
+    for path_str in paths:
+        path = Path(path_str)
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
         if not isinstance(raw, dict):
             raise TypeError(f"{path}: top-level YAML value must be a mapping")
         data.append(raw)
     return tuple(data)
+
+
+def _load_model_cases_data() -> tuple[dict, ...]:
+    return _load_model_cases_data_cached(_model_cases_cache_key())
+
+
+def _clear_model_cases_cache() -> None:
+    _load_model_cases_data_cached.cache_clear()
+    _attention_shapes.cache_clear()
+
+
+_load_model_cases_data.cache_clear = _clear_model_cases_cache
+
+
+def publish_model_cases_selection(paths: Iterable[str | Path] | None) -> None:
+    """Make case generation read the model case files a run selected.
+
+    ``None`` restores the built-in registry. Spawned collector workers inherit
+    the environment, matching ``COLLECTOR_MODEL_PATH``.
+    """
+    if paths is None:
+        os.environ.pop(COLLECTOR_MODEL_CASES_ENV, None)
+    else:
+        resolved = [str(Path(path).expanduser().resolve()) for path in paths]
+        if resolved:
+            os.environ[COLLECTOR_MODEL_CASES_ENV] = os.pathsep.join(resolved)
+        else:
+            os.environ.pop(COLLECTOR_MODEL_CASES_ENV, None)
+    _clear_model_cases_cache()
 
 
 def _expand_model_case_entry(raw_value: object, *, field_name: str) -> list[dict]:
@@ -612,6 +675,25 @@ def _model_case_matches_path(value: dict, model_path: str) -> bool:
     return value.get("model_path") == model_path or model_path in (value.get("model_aliases") or [])
 
 
+def _inherit_file_model_path(value: dict, data: dict) -> None:
+    """Give a shape row the file's model path when the row names no artifact.
+
+    Built-in GEMM rows already carry ``model_path``. A custom ``--model-cases``
+    file often declares only the shapes; without this, a targeted run filters
+    the row out and the declared widths never become cases.
+    """
+    if (
+        value.get("model_path")
+        or value.get("model_paths")
+        or value.get("model_aliases")
+        or value.get("default_model_paths")
+    ):
+        return
+    file_path = data.get("model_path")
+    if file_path:
+        value["model_path"] = file_path
+
+
 def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list[dict]:
     values = []
     # A skipped model is skipped for the plan, not just for the targeted-run
@@ -626,7 +708,7 @@ def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list
         # architecture in the cases YAML mirrors config.json's
         # ``architectures[0]``) rather than fragile model_name string patterns.
         arch = data.get("architecture")
-        op_values = data.get("model_case_values", {}).get(op_name, [])
+        op_values = (data.get("model_case_values") or {}).get(op_name, [])
         if op_values is None:
             continue
         if isinstance(op_values, dict):
@@ -640,6 +722,7 @@ def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list
         for value in expanded:
             if arch is not None:
                 value.setdefault("architecture", arch)
+            _inherit_file_model_path(value, data)
             values.append(value)
 
     model_path = _get_model_path_filter() if apply_model_filter else None
@@ -666,22 +749,24 @@ def _framework_specific_model_case_values(op_name: str, backend: str, *, apply_m
         if op_values is None:
             continue
         if isinstance(op_values, dict):
-            values.extend(
-                _expand_model_case_entry(
-                    op_values,
-                    field_name=f"framework_specific_model_case_values.{backend}.{op_name}",
-                )
+            expanded = _expand_model_case_entry(
+                op_values,
+                field_name=f"framework_specific_model_case_values.{backend}.{op_name}",
             )
-            continue
-        if not isinstance(op_values, list):
+        elif isinstance(op_values, list):
+            expanded = []
+            for index, item in enumerate(op_values):
+                expanded.extend(
+                    _expand_model_case_entry(
+                        item,
+                        field_name=f"framework_specific_model_case_values.{backend}.{op_name}[{index}]",
+                    )
+                )
+        else:
             raise TypeError(f"framework_specific_model_case_values.{backend}.{op_name} must be a list or mapping")
-        for index, item in enumerate(op_values):
-            values.extend(
-                _expand_model_case_entry(
-                    item,
-                    field_name=f"framework_specific_model_case_values.{backend}.{op_name}[{index}]",
-                )
-            )
+        for value in expanded:
+            _inherit_file_model_path(value, data)
+            values.append(value)
 
     model_path = _get_model_path_filter() if apply_model_filter else None
     if model_path:
@@ -1830,7 +1915,57 @@ def get_gemm_case_specs(backend: str | None = None) -> list[GemmCommonTestCase]:
                     seen.add((token_count, n, k))
                     test_cases.append(GemmCommonTestCase(x=token_count, n=n, k=k))
 
+    _require_declared_gemm_shapes(test_cases, base_token_counts)
     return test_cases
+
+
+def _declared_gemm_rows() -> list[dict]:
+    rows = []
+    for data in _load_model_cases_data():
+        raw = (data.get("model_case_values") or {}).get("gemm")
+        if not raw:
+            continue
+        if isinstance(raw, dict):
+            rows.extend(_expand_model_case_entry(raw, field_name="model_case_values.gemm"))
+        elif isinstance(raw, list):
+            for index, item in enumerate(raw):
+                rows.extend(_expand_model_case_entry(item, field_name=f"model_case_values.gemm[{index}]"))
+        else:
+            raise TypeError("model_case_values.gemm must be a list or mapping")
+    return rows
+
+
+def _require_declared_gemm_shapes(test_cases: list[GemmCommonTestCase], base_token_counts: set[int]) -> None:
+    """Fail when a selected model file declares GEMM shapes the plan never emits."""
+    model_rows = _model_case_values("gemm")
+    selected_files = os.environ.get(COLLECTOR_MODEL_CASES_ENV, "").strip()
+    model_path = _get_model_path_filter()
+    if selected_files and model_path and _declared_gemm_rows() and not model_rows:
+        raise ValueError(
+            "model_case_values.gemm declares shapes in "
+            f"{selected_files}, but none match COLLECTOR_MODEL_PATH={model_path!r}"
+        )
+
+    planned = {(case.x, case.n, case.k) for case in test_cases}
+    missing = []
+    for model_row in model_rows:
+        output_features = _as_int_list(
+            model_row.get("output_feature_sizes"),
+            field_name="model_case_values.gemm.output_feature_sizes",
+        )
+        input_features = _as_int_list(
+            model_row.get("input_feature_sizes"),
+            field_name="model_case_values.gemm.input_feature_sizes",
+        )
+        for token_count in sorted(base_token_counts):
+            for n in output_features:
+                for k in input_features:
+                    if (token_count, n, k) not in planned:
+                        missing.append((token_count, n, k))
+    if missing:
+        preview = ", ".join(f"(x={x}, n={n}, k={k})" for x, n, k in missing[:8])
+        extra = "" if len(missing) <= 8 else f" and {len(missing) - 8} more"
+        raise RuntimeError(f"model_case_values.gemm shapes missing from the GEMM plan: {preview}{extra}")
 
 
 def get_gemm_type_specs(backend: str | None = None) -> list[str]:
