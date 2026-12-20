@@ -2257,41 +2257,94 @@ def test_custom_model_cases_attention_row_inherits_the_file_model_path(tmp_path,
 
 
 def test_fpm_entry_points_publish_selected_model_cases(tmp_path, monkeypatch):
-    """FPM CLI and support execution publish the same selected case files."""
+    """FPM CLI and support execution publish selected files before case generation."""
     from collector import case_generator
+    from collector.fpm_forward import cli, entry
 
-    publish_call = "publish_model_cases_selection(case_plan.model_cases_paths if args.model_cases else None)"
-    cli_source = (REPO_ROOT / "collector" / "fpm_forward" / "cli.py").read_text()
-    support_source = (REPO_ROOT / "src" / "aisim" / "support" / "fpm.py").read_text()
-    assert publish_call in cli_source
-    assert publish_call in support_source
-    assert 'os.environ["COLLECTOR_MODEL_PATH"] = case_plan.model_path' in support_source
-    assert "model_case_values from this file" in cli_source
+    from aisim.support.fpm import _resolve_execution
 
     case_file = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml")
+    seen = {}
+
+    class _Plan:
+        def to_dict(self):
+            return {"ok": True}
+
+    def _capture_consumer():
+        seen["cases"] = os.environ.get("COLLECTOR_MODEL_CASES")
+        seen["model_path"] = os.environ.get("COLLECTOR_MODEL_PATH")
+        seen["shapes"] = {(case.n, case.k) for case in get_gemm_case_specs("sglang")}
+
+    def fake_resolve_inputs(args, case_plan):
+        _capture_consumer()
+        return _Plan(), None
+
+    def fake_resolve_run_inputs(args, case_plan, smoke_all_cells=False):
+        _capture_consumer()
+        return object()
+
+    monkeypatch.setattr(cli, "resolve_inputs", fake_resolve_inputs)
+    monkeypatch.setattr(entry, "resolve_run_inputs", fake_resolve_run_inputs)
     monkeypatch.delenv("COLLECTOR_MODEL_CASES", raising=False)
     monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
     try:
-        case_plan = build_collection_case_plan(
-            backend="sglang",
-            model_cases_path=str(case_file),
-            gpu_type="b200_sxm",
-            sm_version=90,
+        assert (
+            cli.main(
+                [
+                    "--backend",
+                    "sglang",
+                    "--model-cases",
+                    str(case_file),
+                    "--gpu",
+                    "b200_sxm",
+                    "--sm",
+                    "90",
+                    "--plan-only",
+                ]
+            )
+            == 0
         )
-        if case_plan.model_path:
-            monkeypatch.setenv("COLLECTOR_MODEL_PATH", case_plan.model_path)
-        case_generator.publish_model_cases_selection(case_plan.model_cases_paths)
-        assert json.loads(os.environ["COLLECTOR_MODEL_CASES"]) == [str(case_file.resolve())]
-        assert os.environ["COLLECTOR_MODEL_PATH"] == "custom/DeepSeek"
+        assert json.loads(seen["cases"]) == [str(case_file.resolve())]
+        assert seen["model_path"] == "custom/DeepSeek"
+        assert (17, 19) in seen["shapes"]
 
-        builtin_plan = build_collection_case_plan(
-            backend="sglang",
-            model_path="deepseek-ai/DeepSeek-V3",
-            gpu_type="b200_sxm",
+        seen.clear()
+        _resolve_execution(
+            [
+                sys.executable,
+                "-m",
+                "collector.fpm_forward",
+                "--backend",
+                "sglang",
+                "--model-cases",
+                str(case_file),
+                "--gpu",
+                "b200_sxm",
+                "--sm",
+                "90",
+                "--plan-only",
+            ]
         )
-        case_generator.publish_model_cases_selection(None)
-        assert "COLLECTOR_MODEL_CASES" not in os.environ
-        assert builtin_plan.model_cases_paths
+        assert json.loads(seen["cases"]) == [str(case_file.resolve())]
+        assert seen["model_path"] == "custom/DeepSeek"
+        assert (17, 19) in seen["shapes"]
+
+        seen.clear()
+        assert (
+            cli.main(
+                [
+                    "--backend",
+                    "sglang",
+                    "--model-path",
+                    "deepseek-ai/DeepSeek-V3",
+                    "--gpu",
+                    "b200_sxm",
+                    "--plan-only",
+                ]
+            )
+            == 0
+        )
+        assert seen["cases"] is None
     finally:
         case_generator.publish_model_cases_selection(None)
 
