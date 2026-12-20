@@ -65,6 +65,7 @@ from aisim_core.data.hygiene import (
     oversized_snapshot,
     yaml_sidecar_value,
 )
+from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
 
 Label = Literal["public", "internal", "restricted"]
@@ -1084,15 +1085,20 @@ def check_publishable(
             if rel in indexed:
                 invalid.add(rel)
 
-    # Finding the owner of a selected artifact is independent of the size allowance. The index only
-    # lists manifests, so inspect their bounded declarations even when every selected file is small.
+    # Finding every owner of a selected artifact is independent of the size allowance. Conventional
+    # manifests outside the index and selection can restrict a shared file too. Inspect their bounded
+    # declarations even when every selected file is small; one permissive owner cannot authorize a table.
     # Documents (including manifests) can themselves be another manifest's artifact.
     # Their document size limit does not exempt them from that owner's integrity checks.
     selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
-        for rel in sorted(indexed.keys() - supplied - discover):
+        candidates = indexed.keys() | {f.path for f in tree if f.path.endswith(MANIFEST_SUFFIXES)}
+        for rel in sorted(candidates - supplied - discover):
             try:
-                owner = _read_document(checked_path(root, rel), Manifest)
+                data = bounded_json_bytes(checked_path(root, rel))
+                if rel not in indexed and not _is_aisim_envelope(json_sidecar_value(data)):
+                    continue  # Other manifest formats cannot declare AISim ownership.
+                owner = _parse_document(data, Manifest)
                 if owner_selected(rel, owner):
                     loaded[rel] = owner
             except (OSError, ValueError, RecursionError) as exc:

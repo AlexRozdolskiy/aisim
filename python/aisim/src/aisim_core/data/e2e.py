@@ -528,12 +528,21 @@ class RequestRow(_Record):
 
 def _observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow]) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
+
+    def content(row: ObservationRow | RequestRow) -> dict[str, Any]:
+        # Arrow adds null extension columns to other rows when an observation is appended. An absent
+        # extension and a null extension carry the same information; neither may change an existing pin.
+        excluded = {name for name, value in (row.model_extra or {}).items() if value is None}
+        if isinstance(row, ObservationRow):
+            excluded.add("observation_sha256")
+        return row.model_dump(exclude=excluded)
+
     try:
         return _sha(
             _canonical(
                 {
-                    "observation": observation.model_dump(exclude={"observation_sha256"}),
-                    "requests": [row.model_dump() for row in requests],
+                    "observation": content(observation),
+                    "requests": [content(row) for row in requests],
                 }
             )
         )

@@ -1143,6 +1143,48 @@ def test_snapshot_versions_use_persisted_extension_fields(tmp_path, table_name, 
         verify_snapshot_members(tmp_path, members)
 
 
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+def test_appending_sparse_extensions_preserves_existing_snapshot(tmp_path, table_name):
+    from aisim_core.data.e2e import verify_snapshot_members
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+
+    first = _dev_config()
+    manifest = write_configuration(tmp_path, first, prefix="data")
+    original = load_e2e(tmp_path, manifest).observations[0]
+    snapshot = write_snapshot(
+        tmp_path,
+        "data/e2e/pinned.json",
+        [SnapshotMember.from_observation(original, manifest)],
+        source_scope={"kind": "test"},
+        selection_policy="first",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "data/e2e/pinned.json")
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    rows = getattr(second, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": "second-only"})
+    combined = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    assert write_configuration(tmp_path, combined, prefix="data") == manifest
+    loaded = load_e2e(tmp_path, manifest)
+    assert getattr(loaded, table_name)[0].model_extra["source_extension"] is None
+    assert loaded.observations[0].observation_sha256 == original.observation_sha256
+    verify_snapshot_members(tmp_path, members)
+    current, _ = read_snapshot(tmp_path, "data/e2e/pinned.json")
+    assert current.snapshot_id == snapshot.snapshot_id
+    register_manifests(tmp_path, [manifest], "synthetic/append-test")
+    for profile in ("mirror", "public"):
+        report = validate_tree(tmp_path, profile=profile)
+        assert not [f for f in report.errors if f.code == "snapshot-invalid"]
+
+
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():
     import hashlib
 

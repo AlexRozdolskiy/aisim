@@ -82,6 +82,8 @@ The standalone FPM entry checker requires a strict JSON manifest of at most 4 Mi
 It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
 When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
 Standalone disclosure discovers indexed owners of selected artifacts, including category support files and manifests owned by other manifests, regardless of file size or manifest filename.
+It also discovers conventional `manifest.json` and `aisim-manifest.json` owners outside the index and selection.
+Every matching owner's disclosure policy applies before shared request rows can use the self-collected exception.
 It checks both current and preloaded declarations so a newly added artifact cannot escape its owner's disclosure policy.
 An unreadable current declaration leaves membership unresolved and fails the check, including when the preloaded declaration does not list the selected file.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
@@ -120,6 +122,10 @@ retain their snapshot IDs.
 Snapshot member verification checks every non-null observation digest against both the stored observation version
 and a digest recomputed from the loaded observation and its request rows in persisted order, including configurations
 reached through moved catalog paths. Historical members without it retain record-digest verification.
+Null extension columns are omitted from both the writer's and verifier's digest inputs, so appending another
+observation with a new extension column leaves an unchanged observation's pin intact. Non-null extension values
+and request order remain part of the digest. Historical versioned snapshots whose digests used a different
+pre-storage representation can still require regeneration from trusted source rows and coordinated reference updates.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication
