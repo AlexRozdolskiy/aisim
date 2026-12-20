@@ -27,7 +27,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", choices=("vllm", "sglang", "trtllm"), default="vllm")
     parser.add_argument("--model-path", default=None)
     parser.add_argument("--model-architecture", default=None)
-    parser.add_argument("--model-cases", default=None, help="Optional model cases YAML path.")
+    parser.add_argument(
+        "--model-cases",
+        default=None,
+        help="Optional path to a model cases YAML file. The collector plans ops and expands "
+        "model_case_values from this file.",
+    )
     parser.add_argument("--gpu", default=None, help="Target AIC system, required for a new campaign.")
     parser.add_argument("--sm", type=int, default=None, help="Optional explicit SM version for case planning.")
     parser.add_argument("--plan-only", action="store_true", help="Print the frozen FPM plan and exit.")

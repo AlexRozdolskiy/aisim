@@ -15,6 +15,7 @@ import copy
 import dataclasses
 import functools
 import itertools
+import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -572,6 +573,21 @@ def without_models(architectures: Iterable[str]):
 COLLECTOR_MODEL_CASES_ENV = "COLLECTOR_MODEL_CASES"
 
 
+def _decode_model_cases_env(raw: str) -> list[str]:
+    """Decode the JSON path list published in ``COLLECTOR_MODEL_CASES``.
+
+    JSON keeps a filename that contains ``os.pathsep`` intact. A POSIX path
+    such as ``/tmp/run:1/custom_cases.yaml`` is one file, not two.
+    """
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{COLLECTOR_MODEL_CASES_ENV} must be a JSON list of file paths") from exc
+    if not isinstance(decoded, list) or any(not isinstance(item, str) or not item.strip() for item in decoded):
+        raise ValueError(f"{COLLECTOR_MODEL_CASES_ENV} must be a JSON list of file paths")
+    return decoded
+
+
 def _selected_model_case_paths() -> tuple[str, ...]:
     """Return the model case files this process should expand.
 
@@ -583,10 +599,7 @@ def _selected_model_case_paths() -> tuple[str, ...]:
     if not raw:
         return tuple(str(path) for path in sorted(MODEL_CASES_DIR.glob("*_cases.yaml")))
     paths = []
-    for part in raw.split(os.pathsep):
-        part = part.strip()
-        if not part:
-            continue
+    for part in _decode_model_cases_env(raw):
         path = Path(part).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"{COLLECTOR_MODEL_CASES_ENV} path does not exist: {path}")
@@ -636,7 +649,7 @@ def publish_model_cases_selection(paths: Iterable[str | Path] | None) -> None:
     else:
         resolved = [str(Path(path).expanduser().resolve()) for path in paths]
         if resolved:
-            os.environ[COLLECTOR_MODEL_CASES_ENV] = os.pathsep.join(resolved)
+            os.environ[COLLECTOR_MODEL_CASES_ENV] = json.dumps(resolved)
         else:
             os.environ.pop(COLLECTOR_MODEL_CASES_ENV, None)
     _clear_model_cases_cache()
@@ -675,6 +688,20 @@ def _model_case_matches_path(value: dict, model_path: str) -> bool:
     return value.get("model_path") == model_path or model_path in (value.get("model_aliases") or [])
 
 
+def _model_case_values_mapping(data: dict) -> dict:
+    """Return ``model_case_values``, accepting a missing or null section.
+
+    An empty list or any other non-mapping is corrupt input and must fail
+    instead of expanding as if the file declared no shapes.
+    """
+    raw = data.get("model_case_values")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise TypeError("model_case_values must be a mapping")
+    return raw
+
+
 def _inherit_file_model_path(value: dict, data: dict) -> None:
     """Give a shape row the file's model path when the row names no artifact.
 
@@ -708,7 +735,7 @@ def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list
         # architecture in the cases YAML mirrors config.json's
         # ``architectures[0]``) rather than fragile model_name string patterns.
         arch = data.get("architecture")
-        op_values = (data.get("model_case_values") or {}).get(op_name, [])
+        op_values = _model_case_values_mapping(data).get(op_name, [])
         if op_values is None:
             continue
         if isinstance(op_values, dict):
@@ -1921,8 +1948,11 @@ def get_gemm_case_specs(backend: str | None = None) -> list[GemmCommonTestCase]:
 
 def _declared_gemm_rows() -> list[dict]:
     rows = []
+    skipped = _SKIPPED_MODELS.get()
     for data in _load_model_cases_data():
-        raw = (data.get("model_case_values") or {}).get("gemm")
+        if data.get("architecture") in skipped:
+            continue
+        raw = _model_case_values_mapping(data).get("gemm")
         if not raw:
             continue
         if isinstance(raw, dict):

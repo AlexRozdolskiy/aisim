@@ -2070,6 +2070,232 @@ def test_plan_only_custom_model_cases_include_declared_gemm_shapes(tmp_path):
     assert any(row["n"] == "17" and row["k"] == "19" for row in rows)
 
 
+def test_custom_model_cases_keep_a_filename_containing_pathsep(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    folder = tmp_path / f"run{os.pathsep}1"
+    folder.mkdir()
+    case_file = _write_custom_gemm_cases(folder / "custom_cases.yaml")
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        assert json.loads(os.environ["COLLECTOR_MODEL_CASES"]) == [str(case_file.resolve())]
+        assert (17, 19) in {(case.n, case.k) for case in get_gemm_case_specs("sglang")}
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_publish_an_ordinary_filename(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml")
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        assert json.loads(os.environ["COLLECTOR_MODEL_CASES"]) == [str(case_file.resolve())]
+        assert case_generator._selected_model_case_paths() == (str(case_file.resolve()),)
+        assert (17, 19) in {(case.n, case.k) for case in get_gemm_case_specs("sglang")}
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_publish_multiple_selected_files(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    first = _write_custom_gemm_cases(tmp_path / "first_cases.yaml")
+    second = tmp_path / "second_cases.yaml"
+    second.write_text(
+        "architecture: CustomDeepSeek\n"
+        "model_path: custom/DeepSeek\n"
+        "model_ops: [gemm]\n"
+        "model_case_values:\n"
+        "  gemm:\n"
+        "    - model_path: custom/DeepSeek\n"
+        "      output_feature_sizes: [23]\n"
+        "      input_feature_sizes: [29]\n"
+    )
+    case_generator.publish_model_cases_selection([first, second])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        assert json.loads(os.environ["COLLECTOR_MODEL_CASES"]) == [
+            str(first.resolve()),
+            str(second.resolve()),
+        ]
+        shapes = {(case.n, case.k) for case in get_gemm_case_specs("sglang")}
+        assert (17, 19) in shapes
+        assert (23, 29) in shapes
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_reject_a_list_model_case_values(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = tmp_path / "custom_cases.yaml"
+    case_file.write_text(
+        "architecture: CustomDeepSeek\n"
+        "model_path: custom/DeepSeek\n"
+        "model_ops: [gemm]\n"
+        "model_case_values: []\n"
+    )
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        with pytest.raises(TypeError, match="model_case_values must be a mapping"):
+            get_gemm_case_specs("sglang")
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_accept_null_model_case_values(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = tmp_path / "custom_cases.yaml"
+    case_file.write_text(
+        "architecture: CustomDeepSeek\n"
+        "model_path: custom/DeepSeek\n"
+        "model_ops: [gemm]\n"
+        "model_case_values: null\n"
+    )
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        specs = get_gemm_case_specs("sglang")
+        assert specs
+        assert (17, 19) not in {(case.n, case.k) for case in specs}
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_skip_excluded_architecture_gemm_rows(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = tmp_path / "mimo_cases.yaml"
+    case_file.write_text(
+        "architecture: MiMoForCausalLM\n"
+        "model_path: XiaomiMiMo/MiMo-7B-Base\n"
+        "model_ops: [gemm]\n"
+        "model_case_values:\n"
+        "  gemm:\n"
+        "    - output_feature_sizes: [17]\n"
+        "      input_feature_sizes: [19]\n"
+    )
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "XiaomiMiMo/MiMo-7B-Base")
+    try:
+        with case_generator.without_models({"MiMoForCausalLM"}):
+            shapes = {(case.n, case.k) for case in get_gemm_case_specs("trtllm")}
+        assert (17, 19) not in shapes
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_missing_selected_path_raises(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    missing = tmp_path / "missing_cases.yaml"
+    monkeypatch.setenv("COLLECTOR_MODEL_CASES", json.dumps([str(missing)]))
+    case_generator._clear_model_cases_cache()
+    try:
+        with pytest.raises(FileNotFoundError, match="COLLECTOR_MODEL_CASES path does not exist"):
+            get_gemm_case_specs("sglang")
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_empty_selection_raises(monkeypatch):
+    from collector import case_generator
+
+    monkeypatch.setenv("COLLECTOR_MODEL_CASES", "[]")
+    case_generator._clear_model_cases_cache()
+    try:
+        with pytest.raises(ValueError, match="names no files"):
+            get_gemm_case_specs("sglang")
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_declared_gemm_shapes_missing_from_the_plan_raise(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml")
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    try:
+        with pytest.raises(RuntimeError, match="shapes missing from the GEMM plan"):
+            case_generator._require_declared_gemm_shapes([], {1})
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_custom_model_cases_attention_row_inherits_the_file_model_path(tmp_path, monkeypatch):
+    from collector import case_generator
+    from collector.case_generator import get_attention_shapes
+
+    case_file = tmp_path / "custom_cases.yaml"
+    case_file.write_text(
+        "architecture: CustomDeepSeek\n"
+        "model_path: custom/DeepSeek\n"
+        "model_ops: [attention_context]\n"
+        "model_case_values:\n"
+        "  attention:\n"
+        "    - num_attention_heads: 7\n"
+        "      num_key_value_heads: 1\n"
+        "      head_dim: 13\n"
+        "      window_size: 0\n"
+        "      tensor_parallel_sizes: [1]\n"
+    )
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    case_generator.publish_model_cases_selection([case_file])
+    try:
+        shapes = get_attention_shapes("context")
+        assert (7, 1, 13, 0) in shapes
+        owners = shapes[(7, 1, 13, 0)]
+        assert any(owner.model_path == "custom/DeepSeek" for owner in owners)
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_fpm_entry_points_publish_selected_model_cases(tmp_path, monkeypatch):
+    """FPM CLI and support execution publish the same selected case files."""
+    from collector import case_generator
+
+    publish_call = "publish_model_cases_selection(case_plan.model_cases_paths if args.model_cases else None)"
+    cli_source = (REPO_ROOT / "collector" / "fpm_forward" / "cli.py").read_text()
+    support_source = (REPO_ROOT / "src" / "aisim" / "support" / "fpm.py").read_text()
+    assert publish_call in cli_source
+    assert publish_call in support_source
+    assert 'os.environ["COLLECTOR_MODEL_PATH"] = case_plan.model_path' in support_source
+    assert "model_case_values from this file" in cli_source
+
+    case_file = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml")
+    monkeypatch.delenv("COLLECTOR_MODEL_CASES", raising=False)
+    monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+    try:
+        case_plan = build_collection_case_plan(
+            backend="sglang",
+            model_cases_path=str(case_file),
+            gpu_type="b200_sxm",
+            sm_version=90,
+        )
+        if case_plan.model_path:
+            monkeypatch.setenv("COLLECTOR_MODEL_PATH", case_plan.model_path)
+        case_generator.publish_model_cases_selection(case_plan.model_cases_paths)
+        assert json.loads(os.environ["COLLECTOR_MODEL_CASES"]) == [str(case_file.resolve())]
+        assert os.environ["COLLECTOR_MODEL_PATH"] == "custom/DeepSeek"
+
+        builtin_plan = build_collection_case_plan(
+            backend="sglang",
+            model_path="deepseek-ai/DeepSeek-V3",
+            gpu_type="b200_sxm",
+        )
+        case_generator.publish_model_cases_selection(None)
+        assert "COLLECTOR_MODEL_CASES" not in os.environ
+        assert builtin_plan.model_cases_paths
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
 def test_vllm_msa_persist_row_raises_when_log_perf_fails():
     """A false return or a ``PerfLogError`` from log_perf must fail the case.
 
