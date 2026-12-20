@@ -1041,9 +1041,13 @@ def check_publishable(
             verified_owners.add(rel)
         return owner
 
-    def owner_selected(rel: str) -> bool:
-        # Preloaded keys may still be logical even when publication selects the physical file.
-        return rel in chosen_set or storage_path(rel, category_roots) in chosen_set
+    def owner_selected(rel: str, owner: Manifest) -> bool:
+        # A selection can name the owner or a moved artifact, using either path spelling.
+        return (
+            rel in chosen_set
+            or storage_path(rel, category_roots) in chosen_set
+            or any(storage_path(a.path, category_roots) in chosen_set for a in owner.artifacts)
+        )
 
     # A partial map can omit an indexed owner with a custom filename. Resolve selected owners first.
     supplied = set(loaded) | {storage_path(rel, category_roots) for rel in loaded}
@@ -1063,9 +1067,8 @@ def check_publishable(
     selected = oversized & chosen_set
     if oversized:
         for rel, owner in loaded.items():
-            owner_paths = {storage_path(a.path, category_roots) for a in owner.artifacts}
-            if owner_selected(rel) or owner_paths & chosen_set:
-                selected.update(owner_paths & oversized)
+            if owner_selected(rel, owner):
+                selected.update(oversized.intersection(storage_path(a.path, category_roots) for a in owner.artifacts))
     # Reserved documents always retain the smaller limit. Only potential payloads need owner verification.
     needs_owners = bool(selected - documents - supplied)
     if needs_owners:
@@ -1083,10 +1086,10 @@ def check_publishable(
         try:
             source_rel = storage_path(rel, category_roots)
             if (needs_owners and source_rel in indexed and source_rel not in verified_owners) or (
-                (needs_owners or owner_selected(rel)) and manifests and rel in manifests
+                manifests and rel in manifests and (needs_owners or owner_selected(rel, manifest))
             ):
                 # A preloaded model cannot establish the size or uniqueness of its source JSON.
-                source = discover_owner(storage_path(rel, category_roots))
+                source = discover_owner(source_rel)
                 if source != manifest:
                     raise ValueError("preloaded manifest differs from its source")
                 loaded[rel] = source
@@ -1109,12 +1112,7 @@ def check_publishable(
         else set()
     )
     for rel, manifest in sorted(loaded.items()):
-        if rel in invalid:
-            continue
-        # A promotion can select a moved artifact without selecting its owning manifest.
-        if not owner_selected(rel) and not any(
-            storage_path(a.path, category_roots) in chosen_set for a in manifest.artifacts
-        ):
+        if rel in invalid or not owner_selected(rel, manifest):
             continue
         try:
             findings.extend(

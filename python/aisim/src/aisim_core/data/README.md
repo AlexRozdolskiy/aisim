@@ -79,7 +79,7 @@ If an indexed owner cannot be read, verified or parsed, no payload can qualify f
 If the tree validator has verified and parsed that owner but an artifact fails validation, only that owner's files lose the exception.
 The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
 It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
-Selected preloaded manifests must match their bounded source document even when all their artifacts are small.
+When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
 Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
 
 ## Catalog paths and integrity

@@ -3738,6 +3738,35 @@ def test_standalone_owner_source(root, json_limit_profile, case, large, logical)
     assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", key)])
 
 
+@pytest.mark.parametrize("case", ["valid", "changed", "ambiguous", "oversized"])
+@pytest.mark.parametrize("logical", [False, True])
+def test_small_artifact_selection_rechecks_preloaded_owner(root, json_limit_profile, case, logical):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    assert (root / LARGE_METADATA).stat().st_size <= CandidatePolicy().max_json_bytes
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [a for a in owner["artifacts"] if a["role"] in PREDICTION_ROLES]
+    if logical:
+        for artifact in owner["artifacts"]:
+            artifact["path"] = artifact["path"].replace("data/fpm/", "data/", 1)
+    (root / MANIFEST).write_text(json.dumps(owner))
+    _entry_catalog(root)
+    key = MANIFEST.replace("data/fpm/", "data/", 1) if logical else MANIFEST
+    supplied = {key: Manifest.model_validate(owner)}
+    if case == "changed":
+        owner["provenance"] = {"note": "changed after preload"}
+    (root / MANIFEST).write_bytes(_owner_bytes(owner, case))
+
+    unrelated = "data/fpm/unrelated.json"
+    (root / unrelated).write_text("{}")
+    assert check_publishable(root, [unrelated], manifests=supplied) == []
+    for selected in (LARGE_METADATA, LARGE_METADATA.replace("data/fpm/", "data/", 1)):
+        findings = check_publishable(root, [selected], manifests=supplied)
+        assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", key)])
+
+
 @pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_legacy_artifact_selection(root, json_limit_profile, large, sensitive):
