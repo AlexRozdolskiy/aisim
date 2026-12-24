@@ -2457,6 +2457,40 @@ def test_fresh_worker_imports_custom_model_cases_without_dsv4(tmp_path):
     assert result.returncode == 0, result.stderr[-2000:]
 
 
+def test_fresh_worker_imports_glm5_collectors_without_dsv4(tmp_path):
+    """GLM-5 sparse collectors and DSA prefill reuse the DSV4 sparse helper."""
+    source = REPO_ROOT / "collector" / "cases" / "models" / "GlmMoeDsaForCausalLM_cases.yaml"
+    case_file = tmp_path / "GlmMoeDsaForCausalLM_cases.yaml"
+    case_file.write_text(source.read_text())
+    env = dict(os.environ)
+    env["COLLECTOR_MODEL_CASES"] = json.dumps([str(case_file.resolve())])
+    env["COLLECTOR_MODEL_PATH"] = "zai-org/GLM-5"
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, types\n"
+            "sys.modules.setdefault('torch', types.ModuleType('torch'))\n"
+            "import collector.sglang.glm5_dsa_sparse_modules as glm5\n"
+            "import collector.sglang.collect_mla_module as mla\n"
+            "from collector.sglang.deepseekv4_sparse_modules import _sglang_chunked_prefill_size\n"
+            "assert callable(glm5.get_glm5_mqa_test_cases)\n"
+            "assert callable(glm5.get_glm5_topk_test_cases)\n"
+            "assert callable(glm5.get_glm5_dsa_attn_test_cases)\n"
+            "assert callable(glm5.run_glm5_dsa_sparse_kernel_worker)\n"
+            "assert callable(mla.run_mla_module_worker)\n"
+            "assert callable(_sglang_chunked_prefill_size)\n",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
 def test_packaged_fpm_entry_points_do_not_import_case_generator():
     """The wheel ships FPM planning without collector.case_generator."""
     pyproject = (REPO_ROOT / "pyproject.toml").read_text()

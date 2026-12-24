@@ -62,10 +62,10 @@ except ModuleNotFoundError:
     from helper import MODEL_CONFIG_FETCH_HINT, benchmark_with_power, get_sm_version, log_perf, model_config_path
 
 try:
-    from collector.case_generator import _DSV4_DEFAULT_MODELS
+    from collector import case_generator
 except ModuleNotFoundError:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from case_generator import _DSV4_DEFAULT_MODELS
+    import case_generator
 from collector.op_plans import plan_cases
 
 
@@ -78,15 +78,32 @@ def get_dsv4_topk_calib_test_cases():
 
 
 __all__ = [
-    "DEFAULT_MODEL",
     "get_dsv4_paged_mqa_logits_test_cases",
     "get_dsv4_topk_calib_test_cases",
     "run_dsv4_sparse_kernel_worker",
 ]
 
 
-DEFAULT_MODEL = _DSV4_DEFAULT_MODELS[0]
 MODEL_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "src" / "aisim_core" / "model_configs"
+
+
+def _dsv4_default_model() -> str:
+    """Return the first declared DSV4 model path.
+
+    GLM-5 sparse collectors and ``collect_mla_module`` DSA prefill import this
+    helper. Those callers must stay importable when ``--model-cases`` selects a
+    YAML with no ``dsv4`` section, so the DSV4 default is loaded only when a
+    DSV4 path actually needs it.
+    """
+    return case_generator._DSV4_DEFAULT_MODELS[0]
+
+
+def __getattr__(name: str):
+    """Keep ``DEFAULT_MODEL`` available without loading DSV4 at import."""
+    if name == "DEFAULT_MODEL":
+        return _dsv4_default_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # Model config (single source for all DSV4 model-specific shapes)
@@ -386,12 +403,14 @@ def _write_row(
     native_heads: int,
     latency_ms: float,
     device_name: str,
-    model_path: str = DEFAULT_MODEL,
+    model_path: str | None = None,
     architecture: str = DEFAULT_ARCHITECTURE,
     score_mode: str | None = None,
     power_stats: dict | None = None,
 ) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(perf_filename)) or ".", exist_ok=True)
+    if model_path is None:
+        model_path = _dsv4_default_model()
 
     mla_dtype = "fp8_e4m3"
     kv_cache_dtype = "fp8_e4m3"
