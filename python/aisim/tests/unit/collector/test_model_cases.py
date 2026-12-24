@@ -2059,6 +2059,37 @@ def test_declared_sibling_without_gemm_rows_keeps_the_base_grid(tmp_path, monkey
         case_generator.publish_model_cases_selection(None)
 
 
+def _moe_spec_count_for_model_cases(architecture: str, monkeypatch) -> tuple[int, int]:
+    from collector import case_generator
+    from collector.case_generator import get_common_moe_test_cases
+
+    model_cases_path = default_architecture_cases_path(architecture)
+    plan = build_collection_case_plan(backend="sglang", model_cases_path=str(model_cases_path))
+    assert plan.has_op("moe")
+
+    case_generator.publish_model_cases_selection(None)
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", plan.model_path)
+    case_generator._clear_model_cases_cache()
+    builtin_count = len(get_common_moe_test_cases())
+
+    case_generator.publish_model_cases_selection(plan.model_cases_paths)
+    selected_count = len(get_common_moe_test_cases())
+    case_generator.publish_model_cases_selection(None)
+    return builtin_count, selected_count
+
+
+def test_builtin_v32_model_cases_keep_the_shared_moe_profile(monkeypatch):
+    builtin_count, selected_count = _moe_spec_count_for_model_cases("DeepseekV32ForCausalLM", monkeypatch)
+    assert builtin_count == 117
+    assert selected_count == builtin_count
+
+
+def test_builtin_qwen3_vl_235b_model_cases_keep_the_shared_moe_profile(monkeypatch):
+    builtin_count, selected_count = _moe_spec_count_for_model_cases("Qwen3VLMoeForConditionalGeneration", monkeypatch)
+    assert builtin_count == 114
+    assert selected_count == builtin_count
+
+
 def test_shipped_v4_model_cases_default_flash_keeps_the_base_gemm_grid(monkeypatch):
     from collector import case_generator
 

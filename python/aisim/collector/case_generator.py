@@ -588,16 +588,29 @@ def _decode_model_cases_env(raw: str) -> list[str]:
     return decoded
 
 
+def _builtin_model_case_paths() -> tuple[str, ...]:
+    return tuple(str(path) for path in sorted(MODEL_CASES_DIR.glob("*_cases.yaml")))
+
+
+def _is_builtin_model_case_path(path: str) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(MODEL_CASES_DIR.resolve())
+    except OSError:
+        return False
+
+
 def _selected_model_case_paths() -> tuple[str, ...]:
     """Return the model case files this process should expand.
 
     ``COLLECTOR_MODEL_CASES`` is set by ``collect.py --model-cases``. Without
     it, generation keeps reading the built-in registry so ``--model-path`` and
-    ``--model-cases-full`` stay unchanged.
+    ``--model-cases-full`` stay unchanged. A selected built-in file still
+    reads that registry: some shipped architectures enable MoE through an
+    alias profile declared in a sibling file.
     """
     raw = os.environ.get(COLLECTOR_MODEL_CASES_ENV, "").strip()
     if not raw:
-        return tuple(str(path) for path in sorted(MODEL_CASES_DIR.glob("*_cases.yaml")))
+        return _builtin_model_case_paths()
     paths = []
     for part in _decode_model_cases_env(raw):
         path = Path(part).expanduser().resolve()
@@ -606,6 +619,8 @@ def _selected_model_case_paths() -> tuple[str, ...]:
         paths.append(str(path))
     if not paths:
         raise ValueError(f"{COLLECTOR_MODEL_CASES_ENV} is set but names no files")
+    if all(_is_builtin_model_case_path(path) for path in paths):
+        return _builtin_model_case_paths()
     return tuple(paths)
 
 
