@@ -2023,10 +2023,100 @@ def test_custom_model_cases_gemm_row_for_another_model_fails(tmp_path, monkeypat
 
     case_file = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml", model_path="other/model")
     case_generator.publish_model_cases_selection([case_file])
-    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "unrelated/model")
     try:
         with pytest.raises(ValueError, match="none match COLLECTOR_MODEL_PATH"):
             get_gemm_case_specs("sglang")
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_declared_sibling_without_gemm_rows_keeps_the_base_grid(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    case_file = tmp_path / "custom_cases.yaml"
+    case_file.write_text(
+        "architecture: CustomDeepSeek\n"
+        "model_path: custom/Flash\n"
+        "model_paths:\n"
+        "  - custom/Flash\n"
+        "  - custom/Pro\n"
+        "model_ops: [gemm]\n"
+        "model_case_values:\n"
+        "  gemm:\n"
+        "    - model_path: custom/Pro\n"
+        "      output_feature_sizes: [17]\n"
+        "      input_feature_sizes: [19]\n"
+    )
+    case_generator.publish_model_cases_selection([case_file])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/Flash")
+    try:
+        specs = get_gemm_case_specs("sglang")
+        shapes = {(case.n, case.k) for case in specs}
+        assert (17, 19) not in shapes
+        assert len(specs) == 35742
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_shipped_v4_model_cases_default_flash_keeps_the_base_gemm_grid(monkeypatch):
+    from collector import case_generator
+
+    model_cases_path = default_architecture_cases_path("DeepseekV4ForCausalLM")
+    plan = build_collection_case_plan(backend="sglang", model_cases_path=str(model_cases_path))
+    assert plan.model_path == "sgl-project/DeepSeek-V4-Flash-FP8"
+    assert plan.has_op("gemm")
+
+    case_generator.publish_model_cases_selection(plan.model_cases_paths)
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", plan.model_path)
+    try:
+        specs = get_gemm_case_specs("sglang")
+        shapes = {(case.n, case.k) for case in specs}
+        assert len(specs) == 35742
+        assert (7168, 384) not in shapes
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def _write_custom_dsv4_cases(path: Path, model_path: str) -> Path:
+    path.write_text(
+        "architecture: CustomDsv4\n"
+        f"model_path: {model_path}\n"
+        "model_ops: [dsv4_csa_context_module]\n"
+        "model_case_values:\n"
+        "  dsv4:\n"
+        f"    default_model_paths: [{model_path}]\n"
+        f"    supported_model_paths: [{model_path}]\n"
+        "    attention_kinds: [csa, hca]\n"
+        "    module_tp_sizes: [1]\n"
+    )
+    return path
+
+
+def test_multiple_dsv4_declarations_resolve_the_selected_model(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    first = _write_custom_dsv4_cases(tmp_path / "first_cases.yaml", "custom/A")
+    second = _write_custom_dsv4_cases(tmp_path / "second_cases.yaml", "custom/B")
+    case_generator.publish_model_cases_selection([first, second])
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/B")
+    try:
+        assert case_generator.get_dsv4_models() == ("custom/B",)
+        assert case_generator._dsv4_state()["supported_models"] == ("custom/B",)
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
+def test_multiple_dsv4_declarations_without_a_model_path_raise(tmp_path, monkeypatch):
+    from collector import case_generator
+
+    first = _write_custom_dsv4_cases(tmp_path / "first_cases.yaml", "custom/A")
+    second = _write_custom_dsv4_cases(tmp_path / "second_cases.yaml", "custom/B")
+    case_generator.publish_model_cases_selection([first, second])
+    monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+    try:
+        with pytest.raises(RuntimeError, match="multiple model_case_values.dsv4 declarations"):
+            case_generator.get_dsv4_models()
     finally:
         case_generator.publish_model_cases_selection(None)
 

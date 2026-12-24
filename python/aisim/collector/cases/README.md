@@ -102,7 +102,10 @@ selects one YAML file; `collect.py` publishes that path in
 `framework_specific_model_case_values` row that names no `model_path`,
 `model_paths`, `model_aliases`, or `default_model_paths` inherits the file's
 `model_path`. `model_case_values` must be a mapping; a missing or null section
-means the file declares no shapes. Two deliberately different multi-name forms:
+means the file declares no shapes. A selected artifact with no
+`model_case_values.gemm` row keeps the base GEMM grid; sibling rows for
+another artifact in the same file do not make that selection an error. Two
+deliberately different multi-name forms:
 
 - `model_aliases` resolves multiple artifact names to one canonical physical
   case. Use it only for shape-only ops where the artifact does not affect the

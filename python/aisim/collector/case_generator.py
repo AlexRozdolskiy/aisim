@@ -1966,12 +1966,71 @@ def _declared_gemm_rows() -> list[dict]:
     return rows
 
 
+def _row_declares_model_path(value: dict, model_path: str) -> bool:
+    if _model_case_matches_path(value, model_path):
+        return True
+    raw_paths = value.get("model_paths") or []
+    return isinstance(raw_paths, list) and model_path in {str(item) for item in raw_paths}
+
+
+def _file_declares_model_path(data: dict, model_path: str) -> bool:
+    """Return whether a selected file names this artifact.
+
+    File-level ``model_path`` / ``model_paths`` are the support-matrix names.
+    Row-level identities also count so a custom file can declare a sibling
+    only on a shape row.
+    """
+    if data.get("model_path") == model_path:
+        return True
+    raw_paths = data.get("model_paths") or []
+    if raw_paths:
+        if not isinstance(raw_paths, list):
+            raise TypeError("model_paths must be a list")
+        if model_path in {str(item) for item in raw_paths}:
+            return True
+    mappings = [_model_case_values_mapping(data)]
+    framework_values = data.get("framework_specific_model_case_values") or {}
+    if isinstance(framework_values, dict):
+        mappings.extend(value for value in framework_values.values() if isinstance(value, dict))
+    for mapping in mappings:
+        for op_name, raw in mapping.items():
+            if raw is None:
+                continue
+            if isinstance(raw, dict):
+                entries = _expand_model_case_entry(raw, field_name=f"model_case_values.{op_name}")
+            elif isinstance(raw, list):
+                entries = []
+                for index, item in enumerate(raw):
+                    entries.extend(_expand_model_case_entry(item, field_name=f"model_case_values.{op_name}[{index}]"))
+            else:
+                continue
+            if any(_row_declares_model_path(entry, model_path) for entry in entries):
+                return True
+    return False
+
+
+def _selected_files_declare_model_path(model_path: str) -> bool:
+    skipped = _SKIPPED_MODELS.get()
+    for data in _load_model_cases_data():
+        if data.get("architecture") in skipped:
+            continue
+        if _file_declares_model_path(data, model_path):
+            return True
+    return False
+
+
 def _require_declared_gemm_shapes(test_cases: list[GemmCommonTestCase], base_token_counts: set[int]) -> None:
     """Fail when a selected model file declares GEMM shapes the plan never emits."""
     model_rows = _model_case_values("gemm")
     selected_files = os.environ.get(COLLECTOR_MODEL_CASES_ENV, "").strip()
     model_path = _get_model_path_filter()
-    if selected_files and model_path and _declared_gemm_rows() and not model_rows:
+    if (
+        selected_files
+        and model_path
+        and _declared_gemm_rows()
+        and not model_rows
+        and not _selected_files_declare_model_path(model_path)
+    ):
         raise ValueError(
             "model_case_values.gemm declares shapes in "
             f"{selected_files}, but none match COLLECTOR_MODEL_PATH={model_path!r}"
@@ -2628,7 +2687,8 @@ def _dedupe_strs(values: list[object]) -> list[str]:
     return deduped
 
 
-def _raw_model_case_config(op_name: str) -> tuple[dict, dict] | None:
+def _iter_raw_model_case_configs(op_name: str) -> list[tuple[dict, dict]]:
+    found = []
     for data in _load_model_cases_data():
         raw = _model_case_values_mapping(data).get(op_name)
         if raw is None:
@@ -2641,12 +2701,56 @@ def _raw_model_case_config(op_name: str) -> tuple[dict, dict] | None:
             raw = raw[0]
         if not isinstance(raw, dict):
             raise TypeError(f"model_case_values.{op_name} must be a mapping")
-        return data, dict(raw)
-    return None
+        found.append((data, dict(raw)))
+    return found
+
+
+def _raw_model_case_config(op_name: str) -> tuple[dict, dict] | None:
+    found = _iter_raw_model_case_configs(op_name)
+    return found[0] if found else None
+
+
+def _dsv4_declaration_paths(model_data: dict, config: dict) -> set[str]:
+    paths: set[str] = set()
+    for field_name in ("default_model_paths", "supported_model_paths"):
+        values = config.get(field_name)
+        if values is not None:
+            paths.update(_as_str_list(values, field_name=f"dsv4.{field_name}"))
+    for value in (config.get("model_path"), model_data.get("model_path")):
+        if value:
+            paths.add(str(value))
+    raw_paths = model_data.get("model_paths") or []
+    if isinstance(raw_paths, list):
+        paths.update(str(item) for item in raw_paths)
+    return paths
+
+
+def _select_dsv4_raw_config() -> tuple[dict, dict] | None:
+    """Pick the DSV4 declaration for the current selected-file set.
+
+    One declaration keeps the historical first-match load. Several selected
+    files must resolve to the declaration that names ``COLLECTOR_MODEL_PATH``;
+    an unfiltered or ambiguous selection fails instead of dropping a sibling
+    file's models.
+    """
+    candidates = _iter_raw_model_case_configs("dsv4") or _iter_raw_model_case_configs("dsv4_flash")
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    model_path = _get_model_path_filter()
+    if model_path is None:
+        raise RuntimeError("multiple model_case_values.dsv4 declarations require COLLECTOR_MODEL_PATH")
+    matches = [item for item in candidates if model_path in _dsv4_declaration_paths(*item)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        return candidates[0]
+    raise RuntimeError(f"multiple model_case_values.dsv4 declarations match COLLECTOR_MODEL_PATH={model_path!r}")
 
 
 def _dsv4_config() -> dict:
-    raw = _raw_model_case_config("dsv4") or _raw_model_case_config("dsv4_flash")
+    raw = _select_dsv4_raw_config()
     if raw is None:
         raise RuntimeError("model_case_values.dsv4 is missing from model case YAML")
     model_data, config = raw
@@ -2677,13 +2781,13 @@ def _dsv4_config() -> dict:
 
 
 @functools.lru_cache(maxsize=8)
-def _dsv4_state_cached(paths: tuple[str, ...]) -> dict[str, object]:
-    """Load DSV4 declarations for one selected-file set.
+def _dsv4_state_cached(paths: tuple[str, ...], model_path: str | None) -> dict[str, object]:
+    """Load DSV4 declarations for one selected-file set and model filter.
 
-    ``paths`` is the cache key. The values themselves come from the same
-    selected YAML files ``_load_model_cases_data`` already reads.
+    ``paths`` and ``model_path`` are the cache key. The values themselves come
+    from the same selected YAML files ``_load_model_cases_data`` already reads.
     """
-    del paths
+    del paths, model_path
     config = _dsv4_config()
     return {
         "config": config,
@@ -2704,7 +2808,7 @@ def _dsv4_state() -> dict[str, object]:
     workers that inherit ``COLLECTOR_MODEL_CASES`` and import ``op_plans``,
     which imports this module, before any DSV4 op runs.
     """
-    return _dsv4_state_cached(_model_cases_cache_key())
+    return _dsv4_state_cached(_model_cases_cache_key(), _get_model_path_filter())
 
 
 def __getattr__(name: str):
