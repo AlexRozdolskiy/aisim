@@ -98,8 +98,9 @@ The collector loads these values by op name and honors `COLLECTOR_MODEL_PATH`,
 so a targeted run collects one model without editing Python. `--model-cases`
 selects one YAML file; `collect.py` publishes that path in
 `COLLECTOR_MODEL_CASES` as a JSON list so case generation expands
-`model_case_values` from the selected file. A shape row that names no
-`model_path`, `model_paths`, or `model_aliases` inherits the file's
+`model_case_values` from the selected file. A `model_case_values` or
+`framework_specific_model_case_values` row that names no `model_path`,
+`model_paths`, `model_aliases`, or `default_model_paths` inherits the file's
 `model_path`. `model_case_values` must be a mapping; a missing or null section
 means the file declares no shapes. Two deliberately different multi-name forms:
 

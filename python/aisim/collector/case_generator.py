@@ -633,6 +633,7 @@ def _load_model_cases_data() -> tuple[dict, ...]:
 def _clear_model_cases_cache() -> None:
     _load_model_cases_data_cached.cache_clear()
     _attention_shapes.cache_clear()
+    _dsv4_state_cached.cache_clear()
 
 
 _load_model_cases_data.cache_clear = _clear_model_cases_cache
@@ -2629,7 +2630,7 @@ def _dedupe_strs(values: list[object]) -> list[str]:
 
 def _raw_model_case_config(op_name: str) -> tuple[dict, dict] | None:
     for data in _load_model_cases_data():
-        raw = (data.get("model_case_values") or {}).get(op_name)
+        raw = _model_case_values_mapping(data).get(op_name)
         if raw is None:
             continue
         if isinstance(raw, list):
@@ -2675,17 +2676,50 @@ def _dsv4_config() -> dict:
     return config
 
 
-def _dsv4_attention_kinds() -> tuple[str, ...]:
-    return tuple(str(kind) for kind in _DSV4_CONFIG.get("attention_kinds", ["csa", "hca"]))
+@functools.lru_cache(maxsize=8)
+def _dsv4_state_cached(paths: tuple[str, ...]) -> dict[str, object]:
+    """Load DSV4 declarations for one selected-file set.
+
+    ``paths`` is the cache key. The values themselves come from the same
+    selected YAML files ``_load_model_cases_data`` already reads.
+    """
+    del paths
+    config = _dsv4_config()
+    return {
+        "config": config,
+        "default_models": tuple(_as_str_list(config["default_model_paths"], field_name="dsv4.default_model_paths")),
+        "supported_models": tuple(
+            _as_str_list(config["supported_model_paths"], field_name="dsv4.supported_model_paths")
+        ),
+        "attn_kinds": tuple(str(kind) for kind in config.get("attention_kinds", ["csa", "hca"])),
+        "module_tp_sizes": _as_int_list(config["module_tp_sizes"], field_name="dsv4.module_tp_sizes"),
+    }
 
 
-_DSV4_CONFIG = _dsv4_config()
-_DSV4_DEFAULT_MODELS = tuple(_as_str_list(_DSV4_CONFIG["default_model_paths"], field_name="dsv4.default_model_paths"))
-_DSV4_SUPPORTED_MODELS = tuple(
-    _as_str_list(_DSV4_CONFIG["supported_model_paths"], field_name="dsv4.supported_model_paths")
-)
-DSV4_ATTN_KINDS = _dsv4_attention_kinds()
-_DSV4_MODULE_TP_SIZES = _as_int_list(_DSV4_CONFIG["module_tp_sizes"], field_name="dsv4.module_tp_sizes")
+def _dsv4_state() -> dict[str, object]:
+    """Return DSV4 declarations for the current model-case selection.
+
+    Importing this module must stay valid for a ``--model-cases`` file that
+    declares GEMM or attention and no ``dsv4`` section. Collectors spawn
+    workers that inherit ``COLLECTOR_MODEL_CASES`` and import ``op_plans``,
+    which imports this module, before any DSV4 op runs.
+    """
+    return _dsv4_state_cached(_model_cases_cache_key())
+
+
+def __getattr__(name: str):
+    """Expose the historical DSV4 module attributes without loading them at import."""
+    state = {
+        "_DSV4_CONFIG": "config",
+        "_DSV4_DEFAULT_MODELS": "default_models",
+        "_DSV4_SUPPORTED_MODELS": "supported_models",
+        "DSV4_ATTN_KINDS": "attn_kinds",
+        "_DSV4_MODULE_TP_SIZES": "module_tp_sizes",
+    }
+    key = state.get(name)
+    if key is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _dsv4_state()[key]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2718,23 +2752,22 @@ class Dsv4Sweep:
 def get_dsv4_sweep() -> Dsv4Sweep:
     """Return the DeepSeek-V4 sweeps; a missing or malformed field raises."""
     budget = _required_base_common_case_values("dsv4_module_budgets")
-    sparse_tp_sizes = _required_mapping(_DSV4_CONFIG["sparse_tp_sizes"], field_name="dsv4.sparse_tp_sizes")
+    config = _dsv4_state()["config"]
+    sparse_tp_sizes = _required_mapping(config["sparse_tp_sizes"], field_name="dsv4.sparse_tp_sizes")
     return Dsv4Sweep(
-        tp_sizes=_DSV4_MODULE_TP_SIZES,
-        gemm_types=_as_str_list(_DSV4_CONFIG["module_gemm_types"], field_name="dsv4.module_gemm_types"),
-        generation_batch_sizes=_as_int_list(_DSV4_CONFIG["module_batch_sizes"], field_name="dsv4.module_batch_sizes"),
+        tp_sizes=_dsv4_state()["module_tp_sizes"],
+        gemm_types=_as_str_list(config["module_gemm_types"], field_name="dsv4.module_gemm_types"),
+        generation_batch_sizes=_as_int_list(config["module_batch_sizes"], field_name="dsv4.module_batch_sizes"),
         generation_sequence_lengths=_as_int_list(
-            _DSV4_CONFIG["module_sequence_lengths"], field_name="dsv4.module_sequence_lengths"
+            config["module_sequence_lengths"], field_name="dsv4.module_sequence_lengths"
         ),
         generation_max_kv_tokens=int(budget["max_generation_kv_tokens"]),
         decode_batch_ladder=tuple((int(floor), int(max_bs)) for floor, max_bs in budget["decode_batch_ladder"]),
-        sparse_batch_sizes=_as_int_list(_DSV4_CONFIG["sparse_batch_sizes"], field_name="dsv4.sparse_batch_sizes"),
-        sparse_input_lengths=_as_int_list(_DSV4_CONFIG["sparse_input_lengths"], field_name="dsv4.sparse_input_lengths"),
-        sparse_past_kv_lengths=_as_int_list(
-            _DSV4_CONFIG["sparse_past_kv_lengths"], field_name="dsv4.sparse_past_kv_lengths"
-        ),
-        sparse_chunk_prefill_size=int(_DSV4_CONFIG["sparse_chunk_prefill_size"]),
-        sparse_max_full_sequence_length=int(_DSV4_CONFIG["sparse_max_full_sequence_length"]),
+        sparse_batch_sizes=_as_int_list(config["sparse_batch_sizes"], field_name="dsv4.sparse_batch_sizes"),
+        sparse_input_lengths=_as_int_list(config["sparse_input_lengths"], field_name="dsv4.sparse_input_lengths"),
+        sparse_past_kv_lengths=_as_int_list(config["sparse_past_kv_lengths"], field_name="dsv4.sparse_past_kv_lengths"),
+        sparse_chunk_prefill_size=int(config["sparse_chunk_prefill_size"]),
+        sparse_max_full_sequence_length=int(config["sparse_max_full_sequence_length"]),
         sparse_tp_sizes=_as_int_list(
             sparse_tp_sizes["paged_mqa_logits"], field_name="dsv4.sparse_tp_sizes.paged_mqa_logits"
         ),
@@ -2744,9 +2777,11 @@ def get_dsv4_sweep() -> Dsv4Sweep:
 def _selected_dsv4_models() -> tuple[str, ...]:
     """Apply collect.py's model-path filter to DSV4 case generation."""
     filt = _get_model_path_filter()
+    default_models = _dsv4_state()["default_models"]
+    supported_models = _dsv4_state()["supported_models"]
     if filt is None:
-        return _DSV4_DEFAULT_MODELS
-    if filt in _DSV4_SUPPORTED_MODELS or os.path.isdir(filt):
+        return default_models
+    if filt in supported_models or os.path.isdir(filt):
         return (filt,)
     # Other-family filter: a legitimate no-op for DSV4 getters (pinned by
     # test_dsv4_cases_skip_unrelated_model_filter — legacy all-ops flows rely
@@ -2755,7 +2790,7 @@ def _selected_dsv4_models() -> tuple[str, ...]:
     # is out of this layer's hands).
     print(
         f"[dsv4-test-cases] model filter {filt!r} is not a DSV4 model; generating no DSV4 "
-        f"cases (supported: {list(_DSV4_SUPPORTED_MODELS)})"
+        f"cases (supported: {list(supported_models)})"
     )
     return ()
 
@@ -2766,6 +2801,6 @@ def get_dsv4_models() -> tuple[str, ...]:
     COLLECTOR_MODEL_PATH selects one; a skips.py ``model`` entry for the case
     file's architecture leaves them all out.
     """
-    if _DSV4_CONFIG.get("architecture") in _SKIPPED_MODELS.get():
+    if _dsv4_state()["config"].get("architecture") in _SKIPPED_MODELS.get():
         return ()
     return _selected_dsv4_models()
