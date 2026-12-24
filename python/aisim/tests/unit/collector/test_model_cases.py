@@ -2090,6 +2090,25 @@ def test_builtin_qwen3_vl_235b_model_cases_keep_the_shared_moe_profile(monkeypat
     assert selected_count == builtin_count
 
 
+def test_mixed_builtin_and_custom_model_cases_keep_shared_moe_and_custom_gemm(tmp_path, monkeypatch):
+    from collector import case_generator
+    from collector.case_generator import get_common_moe_test_cases
+
+    builtin = default_architecture_cases_path("DeepseekV32ForCausalLM")
+    custom = _write_custom_gemm_cases(tmp_path / "custom_cases.yaml")
+    case_generator.publish_model_cases_selection([builtin, custom])
+    try:
+        monkeypatch.setenv("COLLECTOR_MODEL_PATH", "deepseek-ai/DeepSeek-V3.2")
+        case_generator._clear_model_cases_cache()
+        assert len(get_common_moe_test_cases()) == 117
+
+        monkeypatch.setenv("COLLECTOR_MODEL_PATH", "custom/DeepSeek")
+        case_generator._clear_model_cases_cache()
+        assert (17, 19) in {(case.n, case.k) for case in get_gemm_case_specs("sglang")}
+    finally:
+        case_generator.publish_model_cases_selection(None)
+
+
 def test_shipped_v4_model_cases_default_flash_keeps_the_base_gemm_grid(monkeypatch):
     from collector import case_generator
 

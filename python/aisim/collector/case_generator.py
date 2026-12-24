@@ -604,9 +604,10 @@ def _selected_model_case_paths() -> tuple[str, ...]:
 
     ``COLLECTOR_MODEL_CASES`` is set by ``collect.py --model-cases``. Without
     it, generation keeps reading the built-in registry so ``--model-path`` and
-    ``--model-cases-full`` stay unchanged. A selected built-in file still
+    ``--model-cases-full`` stay unchanged. Any selected built-in file still
     reads that registry: some shipped architectures enable MoE through an
-    alias profile declared in a sibling file.
+    alias profile declared in a sibling file. Custom files in the same
+    selection stay in the expanded set.
     """
     raw = os.environ.get(COLLECTOR_MODEL_CASES_ENV, "").strip()
     if not raw:
@@ -619,8 +620,9 @@ def _selected_model_case_paths() -> tuple[str, ...]:
         paths.append(str(path))
     if not paths:
         raise ValueError(f"{COLLECTOR_MODEL_CASES_ENV} is set but names no files")
-    if all(_is_builtin_model_case_path(path) for path in paths):
-        return _builtin_model_case_paths()
+    if any(_is_builtin_model_case_path(path) for path in paths):
+        custom = [path for path in paths if not _is_builtin_model_case_path(path)]
+        return (*_builtin_model_case_paths(), *custom)
     return tuple(paths)
 
 
